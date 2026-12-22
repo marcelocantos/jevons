@@ -1,0 +1,23 @@
+Speech embedding model (host.takes, VoiceModel.java)
+
+  melspectrogram.tflite   sha256 96fa0adccb6e8cf95cb14465409a1a2898ee4a96a85bb9ed3c7eb0e68bf163e8
+  embedding_model.tflite  sha256 c0aea21eb84a4ce90a08c870da41b7a7173b45269e6a3207c71d67c40f3a59d8
+
+What it is: Google's "speech_embedding" model (Google Research; Lin, Kilgour, Roblek,
+Sharifi, "Training Keyword Spotters with Limited and Synthetic Data", ICASSP 2020),
+first published on TensorFlow Hub as google/speech_embedding/1 under the Apache
+License 2.0. The melspectrogram file is the same model's audio front end.
+
+Where these files came from: the openWakeWord project (David Scripka, Apache
+License 2.0), which re-packaged Google's model as two TensorFlow Lite files:
+  https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/melspectrogram.tflite
+  https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/embedding_model.tflite
+Fetched 2026-12-19, unmodified. openWakeWord's own wake-word models and its
+ready-made negative features are under a non-commercial licence and are NOT here.
+
+Origin: United States (Google; openWakeWord's author).
+Licence: Apache License, Version 2.0, https://www.apache.org/licenses/LICENSE-2.0
+
+Run by LiteRT (Google, Apache License 2.0), com.google.ai.edge.litert:litert.
+Nothing here is trained on, or contains, the owner's voice: the check fitted to
+the owner's takes is a few hundred numbers kept as a fact of the device.

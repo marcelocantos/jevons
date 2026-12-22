@@ -1,0 +1,10 @@
+{
+  "comment": "What wakes Jevons and what must not (2026-12-19 reviews). pattern is the wake phrase's `like` in internal/padmod/bundle/ears.luau. confirm is the first-reading spelling that wakes only when another reading matches pattern. near is a first reading that is not a wake: the module asks the host to hear that stretch again. plain_say is the form list the module gives a host from before patterns, which takes no more than PhraseMatch.MAX_FORMS. PhraseMatchTest.java and wake_words_test.mjs both read this file.",
+  "pattern": ["(?:hey|hay)", "(?:j|g|ch)(?:ev[aeiou]?|[aiou]vo?|(?:e[aeiou]|[aiou]e)v[aeiou]|[aiou]{2}vo|v[aeiou])ns"],
+  "confirm": ["(?:hey|hay)", "(?:ev[aeiou]?|[aiou]vo?|(?:e[aeiou]|[aiou]e)v[aeiou]|[aiou]{2}vo|v[aeiou])ns"],
+  "near": ["(?:hey|hay)", "(?:(?:ev[aeiou]?|[aiou]vo?|(?:e[aeiou]|[aiou]e)v[aeiou]|[aiou]{2}vo|v[aeiou])ns|givens|givins|givans|given|devon|devons|devin|devan)"],
+  "wake": ["Hey Jevons", "Hay Jevons", "Hey Gevans", "Hey Chevons", "Hey jevens", "Hey jevins", "Hey jeevans", "Hey, Jevon's!", "Hey Jeavons", "Hey Javons"],
+  "not_wake": ["Hey Evans", "Hey Evens", "Hey Evins", "Hey Evons", "Hey Avons", "Hey Ivons", "They Evans", "Hey jevoins", "Hey javoans", "Hey Kevin's", "Hey Kevin", "Hey Kevins", "Hey Devon", "Hey Devons", "Hey Bevans", "they jevons", "Hey Siri", "Hey seven", "Hey Stevens", "Hey Gavin's", "Hey Ivan's", "Hey Jovan's", "Hey givens", "Hey ovens", "Hey vans", "Hey heavens", "Hey Heaven's", "Hey everyone", "Hey even", "Hey Evan", "Hey Devin", "Heavens", "They have ones", "Hey", "Jevons", "The weather tomorrow looks fine for a long walk"],
+  "plain_say": ["hey gevans", "hey jeevans", "hey jevons", "hey jevens", "hey jevins", "hey jevans", "hey jevon", "hey jeven", "hey jevin", "hey jeavons", "hey javons", "hey chevons", "hay gevans", "hay jeevans", "hay jevons", "hay jevens", "hay jevins", "hay jevans", "hay jevon", "hay jeven", "hay jevin", "hay jeavons", "hay javons", "hay chevons"],
+  "older_wake": ["Hey Jevons", "Hay Jevons", "Hey Gevans", "Hay Gevans", "Hey Jeevans", "Hay Jeevans", "Hey Chevons", "Hay Chevons", "Hey jevens", "Hey jevins"]
+}

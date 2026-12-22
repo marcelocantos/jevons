@@ -1,0 +1,52 @@
+[
+  {
+    "name": "controls",
+    "manifest": "{\"jevons\":\"\\u0000\\b\\t\\n\\r\\f\\u001f&<>\\u2028\\u2029\"}",
+    "expected": "39b57f6f1b7922e8eb84b6d10580da6079bffce7bb16cfe49b38e1a9ad6e1aba"
+  },
+  {
+    "name": "text",
+    "manifest": "{\"jevons\":\"e\\u0301 \\u00e9 \\ud83d\\udc1d\",\"bundle_hash\":\"discard\",\"b_2\":\"x\"}",
+    "expected": "3126764da62f35f208413df1e7c9a22bf2de4526c765672d8d6a586775e91816"
+  },
+  {
+    "name": "bad name",
+    "manifest": "{\"jevons\":\"x\",\"a.b\":\"x\"}",
+    "expected": ""
+  },
+  {
+    "name": "nul name",
+    "manifest": "{\"jevons\":\"x\",\"x\\u0000\":\"x\"}",
+    "expected": ""
+  },
+  {
+    "name": "composed",
+    "manifest": "{\"jevons\":\"x\",\"\\u00e9\":\"x\"}",
+    "expected": ""
+  },
+  {
+    "name": "decomposed",
+    "manifest": "{\"jevons\":\"x\",\"e\\u0301\":\"x\"}",
+    "expected": ""
+  },
+  {
+    "name": "astral",
+    "manifest": "{\"jevons\":\"x\",\"\\ud83d\\ude00\":\"x\"}",
+    "expected": ""
+  },
+  {
+    "name": "caps",
+    "manifest": "{\"jevons\":\"x\",\"A\":\"x\"}",
+    "expected": ""
+  },
+  {
+    "name": "unpaired",
+    "manifest": "{\"jevons\":\"\\ud800\"}",
+    "expected": ""
+  },
+  {
+    "name": "duplicate",
+    "manifest": "{\"jevons\":\"x\",\"jevons\":\"x\"}",
+    "expected": ""
+  }
+]

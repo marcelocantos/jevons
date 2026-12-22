@@ -1,0 +1,45 @@
+{
+  "replacements": [
+    {
+      "heard": [
+        "Squooz"
+      ],
+      "written": "Squz"
+    },
+    {
+      "heard": [
+        "County Code",
+        "Canty Code"
+      ],
+      "written": "Canticode"
+    },
+    {
+      "heard": [
+        "fellum",
+        "vellum"
+      ],
+      "written": "Vellum"
+    },
+    {
+      "heard": [
+        "Whisper Flow",
+        "WhisperFlow",
+        "Whisperflow"
+      ],
+      "written": "Wispr Flow"
+    },
+    {
+      "heard": [
+        "work tree"
+      ],
+      "written": "worktree"
+    },
+    {
+      "heard": [
+        "work trees"
+      ],
+      "written": "worktrees",
+      "vocabulary": false
+    }
+  ]
+}

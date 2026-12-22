@@ -1,0 +1,150 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Copyright 2026 Marcelo Cantos; SPDX-License-Identifier: Apache-2.0 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Device capabilities. Each is asked for on first use, never at
+         launch. No CAMERA: the system camera app takes photos for us, and declaring CAMERA
+         would make ACTION_IMAGE_CAPTURE require it. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- The newest screenshot, offered for attaching to a chat message. -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+    <!-- Prompt-free permissions, declared so a module can use what they open without a new
+         build (🎯T157, host.permission): haptic patterns, network state, being told
+         of a screenshot, audio routing. -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.DETECT_SCREEN_CAPTURE" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- host.wake_lock: a partial wake lock while a bundle asks for one (prompt-free). -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- host.facts("bluetooth") and Bluetooth broadcasts with their device (🎯T1483). -->
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <!-- host.phrases: the registered phrases are listened for with the app behind and the
+         screen off, under a microphone foreground service (WakeService). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <!-- host.location_start / live_location_start: a share continues with the screen off. -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <!-- Only an owner-approved, locked-phone start needs this additional grant. -->
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <!-- host.contacts_match: a spoken name, only when the owner has allowed contacts. -->
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <!-- A phrase heard behind the app brings it to the front: Android lets an app holding this
+         open its own window from behind. No window is drawn over another app. -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- host.wifi_join: a nearby device's own Wi-Fi, joined for a while through the system's
+         own sheet (WifiNetworkSpecifier). Prompt-free; no location is asked or read. -->
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <!-- The permissions above imply hardware; the app runs without any of it. -->
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+    <uses-feature android:name="android.hardware.wifi" android:required="false" />
+    <!-- Package visibility (API 30+): the activities and services capabilities resolve. -->
+    <queries>
+        <intent>
+            <action android:name="android.media.action.IMAGE_CAPTURE" />
+        </intent>
+        <intent>
+            <action android:name="android.provider.action.PICK_IMAGES" />
+            <data android:mimeType="image/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SEND" />
+            <data android:mimeType="*/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.CREATE_DOCUMENT" />
+            <data android:mimeType="*/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.OPEN_DOCUMENT" />
+            <data android:mimeType="*/*" />
+        </intent>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <!-- host.can_open for another app by its package (a module's "switch to" verb). -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
+    <application android:name=".JevonsApp" android:label="Jevons" android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher" android:allowBackup="false"
+        android:fullBackupContent="false" android:dataExtractionRules="@xml/extraction"
+        android:theme="@style/Theme.Jevons"
+        android:usesCleartextTraffic="${cleartext}" android:supportsRtl="true"
+        android:enableOnBackInvokedCallback="true">
+        <meta-data android:name="com.google.android.geo.API_KEY" android:value="@string/native_map_key" />
+        <!-- singleTask: a share or a link from another app reaches the one running activity
+             (onNewIntent) instead of starting a second copy inside the other app's task. -->
+        <receiver android:name=".RegionWake" android:exported="false" />
+        <service android:name=".FixBurst" android:exported="false" android:foregroundServiceType="location" />
+        <service android:name=".FixWatching" android:exported="false" android:foregroundServiceType="location" />
+        <activity android:name=".MainActivity" android:exported="true" android:resizeableActivity="true"
+            android:launchMode="singleTask" android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="jevons" />
+            </intent-filter>
+            <!-- Shared into the app from any other (app.on_intent, kind "share"). -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <!-- Opened with the app (kind "view"): the types it can do something with, not
+                 every file. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="application/pdf" />
+                <data android:mimeType="text/*" />
+                <data android:mimeType="application/json" />
+            </intent-filter>
+        </activity>
+        <!-- Files handed to other apps: camera output, shares, drags, copied images. -->
+        <provider android:name=".SharedFiles" android:authorities="${applicationId}.files"
+            android:exported="false" android:grantUriPermissions="true" />
+        <!-- host.phrases: the always-open microphone. -->
+        <service android:name=".ConversationService" android:exported="false"
+            android:foregroundServiceType="microphone|mediaPlayback" />
+        <service android:name=".WakeService" android:exported="false"
+            android:foregroundServiceType="microphone" />
+        <service android:name=".LocationService" android:exported="false"
+            android:foregroundServiceType="location" />
+        <!-- The device database is credential-protected. Wait for first unlock at boot. -->
+        <receiver android:name=".HubRecovery" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+        <receiver android:name=".InstallResult" android:exported="false" />
+        <!-- Scheduled notifications. -->
+        <receiver android:name=".Notifications$NotificationActions" android:exported="false" />
+    </application>
+</manifest>

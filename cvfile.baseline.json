@@ -1,0 +1,73 @@
+{
+  "rules": {
+    "gate": {
+      "floor": "90s",
+      "reason": "Fifteen steps share no database and no port, so across 16 cores the pole is one race-instrumented run of internal/service: 366 tests, 20 of them t.Parallel, 87s of test time and about 4s of warm compile (cv 6520, the step 91s; 6567 was 94s and 6630 was 97s). Beside it fit the ordinary service package (55s in 6520; its 10-minute sleep is inside synctest, and the live device tests skip unless JEVONS_LIVE_* is set), composer_rules_test.mjs (51s; the other Luau files overlap it at 4-wide and none sleep), and warm Android and iOS unit tests (3s and 7s). The gate still runs the steps one after another, so a quiet machine takes their sum, 219s in cv 6520. Job 7428 took 723s at machine load 102 with 0.7 of 16 cores busy: the same steps stretched about 3× (composer 51s to 190s, race 91s to 238s), not a new wait. Pool queues, a cold Gradle build and a cold emscripten build are excluded."
+    },
+    "apk-lab": {
+      "floor": "60s",
+      "reason": "One fresh Fold must keep its identity through the upgrade. Boot, the adb install, pairing, grant and older offer can fit inside ApkUpdate's 45s uptime guard (Android asked for confirmation at early boot). The app then downloads the 35 MB APK three times over loopback (about 106 MB total) and hashes it while staging. Two offers have the wrong digest. The last transfer resumes from a cut at 1 MiB. The second checksum attempt and the range resume each require a real 4s backoff. Allow about 3s for PackageInstaller to replace and restart the app (2.85s in job 6780), then at least 4s for the notification, restored topic and composer reads and delivery on reconnect. The new location fix overlaps return. On 16 cores the builds and fixture setup can overlap, while the same installation goes through these states in order. Excludes pool and capacity queues, incremental apk-build and a stalled adb connection."
+    },
+    "context-mutations": {
+      "floor": "90s",
+      "reason": "One unmutated run of ./service and ./voice, then the pad suite, then the relevant tests per mutation, with both full Go packages for any Go survivor. The long pole is the mutation that deadlocks on the session lock until the 90s test timeout; the other copies overlap that wait. Go copies share a private build cache under the scratch task directory, cleared when the run ends. A Luau mutation runs the pad suite (about 2s) instead of the Go packages. The runner uses half the cores so a busy machine does not push a real test past that timeout.",
+      "volume": {
+        "measure": "mutation",
+        "command": "python3 -c 'import ast,pathlib; t=ast.parse(pathlib.Path(\"scripts/context_mutations.py\").read_text()); print(next(len(n.value.elts) for n in ast.walk(t) if isinstance(n, ast.Assign) and any(getattr(x,\"id\",None)==\"MUTATIONS\" for x in n.targets) and isinstance(n.value, ast.List)))'"
+      }
+    },
+    "location-rate-android-lab": {
+      "floor": "560s",
+      "reason": "Deliberate waits, in real time because Android's own location service, deep sleep and wake lock are what is tested: 335s of rest, the least that holds one five-minute gap; 60s of driving, to see setting off and a send after it; then about 120s until a phone killed at town speed counts as late. That is 515s, one after another by nature. A private emulator's boot, install, pairing and starting the share take about 45s more. Every other journey is LocationReplayTest, 200 runs of each in under 2s with no waiting."
+    },
+    "idle-android-lab": {
+      "floor": "350s",
+      "reason": "Deliberate waits: two windows of 128s (in front, then behind), because the host's count of updates is UiTiming's minute summary (REPORT_EVERY_MS 60s) and a window must hold two summaries, or a summary written by coming back, to cover a minute; plus a 5s settle after the reply, and after coming back the wait for the next summary, a period after the one written on resume (about 62s), so the return is counted apart from the quiet. That is 323s on its own. The rest is the least the device side needs: a private emulator's boot, installing the lab APK, pairing and one reply, about 25s together on this machine (job 5862 ran whole in 311s with the older 266s of waits; job 5873 in 371s with these). With IDLE_COMPARE a second backend adds the same 323s plus pairing; the two could run on two emulators at once. The fast check of the same fault is idle_test.mjs (0.2s, virtual clock)."
+    },
+    "locked-android-lab": {
+      "floor": "600s",
+      "reason": "Both PIN-locked devices must spend 600 real seconds in Android deep idle before the first of three spoken turns. A fake clock cannot test the OS wake lock, microphone or network policy. The exempt and default devices run concurrently on separate ports. The 180s noise clip (5.76 MB of mono PCM), the 120s microphone sample and the call and outage journey all fit inside that window on 16 cores. Per device, three 85,246-byte speech clips at 32,000 bytes/s then take about 8s of input, with endpointing, replica reads and Android speech between turns. Job 7296 measured 29.1s and 30.5s for those sequences after the 600s checkpoint. Only the fixed idle interval sets the lower bound. Boot, pairing, notification checks, prerequisite builds and pool waits are excluded."
+    },
+    "locked-pin-doze": {
+      "floor": "600s",
+      "reason": "Android must remain PIN-locked in forced deep idle for 600 real seconds before speech. The two battery policies run on separate emulators in parallel with the call and reconnect sequence on a third. On 16 cores the 5.76 MB noise clip plays during the wait. Each idle device then takes three 85,246-byte PCM inputs in sequence at 32,000 bytes/s and speaks each reply before the next turn. Job 7296 measured 29.1s and 30.5s for those three turns. The fixed OS idle interval alone sets the floor. Queue time, boot, setup and variable speech latency are excluded."
+    },
+    "locked-controls": {
+      "floor": "120s",
+      "reason": "The AudioRecord device must wait 120 real seconds under keyguard to sample microphone duty, uptime and UID traffic. On a second emulator, the five spoken turns, simulated call, 8s outage and End run in parallel. In job 7291 that sequence reached the lock screen in 81.4s after locking. Boot, pairing, builds and pool waits are excluded."
+    },
+    "reply-queue-android-lab": {
+      "floor": "90s",
+      "reason": "Critical path: cold boot of a private emulator (about 60s, measured), installing the lab APK (about 10s), pairing (about 5s), one speaker tap and a 2s settle, then the lab's three replies 0.3s apart and three short clips said one after another (send to all spoken measured at 4.4-4.5s). The lab APK build is incremental and is not counted. It runs after the boot today; it could overlap the boot, which is shared with every android-*-lab target and not changed here."
+    },
+    "secret-card-android-lab": {
+      "floor": "90s",
+      "reason": "Measured on this machine (cv 6552, 151s whole): 16s to boot a private emulator, then about 135s of journey, of which 39 uiautomator dumps take 84s (2.2s each), deliberate waits 25s, 37 adb shell taps and pushes 11s and pairing 10s. It runs over the floor because of the dumps, which every android journey shares (android_resume_journey.nodes); making them cheaper is the way down. The waits are two 3s waits for a screenshot offer that must not come, three 6s waits and one 3s so that a synthetic screenshot is plainly outside, or behind, a card's time on screen; every other wait polls and ends when what it waits for shows or goes. The lab APK build is incremental and is not counted, nor is time queued for the lab pool.",
+      "best": {
+        "time": "2m31s",
+        "commit": "c6f2f69d3d",
+        "at": "2026-12-21",
+        "machine": "darwin/arm64, 16 cores"
+      },
+      "typical": {
+        "time": "2m36s",
+        "runs": 3,
+        "commit": "c6f2f69d3d",
+        "at": "2026-12-21",
+        "machine": "darwin/arm64, 16 cores"
+      }
+    },
+    "layout-android-lab": {
+      "floor": "480s",
+      "reason": "One private Fold emulator for all three runs (open, folded, scroll): cold boot about 60s, install and pair about 15s each run, then 12 change-and-undo case groups per run. Each group is serial UI work on one emulator (typing, a configuration change, about a dozen 2s uiautodump reads, a settle wait), so the cases cannot overlap on 16 cores without more emulators. Estimated, not measured on an idle machine: the one real run (cv 6799) took 14m under a machine load of about 40."
+    },
+    "upload-android-lab": {
+      "floor": "180s",
+      "reason": "Cold boot of a private emulator (about 60s) plus pairing, then deliberate real-time waits: a 25s break that must raise nothing, the 60s of failing the warning needs, the offline pass and the resume check. Those waits are the rule under test and cannot be faked: Android's own connectivity and the relay's 70s forget are in the loop. Estimated from the journey's steps, not measured on an idle machine."
+    },
+    "wife-location-android-lab": {
+      "floor": "90s",
+      "reason": "Critical path on one private emulator: cold boot (16-60s measured on other android-*-lab rules), installing the lab APK (about 10s), pairing (about 10s), then four steps in order because they share one phone and one fake sender: say the request and see the card, Stop and see the link go (relay answers 404 within 0.3s), refuse with her not chosen, a Mac request for her that must start nothing, and a question that must start nothing. Deliberate waits are 1s after each typed message (3) and 4s each to show the Mac request and the question started nothing, 11s in all; every other wait polls and ends when the state shows. About 20 uiautomator dumps at about 2.2s each are the rest, shared with every android journey. The lab APK build is incremental and not counted, nor are pool or capacity queues (job 7275 waited 96 minutes for them; the screenshots are 38s apart)."
+    }
+  }
+}

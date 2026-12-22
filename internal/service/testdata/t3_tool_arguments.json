@@ -1,0 +1,8 @@
+{
+  "_source": "Top-level arguments the installed T3 advertises (tools/list inputSchema.properties) for every tool Jevons calls, as served on 2026-12-18. T3 refuses any other top-level argument (apps/server/src/mcp/McpHttpServer.ts advertisedArgumentsOnly). t3_thread_send_attachments takes no clientRequestId: cv 5678 showed the refusal. t3_secret_request is from the secrets:answer build (t3code c79874702d, apps/server/src/mcp/toolkits/secretRequest/tools.ts), shown only to a sign-in holding secrets:answer. Refresh from tools/list when T3 is upgraded; the keyed build (t3plus/keyed-attachment-send) adds clientRequestId there.",
+  "t3_attachment_prepare_upload": ["upload"],
+  "t3_thread_send_attachments": ["threadId", "message", "attachments"],
+  "t3_thread_read": ["threadId", "view", "limit", "beforePosition", "afterPosition", "maxCharsPerItem", "runLimit", "itemId", "textOffset", "environmentId"],
+  "t3_secret_request": ["action", "threadId", "turnItemId", "answer"],
+  "t3_thread_send": ["threadId", "message", "mode", "clientRequestId", "freshContext", "outputSchema", "environmentId"]
+}

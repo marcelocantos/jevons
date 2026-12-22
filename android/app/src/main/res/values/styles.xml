@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Copyright 2026 Marcelo Cantos; SPDX-License-Identifier: Apache-2.0 -->
+<resources>
+    <style name="Theme.Jevons" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:colorAccent">#2563EB</item>
+        <item name="android:colorControlHighlight">#242563EB</item>
+        <item name="android:windowBackground">#FAFCFF</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>

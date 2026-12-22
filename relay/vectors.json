@@ -1,0 +1,45 @@
+[
+	{
+		"secret": "1111111111111111111111111111111111111111111111111111111111111111",
+		"id": "84D0aYeYONJ8qr1YLVSHxg",
+		"nonce": "a0a0a0a0a0a0a0a0a0a0a0a0",
+		"message": {
+			"seq": 0,
+			"s": "wait",
+			"until": 1797663600000
+		},
+		"blob": "AaCgoKCgoKCgoKCgoL3Mf0vpdlb3dmSJHZs2KVdKxjNUS0VH6b-jic4urWufFv9IXrr16mizjQH4AFgfaID-e87Q9eOd6uWCH5ViCLk19QewrhIQ-4qw0lO53j5YPh8S4bIf0yodj191LqwO2o2n9STHrDHr0-EcknhnYTdUBmAtSjMg8YcB0bgKwxN1YjTHF6Hfw8mQVW7UGxl4O1QWNPDcLlcKVcNlhGQKLjffW1Nlc0mg7puUkt-eP0nG"
+	},
+	{
+		"secret": "2222222222222222222222222222222222222222222222222222222222222222",
+		"id": "PXXf8z_wCHFxD1HysrJXOg",
+		"nonce": "a1a1a1a1a1a1a1a1a1a1a1a1",
+		"message": {
+			"seq": 1,
+			"s": "live",
+			"lat": 40.781235,
+			"lon": -73.966543,
+			"acc": 12,
+			"at": 1797660000000,
+			"until": 1797663600000,
+			"every": 15
+		},
+		"blob": "AaGhoaGhoaGhoaGhoXujZNdf3wy-7S-gxFBBcy83iCt2D7qoMj13ikwc3xmidT9UE_PlIuA-AEbvusFH72yAyXmuVqLIot1nQ0ppk_-hsAbJYon_iTx73pd0vDVlZ6MMxqWoeGlLUPmcd9W1G3Os3mCPV4jXAVYaHuyAjsWxe2o9kaUDpQbDcEGYtsderjphDNOMT5VjN18SHJX0x0e0pg48r9Mt_3BTCzUJ_XLpWzvtf52TSJ0OiM7jsG6f"
+	},
+	{
+		"secret": "3333333333333333333333333333333333333333333333333333333333333333",
+		"id": "J9oqKZGj67sbucYhCy_5tw",
+		"nonce": "a2a2a2a2a2a2a2a2a2a2a2a2",
+		"message": {
+			"seq": 2,
+			"s": "live",
+			"lat": -33.8568,
+			"lon": 151.2153,
+			"acc": 1500,
+			"at": 1797660060000,
+			"until": 1797663600000,
+			"every": 60
+		},
+		"blob": "AaKioqKioqKioqKioqbErMqwLLFKL6VNxZGN3NY7KdZhAkf1EYRvCIs55aL-zTZ-5rNODTC8o1t7R-M4zDRjc9TiJffHkkwVz8JGa7bQaU_LBVuD13_IeYOsHqA_efcNAurvhqTvfOuY-c4mxrQdsruzuDnflsMsokmtIlBjZI8P8_xeVX7hbIqQ-b-hdDUGHNBA8Xe6syfZWfjv9FDvcNdQR5gLRqUCOwHCnaGBy7s-j0VITKVTc_Ab0PCv"
+	}
+]

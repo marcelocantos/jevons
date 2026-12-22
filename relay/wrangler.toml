@@ -1,0 +1,34 @@
+# The public host of a live location share (docs/design/live-location.md).
+# Production is https://share-relay.open-share-host.workers.dev.
+# `npx wrangler dev` runs it on this machine only.
+#
+# The name is in the public address. It says nothing about the owner.
+name = "share-relay"
+main = "worker.js"
+compatibility_date = "2026-06-01"
+workers_dev = true
+# Preview URLs would be a second public host. The family address is one origin.
+preview_urls = false
+# No request is logged: a request line names a share's public id.
+send_metrics = false
+
+[observability]
+enabled = false
+
+# The page's files are text handed to the browser, not part of the Worker.
+[[rules]]
+type = "Text"
+globs = ["**/client/*"]
+fallthrough = true
+
+[[durable_objects.bindings]]
+name = "SHARES"
+class_name = "Shares"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Shares"]
+
+# CREATE_KEY is a secret, set once with `wrangler secret put CREATE_KEY`.
+# Without it no share can be started. For `wrangler dev` it comes from
+# .dev.vars, which is not committed.

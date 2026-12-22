@@ -1,0 +1,212 @@
+# The mutation check is not the service gate. Each mutation is one copy
+# of internal/ and a focused run first (full Go suites on a pass), or the pad
+# suite for a Luau change. The copies use a private build cache under the
+# scratch task directory and run together. That cache is cleared when the
+# run ends. cvfile.baseline.json holds the floor: one baseline run, then
+# the 90s deadlock wait, which the other copies overlap.
+
+!context-mutations:
+    python3 scripts/context_mutations.py
+
+# The gate, on the tree it names. A dirty tree is refused: the record must be of a commit.
+!gate:
+    test -z "$(git status --porcelain)"
+    git rev-parse HEAD 'HEAD^{tree}'
+    make gate
+
+# 🎯T1495: cold native builds and the disposable Fold boot once per journey.
+!apk-build:
+    make android-update-build
+
+!apk-lab [pool: lab]: apk-build
+    uv run --no-project scripts/lab_emulator.py -- uv run --no-project python -B scripts/android_update_journey.py
+
+# 🎯T1477: the owner's words through every interruption, on a private
+# emulator and a private simulator.
+!composer-android-unit:
+    JEVONS_ORIGIN=https://verify.jevons.invalid make -C android test
+
+!composer-android-lab [pool: lab] [needs: cpu=6]:
+    make android-composer-lab
+
+!composer-upgrade [pool: lab] [needs: cpu=6]:
+    git rev-parse HEAD 'HEAD^{tree}'
+    make android-composer-upgrade-lab
+
+# 🎯T1483: platform facts and events by name, on a private Fold emulator.
+!host-events-lab [pool: lab] [needs: cpu=6]:
+    make android-host-events-lab
+
+# 🎯T1458: a long press and a tap on 👍 put 👍 on the reply, on a private
+# Fold emulator; the pad's log says what each tap did.
+!reactions-android-lab [pool: lab] [needs: cpu=6]:
+    make android-reactions-lab
+
+# An idle pad does nothing, in front and behind (2026-12-19), on a private
+# Fold emulator: the host's own count of updates a minute.
+!idle-android-lab [pool: lab] [needs: cpu=6]:
+    make android-idle-lab
+
+!reaction-scroll-android-lab [pool: lab] [needs: cpu=6]:
+    make android-reaction-scroll-lab
+
+# The owner's words share their live location with their wife, with a
+# stand-in for Signal, on a private Fold emulator. No sound.
+!wife-location-android-lab [pool: lab] [needs: cpu=6]:
+    make android-wife-location-lab
+
+# The owner's words have their wife told once, at about five minutes from
+# home, on an invented drive with a stand-in for Signal, on a private Fold
+# emulator. No sound.
+!near-home-android-lab [pool: lab] [needs: cpu=6]:
+    make android-near-home-lab
+
+# One tap puts an inverter's Wi-Fi module on the home network (2026-12-19),
+# on a private Fold emulator against a stand-in module.
+!inverter-wifi-android-lab [pool: lab] [needs: cpu=6]:
+    make android-inverter-wifi-lab
+
+!composer-ios-lab [pool: lab] [needs: cpu=6]:
+    JEVONS_ORIGIN=https://verify.jevons.invalid make ios-composer-lab
+
+# Real keys at a secret card (Tab, Shift+Tab, Return, the arrows, a move of the
+# first responder, touches) on the signed Catalyst lab: the keyboard stays in
+# the card. Opened behind everything else; no sound, no pasteboard.
+!secret-keys-ios-lab [pool: lab] [needs: cpu=6]:
+    JEVONS_ORIGIN=https://verify.jevons.invalid make -C ios secret-keys-lab
+
+# A reaction's place and a scrolled-up reader's at an iPad's width, in the
+# signed Catalyst lab (ios/lab_reader.py). No sound.
+!reader-ios-lab [pool: lab] [needs: cpu=6]:
+    JEVONS_ORIGIN=https://verify.jevons.invalid make ios-reader-lab
+
+# Replies that land together are each said aloud, oldest first, with a
+# topic card up (reply_voice), on a private emulator with no audio.
+!reply-queue-android-lab [pool: lab] [needs: cpu=6]:
+    make android-reply-queue-lab
+
+# The keyboard stays up on the message box while the bar's widgets take new
+# readings (2026-12-19), on a private Fold emulator over this Mac's Loadmon.
+!keyboard-android-lab [pool: lab] [needs: cpu=6]:
+    make android-keyboard-lab
+
+# The chat follows the window's insets (2026-12-21): light/dark, font and display size, rotation, a
+# fold and a smaller window leave the message box on screen, with its draft, focus and keyboard,
+# on a private Fold emulator.
+!layout-android-lab [pool: lab] [needs: cpu=6]:
+    make android-layout-lab
+
+# While a live share runs, failing uploads raise the icon's warning with the reason, and it clears
+# when they resume; a short break raises nothing (2026-12-21), on a private Fold emulator.
+!upload-android-lab [pool: lab] [needs: cpu=6]:
+    make android-upload-lab
+
+# One controlled Loadmon incident through the service and the silent Fold emulator.
+!notices-android-lab [pool: lab] [needs: cpu=6]:
+    make android-notices-lab
+
+# An agent's secret prompt answered from the pad, on a private emulator.
+!secret-card-android-lab [pool: lab] [needs: cpu=6]:
+    make android-secret-card-lab
+
+# An agent's live-location request asks the owner for location access, with
+# nothing granted from outside, on a private emulator.
+!location-permission-android-lab [pool: lab] [needs: cpu=6]:
+    LOCATION_SHOTS="$HOME/.local/share/jevons-location-permission-shots" make android-location-permission-lab
+
+# A live share, screen locked, through one real five-minute rest, a drive off
+# and a killed phone, on a private emulator. About 9 minutes of waiting.
+!location-rate-android-lab [pool: lab] [needs: cpu=6]:
+    make android-location-rate-lab
+
+# Signed size checks only. No install and no reachable service.
+!share-map-device:
+    test "$JEVONS_KEYCHAIN_TESTS" = 1
+    JEVONS_ORIGIN=https://maps-build.jevons.invalid make -C android build
+    JEVONS_ORIGIN=https://maps-build.jevons.invalid make -C ios device
+
+# Both private pads, a loopback relay and an invented fix. No live origin,
+# credentials, Google requests or audio. Keep the lab slot for the journey.
+!share-map-build:
+    (cd internal && GOWORK=off go test -c -o ../bin/hub-lab ./service)
+    make -C android lab LAB_ORIGIN=http://127.0.0.1:17483
+    JEVONS_ORIGIN=https://verify.jevons.invalid make -C ios sim-lab
+
+!share-map-lab [pool: lab]: share-map-build
+    ACTIVE_SHOTS="$HOME/.local/share/jevons-shots/share-map" SHARE_IPAD_APP=build/apple/simlab/Build/Products/Debug-iphonesimulator/Jevons.app uv run --no-project scripts/lab_emulator.py -- uv run --no-project python -B scripts/android_active_journey.py
+
+# The share topic, on a private emulator.
+!active-android-lab [pool: lab] [needs: cpu=6]:
+    ACTIVE_SHOTS="$HOME/.local/share/jevons-active-shots" make android-active-lab
+
+# An agent's applet on the pad (🎯T1494): the beeper headless and with its
+# sheet, and the applet sandbox on the Android VM, on a private emulator.
+!applet-android-lab [pool: lab] [needs: cpu=6]:
+    APPLET_SHOTS="$HOME/.local/share/jevons-applet-shots" make android-applet-lab
+
+# The Go suite, race detector, vet and the pad's dictation checks.
+!dictation-gate:
+    test -z "$(git status --porcelain)"
+    git rev-parse HEAD 'HEAD^{tree}'
+    uv run --no-project python -B scripts/gate.py dictation
+
+# 🎯T1497. The same live bundle in two private, silent labs. Only one device at once.
+!settings-service:
+    make build
+
+!settings-android-lab [pool: lab]: settings-service
+    make -C android lab LAB_ORIGIN=http://127.0.0.1:17509
+    uv run --no-project scripts/lab_emulator.py -- uv run --no-project python -B scripts/settings_journey.py
+
+!settings-ios-lab [pool: lab]: settings-service
+    JEVONS_ORIGIN=https://verify.jevons.invalid make -C ios sim-lab
+    uv run --no-project python -B scripts/settings_journey.py --app build/apple/simlab/Build/Products/Debug-iphonesimulator/Jevons.app
+
+# 🎯T1504. Pick Saturday, check the shared wake time and wake the topic.
+!topic-layout-service:
+    make build
+
+!topic-layout-android [pool: lab]: topic-layout-service
+    make -C android lab LAB_ORIGIN=http://127.0.0.1:17509
+    uv run --no-project scripts/lab_emulator.py -- uv run --no-project python -B scripts/topic_layout_journey.py --apk android/app/build-lab/outputs/apk/debug/app-debug.apk --shots "$HOME/.local/share/jevons-shots/topic-layout"
+
+!topic-layout-ios [pool: lab]: topic-layout-service
+    JEVONS_ORIGIN=https://verify.jevons.invalid make -C ios sim-lab
+    uv run --no-project python -B scripts/topic_layout_journey.py --app build/apple/simlab/Build/Products/Debug-iphonesimulator/Jevons.app --shots "$HOME/.local/share/jevons-shots/topic-layout"
+
+!practice-build:
+    make build
+    make -C android lab LAB_ORIGIN=http://127.0.0.1:17514
+
+!practice-lab [pool: lab]: practice-build
+    PRACTICE_SHOTS="$HOME/.local/share/jevons-shots/practice" uv run --no-project scripts/lab_emulator.py -- uv run --no-project python -B scripts/android_practice_journey.py
+
+# 🎯T1519: hands-free sends nothing until someone speaks, then all of it, on
+# a private emulator and a private simulator, with injected sound.
+!handsfree-quiet-android-lab [pool: lab] [needs: cpu=6]:
+    make android-handsfree-quiet-lab
+
+!handsfree-quiet-ios-lab [pool: lab] [needs: cpu=6]:
+    JEVONS_ORIGIN=https://verify.jevons.invalid make ios-handsfree-quiet-lab
+
+# 🎯T1522. Separate lab apps and servers for the two Doze conditions and
+# the call, reconnect and lock screen journey. Gradle shares its build tree.
+!locked-apks:
+    for port in 17486 17487 17488 17489; do ORG_GRADLE_PROJECT_emulatorLoopback=true make -C android lab LAB_ORIGIN=http://127.0.0.1:$$port && cp android/app/build-lab/outputs/apk/debug/app-debug.apk build/locked-$$port.apk || exit 1; done
+
+!locked-service:
+    make build
+
+!locked-android-lab [pool: lab]: locked-apks locked-service
+    uv run --no-project python -Bu scripts/android_locked_journey.py --matrix
+
+# Repeat the PIN and Doze proof without a fourth emulator for AudioRecord duty.
+!locked-pin-doze [pool: lab]: locked-apks locked-service
+    uv run --no-project python -Bu scripts/android_locked_journey.py --matrix short exempt default
+
+# The short sequence alone: turns, a call, a call after words, network, End.
+!locked-short [pool: lab]: locked-apks locked-service
+    uv run --no-project python -Bu scripts/android_locked_journey.py --matrix short
+
+!locked-controls [pool: lab]: locked-apks locked-service
+    uv run --no-project python -Bu scripts/android_locked_journey.py --matrix short duty

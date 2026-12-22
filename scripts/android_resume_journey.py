@@ -1,0 +1,304 @@
+# Copyright 2026 Marcelo Cantos
+# SPDX-License-Identifier: Apache-2.0
+
+"""Journey: the Android app comes back to a working screen after every kind of teardown.
+
+Pairs a lab build with a lab backend, then for each way the app can be taken away (system Back
+out of the app, Home, process death, the system ending the activity, a configuration change) brings
+it back and requires the chat on screen. A blank "Jevons" screen, which is what the app
+showed after Back, fails it.
+
+Needs an emulator or device (never the owner's), the lab APK built with a LAB_ORIGIN of
+http://127.0.0.1:PORT, and the lab backend binary (bin/jevons). The script starts and stops its own
+backend. Run: uv run --no-project scripts/android_resume_journey.py --serial emulator-5554
+    --apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port 17467
+"""
+
+import argparse
+import os
+import secrets
+import shutil
+import string
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PACKAGE = "com.canticode.jevons.lab"
+ACTIVITY = PACKAGE + "/com.canticode.jevons.MainActivity"
+PAIRING_EXTRA = "JEVONS_PAIRING_CODE"
+# What the chat on screen carries, by content description. After a configuration change the
+# accessibility tree can omit the composer for a while although it is drawn, so either proves it.
+CHAT_MARKERS = ("chatComposer", "chatTranscript")
+LAUNCHER_FLAGS = "0x10200000"  # NEW_TASK | RESET_TASK_IF_NEEDED: what a launcher icon sends
+MAX_BACKS = 8
+UI_TIMEOUT = 45.0
+PAIRING_TIMEOUT = 90.0
+PAIRING_ATTEMPTS = 3
+SETTLE_SECONDS = 5
+KILLED_ACTIVITY_SETTING = "always_finish_activities"
+CODE_LENGTH = 8
+
+adb_serial = ""
+
+
+def adb(*args, check=True, timeout=60):
+    result = subprocess.run(["adb", "-s", adb_serial, *args], capture_output=True, text=True, timeout=timeout)
+    if check and result.returncode != 0:
+        raise SystemExit("adb " + " ".join(args) + " failed: " + result.stderr.strip())
+    return result.stdout
+
+
+def shell(*args, **kw):
+    return adb("shell", *args, **kw)
+
+
+DUMP_FILE = "/sdcard/jevons-journey-ui.xml"
+
+
+def nodes():
+    """The accessibility nodes on screen, or [] while the platform has no window to dump."""
+    shell("uiautomator", "dump", DUMP_FILE, check=False)
+    text = adb("exec-out", "cat", DUMP_FILE, check=False)
+    if "<hierarchy" not in text:
+        return []
+    return list(ET.fromstring(text).iter("node"))
+
+
+def visible_text(found):
+    return [n.get("text") or n.get("content-desc") for n in found if n.get("text") or n.get("content-desc")]
+
+
+def wait_for(description, predicate, timeout=UI_TIMEOUT):
+    deadline = time.monotonic() + timeout
+    found = []
+    while time.monotonic() < deadline:
+        found = nodes()
+        match = predicate(found)
+        if match is not None:
+            return match
+        time.sleep(1)
+    raise AssertionError(f"{description}: not seen within {timeout:.0f}s; on screen: {visible_text(found)}")
+
+
+def with_description(found, wanted):
+    return next((n for n in found if n.get("content-desc") == wanted), None)
+
+
+def with_text(found, wanted):
+    return next((n for n in found if n.get("text") == wanted), None)
+
+
+def center(node):
+    left, top, right, bottom = [int(v) for v in node.get("bounds").replace("][", ",").strip("[]").split(",")]
+    return (left + right) // 2, (top + bottom) // 2
+
+
+def focus_owner():
+    out = shell("dumpsys", "activity", "activities", check=False)
+    for line in out.splitlines():
+        if "topResumedActivity" in line:
+            return line.strip()
+    return ""
+
+
+def in_app():
+    return PACKAGE in focus_owner()
+
+
+def launch_from_launcher():
+    """What tapping the app's icon sends, or what bringing its task forward from recents ends in."""
+    shell("am", "start", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER",
+          "-f", LAUNCHER_FLAGS, "-n", ACTIVITY)
+
+
+def back_out_of_app():
+    """Back until the app has left, as the owner does from the chat (the first Backs close its panels)."""
+    for presses in range(1, MAX_BACKS + 1):
+        shell("input", "keyevent", "KEYCODE_BACK")
+        time.sleep(2)
+        if not in_app():
+            return presses
+    raise AssertionError(f"Back {MAX_BACKS} times did not leave the app; focus: {focus_owner()}")
+
+
+def home():
+    shell("input", "keyevent", "KEYCODE_HOME")
+    deadline = time.monotonic() + 10
+    while in_app() and time.monotonic() < deadline:
+        time.sleep(0.5)
+    assert not in_app(), "Home did not leave the app"
+
+
+def chat_marker(found):
+    for marker in CHAT_MARKERS:
+        node = with_description(found, marker)
+        if node is not None:
+            return node
+    return None
+
+
+def expect_chat(after, timeout=UI_TIMEOUT):
+    wait_for("the chat " + after, chat_marker, timeout)
+
+
+def clear_for_pairing():
+    shell("pm", "clear", PACKAGE)
+    # Android 13+ asks after pairing, sometimes after the first chat frame.
+    # Give the lab app permission before launch so it cannot cover the composer.
+    if int(shell("getprop", "ro.build.version.sdk")) >= 33:
+        shell("pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS")
+    # Grant microphone access so "Hey Jevons" can listen without a prompt covering the chat.
+    shell("pm", "grant", PACKAGE, "android.permission.RECORD_AUDIO")
+
+
+def pair(port, host_port, code):
+    clear_for_pairing()
+    # The APK reaches its built-in port on the device; it is forwarded to whichever free port this
+    # run's backend took, so concurrent runs never contend for one host port.
+    adb("reverse", f"tcp:{port}", f"tcp:{host_port}")
+    shell("input", "keyevent", "KEYCODE_WAKEUP")
+    shell("wm", "dismiss-keyguard")
+    # A delivered code pairs by itself: no sheet, nothing to tap.
+    shell("am", "start", "-n", ACTIVITY, "--es", PAIRING_EXTRA, code)
+    expect_chat("after pairing", PAIRING_TIMEOUT)
+
+
+def scenario_back_then_front():
+    presses = back_out_of_app()
+    launch_from_launcher()
+    expect_chat(f"after Back x{presses} and bringing the task forward")
+
+
+def scenario_home_then_front():
+    home()
+    launch_from_launcher()
+    expect_chat("after Home and bringing the task forward")
+
+
+def scenario_process_death():
+    home()
+    shell("am", "kill", PACKAGE)
+    time.sleep(2)
+    launch_from_launcher()
+    expect_chat("after the process was killed in the background")
+
+
+def scenario_activity_ended_by_system():
+    shell("settings", "put", "global", KILLED_ACTIVITY_SETTING, "1")
+    try:
+        home()
+        launch_from_launcher()
+        expect_chat("after the system ended the activity")
+    finally:
+        shell("settings", "put", "global", KILLED_ACTIVITY_SETTING, "0")
+
+
+def scenario_configuration_change():
+    try:
+        for mode in ("yes", "no"):
+            shell("cmd", "uimode", "night", mode)
+            time.sleep(2)
+            expect_chat("after switching night mode " + mode)
+    finally:
+        shell("cmd", "uimode", "night", "auto")
+
+
+def scenario_back_twice():
+    """The cycle repeated: what the first return built must survive the next Back."""
+    for turn in (1, 2):
+        presses = back_out_of_app()
+        launch_from_launcher()
+        expect_chat(f"on turn {turn} (Back x{presses})")
+
+
+SCENARIOS = [
+    scenario_back_then_front,
+    scenario_home_then_front,
+    scenario_process_death,
+    scenario_activity_ended_by_system,
+    scenario_configuration_change,
+    scenario_back_twice,
+]
+
+
+def start_lab(binary, scratch, env=None):
+    """A fresh lab backend on a free port, the port, and the code that pairs with it (a code works once)."""
+    shutil.rmtree(scratch, ignore_errors=True)
+    os.makedirs(scratch)
+    code = "".join(secrets.choice(string.ascii_uppercase) for _ in range(CODE_LENGTH))
+    proc_env = os.environ.copy()
+    if env:
+        proc_env.update(env)
+    lab = subprocess.Popen([binary, "lab", "--home", scratch, "--addr", "127.0.0.1:0"],
+                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=proc_env)
+    lab.stdin.write(code + "\n")
+    lab.stdin.flush()
+    ready = lab.stdout.readline()
+    if not ready.startswith("READY"):
+        lab.kill()
+        raise SystemExit("lab backend did not start: " + ready)
+    return lab, int(ready.split()[1].rsplit(":", 1)[1]), code
+
+
+def restore_precondition():
+    """Every scenario starts from the chat on screen, whatever the one before left: a cold start."""
+    shell("am", "force-stop", PACKAGE)
+    shell("am", "start", "-n", ACTIVITY)
+    expect_chat("on a cold start between scenarios")
+
+
+def main():
+    global adb_serial
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--serial", required=True, help="an emulator, never the owner's device")
+    parser.add_argument("--apk", required=True)
+    parser.add_argument("--port", type=int, required=True, help="the port the APK was built to reach")
+    parser.add_argument("--lab", default=str(ROOT / "bin" / "jevons"))
+    args = parser.parse_args()
+    adb_serial = args.serial
+    if not args.serial.startswith("emulator-"):
+        raise SystemExit("Refusing to drive a device that is not an emulator")
+    scratch = tempfile.mkdtemp(prefix="jevons-resume-journey-")
+    failures = []
+    adb("install", "-r", args.apk, timeout=180)
+    lab = None
+    try:
+        # Paired once: a code works once, and the app keeps its pairing through every teardown here.
+        # A loaded emulator sometimes leaves the first pairing request unanswered (seen on the
+        # baseline and the fix alike), so pairing is tried again on a fresh backend and code.
+        for attempt in range(1, PAIRING_ATTEMPTS + 1):
+            lab, host_port, code = start_lab(args.lab, scratch)
+            try:
+                pair(args.port, host_port, code)
+                break
+            except AssertionError as failed:
+                print(f"pairing attempt {attempt} of {PAIRING_ATTEMPTS} failed: {failed}", flush=True)
+                lab.terminate()
+                lab.wait()
+                if attempt == PAIRING_ATTEMPTS:
+                    raise SystemExit("Could not pair the lab build; the journey did not run")
+        for scenario in SCENARIOS:
+            name = scenario.__name__.removeprefix("scenario_")
+            try:
+                restore_precondition()
+                scenario()
+                print("PASS", name, flush=True)
+            except AssertionError as failed:
+                print("FAIL", name, "-", failed, flush=True)
+                failures.append(name)
+    finally:
+        if lab is not None and lab.poll() is None:
+            lab.terminate()
+            lab.wait()
+        shutil.rmtree(scratch, ignore_errors=True)
+    if failures:
+        raise SystemExit("Resume journey failed: " + ", ".join(failures))
+    print("Resume journey passed:", len(SCENARIOS), "scenarios")
+
+
+if __name__ == "__main__":
+    main()

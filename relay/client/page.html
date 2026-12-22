@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="strict-origin">
+<title>Live location</title>
+<link rel="stylesheet" href="/s.css">
+</head>
+<body>
+<main id="map" data-maps-key="" hidden aria-label="Map">
+	<div id="tiles"></div>
+	<div id="circle"></div>
+	<div id="dot"></div>
+	<div id="controls">
+		<button id="in" type="button" aria-label="Zoom in">+</button>
+		<button id="out" type="button" aria-label="Zoom out">−</button>
+		<button id="centre" type="button" hidden>Re-centre</button>
+	</div>
+	<div id="google" hidden>
+		<span role="img" aria-label="Google Maps"><!-- Google Maps logo --></span>
+		<span id="copyright"></span>
+	</div>
+	<p id="mapNotice" role="status" hidden></p>
+	<button id="retry" type="button" hidden>Map unavailable. Retry</button>
+	<p id="credit" hidden>© <a href="https://www.openstreetmap.org/copyright" rel="noreferrer noopener" target="_blank">OpenStreetMap</a> contributors</p>
+</main>
+<section id="sheet" aria-live="polite">
+	<p id="alert" hidden></p>
+	<h1 id="headline">Opening…</h1>
+	<p id="detail"></p>
+	<p id="ends"></p>
+</section>
+<noscript><p class="plain">This page needs JavaScript to open the location on your device.</p></noscript>
+<script type="module" src="/s.js"></script>
+</body>
+</html>

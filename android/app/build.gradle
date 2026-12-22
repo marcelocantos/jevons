@@ -1,0 +1,122 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+plugins {
+    id 'com.android.application'
+}
+
+def gitOutput = { List<String> args ->
+    try {
+        providers.exec { commandLine(['git'] + args); ignoreExitValue = true; workingDir = rootProject.projectDir }
+            .standardOutput.asText.get().trim()
+    } catch (Exception ignored) { '' }
+}
+def gitCommit = (gitOutput(['rev-parse', '--short=9', 'HEAD']) ?: 'unknown') +
+    (gitOutput(['status', '--porcelain', '--untracked-files=no']) ? '-dirty' : '')
+
+if (gitOutput(['rev-parse', '--is-shallow-repository']) != 'false')
+    throw new GradleException('A full Git checkout is required to derive the Jevons build number')
+// The first parent is the previous integration commit, including at a merge.
+def firstParentCount = gitOutput(['rev-list', '--first-parent', '--count', 'HEAD'])
+if (!firstParentCount.isInteger() || firstParentCount.toInteger() < 1 || firstParentCount.toInteger() > 2_100_000_000)
+    throw new GradleException('Cannot derive a valid Jevons versionCode from the first-parent history of HEAD')
+def buildNumber = firstParentCount.toInteger()
+
+def labOrigin = providers.gradleProperty('labOrigin').orNull
+def lab = labOrigin != null
+if (lab) {
+    if (!(labOrigin ==~ /http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}/) || new URI(labOrigin).port > 65535)
+        throw new GradleException('Use a loopback lab origin with an explicit port')
+    // Emulator-only network journeys must traverse Android's network stack.
+    // 10.0.2.2 is the emulator's alias for the host's loopback interface.
+    if (providers.gradleProperty('emulatorLoopback').isPresent())
+        labOrigin = labOrigin.replace('127.0.0.1', '10.0.2.2')
+    layout.buildDirectory = layout.projectDirectory.dir('build-lab')
+    // Exercise a genuine version increase in one checkout. Only the isolated .lab app.
+    if (providers.gradleProperty('labPredecessor').isPresent()) buildNumber--
+}
+def origin = lab ? labOrigin : providers.environmentVariable('JEVONS_ORIGIN').orNull
+if (!lab) {
+    if (!origin || !(origin ==~ /https:\/\/[A-Za-z0-9][A-Za-z0-9.-]*(:[1-9][0-9]{0,4})?/) ||
+            !new URI(origin).host || new URI(origin).port > 65535)
+        throw new GradleException('Set JEVONS_ORIGIN to the HTTPS origin of the Jevons service')
+}
+
+// Only a shipping build reads the login Keychain. Generate a string resource,
+// never a command-line argument, manifest substitution or Gradle property.
+def mapsRes = layout.buildDirectory.dir("generated/maps/res")
+def mapsKey = tasks.register("mapsKey") {
+    outputs.dir(mapsRes)
+    outputs.upToDateWhen { false }
+    doLast {
+        def key = ''
+        if (!lab && !gradle.startParameter.taskNames.any { it.toLowerCase().contains("test") } && origin != 'https://verify.jevons.invalid') {
+            def read = new ProcessBuilder('/usr/bin/security', 'find-generic-password',
+                '-a', System.getenv('JEVONS_MAPS_ACCOUNT') ?: 'jevons', '-s', 'jevons-google-maps-android', '-w').start()
+            key = read.inputStream.text.trim()
+            if (read.waitFor() != 0 || !(key ==~ /AIza[A-Za-z0-9_-]{35}/))
+                throw new GradleException('Maps key missing or invalid in login Keychain')
+        }
+        def target = mapsRes.get().file("values/maps.xml").asFile
+        target.parentFile.mkdirs()
+        target.text = '<resources><string name="native_map_key" translatable="false">' + key + '</string></resources>'
+    }
+}
+
+android {
+    sourceSets.main.res.srcDir mapsRes.get().asFile
+    // The signed app supplies the Luau pairing UI before the first authenticated sync.
+    sourceSets.main.assets.srcDir '../../internal/padmod/bundle'
+    namespace 'com.canticode.jevons'
+    compileSdk 36
+    ndkVersion '29.0.14206865'
+    defaultConfig {
+        applicationId 'com.canticode.jevons'
+        minSdk 33
+        targetSdk 36
+        versionCode buildNumber
+        versionName '0.1.0'
+        // The commit this APK was built from, so an exit record names the build that died (🎯T152).
+        buildConfigField 'String', 'GIT_COMMIT', "\"${gitCommit}\""
+        buildConfigField 'String', 'APP_NAME', '"Jevons"'
+        buildConfigField 'String', 'ORIGIN', '"' + origin + '"'
+        buildConfigField 'boolean', 'LAB', lab.toString()
+        manifestPlaceholders = [cleartext: lab.toString()]
+        if (lab) applicationIdSuffix '.lab'
+        ndk { abiFilters 'arm64-v8a', 'x86_64' }
+        externalNativeBuild { cmake { cppFlags '-std=c++17 -O2' } }
+    }
+    externalNativeBuild { cmake { path 'src/main/cpp/CMakeLists.txt'; version '3.22.1' } }
+    buildFeatures { buildConfig true }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+    // JVM tests cover the pure mappings; Android classes they touch only need to exist.
+    testOptions {
+        unitTests.returnDefaultValues = true
+        // The pad's VM built for this Mac (make -C android host-vm), which AppletVmTest loads.
+        unitTests.all {
+            systemProperty 'java.library.path', rootProject.file('../build/android-host').absolutePath
+            // A new VM or new cases run the tests again.
+            inputs.dir(rootProject.file('../build/android-host')).optional()
+            inputs.file(rootProject.file('../internal/webpad/luau/applet_vm_cases.luau'))
+        }
+    }
+}
+
+tasks.named('preBuild').configure { dependsOn mapsKey }
+
+dependencies {
+    implementation 'com.google.android.gms:play-services-location:21.3.0'
+    implementation 'com.google.android.gms:play-services-maps:20.1.0'
+    implementation 'androidx.core:core:1.15.0'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    // Fold posture and hinge bounds (host.screen().fold, 🎯T157).
+    implementation 'androidx.window:window:1.3.0'
+    implementation 'androidx.window:window-java:1.3.0'
+    // The speech-embedding model behind host.takes (VoiceModel; assets/voice/NOTICE.txt).
+    implementation 'com.google.ai.edge.litert:litert:1.4.2'
+    testImplementation 'junit:junit:4.13.2'
+    // The real org.json: android.jar's is a stub that returns nothing in a JVM test.
+    testImplementation 'org.json:json:20240303'
+    // The host's gates call Android classes whose methods are final (KeyEvent, View.requestFocus),
+    // which only an inline mock maker stands in for.
+    testImplementation 'org.mockito:mockito-core:5.18.0'
+}

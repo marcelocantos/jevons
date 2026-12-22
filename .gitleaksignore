@@ -1,0 +1,30 @@
+# Synthetic secrets in the secret-detector tests and one false match in
+# secretlab.go, reviewed for the v0.20.0 import. Fingerprints are for
+# `gitleaks dir` (file:rule:line).
+internal/service/ahead_test.go:generic-api-key:295
+internal/service/context_guard_test.go:gcp-api-key:339
+internal/service/context_guard_test.go:generic-api-key:336
+internal/service/context_guard_test.go:generic-api-key:354
+internal/service/context_guard_test.go:generic-api-key:355
+internal/service/context_guard_test.go:generic-api-key:369
+internal/service/context_guard_test.go:generic-api-key:381
+internal/service/context_guard_test.go:generic-api-key:384
+internal/service/logsafe_test.go:generic-api-key:21
+internal/service/secretcards_test.go:generic-api-key:29
+internal/service/secretlab.go:generic-api-key:164
+internal/voice/brief_test.go:aws-access-token:72
+internal/voice/brief_test.go:generic-api-key:175
+internal/voice/brief_test.go:generic-api-key:26
+internal/voice/brief_test.go:generic-api-key:44
+internal/voice/brief_test.go:generic-api-key:45
+internal/voice/brief_test.go:generic-api-key:48
+internal/voice/brief_test.go:generic-api-key:49
+internal/voice/brief_test.go:generic-api-key:50
+internal/voice/brief_test.go:generic-api-key:51
+internal/voice/brief_test.go:generic-api-key:58
+internal/voice/brief_test.go:generic-api-key:66
+internal/voice/brief_test.go:generic-api-key:70
+internal/voice/brief_test.go:private-key:69
+internal/voice/spoken_test.go:github-pat:877
+internal/voice/spoken_test.go:jwt:879
+internal/webpad/luau/jevons_test.mjs:generic-api-key:2978

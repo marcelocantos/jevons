@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Copyright 2026 Marcelo Cantos; SPDX-License-Identifier: Apache-2.0 -->
+<resources>
+    <!-- What the host keeps about a view is kept on the view (View.setTag), so it goes when the
+         view does. A map keyed by the view whose value can reach the view never lets it go. -->
+    <item name="consumes_touch" type="id" />
+    <item name="end_follower" type="id" />
+    <item name="text_spans" type="id" />
+</resources>

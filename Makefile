@@ -1,614 +1,636 @@
-BUILD_DIR := build
-
-# ── Go binaries ─────────────────────────────────────
-VERSION  ?= dev
-LDFLAGS  := -ldflags "-X github.com/marcelocantos/jevons/internal/cli.Version=$(VERSION)"
-GO_SRC   := $(shell find cmd internal -name '*.go' 2>/dev/null)
-EMBED_GUIDE := internal/cli/help_agent.md
-
-$(EMBED_GUIDE): agents-guide.md
-	cp $< $@
-
-.PHONY: all
-all: jevonsd jevons-head treeguard commitscope commitbase fleetgit attrib runlock buildsnap recover detach jevons-watchdog bin/gate gotest mcpscope claudiapin buildident supervisorpolicy
-
-# 🎯T710: unbuildable strays (bin/jevond predating the jevon-to-jevons
-# rename) must not survive a clean. bin/ is gitignored; this recipe is
-# what accounts for them. There is no Makefile product named jevond.
-.PHONY: clean
-clean:
-	rm -rf bin
-
-.PHONY: jevonsd
-jevonsd: bin/jevonsd
-
-bin/jevonsd: $(GO_SRC) $(EMBED_GUIDE) ui-build
-	@mkdir -p bin
-	go build $(LDFLAGS) -o bin/jevonsd ./cmd/jevonsd
-
-# Desktop menu-bar/tray head (🎯T27.7) — pure-Go model client.
-# macOS chrome: make macos-head (Swift status item).
-.PHONY: jevons-head
-jevons-head: bin/jevons-head
-
-bin/jevons-head: $(GO_SRC)
-	@mkdir -p bin
-	go build $(LDFLAGS) -o bin/jevons-head ./cmd/jevons-head
-
-# Shared-file write guard (🎯T376). The Claude Code hook in .claude/settings.json
-# execs this binary on every Write/Edit, so `make all` builds it: without it the
-# hook reports a visible non-blocking error instead of guarding anything.
-.PHONY: treeguard
-treeguard: bin/treeguard
-
-bin/treeguard: $(GO_SRC)
-	@mkdir -p bin
-	go build -o bin/treeguard ./cmd/treeguard
-
-# Shared-checkout git wrapper (🎯T1134). Refuses `git stash` in the shared
-# clone from a fleet seat when invoked as `git`. Not currently on fleet seats'
-# PATH (🎯T1315); the Claude treeguard PreToolUse hook is the live guard.
-.PHONY: fleetgit
-fleetgit: bin/fleetgit
-
-bin/fleetgit: $(GO_SRC)
-	@mkdir -p bin
-	go build -o bin/fleetgit ./cmd/fleetgit
-
-# Shared-index commit guard (🎯T377). The git pre-commit hook execs this, so
-# `make all` builds it; the hook self-builds if it is missing, and this target
-# only saves that cost on the first commit after a fresh clone.
-#
-# --install also puts the hook into this clone, because git never populates
-# .git/hooks from the tree: a guard that waits to be copied by hand is absent
-# in exactly the fresh checkout that needs it. It leaves a pre-commit hook it
-# did not write alone, and says so.
-.PHONY: commitscope
-commitscope: bin/commitscope
-	@bin/commitscope --install
-
-bin/commitscope: $(GO_SRC)
-	@mkdir -p bin
-	go build -o bin/commitscope ./cmd/commitscope
-
-# Blessed private-index commit recipe (🎯T432). Use when `git commit --only`
-# cannot: a shared hot file still holds another worker's uncommitted hunks.
-# Seeds from HEAD, stages only named paths/blobs, re-checks HEAD before
-# commit-tree, refuses on staleness — update-ref CAS alone is not enough.
-.PHONY: commitbase
-commitbase: bin/commitbase
-
-bin/commitbase: $(GO_SRC)
-	@mkdir -p bin
-	go build -o bin/commitbase ./cmd/commitbase
-
-# Stopped-worker attribution (🎯T466). Operator lists / recovers / discards
-# one agent's unfinished slice without transcript archaeology or a bulk
-# checkout that destroys the other N-1. Built by `make all` so a fresh
-# clone has `bin/attrib` after `make`.
-.PHONY: attrib
-attrib: bin/attrib
-
-bin/attrib: $(GO_SRC)
-	@mkdir -p bin
-	go build -o bin/attrib ./cmd/attrib
-
-# Restart serialiser (🎯T392.5). restart-jevonsd re-execs itself under
-# this, so a missing binary means concurrent restarts race — which is how
-# the daemon was left down on 2026-08-09. Built by `make all`, and the
-# script fails closed rather than restarting unserialised.
-.PHONY: runlock
-runlock: bin/runlock
-
-bin/runlock: $(GO_SRC)
-	@mkdir -p bin
-	go build -o bin/runlock ./cmd/runlock
-
-# supervisord restart-policy reader (🎯T1086). restart-jevonsd reads the
-# program's autorestart before its upgrade SIGHUP. A missing binary is
-# built on demand; an unbuildable one leaves the policy "unknown", and the
-# script still starts a program supervisord leaves EXITED.
-.PHONY: supervisorpolicy
-supervisorpolicy: bin/supervisorpolicy
-
-bin/supervisorpolicy: $(GO_SRC)
-	@mkdir -p bin
-	go build -o bin/supervisorpolicy ./cmd/supervisorpolicy
-
-# Detached diagnostician (🎯T415.1). jevonsd launches this setsid'd when
-# convergence gives up on an agent, so it outlives the daemon and can even
-# restart it. A missing binary skips diagnosis only — the deterministic
-# owner notice does not depend on it.
-.PHONY: recover
-recover: bin/recover
-
-bin/recover: $(GO_SRC)
-	@mkdir -p bin
-	go build -o bin/recover ./cmd/recover
-
-# Self-detach helper (🎯T405). restart-jevonsd re-execs itself through
-# this into a fresh session, so the caller's death — including the agent that
-# the restart's own kill is about to stop — cannot cancel the bounce. Built by
-# `make all`, and the script fails closed rather than restarting attached.
-.PHONY: detach
-detach: bin/detach
-
-bin/detach: $(GO_SRC)
-	@mkdir -p bin
-	go build -o bin/detach ./cmd/detach
-
-# Gate runner (🎯T386 / 🎯T396). Runs a gate as a process — no shell, no
-# pipeline — and records the status the process itself exited with, so a
-# worker can cite a green it actually got and a misreported background run can
-# be read back in band (`bin/gate last`). Built by `make all` because the
-# fleet brief tells every worker to run gates through it.
-# Owner gate (🎯T1279): Jevons ships to master by gated push, not by PR.
-# Runs the product net on a commit in a clean checkout under bin/gate and,
-# only on GREEN, writes .git/gate-attestation for the pre-push hook.
-# `make gate` runs test-fast (every layer, every journey but the live-fleet
-# ones); `make gate-full` runs test (🎯T1299). GATE_COMMIT=<sha> measures
-# another commit; GATE_PROVIDER picks the journey backend (default
-# openai-codex).
-.PHONY: gate gate-full
-gate: bin/gate
-	@scripts/gate-attest.sh fast
-gate-full: bin/gate
-	@scripts/gate-attest.sh full
-
-# Land the attested branch on master as one squash commit (🎯T1312):
-# make land MSG=<message file>. Refuses unless make gate attested HEAD.
-.PHONY: land
-land:
-	@scripts/land.sh "$(MSG)"
-
-bin/gate: $(GO_SRC)
-	@mkdir -p bin
-	go build -o bin/gate ./cmd/gate
-
-# Achieve-time attestation check (🎯T765.1). Reads the proposed attestation on
-# stdin; exit 0 verified/ungated/marked, 4 refused, 70 cannot judge. Contract:
-# docs/design/achieve-verify-seam.md. Example:
-#   printf '%s' "$ATT" | make -s achieve-verify LEDGER=path/bullseye.yaml ID=T765
-.PHONY: achieve-verify test-achieve-verify
-achieve-verify: bin/gate
-	@test -n "$(LEDGER)" && test -n "$(ID)" || { echo "usage: make achieve-verify LEDGER=<path> ID=<Tn> < attestation" >&2; exit 2; }
-	@bin/gate check-attestation -ledger "$(LEDGER)" -id "$(ID)"
-
-# Hermetic oracle for the check, run under the gate so the status survives.
-test-achieve-verify: bin/gate
-	bin/gate -name achieve-verify -- go test -count=1 -run 'CheckAttestation|T765|T703' ./internal/gate
-
-# 🎯T765: check-ledger walks live ledger attestations (audit equivalent of
-# the finish-report FALSE-GREEN banner). Same package oracle as achieve-verify.
-.PHONY: test-check-ledger
-test-check-ledger: bin/gate
-	bin/gate -name check-ledger -- go test -count=1 -run 'CheckLedger' ./internal/gate
-
-# MCP scope diagnosis and repair (🎯T464). An agent whose jevons_* tools are
-# absent cannot call an MCP tool to ask why, so the answer has to arrive
-# through Bash: `bin/mcpscope diagnose` says whether the daemon is down or
-# this working directory is simply out of scope. Built by `make all` because
-# the fleet brief tells workers to run it before reporting an outage.
-.PHONY: mcpscope
-mcpscope: bin/mcpscope
-
-bin/mcpscope: $(GO_SRC)
-	@mkdir -p bin
-	go build -o bin/mcpscope ./cmd/mcpscope
-
-# Development-daemon watchdog (🎯T405): one probe per invocation, run by a
-# supervisor or scheduler on an interval; it restarts the development
-# daemon when a bounce did not take and tells the owner. The daemon's own
-# process is held by supervisord (`make supervisor-install`, 🎯T1111);
-# launchd is not involved.
-.PHONY: jevons-watchdog
-jevons-watchdog: bin/jevons-watchdog
-
-bin/jevons-watchdog: $(GO_SRC)
-	@mkdir -p bin
-	go build -o bin/jevons-watchdog ./cmd/jevons-watchdog
-
-.PHONY: watchdog-status
-watchdog-status: bin/jevons-watchdog
-	@bin/jevons-watchdog -status
-
-# Test verdict harness (owner, 2026-08-11). Wraps `go test -json` and
-# reports pass/fail with counts instead of a transcript, so a failing
-# suite cannot hide in log noise and a piped exit code cannot be lost.
-.PHONY: gotest
-gotest: bin/gotest
-
-bin/gotest: $(GO_SRC)
-	@mkdir -p bin
-	go build -o bin/gotest ./cmd/gotest
-
-# 🎯T254.2: builds the development daemon from committed HEAD in a throwaway
-# worktree, so one worker's uncommitted edits cannot stop another rebuilding.
-.PHONY: buildsnap
-buildsnap: bin/buildsnap
-
-bin/buildsnap: $(GO_SRC)
-	@mkdir -p bin
-	go build -o bin/buildsnap ./cmd/buildsnap
-
-# 🎯T580: source identity of a build — this repo's HEAD/dirty plus every
-# go.work sibling's — so the restart can tell "already activated" from a
-# build whose only change came from claudia.
-.PHONY: buildident
-buildident: bin/buildident
-
-bin/buildident: $(GO_SRC)
-	@mkdir -p bin
-	go build -o bin/buildident ./cmd/buildident
-
-# 🎯T448: daily-path claudia pin check — names pin SHA + sibling commits missing.
-.PHONY: claudiapin
-claudiapin: bin/claudiapin
-
-bin/claudiapin: $(GO_SRC)
-	@mkdir -p bin
-	go build -o bin/claudiapin ./cmd/claudiapin
-
-.PHONY: macos-head
-macos-head:
-	cd macos/JevonsHead && swift build -c release
-
-# ── Run ──────────────────────────────────────────────
-.PHONY: run run-jevonsd
-run-jevonsd: bin/jevonsd
-	bin/jevonsd
-
-run: run-jevonsd
-
-# ── Setup ────────────────────────────────────────────
-.PHONY: init
-init:
-	@echo "── jevons project setup ──"
-	@command -v go >/dev/null 2>&1 || { echo "ERROR: Go not found. Install from https://go.dev/dl/"; exit 1; }
-	@command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 || { echo "ERROR: Node.js 24+ and npm are required to build React"; exit 1; }
-	@echo "  Go: $$(go version)"
-	@go mod download
-	@echo "  Go dependencies downloaded"
-
-# ── iOS app ─────────────────────────────────────────
-.PHONY: ios
-ios:
-	cd ios && xcodegen generate
-
-# ── Test ─────────────────────────────────────────────
-# test-go reports a VERDICT, not a transcript (cmd/gotest). Bare
-# `go test ./...` emits thousands of legitimate log lines from passing
-# tests, and its failure signal is a few uppercase words scattered
-# through them — which a human scans for and an agent drowns in. Twice on
-# 2026-08-10 a failing suite was recorded as green here, because
-# `go test ./... | grep -v '^ok'` reports GREP's exit code, not the
-# tests'. gotest keeps the exit code, counts what ran, treats zero tests
-# and build failures as failures, and puts the transcript in a file.
-# How many cores the test suites may take. This machine has 16 and the
-# suite will happily use all of them -- docratchet alone builds whole
-# repos in parallel worktrees and was measured at ~1286% CPU, which makes
-# the machine unusable for whoever is sitting at it. Leave some behind.
-# Override per-run: make test-go TEST_CPUS=16. Fleet seats running bin/gate
-# -- go test … read test_max_procs from state_dir/capacity.json (🎯T781).
-TEST_CPUS ?= 8
-export GOMAXPROCS = $(TEST_CPUS)
-
-# GOMAXPROCS alone is not enough for the suites that SHELL OUT to builds.
-# It caps threads inside one process, but docratchet runs `go build` in
-# throwaway worktrees, and each of those children is its own scheduler --
-# so N test binaries x a full build each still saturates the box. -p caps
-# how many package binaries run at once, which is the multiplier that
-# actually hurts. Kept well under TEST_CPUS for that reason.
-TEST_PKG_PAR ?= 4
-
-# Per-package `go test` timeout (🎯T808). Go's default is 10m, and
-# scripts/docratchet alone measured 664 s and 687 s (gates 24c6be1b,
-# c155758f, clean @74dd18e9c, load 120-150) -- over the default, so a
-# bare `go test ./...` kills it with a timeout panic. Its slow tests are
-# deliberate-load and clean-checkout-build oracles whose cost IS the
-# property (T450 thrash, T438/T398/T360 fresh builds), so the budget is
-# raised rather than the tests slimmed. 45m = ~4x the measured runtime,
-# and matches the docratchet gates already run with -timeout 45m.
-GO_TEST_TIMEOUT ?= 45m
-
-# Packages held race-clean (🎯T939). mcpserver is the concurrency hub (send
-# queue drain, idle-nudge loop, restart-brief retry, re-attach watchers) and
-# regressed under -race while test-go stayed green, because nothing ran it.
-# Add a package here once `go test -race` over it is clean.
-RACE_PKGS ?= ./internal/mcpserver
-
-.PHONY: test test-go test-go-raw test-go-race test-web test-ui
-# Hermetic Go tests never reach a claudia daemon installed on this machine:
-# with one reachable, every Registry launch in a fixture would be granted a
-# real seat with a real provider process behind it.
-test-go test-go-raw test-go-race: export CLAUDIA_NO_BROKER = 1
-test-go: bin/gotest
-	@bin/gotest -timeout $(GO_TEST_TIMEOUT) -p $(TEST_PKG_PAR) ./...
-	@bin/gotest -race -timeout $(GO_TEST_TIMEOUT) $(RACE_PKGS)
-
-# The race step alone, when that is the thing being fixed.
-test-go-race: bin/gotest
-	@bin/gotest -race -timeout $(GO_TEST_TIMEOUT) $(RACE_PKGS)
-
-# Escape hatch when the transcript itself is what you need.
-test-go-raw:
-	go test -timeout $(GO_TEST_TIMEOUT) ./...
-
-# 🎯T553.1: seeded-throw oracle. Seeds an uncommitted deliberate throw into an
-# ISOLATED clone (never the shared clone or :13705), builds it the daily way
-# (buildsnap of committed HEAD) and the working-tree way (control), and scans
-# what each serves. Two npm ci + vite + go builds, so it is not in test-go:
-# the pure decision logic is (internal/t553oracle), the end-to-end run is here.
-.PHONY: test-t553-oracle
-test-t553-oracle:
-	JEVONS_T553_ORACLE=1 CLAUDIA_NO_BROKER=1 go test -count=1 -timeout 40m -v -run TestT553SeededThrowNotExecutedByDaily ./internal/t553oracle
-
-# 🎯T505: read-only probe of the development daemon itself. GET / and every
-# asset it references must be byte-identical to ui/bundle.zip at the commit
-# restart-jevonsd.sh last recorded as served (~/.jevons/restart-jevonsd.served).
-.PHONY: test-t505-live
-test-t505-live:
-	JEVONS_T505_LIVE=1 go test -count=1 -v -run TestT505DevelopmentServesCommittedBundle ./internal/t553oracle
-
-# React cockpit (🎯T540). The daemon embeds the tracked bundle (T540.2).
-.PHONY: ui-dev ui-build test-ui-react ui-deps ui-daemon-install ui-daemon-stop ui-daemon-status
-ui-dev:
-	cd ui && npm run dev
-
-# Canonical product bundle: TypeScript checking is part of acceptance (🎯T624).
-# `make ui-dev` is the fast HMR path; Vitest alone does not type-check.
-ui-build: ui-deps
-	cd ui && npm run build
-	go run ./scripts/package-ui
-
-# Acceptance checks the tracked embed input before anything regenerates it.
-.PHONY: ui-check-bundle
-ui-check-bundle: ui-deps
-	cd ui && npm run build
-	go run ./scripts/package-ui -check
-
-# Daily/dev servers (🎯T540.4 / vellum supervisor/ shape): tracked
-# supervisor/*.ini with @REPO@, rendered into Homebrew supervisor.d.
-# Vite :5173 is not a standing program — make ui-dev is opt-in HMR.
-# supervisord is the only supervisor of the development daemon (🎯T1111).
-.PHONY: supervisor-install supervisor-status
-supervisor-install: bin/jevonsd
-	supervisor/install.sh
-
-supervisor-status:
-	-supervisorctl status jevonsd
-
-# ui/node_modules is gitignored, so a clean checkout of HEAD (bin/gate -clean,
-# CI, a fresh clone) has no vitest until this install runs. 🎯T563: the old
-# "skip when absent" branch returned 0 in ~100ms and let gate -clean print
-# GREEN over a suite that never ran. Install when absent; never skip-and-green.
-UI_VITEST_MOD := ui/node_modules/vitest
-
-.PHONY: ui-deps
-ui-deps: $(UI_VITEST_MOD)
-
-$(UI_VITEST_MOD): ui/package.json ui/package-lock.json
-	cd ui && npm ci
-	@test -d $@ || (echo "npm ci did not install vitest at $@" >&2; exit 1)
-
-test-ui-react: ui-deps
-	cd ui && npm test
-
-# 🎯T863: thin Lean oracle (lake build + zero sorry in lean/Invariants).
-.PHONY: test-lean-invariants
-test-lean-invariants:
-	./scripts/lean-oracle.sh check
-
-# Historical command retained as a React-unit alias. Legacy assertions are
-# traceable in docs/audits/react-retirement-2026-09-05/legacy-suites.json.
-test-web: test-ui-react
-
-# 🎯T659: the sanctioned clean-checkout web gate (🎯T398). One recipe owns
-# the worktree: it checks SHA (default HEAD) out detached, runs `make
-# test-web` there under bin/gate — which installs ui deps inside that tree
-# with npm ci, never through a link into this clone — and removes the tree
-# behind gate.RemoveWorktree's foreign-symlink guard. The shared
-# ui/node_modules is hashed before and after; a difference fails the run
-# even when the suite was green. Do not hand-roll the worktree with
-# ui/node_modules symlinked here: on 2026-09-15 that link let npm ci empty
-# the shared install twice in one slice.
-.PHONY: test-web-clean
-test-web-clean:
-	go run ./scripts/test-web-clean -sha $(or $(SHA),HEAD)
-
-# Playwright perceptual chat UI (hermetic mocked WS). node_modules under
-# scripts/browser-loop-test is gitignored (🎯T438), so a clean checkout of
-# HEAD has no playwright until this install runs — same family as 🎯T360 /
-# 🎯T398. Prefer not vendoring; make installs when absent.
-PLAYWRIGHT_MOD := scripts/browser-loop-test/node_modules/playwright
-
-.PHONY: playwright-deps
-playwright-deps: $(PLAYWRIGHT_MOD)
-
-$(PLAYWRIGHT_MOD): scripts/browser-loop-test/package.json scripts/browser-loop-test/package-lock.json
-	cd scripts/browser-loop-test && npm ci
-	@test -d $@ || (echo "npm ci did not install playwright at $@" >&2; exit 1)
-
-# Browser checks drive the built React main/sidebar widgets. Transport is
-# mocked here; the real packaged owner turn is journey J30.
-.PHONY: test-ui playwright-browser t404-open-questions-ui-test
-playwright-browser: playwright-deps
-	cd scripts/browser-loop-test && npx playwright install chromium
-
-t404-open-questions-ui-test: ui-build playwright-browser
-	node scripts/react-ui-test/t404-open-questions-test.cjs
-
-.PHONY: t1208-diagram-sanitization-ui-test
-t1208-diagram-sanitization-ui-test: ui-check-bundle playwright-browser
-	node scripts/react-ui-test/t1208-diagram-sanitization-test.cjs
-
-test-ui: ui-build playwright-browser
-	$(MAKE) test-ui-run
-
-# test-ui without its build prerequisites, for testpar (🎯T1299): ui-build is
-# phony, and two layers rebuilding ui/dist at once would race.
-.PHONY: test-ui-run
-test-ui-run:
-	node scripts/react-ui-test/legacy-obligations.cjs
-	node scripts/react-ui-test/test.cjs
-	node scripts/react-ui-test/t789-send-cutin-test.cjs
-	node scripts/react-ui-test/t799-composer-grow-test.cjs
-	node scripts/react-ui-test/t949-resize-loop-test.cjs
-	node scripts/react-ui-test/t532-idle-tab-test.cjs
-	JEVONS_T1224_BROWSER=1 go test ./internal/server -run ^TestT1224BrowserTransport$$ -count=1
-	node scripts/react-ui-test/t1126-reattach-test.cjs
-	node scripts/react-ui-test/t1164-reload-pin-test.cjs
-	node scripts/react-ui-test/t1208-diagram-sanitization-test.cjs
-	node --test scripts/react-ui-test/boundary-oracle.test.cjs scripts/react-ui-test/boundary-prompt.test.cjs
-	node scripts/react-ui-test/t404-open-questions-test.cjs
-
-# 🎯T1274: real React viewport geometry on phone, iPad and desktop.
-.PHONY: t1274-phone-ticker-test
-t1274-phone-ticker-test: ui-build playwright-browser
-	node scripts/react-ui-test/t1274-phone-ticker-test.cjs
-
-.PHONY: test-ui-live
-test-ui-live: playwright-browser
-	@test -n "$(UI_HOST)" || (echo "Set UI_HOST to an isolated daemon host:port; use make test-journey for managed isolation" >&2; exit 2)
-	node scripts/react-ui-test/test.cjs --host "$(UI_HOST)"
-
-# Does the cockpit tell the truth (🎯T603)? Compares what the UI paints
-# against /api/agents + /api/plan-usage AND against the live tmux server —
-# three independent sources — and fails when they disagree. Written after
-# the fleet panel showed seven agents "running" while tmux held none at
-# all (🎯T602): every unit suite was green throughout, because no hermetic
-# test can see a registry that has drifted from reality.
-# Attaches to a RUNNING daemon; exits 2 (OUTAGE) when there is none.
-.PHONY: test-cockpit-truth
-test-cockpit-truth: playwright-deps
-	node scripts/cockpit-truth/check.cjs
-
-# Live scenario suite (🎯T51): drives a RUNNING jevonsd through the
-# owner flows. Deterministic tier only by default; see scripts/live-suite
-# flags for the overseer/spawn/restart/rewind scenarios.
-# WARNING: defaults to your daily :13705 / ~/.jevons — prefer test-journey.
-.PHONY: test-live-suite
-test-live-suite:
-	go run ./scripts/live-suite -skip-overseer
-
-# Isolated owner-chat user journeys (separate port + state dir + MCP name).
-# Does NOT touch the development stream. Part of `make test` (🎯T492): needing
-# a signed-in provider CLI is a dependency of the suite, not a reason to
-# omit the owner-visible net. Missing provider is OUTAGE (exit 2), not skip.
-#
-# PROVIDER selects the backend for the whole isolate — overseer and every
-# agent the journeys spawn (🎯T282), e.g.:
-#	make test-journey PROVIDER=claude
-#	make test-journey ONLY=J32   # one journey (🎯T789.1)
-# PORT is the isolate's listen port. The default 0 asks the OS for a free
-# ephemeral port, so journeys started by different workers at once do not
-# collide on :13715 (🎯T817). Pin one with PORT=13715; the suite still refuses
-# the development ports (🎯T526 portguard).
-PORT ?= 0
-JOURNEY_SUITE = go run ./scripts/journey-suite -port $(PORT) $(if $(PROVIDER),-provider $(PROVIDER))
-.PHONY: test-journey
-test-journey: jevonsd playwright-browser
-	$(JOURNEY_SUITE) $(if $(ONLY),-only $(ONLY))
-
-# ── Gate speed (🎯T1299) ──────────────────────────────
-# The live-fleet journeys run real coding workers end to end: J51 workers
-# landing through integrate, J50 one worker (2-25 min). They are the full
-# gate's, not every landing's: `make gate` runs test-fast, `make gate-full`
-# runs test. (J39 took 10 min waiting on real 30 s fleet passes; with the
-# isolate cadence knob it takes about 1 min and stays in the fast net.)
-SLOW_JOURNEYS ?= J50-,J51-
-
-# Layers without build prerequisites, for testpar. Each starts its own
-# isolate on an ephemeral port (PORT=0), so the two suites can run at once.
-.PHONY: test-prereqs test-journey-fast-run test-journey-slow-run test-fast
-test-prereqs: ui-build bin/jevonsd bin/gotest playwright-browser
-test-journey-fast-run:
-	$(JOURNEY_SUITE) -skip $(SLOW_JOURNEYS)
-test-journey-slow-run:
-	$(JOURNEY_SUITE) -only $(SLOW_JOURNEYS)
-
-# 🎯T1302: an instance has one overseer and one owner conversation, so the
-# journeys that drive it run one at a time within an isolate. JOURNEY_SHARDS
-# suites, each with its own isolate and overseer, split them by measured
-# time (journey-suite -shard i/N); together they are test-journey-fast-run.
-JOURNEY_SHARDS ?= 3
-JOURNEY_SHARD_TARGETS := $(foreach i,$(shell seq 1 $(JOURNEY_SHARDS)),test-journey-shard-$(i))
-test-journey-shard-%:
-	$(JOURNEY_SUITE) -skip $(SLOW_JOURNEYS) -shard $*/$(JOURNEY_SHARDS)
-
-# Fast product net: every layer at once, the live-fleet journeys left to the
-# full net. The prerequisites build once first; the layers then share nothing.
-test-fast: ui-check-bundle
-	$(MAKE) test-prereqs
-	go run ./scripts/testpar test-go test-web test-ui-run $(JOURNEY_SHARD_TARGETS)
-
-# Full product net (🎯T492): every layer and every journey, all at once.
-test: ui-check-bundle
-	$(MAKE) test-prereqs
-	go run ./scripts/testpar test-go test-web test-ui-run $(JOURNEY_SHARD_TARGETS) test-journey-slow-run
-
-# ── Fleet spend (🎯T392.6) ──────────────────────────
-# Decomposes spend into the levers that act on it:
-#   tokens = turns × calls-per-turn × context-per-call
-# Reported in tokens, not dollars — a plan is decremented in tokens, and
-# the provider's USD field is an estimate against a rate card we do not
-# control (🎯T394).
-#
-#	make spend			# last 24h, every harness
-#	make spend HARNESS=grok SINCE=... UNTIL=...
-#	make spend-baseline		# the frozen 🎯T392 reference window
-.PHONY: spend spend-baseline
-spend:
-	@go run ./cmd/harness-usage -spend \
-	  $(if $(HARNESS),-harness $(HARNESS)) \
-	  -since $(if $(SINCE),$(SINCE),$(shell date -u -v-24H +%Y-%m-%dT%H:%M:%SZ)) \
-	  $(if $(UNTIL),-until $(UNTIL))
-
-spend-baseline:
-	@go run ./cmd/harness-usage -spend -harness grok \
-	  -since 2026-08-08T01:53:00Z -until 2026-08-09T11:53:00Z
-
-# ── Standing invariants (bullseye) ──────────────────
-#
-# The test step runs under bin/gate (🎯T386): the status recorded is go test's
-# own, and a suite that exits zero while printing a timeout panic comes out
-# SUSPECT rather than being echoed as a tick. The claudia incident that raised
-# the target was this recipe's sibling running `go test -race ./... | tail -n 5
-# && echo "✓ tests"`, which printed the tick over a failed suite. Cite the
-# GATE line this prints, not the tick.
-# 🎯T63: jevonsd restart against a clean-tree binary that depends on the
-# published claudia daemon. Requires `claudia broker serve` (or brew
-# services) and one live Session backend. Builds from HEAD in a worktree
-# so the dirty daily checkout is not the oracle.
-.PHONY: t63-daemon-reclaim
-t63-daemon-reclaim:
-	@scripts/t63-daemon-reclaim.sh
-
-.PHONY: bullseye
-bullseye: bin/gate
-	@go build ./... && echo "✓ build"
-	@bin/gate -name bullseye-test -- go test -timeout $(GO_TEST_TIMEOUT) ./... && echo "✓ tests"
-	@go vet ./... && echo "✓ vet"
-	@dirty=$$(git status --porcelain | grep -vE 'bullseye\.yaml$$' || true); \
-	if [ -z "$$dirty" ]; then echo "✓ working tree clean"; \
-	else \
-	  echo ""; \
-	  echo "================================================================"; \
-	  echo "⚠  DIRTY WORKING TREE"; \
-	  echo ""; \
-	  echo "Warning only — invariants still pass (exit 0)."; \
-	  echo "Look at the files below before starting a new target."; \
-	  echo "Leftover work from a different objective → park it in a commit first."; \
-	  echo "This session's WIP on the recommended target → continue."; \
-	  echo "================================================================"; \
-	  echo "$$dirty"; \
-	  echo "================================================================"; \
-	  echo ""; \
-	fi
-
-# Publish the formula to the Homebrew tap for an existing release. Run after
-# the release assets exist — tapper reads them to build the formula.
-release-tap:
-	./scripts/release-tap.sh $(TAG)
-
-.PHONY: release-tap
+# Copyright 2026 Marcelo Cantos
+# SPDX-License-Identifier: Apache-2.0
+
+.PHONY: test-ui
+LUAU := vendor/github.com/luau-lang/luau
+PARTS := Common Ast Bytecode Compiler VM
+UI := internal/webpad
+SOURCES := $(UI)/luau/bridge.cpp $(foreach p,$(PARTS),$(wildcard $(LUAU)/$(p)/src/*.cpp))
+CXXFLAGS := -std=c++17 -O2 -DNDEBUG -w -fwasm-exceptions $(foreach p,$(PARTS),-I$(LUAU)/$(p)/include -I$(LUAU)/$(p)/src)
+OBJECTS := $(addprefix build/vm/,$(addsuffix .o,$(SOURCES)))
+
+build/vm/%.cpp.o: %.cpp
+	@mkdir -p "$(@D)"
+	@em++ $(CXXFLAGS) -MMD -MP -c "$<" -o "$@"
+
+-include $(OBJECTS:.o=.d)
+
+$(UI)/app/luau.js: $(OBJECTS)
+	em++ -O2 -fwasm-exceptions -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createLuau \
+		-sENVIRONMENT=node -sALLOW_MEMORY_GROWTH=1 -sFILESYSTEM=0 -sDYNAMIC_EXECUTION=0 \
+		-sSTACK_SIZE=1048576 -sEXPORTED_FUNCTIONS=_malloc,_free \
+		-sEXPORTED_RUNTIME_METHODS=UTF8ToString,stringToNewUTF8 -o $@ $(OBJECTS)
+
+# Every file runs, whatever fails (scripts/gate.py); the run names each one that failed.
+test-ui: $(UI)/app/luau.js
+	@uv run --no-project python -B scripts/gate.py ui
+
+.DEFAULT_GOAL := build
+.PHONY: build test-service test-race gate
+build:
+	@history=$$(uv run --no-project scripts/build_history.py) && \
+	cd internal && GOWORK=off go build -trimpath -ldflags "-X github.com/marcelocantos/jevons/internal/service.buildHistory=$$history" -o ../bin/jevons ./cmd/jevons
+
+.PHONY: install-service
+install-service: build
+	uv run --no-project scripts/install_service.py
+
+test-service:
+	cd internal && GOWORK=off go test ./...
+
+# The service answers devices from many goroutines at once (credentials,
+# warm keys, the voice book), so its tests also run under the race
+# detector. Keychain tests skip themselves unless JEVONS_KEYCHAIN_TESTS=1,
+# which this target does not set.
+test-race:
+	cd internal && GOWORK=off go test -race -count=1 ./service
+
+# The public host of a live location share and its page (relay/,
+# docs/design/live-location.md). It needs only Node.
+.PHONY: test-relay
+test-relay:
+	node --test relay/
+
+# Live providers and a loopback-only Worker. This intentionally consumes tile quota.
+.PHONY: test-relay-maps
+test-relay-maps: build
+	uv run --no-project --with playwright==1.64.1 python relay/maps_journey.py
+
+SQLPIPE := vendor/github.com/marcelocantos/sqlpipe
+.PHONY: deps check-source gate-hosts
+deps:
+	git submodule update --init -- $(LUAU) $(SQLPIPE)
+	git -C $(SQLPIPE) sparse-checkout set --no-cone /go/sqlpipe/ /swift/ /Package.swift /LICENSE /NOTICE
+
+# One failing check never hides the others. A make chain stops at its first
+# failing step, so a red gate on one UI test left the rest of the gate unrun and
+# its record useless as evidence of anything else. The chains below run every
+# step, print each failure where it happened and close with `FAILED (n): a; b`
+# (scripts/gate.py; scripts/gate_test.py holds that to account). Chains that
+# are not run through here (a make recipe of several check lines, a make
+# invocation of several check targets) say `-k` or loop for the same reason.
+check-source:
+	@uv run --no-project python -B scripts/gate.py check-source
+
+# build, test-service, test-race, test-ui, test-relay, check-source, vet, the Python
+# tests, Android and iOS.
+gate:
+	@uv run --no-project python -B scripts/gate.py gate
+
+# Signed artifacts here are for inspection. Only the lab products may run.
+gate-hosts:
+	@uv run --no-project python -B scripts/gate.py gate-hosts
+
+.PHONY: verify-clean
+verify-clean:
+	$(MAKE) deps
+	$(MAKE) -j8 internal/webpad/app/luau.js
+	$(MAKE) gate-hosts
+
+# The app comes back to a working screen after Back, Home, process death and recreation (🎯T1457).
+# Needs an emulator (never the owner's device) in ANDROID_SERIAL. RESUME_PORT is the port inside the
+# emulator; the backend takes a free host port. `make android-resume-lab` runs it on a private
+# emulator from scripts/lab_emulator.py.
+RESUME_PORT ?= 17467
+.PHONY: android-resume-journey
+android-resume-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(RESUME_PORT)
+	uv run --no-project scripts/android_resume_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(RESUME_PORT)
+
+.PHONY: android-resume-lab
+android-resume-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-resume-journey
+
+# A topic alert is posted from the replica and taken down while the app is backgrounded,
+# by an answer and by a snooze written from outside the app. Private emulator only.
+TOPIC_ALERT_PORT ?= 17471
+.PHONY: android-topic-alert-journey android-topic-alert-lab
+android-topic-alert-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(TOPIC_ALERT_PORT)
+	uv run --no-project scripts/android_topic_alert_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(TOPIC_ALERT_PORT)
+
+android-topic-alert-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-topic-alert-journey
+
+# A wiped device pairs when its Keystore is cold (🎯T1461): three first-time pairings, each with a
+# Keystore made 600 ms slow, then a relaunch that must still be paired. Needs an emulator in
+# ANDROID_SERIAL; `make android-cold-pairing-lab` runs it on a private one.
+.PHONY: android-cold-pairing-journey android-cold-pairing-lab
+android-cold-pairing-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(RESUME_PORT)
+	uv run --no-project scripts/android_cold_pairing_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(RESUME_PORT)
+
+android-cold-pairing-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-cold-pairing-journey
+
+# Nothing of what the owner dictated is kept on the device, clips earlier builds saved go, and the
+# words the recogniser doubted are still named. Needs an emulator (never the owner's device) in ANDROID_SERIAL;
+# `make android-voice-memory-lab` runs it on a private one.
+.PHONY: android-voice-memory-journey android-voice-memory-lab
+android-voice-memory-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(RESUME_PORT)
+	uv run --no-project scripts/android_voice_memory_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(RESUME_PORT) $(JOURNEY_FLAGS)
+
+android-voice-memory-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-voice-memory-journey
+
+# The owner's message is a row of the device's own database and lands once: turned away by T3 once,
+# and killed the moment it is sent (docs/sqlpipe-model.md). Needs an emulator (never the owner's
+# device) in ANDROID_SERIAL; `make android-send-lab` runs it on a private one.
+.PHONY: android-send-journey android-send-lab
+android-send-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(RESUME_PORT)
+	uv run --no-project scripts/android_send_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(RESUME_PORT)
+
+android-send-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-send-journey
+
+# Pick a topic, restart the app and answer a question on a private emulator.
+.PHONY: android-topics-journey android-topics-lab
+android-topics-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(RESUME_PORT)
+	uv run --no-project python -B scripts/android_topics_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(RESUME_PORT)
+
+android-topics-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-topics-journey
+
+# A tap while the composer cannot take input is typed into that same field once it can,
+# and nothing is sent (🎯T1477). Private emulator only. EARLY_TAP_PORT is the port inside
+# the emulator; the lab backend takes a free host port.
+EARLY_TAP_PORT ?= 17473
+.PHONY: android-early-tap-journey android-early-tap-lab
+android-early-tap-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(EARLY_TAP_PORT)
+	evidence="$${EARLY_TAP_EVIDENCE:-$$(scratch-root)/jevons-early-tap-$$(date +%Y%m%d%H%M%S)}"; \
+	mkdir -p "$$evidence" && \
+	uv run --no-project python -B scripts/android_early_tap.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(EARLY_TAP_PORT) \
+		--evidence "$$evidence" && \
+	echo "early-tap evidence $$evidence"
+
+android-early-tap-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-early-tap-journey
+
+# The owner's words through every interruption: Send cut off by the app's own time limit, a new bundle,
+# a kill with another conversation found, the app put away while it looks, and pairing again (🎯T1477).
+# Same isolated origin, two version codes, one adb bootstrap.
+.PHONY: android-update-build
+android-update-build:
+	cd internal && GOMAXPROCS=3 GOWORK=off go test -c -o ../bin/hub-lab ./service
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:17523 ORG_GRADLE_PROJECT_labPredecessor=true
+	cp android/app/build-lab/outputs/apk/debug/app-debug.apk bin/previous-lab.apk
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:17523
+
+# Private emulator only. android-composer-lab runs the early tap and the send journey on it too.
+.PHONY: android-composer-journey android-composer-lab
+android-composer-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(EARLY_TAP_PORT)
+	uv run --no-project python -B scripts/android_composer_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(EARLY_TAP_PORT) $(JOURNEY_FLAGS)
+
+android-composer-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) -k RESUME_PORT=$(EARLY_TAP_PORT) \
+		android-early-tap-journey android-composer-journey android-send-journey
+
+# Three replies that land together are each said aloud, oldest first, with a topic card up, and each
+# reply's row in reply_voice says so. Private emulator only (no audio leaves it).
+.PHONY: android-reply-queue-journey android-reply-queue-lab
+android-reply-queue-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(EARLY_TAP_PORT)
+	uv run --no-project scripts/android_reply_queue_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(EARLY_TAP_PORT) $(JOURNEY_FLAGS)
+
+android-reply-queue-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-reply-queue-journey
+
+# Platform facts and events reach Luau under the platform's own names (🎯T1483): charging by plug
+# type, the screen, the fold, Bluetooth facts, and the wake lock let go on reload. Private emulator
+# only; the lab backend takes a free host port.
+HOST_EVENTS_PORT ?= 17475
+.PHONY: android-host-events-journey android-host-events-lab
+android-host-events-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(HOST_EVENTS_PORT)
+	uv run --no-project python -B scripts/android_host_events_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(HOST_EVENTS_PORT)
+
+android-host-events-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-host-events-journey
+
+# A long press on a reply and a tap on 👍 puts 👍 on it, the device holds the row, and the pad's
+# log says what the tap did (🎯T1458). Private emulator only.
+REACTIONS_PORT ?= 17477
+.PHONY: android-reactions-journey android-reactions-lab
+android-reactions-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(REACTIONS_PORT)
+	uv run --no-project python -B scripts/android_reactions_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(REACTIONS_PORT) \
+		--out "$${REACTIONS_EVIDENCE:-$$(scratch-root)/jevons-reactions-$$(date +%Y%m%d%H%M%S)}"
+
+android-reactions-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-reactions-journey
+
+# An idle pad does nothing: a minute in front and a minute behind cost the host a handful of
+# updates, not two a second (scripts/android_idle_journey.py). IDLE_COMPARE names an older lab
+# backend binary to measure first, for a before and after. Private emulator only.
+IDLE_PORT ?= 17479
+.PHONY: android-idle-journey android-idle-lab
+android-idle-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(IDLE_PORT)
+	uv run --no-project python -B scripts/android_idle_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(IDLE_PORT) \
+		$(if $(IDLE_COMPARE),--compare "$(IDLE_COMPARE)")
+
+android-idle-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-idle-journey
+
+# Run in cv's lab pool. The S24 is reserved by the journey. The local
+# sender acknowledges only a synthetic fix read back from the lab relay.
+.PHONY: android-hub-journey
+android-hub-journey:
+	cd internal && GOWORK=off go test -c -o ../bin/hub-lab ./service
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:17480
+	uv run --no-project python -B scripts/android_hub_journey.py
+
+# An agent's live-location request asks the owner for location access, on a private emulator with no
+# permission granted from outside (docs/design/live-location.md).
+.PHONY: android-location-permission-journey android-location-permission-lab
+android-location-permission-journey:
+	cd internal && GOWORK=off go test -c -o ../bin/hub-lab ./service
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:17481
+	uv run --no-project python -B scripts/android_location_permission_journey.py
+
+android-location-permission-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-location-permission-journey
+
+# A live share with the screen locked keeps to its send rule through a real five-minute rest, on a
+# private emulator (docs/design/live-location.md, "Rate and battery").
+.PHONY: android-location-rate-journey android-location-rate-lab
+android-location-rate-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:17484
+	uv run --no-project python -B scripts/android_location_rate_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port 17484 --pin
+
+android-location-rate-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-location-rate-journey
+
+# The one icon beside the heading for whatever is active (a location share, an applet), folded and
+# open, light and dark, with a stand-in for Signal, on a private silent emulator.
+.PHONY: android-active-journey android-active-lab
+android-active-journey:
+	cd internal && GOWORK=off go test -c -o ../bin/hub-lab ./service
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:17483
+	uv run --no-project python -B scripts/android_active_journey.py
+
+android-active-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-active-journey
+
+# "Share my live location with my wife", typed on the phone: it starts with nothing to tap, the
+# stand-in for Signal is asked for her and no one else, Stop and a refusal end the link, a Mac
+# request for her starts nothing, on a
+# private silent emulator.
+.PHONY: android-wife-location-journey android-wife-location-lab
+android-wife-location-journey:
+	cd internal && GOWORK=off go test -c -o ../bin/hub-lab ./service
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:17485
+	uv run --no-project python -B scripts/android_wife_location_journey.py
+
+android-wife-location-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-wife-location-journey
+
+# "Tell my wife when I'm 5 minutes from home", typed on the phone, then an invented drive on the
+# emulator's GPS: the stand-in for Signal is told to send once, at about five minutes, on a
+# private silent emulator.
+.PHONY: android-near-home-journey android-near-home-lab
+android-near-home-journey:
+	cd internal && GOWORK=off go test -c -o ../bin/hub-lab ./service
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:17496
+	uv run --no-project python -B scripts/android_near_home_journey.py
+
+android-near-home-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-near-home-journey
+
+# The app's data is wiped while T3 is away and the service restarts: the owner's words and settings
+# come back when it pairs again (docs/sqlpipe-model.md, "What a device says is ephemeral").
+# Private emulator only.
+WIPED_SHOTS ?=
+.PHONY: android-wiped-journey android-wiped-lab
+android-wiped-journey:
+	cd internal && GOWORK=off go test -c -o ../bin/hub-lab ./service
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:17513
+	uv run --no-project python -B scripts/android_wiped_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port 17513 $(if $(WIPED_SHOTS),--shots "$(WIPED_SHOTS)")
+
+android-wiped-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-wiped-journey
+
+# While a live share runs, uploads that fail raise the icon's warning with the reason (offline, or the
+# server not answering) after a minute, and not for a short break; it clears when uploads resume.
+# Private emulator only.
+.PHONY: android-upload-journey android-upload-lab
+android-upload-journey:
+	cd internal && GOWORK=off go test -c -o ../bin/hub-lab ./service
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:17511
+	uv run --no-project python -B scripts/android_upload_journey.py
+
+android-upload-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-upload-journey
+
+# The chat follows the window's insets: light/dark, font and display size, rotation, fold and a
+# different window size leave the message box on screen with its draft, focus and keyboard.
+# Private emulator only.
+LAYOUT_PORT ?= 17509
+.PHONY: android-layout-journey android-layout-lab
+android-layout-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(LAYOUT_PORT)
+	@status=0; for run in "--start open" "--start folded" "--only scroll"; do \
+		uv run --no-project python -B scripts/android_layout_journey.py $$run \
+			--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(LAYOUT_PORT) $(JOURNEY_FLAGS) || status=1; \
+	done; exit $$status
+
+android-layout-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-layout-journey
+
+# "Hey Jevons" starts a turn with the app in front, behind and the screen off
+# (scripts/android_wake_journey.py). It needs the device's own recogniser, so ANDROID_SERIAL is a
+# lab device reserved with spyder, never the owner's. No sound is made: the lab build's
+# microphone is a file.
+WAKE_PORT ?= 17489
+.PHONY: android-wake-journey
+android-wake-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(WAKE_PORT)
+	uv run --no-project python -B scripts/android_wake_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(WAKE_PORT) \
+		$(if $(WAKE_ONLY),--only "$(WAKE_ONLY)")
+
+# "Hey Jevons" in your voice, from the first take to the counts, and the check in use
+# (scripts/android_teach_journey.py). A private emulator or a lab device reserved with spyder,
+# never the owner's, and no sound is made. About ten minutes at the speed of speech;
+# TEACH_TAKES=4 records eight per positive line and four per near-miss for a quick pass.
+TEACH_PORT ?= 17494
+.PHONY: android-teach-journey
+android-teach-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(TEACH_PORT)
+	uv run --no-project --with uiautomator2==3.14.1 python -B scripts/android_teach_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(TEACH_PORT) \
+		$(if $(TEACH_TAKES),--takes "$(TEACH_TAKES)")
+
+# A reaction never moves the conversation: at the end it stays at the end, scrolled up the
+# answer being read keeps its place (scripts/android_reaction_scroll_journey.py). Private
+# emulator only.
+REACTION_SCROLL_PORT ?= 17481
+.PHONY: android-reaction-scroll-journey android-reaction-scroll-lab
+android-reaction-scroll-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(REACTION_SCROLL_PORT)
+	uv run --no-project python -B scripts/android_reaction_scroll_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(REACTION_SCROLL_PORT) \
+		$(if $(REACTION_SCROLL_COMPARE),--compare "$(REACTION_SCROLL_COMPARE)")
+
+android-reaction-scroll-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-reaction-scroll-journey
+
+# One tap puts an inverter's Wi-Fi module on the home network and the screen says so, against a
+# stand-in module on the Mac (scripts/android_inverter_wifi_journey.py). Private emulator only.
+INVERTER_WIFI_PORT ?= 17483
+.PHONY: android-inverter-wifi-journey android-inverter-wifi-lab
+android-inverter-wifi-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(INVERTER_WIFI_PORT)
+	uv run --no-project python -B scripts/android_inverter_wifi_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(INVERTER_WIFI_PORT)
+
+android-inverter-wifi-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-inverter-wifi-journey
+
+# Replace the one-draft Android APK with this one, keeping its data and pairing.
+.PHONY: android-composer-upgrade-lab
+android-composer-upgrade-lab: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:17469
+	uv run --no-project scripts/lab_emulator.py -- uv run --no-project python -B scripts/android_composer_upgrade.py $(JOURNEY_FLAGS)
+
+# The app and the service upgraded in either order and rolled back, in place, against an older
+# checkout (OLD), for a change to what the two say to each other (scripts/upgrade_journey.py).
+# A private emulator, and a simulator made for the run.
+.PHONY: android-upgrade-lab ios-upgrade-lab
+android-upgrade-lab: build
+	$(MAKE) -C $(OLD) build
+	$(MAKE) -C $(OLD)/android lab LAB_ORIGIN=http://127.0.0.1:$(EARLY_TAP_PORT)
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(EARLY_TAP_PORT)
+	uv run --no-project scripts/lab_emulator.py -- uv run --no-project python -B scripts/upgrade_journey.py android \
+		--old $(OLD) --port $(EARLY_TAP_PORT) $(JOURNEY_FLAGS)
+
+ios-upgrade-lab: build
+	$(MAKE) -C $(OLD) build
+	$(MAKE) -C $(OLD)/ios sim-lab
+	$(MAKE) -C ios sim-lab
+	uv run --no-project python -B scripts/upgrade_journey.py ios --old $(OLD) $(JOURNEY_FLAGS)
+
+# The service's own databases, kept: an older build, this one and the older one again open the same
+# files, each killed with an exchange cut off (historylab_test.go). upgrade_journey.py starts each
+# version on an empty lab home, so it says nothing of the history. No device; about a minute, most of
+# it the two builds. The older checkout is only read: the small service is laid over it.
+HISTORY := $(CURDIR)/build/history
+.PHONY: service-history-lab
+service-history-lab:
+	@test -d "$(OLD)/internal/service" || { echo "OLD names an older checkout, with its submodules" >&2; exit 1; }
+	@mkdir -p '$(HISTORY)'
+	@printf '{"Replace":{"%s":"%s"}}' "$(abspath $(OLD))/internal/cmd/historylab/main.go" \
+		"$(CURDIR)/internal/cmd/historylab/main.go" > '$(HISTORY)/overlay.json'
+	cd "$(OLD)/internal" && GOWORK=off go build -trimpath -overlay '$(HISTORY)/overlay.json' -o '$(HISTORY)/old' ./cmd/historylab
+	cd internal && GOWORK=off go build -trimpath -o '$(HISTORY)/new' ./cmd/historylab
+	cd internal && GOWORK=off JEVONS_HISTORY_LAB='$(HISTORY)' JEVONS_HISTORY_OLD="$(abspath $(OLD))" \
+		go test ./service -count=1 -run '^TestServiceHistorySurvivesAnUpgradeAndADowngrade$$' -v
+
+# The same words on iOS, with the focus the host gives, on a simulator made for the run.
+.PHONY: ios-composer-lab
+ios-composer-lab: build
+	$(MAKE) -C ios sim-lab
+	uv run --no-project python -B scripts/ios_composer_journey.py \
+		--app build/apple/simlab/Build/Products/Debug-iphonesimulator/Jevons.app $(JOURNEY_FLAGS)
+
+# An attached picture is cropped on an iPad simulator this run makes, and the agent is sent that part alone.
+.PHONY: ios-crop-lab
+ios-crop-lab: build
+	$(MAKE) -C ios sim-lab
+	uv run --no-project --with pillow python -B scripts/ios_crop_journey.py \
+		--app build/apple/simlab/Build/Products/Debug-iphonesimulator/Jevons.app --shots "$(CROP_SHOTS)"
+
+# Dictation and spoken replies go straight to Soniox and Google from the device, fall back to the
+# relay visibly, and leave no provider key in logcat, the app's files or the lab (owner,
+# 2026-12-14). Uses the real keys from the login keychain: a few cents of provider use a run, so it
+# is not part of the gate. Needs an emulator in ANDROID_SERIAL; `make android-voice-direct-lab` runs
+# it on a private one.
+.PHONY: android-voice-direct-journey android-voice-direct-lab
+android-voice-direct-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(RESUME_PORT)
+	uv run --no-project scripts/android_voice_direct_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(RESUME_PORT) $(JOURNEY_FLAGS)
+
+# What the recogniser's context is worth, against Soniox itself: hard names rendered by `say -o`
+# (never played), word error and names heard right under three briefs (recognition_live_test.go).
+# Costs about three minutes of real-time recognition. REPORT names a file for the table.
+REPORT ?=
+.PHONY: recognition-measure
+recognition-measure:
+	cd internal && GOWORK=off JEVONS_LIVE_RECOGNITION=1 JEVONS_LIVE_RECOGNITION_REPORT='$(REPORT)' \
+		go test ./service -count=1 -run '^TestLiveRecognitionContext$$' -v -timeout 15m
+
+# Whether the hosted recogniser writes down the ticks that count a hands-free pause (voice.luau,
+# COUNT_HZ): speech rendered by `say -o` with the ticks mixed in, against Soniox itself
+# (countdown_live_test.go). Run it after changing the tick, with JEVONS_KEYCHAIN_TESTS=1 set by
+# whoever runs it: it reads the Soniox key. About a minute of recognition.
+.PHONY: countdown-measure
+countdown-measure:
+	cd internal && GOWORK=off JEVONS_LIVE_COUNTDOWN=1 \
+		go test ./service -count=1 -run '^TestLiveCountdownTicksAreNotWords$$' -v -timeout 10m
+
+# At an iPad's width on a conversation longer than the pad shows: a reaction sits on its reply and
+# moves nothing, and a reader who has scrolled up keeps their message in place as replies arrive.
+.PHONY: ios-reader-lab
+ios-reader-lab:
+	$(MAKE) -C ios reader-lab
+
+# The iOS host's direct voice link in the signed Catalyst lab, with the real providers: reports
+# arrive, holds settle, no key left behind. Never the Mac's microphone or speakers (ios/lab_voice.py).
+.PHONY: ios-voice-direct-lab
+ios-voice-direct-lab:
+	$(MAKE) -C ios voice-lab
+
+android-voice-direct-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-voice-direct-journey
+
+# Hands-free sends nothing until someone speaks, then all of it (🎯T1519): injected sound, and a
+# recogniser of the lab's own that keeps what it is sent. No key, no microphone, no sound.
+HANDSFREE_PORT ?= 17481
+.PHONY: android-handsfree-quiet-journey android-handsfree-quiet-lab ios-handsfree-quiet-lab
+android-handsfree-quiet-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(HANDSFREE_PORT)
+	uv run --no-project python -B scripts/handsfree_quiet_journey.py --platform android --serial "$(ANDROID_SERIAL)" \
+		--app android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(HANDSFREE_PORT) $(JOURNEY_FLAGS)
+android-handsfree-quiet-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-handsfree-quiet-journey
+ios-handsfree-quiet-lab: build
+	$(MAKE) -C ios sim-lab
+	uv run --no-project python -B scripts/handsfree_quiet_journey.py --platform ios \
+		--app build/apple/simlab/Build/Products/Debug-iphonesimulator/Jevons.app $(JOURNEY_FLAGS)
+
+# Render the live plan limits, a changed reading and an outage on a
+# private emulator. Pass --out in JOURNEY_FLAGS for the screenshots.
+.PHONY: android-usage-limits-journey android-usage-limits-lab
+android-usage-limits-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(RESUME_PORT)
+	uv run --no-project scripts/usage_limits_journey.py \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(RESUME_PORT) $(JOURNEY_FLAGS)
+
+android-usage-limits-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-usage-limits-journey
+
+# The Mac's status widget (loadmon 🎯T99) over this Mac's Loadmon, read only.
+MACHINE_PORT ?= 17474
+.PHONY: android-machine-journey android-machine-lab
+android-machine-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(MACHINE_PORT)
+	uv run --no-project scripts/machine_journey.py \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(MACHINE_PORT) $(JOURNEY_FLAGS)
+
+android-machine-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-machine-journey
+
+# The keyboard stays up on the message box while the bar's widgets take new readings
+# (2026-12-19), over this Mac's Loadmon, read only. Private emulator only.
+KEYBOARD_PORT ?= 17476
+.PHONY: android-keyboard-journey android-keyboard-lab
+android-keyboard-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(KEYBOARD_PORT)
+	uv run --no-project scripts/android_keyboard_journey.py \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(KEYBOARD_PORT) $(JOURNEY_FLAGS)
+
+android-keyboard-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-keyboard-journey
+
+# An image from the attach row stays on the message. Private emulator only.
+ATTACH_PORT ?= 17473
+.PHONY: android-attach-journey android-attach-lab
+android-attach-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(ATTACH_PORT)
+	uv run --no-project scripts/android_attach_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(ATTACH_PORT)
+
+android-attach-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-attach-journey
+
+# An attached picture is cropped, and the agent is sent that part alone. Private emulator only.
+CROP_PORT ?= 17871
+CROP_SHOTS ?=
+.PHONY: android-crop-journey android-crop-lab
+android-crop-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(CROP_PORT)
+	uv run --no-project --with pillow scripts/android_crop_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(CROP_PORT) --shots "$(CROP_SHOTS)"
+
+android-crop-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-crop-journey
+
+# A background pad takes a bundle published while it is away (🎯T1478).
+# Android: private emulator, no audio. iOS: a simulator this run creates and deletes.
+BUNDLE_PORT ?= 17469
+.PHONY: android-bundle-state-journey android-bundle-state-lab ios-bundle-state-lab
+android-bundle-state-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(BUNDLE_PORT)
+	uv run --no-project scripts/bundle_state_journey.py android --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(BUNDLE_PORT)
+
+android-bundle-state-lab: build
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) -o build android-bundle-state-journey
+
+ios-bundle-state-lab: build
+	uv run --no-project scripts/bundle_state_journey.py ios
+
+# Run once in cv's lab pool. The ordinary gate can run in parallel. The two
+# fresh OS boots compete for the host CPU: running both labs together twice
+# missed Android's deadline (cv 4616 and 4625, restore exceeded 250 ms).
+# Android alone took 55 s (4622). Keep both time limits and the same journeys.
+.PHONY: bundle-state-gate
+.PHONY: bundle-device-android bundle-device-ios
+bundle-device-android:
+	JEVONS_ORIGIN=https://verify.jevons.invalid $(MAKE) -C android build
+bundle-device-ios:
+	JEVONS_ORIGIN=https://verify.jevons.invalid $(MAKE) -C ios bundle-device
+bundle-state-gate:
+	@uv run --no-project python -B scripts/gate.py bundle-state-gate
+
+.PHONY: android-notices-journey android-notices-lab
+android-notices-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(TOPIC_ALERT_PORT)
+	uv run --no-project scripts/android_notices_journey.py \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(TOPIC_ALERT_PORT)
+
+android-notices-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-notices-journey
+
+# An agent's secret prompt answered from the pad, on a private emulator (docs/design/secret-cards.md).
+SECRET_CARD_PORT ?= 17497
+.PHONY: android-secret-card-journey android-secret-card-lab
+android-secret-card-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(SECRET_CARD_PORT)
+	uv run --no-project scripts/android_secret_card_journey.py \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(SECRET_CARD_PORT)
+
+android-secret-card-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-secret-card-journey
+
+# An agent's applet on the pad: the beeper headless and with its sheet, and the sandbox on the
+# Android VM, on a private silent emulator (docs/design/applets.md).
+APPLET_PORT ?= 17499
+.PHONY: android-applet-journey android-applet-lab
+android-applet-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(APPLET_PORT)
+	uv run --no-project scripts/android_applet_journey.py \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(APPLET_PORT)
+
+android-applet-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-applet-journey

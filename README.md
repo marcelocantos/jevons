@@ -1,309 +1,307 @@
-# Jevons ([why?](#about-the-name))
+# Jevons
 
-Your one-stop shop to manage your AI life.
-
-Today that means remote control for [Grok](https://docs.x.ai/) coding
-agents: talk to a coordinator that manages Grok workers — from a
-browser, or from your phone. The charter is wider: one cockpit
-that connects you to every AI service you run — status at a glance, events
-that need your attention, and an agent that can act on any of them. How
-Jevons governs — the owner/CEO model, arbitration on attested evidence, and
-risk-graded decision rights — is defined in [docs/charter.md](docs/charter.md).
-
-## How it works
-
-```
-  web UI / iOS  ──WebSocket──►  jevonsd  ──spawns──►  Jevons (Grok)
-                                        ──manages──►  workers  (Grok)
-                                   MCP ◄─────────────┘ (tool calls)
-```
-
-**jevonsd** is the coordinator daemon. It runs *Jevons* — a Grok
-session that receives your messages and decides whether to answer directly or
-delegate coding tasks to *worker* sessions. Jevons manages workers via
-an in-process MCP server (no separate binary needed). Multiple clients can
-connect simultaneously; messages and responses are broadcast to all.
-
-The **web UI** (served by jevonsd) is the canonical surface; the iOS app
-wraps the same UI in a WKWebView over a paired QUIC relay.
+Jevons brings a private conversation, voice and topics to a phone, tablet or Mac.
 
 ## Install
 
-**Second-user path (docs only):** brew install → optional config → open
-the web UI → adopt a session → direct an agent. Same-machine browser use
-needs no device pairing. Phone/tablet pairing is a separate optional step
-(see [Pair a device](#pair-a-device)).
+Jevons is a local service for a Mac with Apple silicon. It serves the Jevons
+pads (the Android, iPad and Mac apps in this repository) and relays one
+[T3 Code](https://github.com/pingdotgg/t3code) conversation to them.
 
-### 1. Prerequisites
-
-Jevons runs its overseer and workers as **Grok** agents, so the
-[Grok CLI](https://docs.x.ai/) is a hard prerequisite: install it and
-sign in (`grok login`, or set `XAI_API_KEY`) so `grok` is on your `PATH`
-(or at `~/.grok/bin/grok`). Without it, jevonsd starts and serves the UI
-but the overseer cannot launch — it will tell you so in the chat.
-
-### 2. Install the daemon
-
-```bash
+```sh
 brew install marcelocantos/tap/jevons
-brew services start jevons   # always-on launchd service
+jevons version
 ```
 
-Confirm the service is listening:
+Before the service can start, connect it to a T3 Code conversation. It keeps
+its data in `~/Library/Application Support/Jevons` (mode 0700), or in
+`JEVONS_HOME` when that is set:
 
-```bash
-lsof -iTCP:13705 -sTCP:LISTEN
-open http://localhost:13705/
+```sh
+jevons connect --browser --url T3_ADDRESS --access LEVEL --thread THREAD_ID
+brew services start jevons
 ```
 
-Or download a binary from the
-[latest release](https://github.com/marcelocantos/jevons/releases/latest)
-(macOS arm64, Linux x86_64, Linux arm64), or build from source:
+The service listens on `127.0.0.1:13741` only and logs to
+`$(brew --prefix)/var/log/jevons.log`. Until `jevons connect` has run, the
+service writes what to do to that log and stays stopped. Pair a pad with
+`jevons pad pair` (see [Private service](#private-service)). The pads are not
+in any app store: build them from this checkout for your own service's HTTPS
+origin, as described under [Build and test](#build-and-test). Hosted speech,
+live location and the other optional parts each need their own configuration,
+described below; without it they stay off.
 
-```bash
-git clone https://github.com/marcelocantos/jevons.git
-cd jevons
-make jevonsd
+### Upgrading from 0.19
+
+Versions up to 0.19 installed a different program, the agent-fleet daemon
+`jevonsd`, whose history remains in this repository. From 0.20 the formula
+installs the standalone `jevons` service instead:
+
+- `brew upgrade jevons` removes `jevonsd`. Stop its service first if it runs:
+  `brew services stop jevons`.
+- Nothing the old daemon kept is read, moved or deleted. Its data stays where
+  it was; delete it yourself if you no longer want it.
+- The new service starts only once `jevons connect` has run, as above.
+
+### Uninstall
+
+```sh
+brew services stop jevons
+brew uninstall jevons
 ```
 
-Source builds require Go 1.26+, Node.js 24+ with npm, and a C compiler
-(CGo is needed for SQLite). `make jevonsd` type-checks and packages React.
-The released binary embeds the React UI (no Node.js or repo checkout required after
-install).
+This leaves your data in `~/Library/Application Support/Jevons`, the service
+log, and the login keychain items Jevons made (services beginning
+`com.canticode.jevons`, and `jevons-live-location-create-key` if you set up
+live location). Remove those by hand if you want them gone.
 
-### 3. Optional config
+Licence notices for the parts compiled into the binary are installed as
+`$(brew --prefix jevons)/THIRD_PARTY_NOTICES`.
 
-No config file is required — defaults work on a clean machine. To
-personalize, write `~/.jevons/config.yaml` (see [Configuration](#configuration)).
+## Source checkout
 
-### 4. First conversation (adopt + direct)
+Run `make deps` to obtain the pinned Luau runtime and sqlpipe library.
+The repository carries the launcher artwork in [assets/icon](assets/icon).
+The native targets and the local service build from this checkout.
 
-Talk to Jevons in the web chat. It adopts, spawns, monitors, and directs
-Grok Build agents on your behalf (thread model). Spend is metered in
-real time with an automated clamp-down if a fleet runaway starts.
+## Build and test
 
-Everything is plain language — Jevons is the overseer, and it routes your
-request to the right agent (or answers directly):
+Use Go 1.26 with cgo, a C++23 compiler, Emscripten, Node and uv. Run `make build` for
+the daemon, or `make gate` for the daemon, protocol checks and Luau journeys.
+The source build uses only the pinned Luau runtime and the published Go and Swift
+packages in sqlpipe. The two native clients share the same C interface.
 
-- **Ask what it can do** — *"What are you working on right now?"* Jevons
-  answers directly; simple questions never spawn an agent.
-- **Delegate work** — *"Start an agent in `~/work/myrepo` and have it run
-  the tests and summarise failures."* Jevons spawns a worker there and
-  reports back when it's done (the reply arrives on its own; you don't
-  wait or poll).
-- **Check status** — *"What's the current work on myrepo?"* or *"List
-  your threads."*
-- **Adopt a session you already have open** — if you're running Grok in a
-  terminal, *"Adopt session `<uuid>`"* brings it under Jevons as a durable
-  thread you can direct from the chat. (Stop driving it in the terminal
-  first — one writer at a time.)
-- **Direct an adopted or spawned agent** — *"Tell the myrepo agent to fix
-  the failing test and summarise the diff."* Idle processes are reaped and
-  rehydrated automatically; you never lose the conversation.
-- **Watch spend** — *"How much have I spent today?"* Spend also streams
-  live in the UI, with an automatic clamp-down if a fleet runs away.
+Run `make verify-clean` from a clean checkout on a signing Mac to prepare the
+libraries, build both Android variants, sign the iOS and Mac apps, build the
+simulator app and inspect their contents. It requires Xcode, the matching Apple
+development profile, a Developer ID application identity, the Android 36 SDK and
+build tools on PATH, and the NDK and CMake versions declared by Gradle. Set
+`JEVONS_EXCLUDE` to a comma-separated list of forbidden names for the source and
+package checks. Verification builds deliberately use a non-routing HTTPS address.
+Never install those builds on a personal device.
 
-Threads are durable: Jevons stops idle agent processes to save money and
-rehydrates them the moment you direct them again — you never lose a
-conversation across restarts.
+Run `make -C ios lab LAB_FLAGS=--interrupt-first-sync` to exercise a separate
+Mac test app against disposable data. For an emulator, run `bin/jevons lab --home
+<empty-directory>` with eight synthetic uppercase letters followed by a newline
+on standard input. Forward the announced loopback port to the emulator and run
+`make -C android lab LAB_ORIGIN=http://127.0.0.1:<port>`. The lab server listens
+only on loopback, uses in-memory databases, and needs no external account.
+`--transcript FILE` shows a JSON array of messages instead of the two seeded
+ones, and `--stream` adds to a reply still being written every second, to
+measure a long conversation on a device.
 
-## Usage
+## Private service
 
-The read-only product log API supports bounded filtering, paging, and a live event stream; see [Product log API](docs/logs-api.md).
+Choose a new absolute directory with mode 0700 as `JEVONS_HOME`. The service
+expects a private `jevons.json` file with a conversation ID in `thread` and an
+independently authorized T3 connection in `connection`. There is no automatic
+sign-in. `bin/jevons connect --url T3_ADDRESS --access LEVEL --thread ID <
+code-file` spends a one-time T3 pairing code read from standard input, keeps
+the token in the login keychain (service `com.canticode.jevons.t3`, account the
+T3 client ID) and writes the rest of the connection to `jevons.json`. A message
+sent into the conversation runs at no more than LEVEL, so it must be at least
+the conversation's own. `--topics PATH` reads topics from an absolute path kept
+elsewhere instead of a private `topics.json` here.
 
-```bash
-# Start the coordinator (if not using brew services)
-jevonsd --port 13705 --workdir ~/projects
+`bin/jevons connect --browser --url T3_ADDRESS --access LEVEL --thread ID` signs in through the
+browser on this Mac instead of with a code, and also asks T3 Code to let Jevons answer agents'
+secret prompts (the `secrets:answer` scope). Tick "Also let it answer secret prompts" on the
+approval page. T3 Code grants it only to a browser sign-in with access beyond read only. With it,
+the paired pads show each pending prompt of the conversation as a private card and send what
+is typed straight to T3 Code (docs/design/secret-cards.md). Without it, everything else works as
+before and the cards are off. Restart the service after signing in again.
 
-# Browser chat (primary UI)
-open http://localhost:13705/
+Hosted recognition and output require their own provider configuration
+and positive `daily_seconds` and `monthly_characters` limits respectively.
+Absent limits leave those providers off. Keep configuration and device files
+out of the checkout. The optional private `topics.json` contains a `topics`
+array. Each topic needs a unique string ID. A topic may carry `links`, an
+array of `{"label", "url"}` objects whose `url` is http or https. The first
+is the result button. A topic in `result_ready` or `done` needs at least one.
+`bin/jevons topics check PATH` fails when it does not, and says which entries
+it dropped.
+
+`bin/jevons wifi set --ssid NAME [--days N]` keeps the home network's name and passphrase in
+the login keychain (service `com.canticode.jevons.wifi`) for seven days unless told otherwise,
+so the paired Android device can set an inverter's Wi-Fi module up to join it (Settings, "Put
+the inverters back on Wi-Fi…"). At a terminal it prompts for the passphrase without showing it;
+otherwise it reads it from standard input. It is never printed. `bin/jevons wifi show` names the
+network and when it lapses, and removes one that already has; the service also removes it when it
+starts and hourly. `bin/jevons wifi clear` forgets it.
+
+The device's native host fetches the passphrase at `POST /v1/wifi/credential` only when a setup
+starts, holds it in memory for at most ten minutes, and alone decides where it goes: into the
+one command that gives it to a module, on a joined "Solar-WiFi" network, to a private address on
+that network's subnet, port 48899. The pad's Luau names a purpose and gets a typed answer; it,
+its logs and sqlpipe never hold the passphrase.
+`scripts/fake_wifi_module.py` stands in for a module in tests.
+
+### Live location
+
+To allow Mac-initiated sharing, set `location_device` in the private
+`jevons.json` to the Fold's pairing ID from `bin/jevons pad list --json`.
+Check the ID against the trusted pairing. The display name alone is
+insufficient. Leaving it unset disables this feature. The Fold needs the
+request-aware Android build, location permission and a chat grant.
+With `JEVONS_HOME` set to the service's private home, run
+
+```sh
+bin/jevons location share --for 30m --to self
+bin/jevons location status
+bin/jevons location stop
 ```
 
-### Pair a device
+Any process running as the service account can start this share without
+a tap. Only Signal Note to Self is supported. A share lasts five minutes
+to 24 hours. An offline phone has two minutes to start. Read the JSON
+`state` to distinguish `requested`, `sharing`, `sent`, `ended` and `failed`.
+Only `sent` means the Signal sender confirmed submission. A failure
+includes a `problem`. A quiet Fold gets immediate `advice` to open Jevons,
+including its last contact if known. The request remains valid until its
+deadline. Stop cancels the pending or active Mac request.
+A locked Android phone needs Jevons running and Settings > Apps > Jevons >
+Permissions > Location > Allow all the time. While using the app lets a
+share continue behind the lock but cannot start a new one there.
+If `relay_stop_pending` is true, the relay has yet to confirm removal.
 
-Remote phone/tablet clients reach jevonsd through a
-[pigeon](https://github.com/marcelocantos/pigeon) QUIC relay (default
-bind is loopback-only — the daemon is not opened to the LAN). Same-Mac
-browser use does **not** need this step.
+`relay/` is the public host of a live location share and the page a link opens
+([docs/design/live-location.md](docs/design/live-location.md)). It is a Cloudflare Worker on the
+free plan. The family address is `https://share-relay.open-share-host.workers.dev/s`.
+The family rule is that one HTTPS address ending in `/s`, with only
+the fragment changing. The page never asks for sign-in, input, permissions,
+downloads or installation. A confirmed stop or expiry leaves no position in
+relay storage. An object restart ends the share early. A failed stop can leave
+it accessible until a retry succeeds or it expires.
 
-#### Auth model (URL + token)
+Run `make test-relay` for the Node tests. For a synthetic walk on loopback,
+generate a disposable **lab-only** key once from the repository root. This
+command refuses to overwrite an existing file.
 
-| Piece | Role |
-|---|---|
-| **Relay URL** | HTTPS base of *your* pigeon relay (WebTransport entry `GET /pigeon`) |
-| **Bearer token** | Optional shared secret on the relay. When set, backends must present it to **register**. Mint it yourself; never message the author for one. |
-| **Pairing credential** | Separate E2E layer (`PairingArtifact` / `~/.jevons/credential.json`). The relay forwards ciphertext only. |
-
-| Surface | Env / flag | Notes |
-|---|---|---|
-| Pigeon relay process | `PIGEON_TOKEN` | If **unset**, registration is open (anyone can register a backend). Prefer setting a token you mint. |
-| `jevonsd` | `--relay-token` or `TERN_TOKEN` | Pass the **same** value you set as `PIGEON_TOKEN` on the relay. |
-
-`TERN_TOKEN` is a historical env name on the Jevons side; it is **not** a
-private author secret and is **not** issued by messaging the project
-owner. You choose the string when you start the relay.
-
-#### Scope: self-host only (🎯T156)
-
-Device pair for a second user is **self-host-only**. There is **no**
-published free-tier / self-serve multi-tenant pigeon that a stranger can
-mint without their own infrastructure. The hostname
-`https://carrier-pigeon.fly.dev` appears in flag help and historical
-examples as the *shape* of a relay URL; it is the author's private Fly
-app (not a public free tier) and not something you obtain a token for by
-contacting the author.
-
-#### Self-host a relay (copy-paste from public pigeon docs)
-
-Public steps live in the pigeon README sections **Running the Relay
-Server** and **Configuration**
-(`https://github.com/marcelocantos/pigeon#running-the-relay-server`,
-`https://github.com/marcelocantos/pigeon#configuration`) covering
-`PIGEON_TOKEN`, `--cert` / `--key`, and Fly `fly.toml` + `Dockerfile`.
-Minimal local path:
-
-```bash
-git clone https://github.com/marcelocantos/pigeon.git
-cd pigeon
-go build -o pigeon ./cmd/pigeon
-
-# Mint your own token — do not ask the author for TERN_TOKEN / PIGEON_TOKEN.
-export PIGEON_TOKEN="$(openssl rand -hex 32)"
-export TERN_TOKEN="$PIGEON_TOKEN"   # same value for jevonsd
-
-# Dev: self-signed cert (or pass production --cert / --key PEM files).
-PORT=4433 ./pigeon
-# Production TLS example from pigeon docs:
-#   ./pigeon --cert cert.pem --key key.pem
-# Optional: deploy *your own* Fly app from pigeon fly.toml + Dockerfile
-# (set fly secrets set PIGEON_TOKEN=… yourself). Not carrier-pigeon.
+```sh
+node -e 'require("node:fs").writeFileSync("relay/.dev.vars", "CREATE_KEY=" + require("node:crypto").randomBytes(32).toString("hex") + "\n", {flag:"wx", mode:0o600})'
+cd relay && npx wrangler@4 dev --local --port 18787 --ip 127.0.0.1
 ```
 
-Health check once listening: `curl -k https://127.0.0.1:4433/health`
-(or your public URL without `-k` when using real certs). Point
-`--relay` at that base URL (e.g. `https://relay.example.com` or a
-tunnelled `https://…`).
+In a second terminal at the repository root, run the replay. Treat its local
+viewing link as private. A lab create key may go through standard input.
 
-#### Pair and run jevonsd against *your* relay
-
-1. Mint a pairing artifact and QR (writes `~/.jevons/credential.json`
-   and prints the artifact):
-
-   ```bash
-   export TERN_TOKEN="$PIGEON_TOKEN"   # if not already exported
-   jevonsd --pair <device-instance-id> \
-     --relay https://YOUR-RELAY-HOST \
-     --relay-token "$TERN_TOKEN"
-   ```
-
-2. Scan the QR with the **Jevon** iOS app (source under `ios/`; build with
-   `make ios` + Xcode — there is no App Store / TestFlight binary yet).
-   The app UI prompts you to scan the QR from `jevonsd`.
-3. Start the daemon with the same relay URL + token so the paired channel
-   stays registered:
-
-   ```bash
-   jevonsd --relay https://YOUR-RELAY-HOST \
-     --relay-token "$TERN_TOKEN" \
-     --instance-id <stable-id>
-   ```
-
-Out-of-band server records (e.g. from `pigeon pair`) can be ingested with
-`jevonsd --add-credential <path-to-server-record.json>`.
-
-**Honest residual (🎯T47 / 🎯T14):** polished one-shot onboarding
-(`jevons --init`, App Store install, public multi-tenant free-tier relay
-for strangers) is not shipped. Browser-on-the-same-Mac is the supported
-docs-only path today; device pairing works for developers who can build
-the iOS client and **self-host a pigeon relay** (steps above — no author
-messaging for tokens).
-
-### Configuration
-
-jevonsd reads `~/.jevons/config.yaml` (or `--config <path>`); flags
-override the file. Everything has a working default — no config file is
-required. All fields:
-
-```yaml
-owner_name: Ada          # how the overseer refers to you (default: "the owner")
-overseer_name: jevons    # the CEO agent's name
-bind_addr: 127.0.0.1     # loopback-only by default; remote devices use the pigeon relay
-port: 13705
-workdir: "."             # default workdir for workers
-provider: ""             # default agent backend for the WHOLE fleet — overseer, workers,
-                         # asides, tasks: grok | claude | … ("" = JEVONS_PROVIDER or grok).
-                         # `claude` is exercised end-to-end by `make test-journey PROVIDER=claude`;
-                         # see agents-guide.md "Running the whole fleet on Claude" for what differs.
-model: ""                # default worker model ("" = provider default)
-overseer_model: ""       # "" = same as model
-state_dir: ~/.jevons
-sessions_dir: ~/.grok/sessions
-repos_root: ~/work/github.com
-mcp_server_name: jevonsmcp # name of the overseer's MCP server in ~/.grok/config.toml
-persona_file: ""         # optional replacement for the built-in persona template
-persona_notes: |         # freeform extras appended to the overseer's persona
-  sqlpipe is the state-sync repo; route DB questions there.
+```sh
+sed -n 's/^CREATE_KEY=//p' relay/.dev.vars | bin/jevons location replay --relay http://127.0.0.1:18787 --track internal/liveloc/testdata/park-walk.json --loop
 ```
 
-### Flags
+The production Worker secret is 32 cryptographically random bytes as 64
+lowercase hex digits, kept separately from the lab key. Never reuse the
+lab key or choose a password. The Worker checks format, not randomness.
+On the Mac, keep that production key in the login keychain (service
+`jevons-live-location-create-key`). `bin/jevons location replay` reads it
+from there when nothing is piped on standard input.
 
+`location_relay` in `jevons.json` names the deployed host's origin,
+`https://share-relay.open-share-host.workers.dev`. The service asks only that
+host to stop a share, and none when it is absent.
+
+`bin/jevons serve --addr 127.0.0.1:0` prints the bound local address. Provide an
+independent private HTTPS origin before building clients. Set `JEVONS_ORIGIN` to
+that origin without a path, then use `make -C android build`, `make -C ios device`
+or `make -C ios build`. These builds leave running services and installed clients alone.
+
+Builds need full Git history. Android's `versionCode` and Apple's `CFBundleVersion`
+derive from the first-parent commit count, which advances on `jevons/live`
+even when a topic branch is merged. A rebuild of the same commit keeps its
+version. Publish only clean builds from `jevons/live` to a Spyder standing
+order's build directory. The Android pad also follows the same publication
+on its paired service connection.
+For Android, use `uv run --no-project scripts/install_pad.py --publish
+--hardware-id <id> android/app/build/outputs/apk/debug/app-debug.apk`.
+Spyder installs even behind a locked screen. Its pending launch waits for
+an unlock and leaves another app in front.
+
+The first Android build with the updater still needs Spyder. On the next
+publication, tap **Open settings** and allow installs from Jevons once.
+Android decides if an individual install also needs confirmation. A routine
+update has no progress UI. After two failures the chat shows the reason and
+**Retry**. Keep notifications enabled to return when Android closes the window.
+The service installer and pad publishers ask the local service about
+dictation before replacement. They wait at most two minutes. Both pads
+also hold bundle swaps and report recording to Spyder through the last
+words, even after microphone capture stops. Passive Hey Jevons listening
+does not delay deployment. Android may require reopening the app to
+restart its microphone after a background update.
+An active share needs background location permission to resume unattended.
+Without that permission Jevons waits for the share to finish.
+
+The publisher writes the private APK and atomically replaces
+`$JEVONS_HOME/builds/android/current.json` in the LaunchAgent's home. It
+hard-links the same file into Spyder's standing order on the same volume.
+No service restart is needed for subsequent APK publications. Look for
+`Android update:` in the service log. Each pad reports its running version,
+the offered version and publication time in Unix milliseconds. A withdrawn
+selector clears the offer on the next chat sync. To withdraw both offers,
+run `uv run --no-project scripts/install_pad.py --withdraw <published-rev>`.
+This cannot recall an install already underway. Publication retains the
+current APK and three predecessors per directory, skipping open files.
+For a native rollback,
+publish a clean revert on the live branch with a higher version code.
+Rolling the daemon back across the new chat table uses the normal service
+rollback with its schema backup.
+
+Run `cv -d -wait -label android-update apk-lab` for an isolated update from
+the preceding lab version. Set `APK_SHOTS` to an unsynced evidence directory
+for screenshots. The journey pays for a cold emulator boot, two deliberately
+corrupted transfers to trigger the failure UI, and a resumed transfer. It
+checks an original viewer can open a newer location before tapping back in.
+The only installer after bootstrap is Android's PackageInstaller.
+
+**Always-on recovery rule.** After an update or reboot, resume what the
+system allows. For anything requiring a foreground window, show one silent
+notice with the action that restores it. Jevons resumes chat sync while
+Android allows the process to run. Tap the notice to restore listening if
+Spyder cannot reopen Jevons. Keep notifications enabled for this fallback.
+
+If a manual install is necessary, pass the exact published artifact to
+`uv run --no-project scripts/install_pad.py --hardware-id <id> <artifact>`.
+The script checks the build's service origin, then asks Spyder to install and
+relaunch it. On a fresh Android setup, enable any permissions you need in
+Android settings. An upgrade keeps permissions already granted.
+
+On the Mac that runs the existing standalone LaunchAgent, use
+`make install-service` from a clean checkout to update the service and its embedded
+Luau bundle. It checks the staged executable on a private lab port, saves the
+old binary beside the installed one, removes the job, waits for removal, switches
+the binary atomically and registers the same plist again. A failed first start
+restores the previous build. Replacing a binary under a registered job and
+asking launchd to restart it can leave a launch requirement bound to the old build.
+
+`bin/jevons pad list --json` reports each device's last observed
+`Running.hash` and `Running.loaded_at` (device Unix milliseconds) from sqlpipe.
+This is when that device loaded its interface. A later connection or a new
+version offered by the service does not change it. Older clients may have no report.
+
+`bin/jevons pad pair` displays one code in the local terminal. The code expires
+in five minutes and gives no chat access. Inspect paired devices with
+`bin/jevons pad list`. Grant chat to a named ID using `bin/jevons pad chat ID on`,
+withdraw it with `off`, or revoke the device with `bin/jevons pad revoke ID`.
+The clients synchronize device actions, acknowledgements, chat and voice through
+sqlpipe. Capture and transcript streams are temporary. A stopped stream does not
+resume automatically. The isolated tests do not exercise live accounts, provider
+billing, or remote notification delivery.
+
+### Amend a reply from the Overseer
+
+Read the conversation with `t3_thread_read` and copy the earlier assistant
+reply's `messageId`. Send your next final response with this exact first line
+(using the actual ID), followed by the full corrected reply.
+
+```text
+JEVONS-AMEND <messageId>
+The square goes on the right.
 ```
-jevonsd:
-  --config            Config file path (default ~/.jevons/config.yaml)
-  --bind              Listen interface (default 127.0.0.1 — loopback only)
-  --port              Listen port (default 13705)
-  --workdir           Default working directory for workers (default ".")
-  --model             Default model for workers
-  --provider          Default agent backend (grok, claude, …; empty = config/env/grok)
-  --jevons-model      Model for the overseer (default: same as --model)
-  --relay             Pigeon relay URL (e.g. https://carrier-pigeon.fly.dev)
-  --relay-token       Relay bearer token (or TERN_TOKEN env)
-  --instance-id       Stable relay instance id (reconnect without re-pair)
-  --pair              Mint pairing QR/artifact for a peer instance id (needs --relay; exits)
-  --add-credential    Ingest a server-side PairingRecord JSON file (exits)
-  --tls               Enable mTLS on the HTTP listener
-  --set-xai-key       Prompt and store an xAI API key in the Keychain (exits)
-  --set-openai-key    Prompt and store an OpenAI API key in the Keychain (exits)
-  --debug             Enable debug logging
-  --version           Print version and exit
-  --help-agent        Print agent guide and exit
-```
 
-## Data
-
-jevonsd stores its data in `~/.jevons/`:
-
-| Path | Purpose |
-|---|---|
-| `config.yaml` | Optional structured config (identity, paths, models) |
-| `jevons.db` | SQLite database (transcript, workers, raw logs) |
-| `usage.db` | Token-spend accounting (cost clamp-down) |
-| `budget.json` | Spend budgets and clamp-down thresholds |
-| `agents.json` / `threads.json` | Agent registry and durable thread store |
-| `credential.json` | Server-side pigeon pairing record (single device) |
-| `chatlog/<overseer>.jsonl` | Durable append-only conversation journal — replayed on reconnect so no conversation is ever lost |
-| `jevons/` | Jevons working directory and generated instructions |
-
-On startup jevonsd stamps `jevonsmcp` on each seat's `AgentDef.MCPServers`.
-It does not write provider HOME configs (`~/.grok/config.toml`,
-`~/.claude.json`, and the rest).
-
-## Agent integration
-
-If you use an agentic coding tool, include
-[`agents-guide.md`](agents-guide.md) in your project context for a detailed
-reference. You can also run `jevonsd --help-agent` to get the same information.
-
-## About the name
-
-Jevons is named after [Jevons paradox](https://en.wikipedia.org/wiki/Jevons_paradox):
-when technological progress makes a resource cheaper to use, total consumption
-of that resource tends to *increase* rather than decrease. AI coding assistants
-make development dramatically more efficient — so you end up doing more of it,
-not less. Jevons leans into this by letting you orchestrate multiple Grok
-sessions at once, multiplying the effect — so keep an eye on your AI bill at
-the end of the month (Jevons meters it in real time and clamps down on
-runaways for you).
+The pad updates the original bubble in place, labels it **amended**, and
+shows the difference from the first version. For further corrections, use
+the same original ID. T3 retains both replies in its transcript. Amend a
+completed reply among the 100 messages Jevons currently reads. If the
+reference cannot be resolved, the response appears as a regular reply.
 
 ## Licence
 

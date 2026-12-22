@@ -1,0 +1,6 @@
+[submodule "vendor/github.com/luau-lang/luau"]
+	path = vendor/github.com/luau-lang/luau
+	url = https://github.com/luau-lang/luau
+[submodule "vendor/github.com/marcelocantos/sqlpipe"]
+	path = vendor/github.com/marcelocantos/sqlpipe
+	url = https://github.com/marcelocantos/sqlpipe

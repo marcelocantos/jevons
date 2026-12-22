@@ -1,53 +1,116 @@
-name: Jevon
+name: Jevons
 options:
-  bundleIdPrefix: com.marcelocantos
+  bundleIdPrefix: com.canticode
   deploymentTarget:
     iOS: "17.0"
-  xcodeVersion: "16.0"
-
+  createIntermediateGroups: true
 settings:
   base:
-    SWIFT_VERSION: "6.0"
+    SWIFT_VERSION: "5.0"
+    SUPPORTS_MAC_DESIGNED_FOR_IPAD: false
+    # Your Apple team id, from the environment (ios/Makefile passes JEVONS_TEAM_ID).
     DEVELOPMENT_TEAM: $(JEVONS_TEAM_ID)
-
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "Apple Development"
 packages:
-  Pigeon:
-    url: https://github.com/marcelocantos/pigeon
-    from: 0.19.0
-
+  GoogleMaps:
+    url: https://github.com/googlemaps/ios-maps-sdk.git
+    exactVersion: "11.4.0"
+  Sqlpipe:
+    path: ../vendor/github.com/marcelocantos/sqlpipe
 targets:
-  Jevon:
+  Jevons:
     type: application
     platform: iOS
     dependencies:
-      - package: Pigeon
+      - package: GoogleMaps
+        product: GoogleMaps
+        platformFilter: iOS
+      - package: Sqlpipe
+        product: CSqlpipe
+    postBuildScripts:
+      - name: Embed restricted Maps credential
+        showEnvVars: false
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          dest="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/MapsKey"
+          rm -f "$dest"
+          if [ "$PLATFORM_NAME" = iphoneos ] && [ "$PRODUCT_BUNDLE_IDENTIFIER" = com.canticode.jevons ] &&
+             [ "$JEVONS_ORIGIN" != https://verify.jevons.invalid ]; then
+            umask 077
+            /usr/bin/security find-generic-password -a "${JEVONS_MAPS_ACCOUNT:-jevons}" -s jevons-google-maps-ios -w > "$dest"
+            grep -Eq '^AIza[A-Za-z0-9_-]{35}$' "$dest" || { rm -f "$dest"; exit 1; }
+          fi
+    preBuildScripts:
+      - name: Derive Jevons build number
+        basedOnDependencyAnalysis: false
+        showEnvVars: false
+        outputFiles:
+          - $(DERIVED_FILE_DIR)/JevonsBuildNumber.h
+        script: |
+          if [ "$(git -C "$SRCROOT" rev-parse --is-shallow-repository)" != false ] ||
+             ! count=$(git -C "$SRCROOT" rev-list --first-parent --count HEAD); then
+              echo "error: A full Git checkout is required to derive the Jevons build number" >&2
+              exit 1
+          fi
+          if [ "$count" -lt 1 ] || [ "$count" -ge 99990000 ]; then
+              echo "error: First-parent count is out of range for CFBundleVersion: $count" >&2
+              exit 1
+          fi
+          # Encode the count as ordered components with at most 4, 2 and 2 digits.
+          printf '#define JEVONS_BUILD_NUMBER %s.%s.%s\n' "$((1 + count / 10000))" \
+              "$((count / 100 % 100))" "$((count % 100))" > "$SCRIPT_OUTPUT_FILE_0"
     sources:
-      - path: Jevon
-        excludes: ["Models/E2ECrypto.swift", "Protocol/PairingCeremonyMachine.swift"]
-      - path: Vendor/lua-5.1.5/src
-        excludes: ["lua.c", "luac.c", "loslib.c", "liolib.c", "loadlib.c", "linit.c"]
-        compilerFlags: "-w"
-      - path: Vendor/sqlpipe/vendor/src/sqlite3.c
-        compilerFlags: "-w -DSQLITE_ENABLE_SESSION -DSQLITE_ENABLE_PREUPDATE_HOOK"
-      - path: Vendor/sqlpipe/vendor/src/lz4.c
-        compilerFlags: "-w"
-      - path: Vendor/sqlpipe/vendor/src/sqlift.cpp
-        compilerFlags: "-w -std=c++23"
-      - path: Vendor/sqlpipe/dist/sqlpipe.cpp
-        compilerFlags: "-w -std=c++23 -DSQLITE_ENABLE_SESSION -DSQLITE_ENABLE_PREUPDATE_HOOK"
-      - path: Vendor/sqlpipe/dist/sqlpipe_capi.cpp
-        compilerFlags: "-w -std=c++23 -DSQLITE_ENABLE_SESSION -DSQLITE_ENABLE_PREUPDATE_HOOK"
-      - path: Vendor/sqldeep/dist/sqldeep.cpp
-        compilerFlags: "-w -std=c++20"
-      - path: ../web
-        name: web
+      - path: ../internal/padmod/bundle
         type: folder
         buildPhase: resources
+      - path: Jevons
+        excludes:
+          - Info.plist
+          - "*.entitlements"
+      - path: ../vendor/github.com/luau-lang/luau/Common/src
+        compilerFlags: ["-O2", "-w"]
+      - path: ../vendor/github.com/luau-lang/luau/Ast/src
+        compilerFlags: ["-O2", "-w"]
+      - path: ../vendor/github.com/luau-lang/luau/Bytecode/src
+        compilerFlags: ["-O2", "-w"]
+      - path: ../vendor/github.com/luau-lang/luau/Compiler/src
+        compilerFlags: ["-O2", "-w"]
+      - path: ../vendor/github.com/luau-lang/luau/VM/src
+        compilerFlags: ["-O2", "-w"]
     settings:
       base:
-        INFOPLIST_FILE: Jevon/Info.plist
-        PRODUCT_BUNDLE_IDENTIFIER: com.marcelocantos.jevon
-        TARGETED_DEVICE_FAMILY: "1,2"
-        SWIFT_STRICT_CONCURRENCY: complete
-        SWIFT_OBJC_BRIDGING_HEADER: Jevon/Jevon-Bridging-Header.h
-        HEADER_SEARCH_PATHS: "Vendor/lua-5.1.5/src Vendor/sqlpipe/dist Vendor/sqlpipe/vendor/include Vendor/sqldeep/dist"
+        HEADER_SEARCH_PATHS:
+          - $(SRCROOT)/../vendor/github.com/luau-lang/luau/Common/include
+          - $(SRCROOT)/../vendor/github.com/luau-lang/luau/Ast/include
+          - $(SRCROOT)/../vendor/github.com/luau-lang/luau/Bytecode/include
+          - $(SRCROOT)/../vendor/github.com/luau-lang/luau/Compiler/include
+          - $(SRCROOT)/../vendor/github.com/luau-lang/luau/VM/include
+          - $(SRCROOT)/Jevons/Luau
+        CLANG_CXX_LANGUAGE_STANDARD: c++17
+        SWIFT_OBJC_BRIDGING_HEADER: Jevons/Jevons-Bridging-Header.h
+        INFOPLIST_FILE: Jevons/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Jevons/Jevons.entitlements
+        PRODUCT_NAME: Jevons
+        PRODUCT_BUNDLE_IDENTIFIER: com.canticode.jevons
+        PROVISIONING_PROFILE_SPECIFIER: "match Development com.canticode.jevons"
+        GENERATE_INFOPLIST_FILE: false
+        INFOPLIST_PREPROCESS: "YES"
+        INFOPLIST_PREFIX_HEADER: $(DERIVED_FILE_DIR)/JevonsBuildNumber.h
+        ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+        MARKETING_VERSION: "0.1.0"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # Keep the Mac's pairing, database, cache and journal in its own container.
+        TARGETED_DEVICE_FAMILY: "1,2,6"
+        SUPPORTS_MACCATALYST: "YES"
+        DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER: "NO"
+        "CODE_SIGN_ENTITLEMENTS[sdk=macosx*]": Jevons/Mac.entitlements
+        "CODE_SIGN_IDENTITY[sdk=macosx*]": "Developer ID Application"
+        "PROVISIONING_PROFILE_SPECIFIER[sdk=macosx*]": ""
+        "ENABLE_HARDENED_RUNTIME[sdk=macosx*]": "YES"
+schemes:
+  Jevons:
+    build:
+      targets:
+        Jevons: all

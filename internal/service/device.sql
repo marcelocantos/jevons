@@ -1,0 +1,15 @@
+CREATE TABLE pad_state (
+  pk INTEGER PRIMARY KEY,
+  pad_id TEXT NOT NULL,
+  key TEXT NOT NULL,
+  value TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  UNIQUE (pad_id, key)
+);
+
+CREATE TABLE pad_log (
+  pk INTEGER PRIMARY KEY,
+  at INTEGER NOT NULL,
+  source TEXT NOT NULL,
+  line TEXT NOT NULL
+);

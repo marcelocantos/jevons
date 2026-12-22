@@ -1,0 +1,7 @@
+.gradle/
+.gradle-lab/
+.kotlin/
+.cxx/
+build/
+build-lab/
+local.properties
