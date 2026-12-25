@@ -44,59 +44,23 @@ final class DeviceSchema {
     return new ArrayList<>(byTable.values());
   }
 
-  /** Applies statements to the database behind handle; true when it changed. */
+  /** Applies statements to the database behind handle; true when it changed. What a table's
+   * expressions may call is checked before anything is written (PadSchema.h); a refused
+   * declaration changes nothing. */
   static boolean apply(long handle, List<String> statements) throws IOException {
-    boolean changed = false;
-    for (String statement : statements) {
+    String[] tables = new String[statements.size()];
+    for (int i = 0; i < tables.length; i++) {
+      String statement = statements.get(i);
       Matcher m = CREATE.matcher(statement);
       if (!m.find())
         throw new IOException("device_schema: expected CREATE TABLE, got: " + head(statement));
       String table = m.group(1);
-      if (RESERVED.contains(table.toLowerCase(Locale.ROOT)) || table.startsWith("_") || table.startsWith("sqlite_"))
+      String lower = table.toLowerCase(Locale.ROOT);
+      if (RESERVED.contains(lower) || lower.startsWith("_") || lower.startsWith("sqlite_"))
         throw new IOException("device_schema: " + table + " is not the bundle's to declare");
-      Set<String> have = columns(handle, "main", table);
-      if (have.isEmpty()) {
-        SqlReplica.exec(handle, "CREATE TABLE " + table + " (" + statement.substring(m.end()), null);
-        changed = true;
-        continue;
-      }
-      // The declared shape, read by SQLite itself from a scratch copy.
-      String scratch = "_declared_" + table;
-      SqlReplica.exec(handle, "DROP TABLE IF EXISTS temp." + scratch, null);
-      SqlReplica.exec(handle, "CREATE TEMP TABLE " + scratch + " (" + statement.substring(m.end()), null);
-      try {
-        for (Map<String, Object> col : SqlReplica.queryHandle(handle, "PRAGMA temp.table_info(" + scratch + ")", new Object[0])) {
-          String name = String.valueOf(col.get("name"));
-          if (have.contains(name.toLowerCase(Locale.ROOT)))
-            continue;
-          StringBuilder add = new StringBuilder("ALTER TABLE ").append(table).append(" ADD COLUMN ").append(name);
-          Object type = col.get("type");
-          if (type != null && !String.valueOf(type).isEmpty())
-            add.append(' ').append(type);
-          if (yes(col.get("notnull")))
-            add.append(" NOT NULL");
-          Object dflt = col.get("dflt_value");
-          if (dflt != null)
-            add.append(" DEFAULT ").append(dflt);
-          SqlReplica.exec(handle, add.toString(), null);
-          changed = true;
-        }
-      } finally {
-        SqlReplica.exec(handle, "DROP TABLE IF EXISTS temp." + scratch, null);
-      }
+      tables[i] = table;
     }
-    return changed;
-  }
-
-  private static Set<String> columns(long handle, String schema, String table) throws IOException {
-    Set<String> names = new HashSet<>();
-    for (Map<String, Object> col : SqlReplica.queryHandle(handle, "PRAGMA " + schema + ".table_info(" + table + ")", new Object[0]))
-      names.add(String.valueOf(col.get("name")).toLowerCase(Locale.ROOT));
-    return names;
-  }
-
-  private static boolean yes(Object v) {
-    return v instanceof Number n && n.longValue() != 0;
+    return DeviceSync.declare(handle, tables, statements.toArray(new String[0]));
   }
 
   private static String head(String s) {

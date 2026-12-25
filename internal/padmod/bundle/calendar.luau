@@ -84,7 +84,18 @@ function M.view(now: number, options: any): any
 		heading.max_width = "infinity"
 		table.insert(headings, heading)
 	end
-	local rows = { shortcuts, legend, row(headings, gap) }
+	local rows = { shortcuts }
+	-- Not a time at all: wait for another topic.
+	if options.after then
+		local face = words("Until another topic is resolved…", 16, blue, true)
+		face.min_height, face.max_width = TOUCH, "infinity"
+		face.padding = { 4, 8 }
+		table.insert(rows, { type = "button", style = "plain", content = face,
+			label = "Snooze until another topic is resolved", id = options.after,
+			background = control, corner = 12, min_height = TOUCH, max_width = "infinity" })
+	end
+	table.insert(rows, legend)
+	table.insert(rows, row(headings, gap))
 	local lead = (days[1].weekday - first) % 7
 	for start = 1 - lead, #days, 7 do
 		local cells = {}

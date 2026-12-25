@@ -941,7 +941,7 @@ final class Takes {
       return;
     }
     boolean[] settled = {false};
-    String[] soFar = {""};
+    Segments said = new Segments(r -> PhraseMatch.first(config.phrases, r, false) != null);
     java.util.function.BiConsumer<String, String> settle = (readings, failure) -> {
       if (settled[0])
         return;
@@ -975,15 +975,14 @@ final class Takes {
         }
         @Override
         public void onResults(Bundle results) {
-          String last = readings(results);
-          settle.accept(last.isEmpty() ? soFar[0] : last, null);
+          settle.accept(said.result(readings(results)), null);
         }
         @Override
         public void onError(int error) {
           if (settled[0])
             return;
           boolean busy = error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || error == SpeechRecognizer.ERROR_CLIENT;
-          if (busy && soFar[0].isEmpty() && attempt < 2) {
+          if (busy && said.result("").isEmpty() && attempt < 2) {
             // The always-open microphone's recogniser had not yet let go: once more.
             settled[0] = true;
             try {
@@ -998,7 +997,7 @@ final class Takes {
           // No match is a completed recognition. A broken session, even
           // one that sent partial words, is not a vote against the phrase.
           if (error == SpeechRecognizer.ERROR_NO_MATCH) {
-            settle.accept(soFar[0], null);
+            settle.accept(said.result(""), null);
           } else {
             HostLog.w(TAG, "recogniser error " + error);
             settle.accept("", "the recogniser failed (" + error + "). Try again");
@@ -1008,7 +1007,7 @@ final class Takes {
         public void onPartialResults(Bundle partial) {
           String now = readings(partial);
           if (!now.isEmpty())
-            soFar[0] = now;
+            said.partial(now);
         }
         @Override public void onReadyForSpeech(Bundle params) {}
         @Override public void onBeginningOfSpeech() {}

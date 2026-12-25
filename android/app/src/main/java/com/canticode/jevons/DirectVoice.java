@@ -257,12 +257,14 @@ final class DirectVoice {
 
   /**
    * A spoken reply fetched from the speech provider: {data (base64), mime}, ready for
-   * {@link AudioHost#play}. what is the request Luau made: {thread, message} or {sample, voice}.
+   * {@link AudioHost#play}. what is the request Luau made: {thread, message, grant} or {sample, voice, grant}; grant is
+   * Luau's name for this fetch, by which the Mac settles the grant's charge (the pad reports on it,
+   * and a relayed retry names it).
    */
   static Map<String, Object> speech(PadSession session, Map<String, Object> what) throws Problem {
     long asked = System.nanoTime();
     Map<String, Object> ask = map("kind", "speech");
-    for (String key : new String[] {"thread", "message", "voice"})
+    for (String key : new String[] {"thread", "message", "voice", "grant"})
       if (!s(what, key).isEmpty())
         ask.put(key, s(what, key));
     if (yes(what.get("sample")))
@@ -302,13 +304,18 @@ final class DirectVoice {
    * keeps a recognition key ready on the Mac for this device's next tap and the first words are
    * not held up by a key request to Soniox. Luau says when (host.prepare_listen); while it is
    * and the app is in the foreground, a note goes every {@link #EVERY_MS}, and again just after
-   * a tap, so the next dictation finds a key too. No key comes back: the key leaves the Mac only
+   * a tap, so the next dictation finds a key too. When nothing has happened for
+   * {@link #QUIET_AFTER_MS} (no change, tap, reply or return to the app) the notes stop until
+   * something does: the next tap then asks for its own key. No key comes back: the key leaves the Mac only
    * as a tap's own credential, so nothing made ahead is ever on this device.
    */
   static final class Ahead {
     /** How often the note goes while dictation is likely: inside the service's 45 s. */
     static final long EVERY_MS = 20_000;
+    /** How long after the last sign that dictation may follow the notes go on. */
+    static final long QUIET_AFTER_MS = 120_000;
 
+    private long stirred;
     private final PadSession session;
     private final Runnable note = this::note;
     private boolean wanted, paused, sending;
@@ -351,6 +358,7 @@ final class DirectVoice {
     void want(boolean on) {
       synchronized (this) {
         wanted = on;
+        stir();
       }
       session.main.removeCallbacks(note);
       if (on)
@@ -370,6 +378,7 @@ final class DirectVoice {
       boolean on;
       synchronized (this) {
         paused = false;
+        stir();
         on = wanted;
       }
       if (on)
@@ -378,16 +387,29 @@ final class DirectVoice {
 
     /** Any thread: a tap took the warm key; another is asked for now. */
     void tapped() {
+      synchronized (this) {
+        stir();
+      }
       session.main.post(() -> {
         session.main.removeCallbacks(note);
         note();
       });
     }
 
+    /** Something happened after which dictation may well follow. */
+    synchronized void stir() {
+      stirred = clock.getAsLong();
+    }
+
+    /** Whether the last such sign is recent enough for the notes to go on. */
+    synchronized boolean stirring() {
+      return clock.getAsLong() - stirred <= java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(QUIET_AFTER_MS);
+    }
+
     private void note() {
       session.main.removeCallbacks(note);
       synchronized (this) {
-        if (!wanted || paused || !session.active)
+        if (!wanted || paused || !session.active || !stirring())
           return;
         session.main.postDelayed(note, EVERY_MS);
         if (sending || useRelay())

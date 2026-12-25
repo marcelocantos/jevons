@@ -48,13 +48,13 @@ func (w *ownerWords) read(id string) (ownerWord, error) {
 	for r := range w.db.Rows(`SELECT m.thread_id,m.text,m.pictures,m.revises,m.was,m.topic_id,m.ask_hash,m.option,
  m.resends,m.written_at,m.accepted_at,m.attempted_at,m.request_id,m.uploads,m.t3_message_id,m.landed_at,m.refused,
  m.replaced,m.withdrawn, EXISTS(SELECT 1 FROM owner_words AS earlier
- WHERE earlier.thread_id=m.thread_id AND earlier.pk<m.pk AND earlier.replaced=0 AND earlier.withdrawn=0
- AND earlier.t3_message_id='' AND earlier.refused='')
+ WHERE earlier.id=m.revises AND earlier.replaced=0 AND earlier.withdrawn=0
+ AND earlier.t3_message_id='' AND earlier.refused=''),m.passed,m.trying_since,m.binding
  FROM owner_words AS m WHERE m.id=?`, id) {
 		if err := r.Err(); err != nil {
 			return ownerWord{}, err
 		}
-		return ownerWord{id: id, thread: r.Text(0), text: r.Text(1), pictures: r.Text(2), revises: r.Text(3), was: r.Text(4), topic: r.Text(5), askHash: r.Text(6), option: r.Text(7), resends: r.Text(8), writtenAt: r.Int64(9), accepted: r.Int64(10), attempted: r.Int64(11), request: r.Text(12), uploads: r.Text(13), what: landing{T3: r.Text(14), At: r.Int64(15), Refused: r.Text(16)}, replaced: r.Int64(17) != 0, withdrawn: r.Int64(18) != 0, behind: r.Int64(19) != 0}, nil
+		return ownerWord{id: id, thread: r.Text(0), text: r.Text(1), pictures: r.Text(2), revises: r.Text(3), was: r.Text(4), topic: r.Text(5), askHash: r.Text(6), option: r.Text(7), resends: r.Text(8), writtenAt: r.Int64(9), accepted: r.Int64(10), attempted: r.Int64(11), request: r.Text(12), uploads: r.Text(13), what: landing{T3: r.Text(14), At: r.Int64(15), Refused: r.Text(16)}, replaced: r.Int64(17) != 0, withdrawn: r.Int64(18) != 0, awaited: r.Int64(19) != 0, passed: r.Int64(20) != 0, since: r.Int64(21), binding: r.Text(22)}, nil
 	}
 	return ownerWord{}, errors.New("submission missing")
 }
@@ -76,18 +76,18 @@ func (s *Server) record(m ownerWord, t3 string) (int64, error) {
 		return 0, err
 	}
 	s.history.Lock()
-	s.byID[t3] = m.receipt(t3)
+	s.keepReceipt(t3, m)
 	s.history.Unlock()
 	return kept.what.At, nil
 }
 
 func (s *Server) restoreSubmissions() error {
-	for r := range s.ownerDB.Rows("SELECT t3_message_id,text,was,revises,pictures FROM owner_words WHERE thread_id=? AND t3_message_id!='' ORDER BY pk", s.config.Thread) {
+	for r := range s.ownerDB.Rows("SELECT t3_message_id,text,was,revises,pictures,thread_id FROM owner_words WHERE t3_message_id!='' ORDER BY pk") {
 		if err := r.Err(); err != nil {
 			return err
 		}
-		m := ownerWord{text: r.Text(1), was: r.Text(2), revises: r.Text(3), pictures: r.Text(4)}
-		s.byID[r.Text(0)] = m.receipt(r.Text(0))
+		m := ownerWord{text: r.Text(1), was: r.Text(2), revises: r.Text(3), pictures: r.Text(4), thread: r.Text(5)}
+		s.keepReceipt(r.Text(0), m)
 	}
 	return s.restoreDetails()
 }
@@ -107,40 +107,46 @@ func (m ownerWord) matches(item conversation.Item) bool {
 // turn can hide already accepted input. Only another explicit choice can
 // replace an unconfirmed message.
 func (l *session) prove(m ownerWord) (id string, err error) {
-	if m.thread != l.user.service.config.Thread {
+	if !l.user.service.padThreadAllowed(m.thread, m.binding) {
 		return "", errors.New("conversation changed")
 	}
 	l.withT3(func(client *conversation.Client) {
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-		defer cancel()
-		var before *int
-		for {
-			page, e := client.ReadMessageIDs(ctx, m.thread, before)
-			if e != nil {
-				err = e
-				return
-			}
-			for _, item := range page.Items {
-				if m.matches(item) {
-					id = item.MessageID
-					return
-				}
-			}
-			// T3's clock is this Mac's; the margin is for an upgraded row, which
-			// has only its pad's. Nothing older can be this message, and a long
-			// conversation cannot be read whole within the limit.
-			if page.EarlierPosition == nil || len(page.Items) > 0 && !page.Items[0].UpdatedAt.IsZero() &&
-				page.Items[0].UpdatedAt.Before(time.UnixMilli(m.accepted).Add(-forwardLimit)) {
-				return
-			}
-			if len(page.Items) == 0 || before != nil && *page.EarlierPosition >= *before {
-				err = errors.New("incomplete conversation")
-				return
-			}
-			before = page.EarlierPosition
-		}
+		id, err = l.user.service.prove(context.Background(), client, m)
 	})
 	return
+}
+
+// prove looks for m in the conversation. No error and no id means the whole
+// of the time it could be in was read and it is not there.
+func (s *Server) prove(parent context.Context, client *conversation.Client, m ownerWord) (string, error) {
+	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
+	defer cancel()
+	var before *int
+	for {
+		if !s.padThreadAllowed(m.thread, m.binding) {
+			return "", conversation.ErrThreadUnavailable
+		}
+		page, err := client.ReadMessageIDs(ctx, m.thread, before)
+		if err != nil {
+			return "", err
+		}
+		for _, item := range page.Items {
+			if m.matches(item) {
+				return item.MessageID, nil
+			}
+		}
+		// T3's clock is this Mac's; the margin is for an upgraded row, which
+		// has only its pad's. Nothing older can be this message, and a long
+		// conversation cannot be read whole within the limit.
+		if page.EarlierPosition == nil || len(page.Items) > 0 && !page.Items[0].UpdatedAt.IsZero() &&
+			page.Items[0].UpdatedAt.Before(time.UnixMilli(m.accepted).Add(-forwardLimit)) {
+			return "", nil
+		}
+		if len(page.Items) == 0 || before != nil && *page.EarlierPosition >= *before {
+			return "", errors.New("incomplete conversation")
+		}
+		before = page.EarlierPosition
+	}
 }
 
 func (s *Server) observeSubmissions(page conversation.Page) {
@@ -150,7 +156,7 @@ func (s *Server) observeSubmissions(page conversation.Page) {
 	var found []ownerWord
 	var ids []string
 	s.words.mu.Lock()
-	for r := range s.ownerDB.Rows(`SELECT id FROM owner_words WHERE thread_id=? AND t3_message_id='' AND attempted_at>0 AND topic_id=''`, s.config.Thread) {
+	for r := range s.ownerDB.Rows(`SELECT id FROM owner_words WHERE thread_id=? AND t3_message_id='' AND attempted_at>0 AND topic_id=''`, page.Thread.ThreadID) {
 		if r.Err() != nil {
 			s.words.mu.Unlock()
 			s.storageProblem()

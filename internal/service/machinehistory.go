@@ -3,8 +3,8 @@
 
 package service
 
-// The Mac's last week of CPU, GPU, network, disk I/O and memory, for the
-// panel's chart, as facts: the mean of each over an interval of time
+// The Mac's last week of CPU, GPU, network, disk I/O, memory and storage, for
+// the panel's chart, as facts: the mean of each over an interval of time
 // (machine_sample rows). Loadmon keeps the history; nothing is sampled here.
 // Its /v1/graph answers on a log age axis, which is folded back into
 // intervals fixed in time, so a row once written never changes: one a minute
@@ -38,11 +38,20 @@ const (
 	machineHistoryGap = 5 * time.Minute
 )
 
-// machineSample is one interval's means, each a percentage.
+// machineSample is one interval's means, each a percentage. The last three
+// are -1 where Loadmon has no reading: no external drive, or a Loadmon that
+// does not keep the series.
 type machineSample struct {
-	Start, Seconds             int64
-	CPU, GPU, Net, DiskIO, Mem float64
+	Start, Seconds                    int64
+	CPU, GPU, Net, DiskIO, Mem        float64
+	DiskIOExt, StorageInt, StorageExt float64
 }
+
+// machineSeries are Loadmon's graph names in machineSample's field order. The
+// first machineRequired are in every Loadmon; the rest may be absent.
+var machineSeries = [...]string{"cpu", "gpu", "net", "disk_io", "mem", "external_disk_io", "internal_disk_used", "external_disk_used"}
+
+const machineRequired = 5
 
 // machineHistory is what one reply of Loadmon's graph says about the
 // intervals that had ended by then.
@@ -63,10 +72,14 @@ func (s machineSource) history(ctx context.Context, columns int) (machineHistory
 	if n < 1 || graph.Newest <= 0 || graph.Oldest <= graph.Newest || graph.At <= 0 {
 		return nil, errors.New("loadmon graph carries no time axis")
 	}
-	names := [5]string{"cpu", "gpu", "net", "disk_io", "mem"}
-	var series [5][]*float64
+	names := machineSeries
+	var series [len(machineSeries)][]*float64
 	for i, name := range names {
-		if series[i] = graph.Series[name]; len(series[i]) != n {
+		var present bool
+		if series[i], present = graph.Series[name]; !present && i >= machineRequired {
+			series[i] = make([]*float64, n)
+		}
+		if len(series[i]) != n {
 			return nil, fmt.Errorf("loadmon graph: series %s has %d of %d columns", name, len(series[i]), n)
 		}
 	}
@@ -75,7 +88,7 @@ func (s machineSource) history(ctx context.Context, columns int) (machineHistory
 		return graph.Newest * math.Exp((1-float64(i)/float64(n))*math.Log(graph.Oldest/graph.Newest))
 	}
 	type sum struct {
-		area, covered [5]float64
+		area, covered [len(machineSeries)]float64
 	}
 	complete := graph.At - graph.Newest
 	var out machineHistory
@@ -114,12 +127,16 @@ func (s machineSource) history(ctx context.Context, columns int) (machineHistory
 			}
 			mean := func(k int) float64 {
 				if b.covered[k] == 0 {
-					return 0
+					if k < machineRequired {
+						return 0
+					}
+					return -1
 				}
 				return math.Round(math.Max(0, math.Min(100, b.area[k]/b.covered[k])))
 			}
 			out = append(out, machineSample{Start: start, Seconds: tier.seconds,
-				CPU: mean(0), GPU: mean(1), Net: mean(2), DiskIO: mean(3), Mem: mean(4)})
+				CPU: mean(0), GPU: mean(1), Net: mean(2), DiskIO: mean(3), Mem: mean(4),
+				DiskIOExt: mean(5), StorageInt: mean(6), StorageExt: mean(7)})
 		}
 	}
 	slices.SortFunc(out, compareSamples)

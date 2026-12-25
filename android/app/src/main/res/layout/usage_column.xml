@@ -1,0 +1,25 @@
+<!-- Copyright 2026 Marcelo Cantos; SPDX-License-Identifier: Apache-2.0 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="wrap_content" android:layout_height="match_parent"
+    android:paddingHorizontal="3dp" android:orientation="vertical"
+    android:gravity="center_horizontal">
+    <!-- 24dp leaves room for the instance badge on the mark's corner. -->
+    <ImageView android:id="@+id/company_mark" android:layout_width="24dp"
+        android:layout_height="24dp" android:scaleType="fitXY" android:contentDescription="Company mark" />
+    <!-- Labels stay on one line: a squeezed column must clip, never wrap letter by letter. -->
+    <TextView android:id="@+id/provider_name" android:layout_width="wrap_content"
+        android:layout_height="wrap_content" android:textSize="10sp" android:textColor="#cccccc"
+        android:maxWidth="72dp" android:maxLines="1" android:ellipsize="end" />
+    <LinearLayout android:id="@+id/window_bars" android:layout_width="wrap_content"
+        android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="bottom" />
+    <!-- Family caption under a run of bars: a bracket, then the name. Height stays even when empty so neighbouring columns stay level. -->
+    <LinearLayout android:id="@+id/group_row" android:layout_width="wrap_content"
+        android:layout_height="24dp" android:orientation="horizontal" android:gravity="center_vertical"
+        android:visibility="gone" />
+    <TextView android:id="@+id/stale_age" android:layout_width="wrap_content"
+        android:layout_height="wrap_content" android:textSize="9sp" android:textColor="#dddddd"
+        android:maxLines="1" android:ellipsize="end" />
+    <TextView android:id="@+id/usage_failure" android:layout_width="wrap_content"
+        android:layout_height="wrap_content" android:textSize="@dimen/usage_failure_text_size" android:textColor="#dddddd"
+        android:maxWidth="@dimen/usage_failure_max_width" android:maxLines="2" android:ellipsize="end" android:visibility="gone" />
+</LinearLayout>

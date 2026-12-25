@@ -18,6 +18,7 @@ from unittest.mock import patch
 import zipfile
 
 import install_pad
+import sandbox
 
 
 LIVE = "https://mac.example.ts.net:13741"
@@ -43,7 +44,7 @@ def app_with(url: str) -> Path:
     return app
 
 
-HEAD = ("a" * 9 + "b" * 31, 508)  # the live head and its first-parent count; version 1.5.8
+HEAD = ("a" * 9 + "b" * 31, 508)  # the live head and its build number; version 1.5.8
 OLD = "c" * 40
 
 
@@ -67,6 +68,11 @@ def live_apk() -> Path:
     return path
 
 
+def setUpModule():
+    # The installer removes the builds it no longer keeps.
+    sandbox.require()
+
+
 class InstallOriginTest(unittest.TestCase):
     def test_a_verification_apk_is_refused(self):
         with self.assertRaises(SystemExit) as refused:
@@ -82,6 +88,19 @@ class InstallOriginTest(unittest.TestCase):
     def test_the_live_origin_is_accepted(self):
         self.assertEqual(install_pad.require_live_origin(apk_with(LIVE), LIVE), LIVE)
         self.assertEqual(install_pad.require_live_origin(app_with(LIVE), LIVE), LIVE)
+
+    def test_an_extension_that_bakes_another_origin_is_refused(self):
+        app = app_with(LIVE)
+        appex = app / "PlugIns" / "JevonsNotify.appex"
+        appex.mkdir(parents=True)
+        with open(appex / "Info.plist", "wb") as f:
+            plistlib.dump({"JevonsOrigin": VERIFY}, f)
+        with self.assertRaises(SystemExit) as refused:
+            install_pad.require_live_origin(app, LIVE)
+        self.assertIn("JevonsNotify.appex", str(refused.exception))
+        with open(appex / "Info.plist", "wb") as f:
+            plistlib.dump({"JevonsOrigin": LIVE}, f)
+        self.assertEqual(install_pad.require_live_origin(app, LIVE), LIVE)
 
     def test_the_location_family_host_is_not_a_second_service_origin(self):
         self.assertEqual(install_pad.require_live_origin(apk_with(LIVE, FAMILY), LIVE), LIVE)
@@ -181,9 +200,16 @@ class LiveBuildTest(unittest.TestCase):
             self.refused(live_apk(), "version")
 
     def test_a_dirty_or_other_checkout_has_no_head(self):
-        with patch.object(subprocess, "check_output", return_value="pad/other"):
+        with patch.object(install_pad, "live_checkout", side_effect=install_pad.InstallRefused("why")):
             with self.assertRaises(SystemExit):
                 install_pad.live_head()
+
+    def test_only_the_expected_head_is_published(self):
+        with (patch.object(install_pad, "live_checkout", return_value=HEAD[0]),
+              patch.object(install_pad, "build_number", return_value=HEAD[1])):
+            self.assertEqual(install_pad.live_head(HEAD[0]), HEAD)
+            with self.assertRaisesRegex(SystemExit, "not bbbbbbbbb"):
+                install_pad.live_head("b" * 40)
 
 
 class SpyderDeployTest(unittest.TestCase):

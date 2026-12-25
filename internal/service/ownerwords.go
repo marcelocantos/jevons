@@ -7,6 +7,7 @@ import (
 	"cmp"
 	_ "embed"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -54,9 +55,11 @@ func (w *ownerWords) wrote() {
 
 type ownerWord struct {
 	id, thread, text, pictures string
-	request, uploads           string
+	request, uploads, binding  string
 	attempted, accepted        int64
-	withdrawn, behind          bool
+	// awaited: the message this one rewords is not in T3 yet. passed: a
+	// later message has landed since T3 failed to take this one.
+	withdrawn, awaited, passed bool
 	about, aboutName           string
 	topic, askHash, option     string
 	resends, revises, was      string
@@ -180,12 +183,14 @@ func (w *ownerWords) keep(dev Device, words []ownerWord) error {
 			if m.resends != "" {
 				// One durable winner, even if two pads chose before either saw it.
 				winner := false
-				for r := range tx.Rows(`SELECT thread_id,text,pictures,revises,was,topic_id,ask_hash,option FROM owner_words
+				for r := range tx.Rows(`SELECT thread_id,text,pictures,revises,was,topic_id,ask_hash,option,binding,refused FROM owner_words
  WHERE id=? AND refused!='' AND successor='' AND replaced=0 AND withdrawn=0 AND t3_message_id=''`, m.resends) {
 					if err := r.Err(); err != nil {
 						return err
 					}
-					winner = m.thread == r.Text(0) && m.text == r.Text(1) && m.pictures == r.Text(2)
+					sameGrant := m.binding == r.Text(8)
+					rebound := m.binding != "" && r.Text(8) != "" && r.Text(9) == specialistUnavailable
+					winner = m.thread == r.Text(0) && m.text == r.Text(1) && m.pictures == r.Text(2) && (sameGrant || rebound)
 					m.revises, m.was, m.topic, m.askHash, m.option = r.Text(3), r.Text(4), r.Text(5), r.Text(6), r.Text(7)
 				}
 				if !winner {
@@ -204,10 +209,10 @@ func (w *ownerWords) keep(dev Device, words []ownerWord) error {
 				speaker = *m.speaker
 			}
 			if err := tx.Exec(`INSERT INTO owner_words (id, device_id, device_name, thread_id, text, spoken, speaker, written_at,
-					pictures, about, about_name, topic_id, ask_hash, option, resends, revises, was, replaced, refused, accepted_at, request_id, t3_message_id, landed_at, withdrawn)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
+					pictures, about, about_name, topic_id, ask_hash, option, resends, revises, was, replaced, refused, accepted_at, request_id, t3_message_id, landed_at, withdrawn, binding)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
 				m.id, dev.ID, dev.Name, m.thread, m.text, m.spoken, speaker, m.writtenAt,
-				m.pictures, m.about, m.aboutName, m.topic, m.askHash, m.option, m.resends, m.revises, m.was, m.replaced, m.what.Refused, time.Now().UnixMilli(), padRequestID(dev.ID, m.id), m.what.T3, m.what.At, m.withdrawn); err != nil {
+				m.pictures, m.about, m.aboutName, m.topic, m.askHash, m.option, m.resends, m.revises, m.was, m.replaced, m.what.Refused, time.Now().UnixMilli(), padRequestID(dev.ID, m.id), m.what.T3, m.what.At, m.withdrawn, m.binding); err != nil {
 				return err
 			}
 
@@ -270,20 +275,70 @@ func (w *ownerWords) waiting(device string) (bool, error) {
 	return false, nil
 }
 
-// hold makes a lost device exchange terminal. A later sync of the same
-// facts is not another tap. An empty device means every pad at startup.
-func (w *ownerWords) hold(device string) error {
+// hold ends the wait of what cannot be sent again by name (redeliver.go)
+// when its device's exchange is lost; a later sync of the same facts is not
+// another tap. What can be stays waiting and goes out by itself. An empty
+// device means every pad at startup.
+func (w *ownerWords) hold(device string, paired time.Time) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if err := w.db.Exec(`UPDATE owner_words SET refused = ?, trying_since = 0
- WHERE t3_message_id = '' AND refused = '' AND (? = '' OR device_id = ?)`, unconfirmedMessage, device, device); err != nil {
-		return err
+	now := time.Now()
+	var held []string
+	for r := range w.db.Rows(`UPDATE owner_words SET refused = ?, trying_since = 0
+ WHERE t3_message_id = '' AND refused = '' AND (? = '' OR device_id = ?)
+ AND NOT (replaced=0 AND withdrawn=0 AND pictures='' AND topic_id='' AND revises='' AND accepted_at>?
+ AND (attempted_at=0 AND abs(accepted_at-written_at)<? OR attempted_at>0 AND attempted_at>=?)) RETURNING id`,
+		unconfirmedMessage, device, device, now.Add(-deliverWithin).UnixMilli(), forwardLimit.Milliseconds(), paired.UnixMilli()) {
+		if err := r.Err(); err != nil {
+			return err
+		}
+		held = append(held, r.Text(0))
+	}
+	for _, id := range held {
+		log.Printf("submission %s unconfirmed: its device went away", digest(id))
 	}
 	w.version++
 	return nil
 }
 
 const notTakenYet = "T3 has not taken it yet; trying again."
+
+// waitingProblem is what a pad is told of a message still on its way.
+func waitingProblem(since int64, passed bool, why string) string {
+	switch {
+	case since == 0:
+		return ""
+	case passed:
+		return "Not sent yet: " + cmp.Or(why, "T3 has not taken it") + ". Later messages went ahead. The Mac keeps trying."
+	case why != "":
+		return "Not sent yet: " + why + ". The Mac keeps trying."
+	}
+	return notTakenYet
+}
+
+// passedOver marks what T3 has failed to take and id, written after it,
+// has now overtaken: it holds nothing back from here on.
+func (w *ownerWords) passedOver(id string) error {
+	return w.change(id, `UPDATE owner_words SET passed=1 WHERE passed=0 AND t3_message_id='' AND refused='' AND replaced=0 AND withdrawn=0
+ AND trying_since!=0 AND (thread_id,1)=(SELECT thread_id,1 FROM owner_words WHERE id=?1) AND pk<(SELECT pk FROM owner_words WHERE id=?1)`, id)
+}
+
+func (w *ownerWords) why(id, why string) error {
+	return w.change(id, "UPDATE owner_words SET waiting_why=? WHERE id=? AND waiting_why!=?", why, id, why)
+}
+
+// problem is what a pad is told of id now.
+func (w *ownerWords) problem(id string) (string, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for r := range w.db.Rows("SELECT trying_since,passed,waiting_why FROM owner_words WHERE id=?", id) {
+		if err := r.Err(); err != nil {
+			return "", err
+		}
+		return waitingProblem(r.Int64(0), r.Int64(1) != 0, r.Text(2)), nil
+	}
+	return "", nil
+}
 
 // writeOwnerWords writes the words T3 may not have to this pad's chat
 // database when it holds an older version. The caller holds l.mu.
@@ -316,7 +371,7 @@ func (l *session) copyOwnerWords(w *ownerWords) error {
 	// warning through a retry, until the replacement lands or is dismissed.
 	roots := map[string]string{}
 	for r := range w.db.Rows(`SELECT pk, id, device_id, thread_id, text, spoken, written_at, pictures, about, about_name, replaced,
-			t3_message_id, landed_at, refused, trying_since, resends FROM owner_words WHERE (t3_message_id = '' OR landed_at >= ?) AND (topic_id = '' AND revises = '' OR refused != '') ORDER BY pk`, time.Now().Add(-landedWordsKept).UnixMilli()) {
+			t3_message_id, landed_at, refused, trying_since, resends, passed, waiting_why FROM owner_words WHERE (t3_message_id = '' OR landed_at >= ?) AND (topic_id = '' AND revises = '' OR refused != '') ORDER BY pk`, time.Now().Add(-landedWordsKept).UnixMilli()) {
 		if err := r.Err(); err != nil {
 			return err
 		}
@@ -331,10 +386,7 @@ func (l *session) copyOwnerWords(w *ownerWords) error {
 				failed[key] = contextTopic{Title: "Sending again", Badge: "Sending", Purpose: "work", Action: "message:" + id, Raised: r.Int64(6)}
 			}
 		}
-		problem := ""
-		if r.Int64(14) != 0 {
-			problem = notTakenYet
-		}
+		problem := waitingProblem(r.Int64(14), r.Int64(16) != 0, r.Text(17))
 		pks = append(pks, r.Int64(0))
 		rows = append(rows, row{r.Int64(0), []any{r.Int64(0), r.Text(1), r.Text(2), r.Text(3), r.Text(4), r.Int64(5), r.Int64(6),
 			r.Text(7), r.Text(8), r.Text(9), r.Int64(10), r.Text(11), r.Int64(12), r.Text(13), problem}})
@@ -350,16 +402,21 @@ func (l *session) copyOwnerWords(w *ownerWords) error {
 	err := l.chat.db.Tx(func(tx *sqlpipe.Tx) error {
 		// Two simultaneous Send again taps can have different local ids.
 		// Each landing projects the outcome of the single chosen successor.
-		for r := range w.db.Rows(`SELECT m.id,chosen.t3_message_id,chosen.landed_at,chosen.refused
+		for r := range w.db.Rows(`SELECT m.id,chosen.t3_message_id,chosen.landed_at,chosen.refused,chosen.trying_since,chosen.passed,chosen.waiting_why
  FROM owner_words AS m LEFT JOIN owner_words AS prior
  ON prior.id=m.resends AND m.replaced=1 AND m.withdrawn=0
  AND (prior.thread_id,prior.text,prior.pictures)=(m.thread_id,m.text,m.pictures)
  JOIN owner_words AS chosen ON chosen.id=coalesce(nullif(prior.successor,''),m.id)
- WHERE m.id IN (SELECT value FROM json_each(?)) AND (chosen.t3_message_id!='' OR chosen.refused!='')`, encoded(open)) {
+ WHERE m.id IN (SELECT value FROM json_each(?)) AND (chosen.t3_message_id!='' OR chosen.refused!='' OR chosen.trying_since!=0)`, encoded(open)) {
 			if err := r.Err(); err != nil {
 				return err
 			}
-			if err := tx.Exec("UPDATE landing SET t3_message_id=?,landed_at=?,refused=?,trying_since=0,problem='' WHERE owner_message=? AND (t3_message_id,landed_at,refused) IS NOT (?,?,?)", r.Text(1), r.Int64(2), r.Text(3), r.Text(0), r.Text(1), r.Int64(2), r.Text(3)); err != nil {
+			since := r.Int64(4)
+			if r.Text(1) != "" || r.Text(3) != "" {
+				since = 0
+			}
+			problem := waitingProblem(since, r.Int64(5) != 0, r.Text(6))
+			if err := tx.Exec("UPDATE landing SET t3_message_id=?,landed_at=?,refused=?,trying_since=?,problem=? WHERE owner_message=? AND (t3_message_id,landed_at,refused,trying_since,problem) IS NOT (?,?,?,?,?)", r.Text(1), r.Int64(2), r.Text(3), since, problem, r.Text(0), r.Text(1), r.Int64(2), r.Text(3), since, problem); err != nil {
 				return err
 			}
 		}
@@ -394,13 +451,11 @@ func (l *session) copyOwnerWords(w *ownerWords) error {
 
 // shareOwnerWords writes them to every open session's database.
 func (s *Server) shareOwnerWords() {
-	for _, l := range s.openSessions() {
-		l.mu.Lock()
+	for l := range s.eachOpenSession() { // l.mu held, session open
 		if !l.closed {
 			if err := l.writeOwnerWords(); err != nil {
 				s.storageProblem()
 			}
 		}
-		l.mu.Unlock()
 	}
 }

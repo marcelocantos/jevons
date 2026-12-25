@@ -31,6 +31,9 @@ func wifeShare(t *testing.T, path string, now time.Time) (*sharedLocation, livel
 		t.Fatal(err)
 	}
 	loc.stop = func(context.Context, string, liveloc.Share) error { return nil }
+	// A stop the test sets off writes the shares file after its stop func
+	// returns; the temporary directory is not removed until that is done.
+	t.Cleanup(loc.close)
 	loc.shares[share.ID] = locationFact{Device: "fold", Recipient: wifeShown, StartedAt: now.UnixMilli(), Until: vectorUntil,
 		Write: share.Write, Minted: true, To: signalWife}
 	return loc, share
@@ -260,7 +263,7 @@ func TestLocationWifeUnsentEndsTheShare(t *testing.T) {
 	loc.unsent(share.ID, now)
 	loc.mu.Unlock()
 	loc.settle(now)
-	for end := time.Now().Add(3 * time.Second); gone.Load() == 0; time.Sleep(5 * time.Millisecond) {
+	for end := time.Now().Add(patience); gone.Load() == 0; time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(end) {
 			t.Fatal("the relay still holds a share she was never sent")
 		}

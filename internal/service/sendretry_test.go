@@ -4,7 +4,6 @@
 package service
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -39,9 +38,10 @@ type fakeT3 struct {
 	pair             func() client
 	c                client
 	mode             *atomic.Value
+	poison           *atomic.Value
 	landed           *atomic.Int32
 	images           *atomic.Int32
-	logged           *bytes.Buffer
+	logged           *syncBuffer
 }
 
 // T3 keeps receipts in the paired client's namespace. The conversation
@@ -76,7 +76,7 @@ func newFakeT3(t *testing.T) fakeT3 {
 	t.Helper()
 	firstSendRetry, lastSendRetry = 0, 0
 	t.Cleanup(func() { firstSendRetry, lastSendRetry = 2*time.Second, 30*time.Second })
-	logged := &bytes.Buffer{}
+	logged := &syncBuffer{}
 	log.SetOutput(logged)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
@@ -90,6 +90,9 @@ func isolatedT3(t *testing.T) fakeT3 {
 	mode := &atomic.Value{} // "down", "up" or "refuse"
 	mode.Store("down")
 	landed := &atomic.Int32{}
+	// poison is words T3 fails on every time, and on nothing else.
+	poison := &atomic.Value{}
+	poison.Store("")
 	images := &atomic.Int32{}
 	reads, attempts := &atomic.Int32{}, &atomic.Int32{}
 	messages := make(chan string, 256)
@@ -164,7 +167,7 @@ func isolatedT3(t *testing.T) fakeT3 {
 			if key, _ := raw.Params.Arguments["clientRequestId"].(string); thread.attachKeys && key != "" {
 				id = "message:mcp:client%3A" + thread.client + ":thread-send:" + key
 			}
-			thread.items = append(thread.items, record{"position": len(thread.items) + 1, "type": "user_message", "messageId": id, "text": msg, "attachments": raw.Params.Arguments["attachments"], "updatedAt": time.Now().UTC()})
+			thread.items = append(thread.items, record{"position": len(thread.items) + 1, "type": "user_message", "messageId": id, "itemId": "item:" + id, "text": msg, "attachments": raw.Params.Arguments["attachments"], "updatedAt": time.Now().UTC()})
 			if mode.Load() == "lost image reply" {
 				w.WriteHeader(http.StatusBadGateway)
 				return
@@ -226,6 +229,10 @@ func isolatedT3(t *testing.T) fakeT3 {
 				w.WriteHeader(502)
 				return
 			}
+			if bad := poison.Load().(string); bad != "" && strings.Contains(raw.Params.Arguments["message"].(string), bad) {
+				w.WriteHeader(500)
+				return
+			}
 			thread.Lock()
 			defer thread.Unlock()
 			thread.sendMode, _ = raw.Params.Arguments["mode"].(string)
@@ -272,6 +279,7 @@ func isolatedT3(t *testing.T) fakeT3 {
 	if err != nil {
 		t.Fatal(err)
 	}
+	server.padAbsence = time.Hour // no pad is taken for absent by the machine's pace
 	httpServer := httptest.NewServer(server)
 	t.Cleanup(func() { httpServer.Close(); server.Close() })
 	// pair is one pairing of the owner's device: a token and a device id of its own.
@@ -294,27 +302,30 @@ func isolatedT3(t *testing.T) fakeT3 {
 		}
 		return c
 	}
-	return fakeT3{thread: thread, blocked: started, release: release, server: server, reads: reads, attempts: attempts, messages: messages, pair: pair, c: pair(), mode: mode, landed: landed, images: images}
+	return fakeT3{thread: thread, blocked: started, release: release, server: server, reads: reads, attempts: attempts, messages: messages, pair: pair, c: pair(), mode: mode, poison: poison, landed: landed, images: images}
 }
 
 func TestSendsLandOrAreRefusedNeverLostToSilence(t *testing.T) {
 	f := newFakeT3(t)
 	c, mode, landed, logged := f.c, f.mode, f.landed, f.logged
 	chat := clientLink(t, chatDDL, false)
-	dev := clientLink(t, deviceDDL, true)
-	acks := func() string {
-		return strings.Join(chat.column(t, "SELECT id || '=' || status FROM ack ORDER BY id"), ",")
+	dev := clientLink(t, deviceDDL+"\n"+ownerMessageDDL, true)
+	// What became of each of the owner's messages, as the pad reads it.
+	landings := func() string {
+		return strings.Join(chat.column(t, "SELECT owner_message || '=' || CASE WHEN t3_message_id != '' THEN 'landed' WHEN refused != '' THEN 'refused' WHEN trying_since != 0 THEN 'waiting' ELSE '?' END FROM landing ORDER BY pk"), ",")
 	}
-	dev.write(t, "INSERT INTO pad_state(pad_id,key,value,at) VALUES('lab','request/a',?,CAST(unixepoch('subsec')*1000 AS INTEGER))", `{"method":"POST","path":"/v1/thread/send","body":{"key":"k1","thread":"scratch","text":"Is Spyder work still pending?"}}`)
+	say := func(id, text string) {
+		dev.write(t, "INSERT INTO owner_message(id,thread_id,text,written_at) VALUES(?,'scratch',?,?)", id, text, time.Now().UnixMilli())
+	}
+	// T3 does not answer: the message waits, never refused, and a later one
+	// behind it.
+	say("k1", "Is Spyder work still pending?")
 	for range 3 {
 		c.sync("device", dev)
 		c.sync("chat", chat)
-		if got := acks(); got != "a=422" {
-			t.Fatalf("T3 never answered, yet the send was acknowledged: %s", got)
+		if got := landings(); got != "k1=waiting" {
+			t.Fatalf("T3 never answered, yet the message is %s", got)
 		}
-	}
-	if !strings.Contains(logged.String(), "not taken yet: try 1 since ") {
-		t.Fatalf("the waiting send is not in the log:\n%s", logged.String())
 	}
 	if n := strings.Count(logged.String(), "t3: unreachable since "); n != 1 {
 		t.Fatalf("T3 going away was logged %d times:\n%s", n, logged.String())
@@ -323,32 +334,30 @@ func TestSendsLandOrAreRefusedNeverLostToSilence(t *testing.T) {
 		t.Fatalf("the owner's words reached the log:\n%s", logged.String())
 	}
 	mode.Store("up")
-	dev.write(t, "INSERT INTO pad_state(pad_id,key,value,at) VALUES('lab','request/again',?,CAST(unixepoch('subsec')*1000 AS INTEGER))", `{"method":"POST","path":"/v1/thread/send","body":{"key":"k1b","thread":"scratch","text":"Is Spyder work still pending?"}}`)
-	c.sync("device", dev)
-	c.sync("chat", chat)
-	if got := acks(); got != "a=422,again=200" {
-		t.Fatalf("acknowledgements %s once T3 answered", got)
-	}
-	if !strings.Contains(logged.String(), "t3: reachable again after ") || !strings.Contains(logged.String(), " landed elapsed=") {
+	say("k1b", "Is Spyder work still pending, then?")
+	waitUntil(t, "both land", func() bool {
+		c.sync("device", dev)
+		c.sync("chat", chat)
+		return landings() == "k1=landed,k1b=landed"
+	})
+	if !strings.Contains(logged.String(), "t3: reachable again after ") || !strings.Contains(logged.String(), " landed after ") {
 		t.Fatalf("T3's return or the send landing is not in the log:\n%s", logged.String())
 	}
-	if !strings.Contains(chat.scalar(t, "SELECT result FROM ack WHERE id='again'"), "message:mcp:client%3Alab:thread-send:jevons-pad-") {
-		t.Fatal("the acknowledgement does not name where the message landed")
+	if !strings.Contains(chat.scalar(t, "SELECT t3_message_id FROM landing WHERE owner_message='k1b'"), "thread-send:jevons-pad-") {
+		t.Fatal("the landing does not name where the message landed")
 	}
-	// The pad asks again under a new request (its own wait ran out): the
-	// same message, not a second one.
-	dev.write(t, "INSERT INTO pad_state(pad_id,key,value,at) VALUES('lab','request/b',?,CAST(unixepoch('subsec')*1000 AS INTEGER))", `{"method":"POST","path":"/v1/thread/send","body":{"key":"k1b","thread":"scratch","text":"Is Spyder work still pending?"}}`)
+	// Another exchange with the same rows: the same messages, not second ones.
 	c.sync("device", dev)
 	c.sync("chat", chat)
-	if landed.Load() != 1 || acks() != "a=422,again=200,b=200" {
-		t.Fatalf("landed %d times, acknowledgements %s", landed.Load(), acks())
+	if landed.Load() != 2 || landings() != "k1=landed,k1b=landed" {
+		t.Fatalf("landed %d times, landings %s", landed.Load(), landings())
 	}
 	mode.Store("refuse")
-	dev.write(t, "INSERT INTO pad_state(pad_id,key,value,at) VALUES('lab','request/c',?,CAST(unixepoch('subsec')*1000 AS INTEGER))", `{"method":"POST","path":"/v1/thread/send","body":{"key":"k2","thread":"scratch","text":"Another."}}`)
+	say("k2", "Another.")
 	c.sync("device", dev)
 	c.sync("chat", chat)
-	if got := chat.scalar(t, "SELECT status || ' ' || result FROM ack WHERE id='c'"); !strings.HasPrefix(got, "422 ") || !strings.Contains(got, "Check access to this conversation") {
-		t.Fatalf("a refusal was acknowledged as %q", got)
+	if got := chat.scalar(t, "SELECT refused FROM landing WHERE owner_message='k2'"); !strings.Contains(got, "Check access to this conversation") {
+		t.Fatalf("a refusal was written as %q", got)
 	}
 	// The pad's own faults.
 	now := time.Now().UnixMilli()

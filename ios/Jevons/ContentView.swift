@@ -29,11 +29,15 @@ private struct Screen: View {
                         // A tapped link in text: the bundle decides what it
                         // opens (app.on_link, links.luau); an older bundle
                         // leaves it to the system, which opens web links
-                        // only (ViewTree.markdown). A hold is the system's
-                        // own menu, which can copy the link.
+                        // only (ViewTree.markdown). A hold is the link menu
+                        // (linkmenu.luau).
                         .environment(\.openURL, OpenURLAction { url in
-                            model.runtime.deliver("on_link", [["url": url.absoluteString, "hold": false]])
+                            if LinkHold.swallows(url) { return .handled }
+                            return model.runtime.deliver("on_link", [["url": url.absoluteString, "hold": false]])
                                 ? .handled : .systemAction
+                        })
+                        .environment(\.holdLink, { url in
+                            _ = model.runtime.deliver("on_link", [["url": url.absoluteString, "hold": true]])
                         })
                 } else {
                     lastResort

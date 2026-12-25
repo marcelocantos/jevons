@@ -24,6 +24,7 @@ public class AppletVmTest {
     Path file = java.nio.file.Paths.get("../../internal/webpad/luau/applet_vm_cases.luau");
     String source = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
     Luau vm = new Luau((name, args) -> null, new String[0]);
+    vm.setClockCeiling(LOADED_CEILING_SECONDS);
     vm.load(Map.of("cases", source), "cases");
     return vm;
   }
@@ -76,9 +77,41 @@ public class AppletVmTest {
               return null;
             },
             new String[] {"stall"})) {
+      vm.setClockCeiling(LOADED_CEILING_SECONDS);
       vm.load(Map.of("cases", source), "cases");
       assertEquals("ok", vm.call("module_waits"));
       assertEquals("ok", vm.call("applet_waits"));
+    }
+  }
+
+  /**
+   * A frame's limit is for a pad someone is looking at. A new bundle's start-up calls, and the
+   * calls of a pad that is not on screen, are unhurried (PadSession.load, PadSession.lifecycle):
+   * they run past 250 ms of CPU, as the Fold's first view of a fresh VM did on its slow cores
+   * (2026-12-25), and are still stopped by the clock ceiling. Turned off, the frame's limit is
+   * back. Without the unhurried flag in vm.cpp's run the second call fails.
+   */
+  @Test(timeout = 60000)
+  public void anUnhurriedCallRunsPastAFramesLimitAndStillStopsAtTheCeiling() throws Exception {
+    String source =
+        "return { burn = function(ms)\n"
+            + "  local from = host.cpu()\n"
+            + "  while host.cpu() - from < ms do for _ = 1, 20000 do end end\n"
+            + "  return 'ok'\n"
+            + "end }\n";
+    try (Luau vm = new Luau((name, args) -> (double) cpuMillis(Thread.currentThread()), new String[] {"cpu"})) {
+      vm.setClockCeiling(LOADED_CEILING_SECONDS);
+      vm.load(Map.of("cases", source), "cases");
+      IllegalStateException hurried = assertThrows(IllegalStateException.class, () -> vm.call("burn", 600.0));
+      assertTrue(hurried.getMessage(), hurried.getMessage().contains("time limit"));
+      vm.setUnhurried(true);
+      assertEquals("ok", vm.call("burn", 600.0));
+      vm.setClockCeiling(0.3);
+      IllegalStateException ceiling = assertThrows(IllegalStateException.class, () -> vm.call("burn", 60000.0));
+      assertTrue(ceiling.getMessage(), ceiling.getMessage().contains("time limit"));
+      vm.setClockCeiling(LOADED_CEILING_SECONDS);
+      vm.setUnhurried(false);
+      assertThrows(IllegalStateException.class, () -> vm.call("burn", 600.0));
     }
   }
 
@@ -111,6 +144,11 @@ public class AppletVmTest {
   }
 
   private static final long CEILING_MILLIS = 2500; // ClockCeiling in vm.cpp
+  /**
+   * The cases that are not about the ceiling set this one: on a machine at load 170 or more a
+   * healthy call, and each runaway in turn, is stretched past 2.5 s of the clock (cv 8369).
+   */
+  private static final double LOADED_CEILING_SECONDS = 60;
   // A call that waited and then spins is stopped by its CPU, 250 ms of it (100 for an applet):
   // one left to the ceiling would have spun for most of 2 s more.
   private static final long SPIN_STOP_MILLIS = 1000;
@@ -180,6 +218,7 @@ public class AppletVmTest {
               return null;
             },
             new String[] {"stall", "nap"})) {
+      vm.setClockCeiling(LOADED_CEILING_SECONDS);
       vm.load(Map.of("cases", WAITERS), "cases");
       assertEquals("ok", vm.call("module_waits"));
       assertTrue("the other thread burnt " + burnt[0] + " ms of CPU during the wait", burnt[0] >= 400);
@@ -199,6 +238,7 @@ public class AppletVmTest {
   @Test(timeout = 30000)
   public void aCallThatWaitedPastItsLimitAndThenSpinsIsStopped() throws Exception {
     try (Luau vm = new Luau((name, args) -> { sleep(400); return null; }, new String[] {"stall", "nap"})) {
+      vm.setClockCeiling(LOADED_CEILING_SECONDS);
       vm.load(Map.of("cases", WAITERS), "cases");
       long from = cpuMillis();
       IllegalStateException e =

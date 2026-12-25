@@ -6,10 +6,14 @@
 -- rule for everything Jevons plays: alerts, spoken replies, the voice's own
 -- cues, and a microphone that is recording.
 --
---   1. While the microphone records, nothing sounds. Opening it stops
---      whatever is sounding. (Hands-free's own two tones are not this
---      module's: voice.luau says when it listens and counts the pause
---      with ticks too short to be heard as words.)
+--   1. While the owner dictates, nothing sounds, and a listen they begin
+--      stops whatever is sounding. On a host whose one microphone hears
+--      through the device's own sound (voice.luau, duplex) that is all of
+--      it: hands-free that has heard nothing holds no sound back, and
+--      sounds play over its open microphone. On any other host an open
+--      microphone holds every sound back (and see 5). (Hands-free's own
+--      listening tone is not this module's: voice.luau says when it
+--      listens, with a tone too short to be heard as a word.)
 --   2. Otherwise one sound at a time, each to its end, with a gap after it.
 --      Nothing cuts off a sound but the owner (Stop, mute, the microphone).
 --   3. An alert waits for the reply being spoken, and the next reply waits
@@ -20,9 +24,9 @@
 --      newer one takes its place.
 --   5. Two things give way to an alert at once, because neither is the
 --      owner's business of the moment: a sound the owner asked to hear
---      (try) is stopped, and hands-free listening that has heard nothing
---      yet closes its microphone and opens it again once the alert is
---      over. Words being dictated, a reply being spoken and another alert
+--      (try) is stopped, and, on a host without that microphone,
+--      hands-free listening that has heard nothing yet closes its
+--      microphone and opens it again once the alert is over. Words being dictated, a reply being spoken and another alert
 --      are never cut off.
 --
 -- "Hey Jevons" listening does not count as recording: nothing it hears is
@@ -38,6 +42,18 @@ local sounds = require("sounds")
 local system = require("system")
 
 local GAP = 0.5
+-- Seconds of inaudible lead-in (host LeadIn) before a sound that goes to
+-- Bluetooth: earbuds that have been quiet, or whose link is changing back
+-- from the microphone's profile, fade in, and the fade would take the
+-- first word (2026-12-22: "your replies start quiet, and I almost missed
+-- the first word"; never without the earbuds). The phone's own speaker
+-- needs none, and gets none: no delay where none is needed.
+local BLUETOOTH_LEAD = 0.5
+-- Outputs that wake slowly (AudioDeviceInfo types, as the host names them).
+local SLOW_WAKE: { [string]: boolean } = {
+	bluetooth_a2dp = true, bluetooth_sco = true, ble_headset = true, ble_speaker = true,
+	ble_broadcast = true, hearing_aid = true,
+}
 local LATE = 5
 -- How often what holds the sound is looked at, only while something waits.
 local LOOK = 0.2
@@ -149,7 +165,7 @@ local function start(item: Item)
 		return
 	end
 	tell(item, "sounding")
-	local asked = pcall(host.play_audio, { mime = "audio/wav", filename = "alert.wav", data = sounds.wav(item.sound) }, function(r: any)
+	local asked = pcall(host.play_audio, M.led({ mime = "audio/wav", filename = "alert.wav", data = sounds.wav(item.sound) }), function(r: any)
 		if playing == mine then
 			playing = nil
 			-- Nobody here stopped it: the host would not play it. A phone
@@ -281,14 +297,39 @@ function M.record()
 	end
 end
 
+-- The lead-in a sound needs now, in seconds, or nil: BLUETOOTH_LEAD while
+-- sound goes to Bluetooth (the route a call-like session holds, or a
+-- connected Bluetooth output, which Android plays to). Added to the options
+-- of host.play_audio and host.speak; a host without it plays at once.
+function M.lead(): number?
+	if not host.facts then return nil end
+	local ok, f = pcall(host.facts, "audio")
+	if not ok or type(f) ~= "table" then return nil end
+	if type(f.route) == "table" and SLOW_WAKE[f.route.type] then return BLUETOOTH_LEAD end
+	if type(f.outputs) == "table" then
+		for _, d in f.outputs do
+			if type(d) == "table" and d.sink ~= false and SLOW_WAKE[d.type] then return BLUETOOTH_LEAD end
+		end
+	end
+	return nil
+end
+
+-- Options for a sound, with the lead-in it needs now.
+function M.led(options: { [string]: any }): { [string]: any }
+	local lead = M.lead()
+	if lead then options.lead = lead end
+	return options
+end
+
 -- A short cue of the voice's own (sent; the microphone closed). It belongs
 -- to the moment: with anything sounding it is dropped, and the tap the
--- owner feels stands alone.
+-- owner feels stands alone. (After a send the microphone let go before the
+-- last words came back, which is when the cue is asked for.)
 function M.cue(clip: any, ms: number)
 	if sounding() then return end
 	local mine = { key = "cue", over = clock.uptime() + ms / 1000 + GRACE, item = nil }
 	playing = mine
-	host.play_audio(clip, function(_r: any)
+	host.play_audio(M.led(table.clone(clip)), function(_r: any)
 		if playing == mine then
 			playing = nil
 			quiet_until = clock.uptime()
@@ -304,5 +345,6 @@ function M.busy(): boolean
 end
 
 M.LATE = LATE
+M.BLUETOOTH_LEAD = BLUETOOTH_LEAD
 
 return M

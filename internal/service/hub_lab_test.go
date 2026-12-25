@@ -93,7 +93,7 @@ func TestHubLab(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, patience)
 		defer cancel()
 		for {
 			blob, err := relay.Get(ctx, share.ID)

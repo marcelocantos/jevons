@@ -1,7 +1,11 @@
 # Copyright 2026 Marcelo Cantos
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exercise private practice on one silent disposable emulator. No mock receiver."""
+"""Exercise private practice on one silent disposable emulator. No mock receiver.
+
+Stale: it finds the review under a "Practice" topic, which the pad no longer
+raises. It cannot pass until the review has another surface.
+"""
 
 import json
 import os

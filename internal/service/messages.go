@@ -35,6 +35,7 @@ const messageKeep = 400
 type threadView struct {
 	Thread struct {
 		ThreadID, Title, ActiveRunID string
+		UpdatedAt                    time.Time
 		PendingRequestCount          int
 	}
 	Items []conversation.Item
@@ -105,6 +106,8 @@ type threadFacts struct {
 	ID, Title, ActiveRun string
 	Running, Editable    bool
 	IdleSince            int64
+	LastActivity         time.Time
+	Specialist           bool
 }
 
 // plain is a record as its JSON reads: strings, numbers, booleans.
@@ -133,15 +136,19 @@ func flag(v any) int {
 // changed only where it differs, and no row for an item that is not among
 // them. The caller holds l.mu.
 func (l *session) writeFacts(t threadFacts, records []record) error {
-	if l.wrote == nil || l.wroteThread != t.ID {
+	return l.writeThreadFacts(&l.threadWrite, t, records)
+}
+
+func (l *session) writeThreadFacts(cache *threadWrite, t threadFacts, records []record) error {
+	if cache.wrote == nil || cache.wroteThread != t.ID {
 		// What an earlier run of the service left: rows this run has not
 		// compared yet.
-		l.wrote, l.wroteThread = map[string]string{}, t.ID
+		cache.wrote, cache.wroteThread = map[string]string{}, t.ID
 		for r := range l.chat.db.Rows("SELECT item_id FROM message WHERE thread_id = ?", t.ID) {
 			if err := r.Err(); err != nil {
 				return err
 			}
-			l.wrote[r.Text(0)] = ""
+			cache.wrote[r.Text(0)] = ""
 		}
 	}
 	type change struct {
@@ -157,13 +164,13 @@ func (l *session) writeFacts(t threadFacts, records []record) error {
 		}
 		now[id] = true
 		enc := encoded(m)
-		if had, ok := l.wrote[id]; ok && had == enc {
+		if had, ok := cache.wrote[id]; ok && had == enc {
 			continue
 		}
 		changes = append(changes, change{id, enc, plain(m)})
 	}
 	var gone []string
-	for id := range l.wrote {
+	for id := range cache.wrote {
 		if !now[id] {
 			gone = append(gone, id)
 		}
@@ -172,33 +179,41 @@ func (l *session) writeFacts(t threadFacts, records []record) error {
 	// sees it idle, and from then until it runs again.
 	switch {
 	case t.Running:
-		l.idleSince = 0
-	case l.idleSince == 0 || l.idleThread != t.ID:
-		l.idleSince = time.Now().UnixMilli()
+		cache.idleSince = 0
+	case cache.idleSince == 0 || cache.idleThread != t.ID:
+		cache.idleSince = time.Now().UnixMilli()
 	}
-	l.idleThread = t.ID
-	t.IdleSince = l.idleSince
+	cache.idleThread = t.ID
+	t.IdleSince = cache.idleSince
 	facts := encoded(t)
-	if len(changes) == 0 && len(gone) == 0 && facts == l.wroteFacts {
+	if len(changes) == 0 && len(gone) == 0 && facts == cache.wroteFacts {
 		return nil
 	}
 	// The change's number: later than any this database has had.
-	rev := l.wroteRev
+	rev := cache.wroteRev
 	if rev == 0 {
-		for r := range l.chat.db.Rows("SELECT max(coalesce((SELECT max(messages_rev) FROM thread), 0), coalesce((SELECT max(rev) FROM message), 0))") {
+		for r := range l.chat.db.Rows("SELECT max(coalesce((SELECT max(messages_rev) FROM thread), 0), coalesce((SELECT max(rev) FROM message), 0), coalesce((SELECT max(messages_rev) FROM specialist_thread), 0))") {
 			if err := r.Err(); err != nil {
 				return err
 			}
 			rev = r.Int64(0)
 		}
 	}
-	if len(changes) > 0 || len(gone) > 0 || l.wroteFacts == "" {
+	if len(changes) > 0 || len(gone) > 0 || cache.wroteFacts == "" {
 		rev = max(rev+1, time.Now().UnixMilli())
 	}
 	err := l.chat.db.Tx(func(tx *sqlpipe.Tx) error {
 		// (A row for another thread says nothing of this one's messages:
 		// the number moves with the thread too.)
-		if err := tx.Exec(`INSERT INTO thread (pk, id, title, active_run, running, editable, idle_since, messages_rev) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+		if t.Specialist {
+			if err := tx.Exec(`INSERT INTO specialist_thread(id,active_run,running,idle_since,messages_rev,last_activity)
+				VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET active_run=excluded.active_run,
+				running=excluded.running,idle_since=excluded.idle_since,messages_rev=excluded.messages_rev,last_activity=excluded.last_activity,
+				problem=CASE WHEN specialist_thread.active_run != excluded.active_run THEN '' ELSE specialist_thread.problem END`,
+				t.ID, t.ActiveRun, flag(t.Running), t.IdleSince, rev, t.LastActivity.Format(time.RFC3339Nano)); err != nil {
+				return err
+			}
+		} else if err := tx.Exec(`INSERT INTO thread (pk, id, title, active_run, running, editable, idle_since, messages_rev) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(pk) DO UPDATE SET id = excluded.id, title = excluded.title, active_run = excluded.active_run,
 				running = excluded.running, editable = excluded.editable, idle_since = excluded.idle_since, messages_rev = excluded.messages_rev
 			WHERE thread.id IS NOT excluded.id OR thread.title IS NOT excluded.title OR thread.active_run IS NOT excluded.active_run
@@ -219,22 +234,29 @@ func (l *session) writeFacts(t threadFacts, records []record) error {
 					pictures = append(pictures, textOf(p))
 				}
 			}
+			var images []string
+			if list, ok := m["images"].([]any); ok {
+				for _, p := range list {
+					images = append(images, textOf(p))
+				}
+			}
 			revises := textOf(m["edits"])
 			if revises == "" {
 				revises = textOf(m["revises"])
 			}
 			position, _ := m["position"].(float64)
-			if err := tx.Exec(`INSERT INTO message (thread_id, item_id, position, message_id, sender, at, run_id, text, truncated, live, edited, original, revises, pictures, rev)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			if err := tx.Exec(`INSERT INTO message (thread_id, item_id, position, message_id, sender, at, run_id, text, truncated, live, edited, original, revises, pictures, rev, cards, images)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT(thread_id, item_id) DO UPDATE SET position = excluded.position, message_id = excluded.message_id, sender = excluded.sender,
 					at = excluded.at, run_id = excluded.run_id, text = excluded.text, truncated = excluded.truncated, live = excluded.live,
-					edited = excluded.edited, original = excluded.original, revises = excluded.revises, pictures = excluded.pictures, rev = excluded.rev
+					edited = excluded.edited, original = excluded.original, revises = excluded.revises, pictures = excluded.pictures, rev = excluded.rev, cards = excluded.cards, images = excluded.images
 				WHERE message.position IS NOT excluded.position OR message.message_id IS NOT excluded.message_id OR message.sender IS NOT excluded.sender
 					OR message.at IS NOT excluded.at OR message.run_id IS NOT excluded.run_id OR message.text IS NOT excluded.text
 					OR message.truncated IS NOT excluded.truncated OR message.live IS NOT excluded.live OR message.edited IS NOT excluded.edited
-					OR message.original IS NOT excluded.original OR message.revises IS NOT excluded.revises OR message.pictures IS NOT excluded.pictures`,
+					OR message.original IS NOT excluded.original OR message.revises IS NOT excluded.revises OR message.pictures IS NOT excluded.pictures
+					OR message.cards IS NOT excluded.cards OR message.images IS NOT excluded.images`,
 				t.ID, c.id, int(position), textOf(m["message_id"]), textOf(m["from"]), textOf(m["at"]), textOf(m["run"]), text,
-				flag(m["truncated"]), flag(m["live"]), flag(m["edited"]), textOf(m["original"]), revises, strings.Join(pictures, "\n"), rev); err != nil {
+				flag(m["truncated"]), flag(m["live"]), flag(m["edited"]), textOf(m["original"]), revises, strings.Join(pictures, "\n"), rev, textOf(m["cards"]), strings.Join(images, "\n")); err != nil {
 				return err
 			}
 		}
@@ -247,16 +269,16 @@ func (l *session) writeFacts(t threadFacts, records []record) error {
 	})
 	if err != nil {
 		// What the rows now hold is not known: compare them all again.
-		l.wrote, l.wroteFacts, l.wroteRev = nil, "", 0
+		cache.wrote, cache.wroteFacts, cache.wroteRev = nil, "", 0
 		return err
 	}
 	for _, c := range changes {
-		l.wrote[c.id] = c.enc
+		cache.wrote[c.id] = c.enc
 	}
 	for _, id := range gone {
-		delete(l.wrote, id)
+		delete(cache.wrote, id)
 	}
-	l.wroteFacts, l.wroteRev = facts, rev
+	cache.wroteFacts, cache.wroteRev = facts, rev
 	return nil
 }
 

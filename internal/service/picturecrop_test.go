@@ -283,7 +283,7 @@ func TestCroppedPictureReachesTheAgentAlone(t *testing.T) {
 	}
 	waitUntil(t, "the sent message shows its crop", func() bool {
 		f.c.sync("chat", chat)
-		return strings.Contains(chat.scalar(t, "SELECT value FROM conversation"), `"`+ref+`"`)
+		return strings.Contains(chatPage(t, chat), `"`+ref+`"`)
 	})
 	// Sent, the whole picture is still here, past the time a draft's is kept.
 	f.server.pictures.expire(f.server.pictureDir(), time.Now().Add(2*stagedPictureTTL))

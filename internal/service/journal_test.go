@@ -151,22 +151,6 @@ func TestHistoryOutgrowsTheFileCapAndStillOpens(t *testing.T) {
 	}
 }
 
-// Spoken output is capped per day as well as per month, as the live service is.
-func TestSpeechDailyCap(t *testing.T) {
-	root := t.TempDir()
-	if err := os.Chmod(root, 0700); err != nil {
-		t.Fatal(err)
-	}
-	s := &Server{registry: Registry{Root: root}, config: Config{MonthlyCharacters: 100, DailyCharacters: 10}}
-	if !s.reserve(0, 8) || s.reserve(0, 5) || !s.reserve(0, 2) || s.reserve(0, 1) {
-		t.Fatal("the daily cap did not hold at 10 characters")
-	}
-	s.config.DailyCharacters = 0
-	if !s.reserve(0, 50) || s.reserve(0, 41) {
-		t.Fatal("without a daily cap only the monthly cap applies")
-	}
-}
-
 // Build a receipt file from the release before owner storage.
 func (s *Server) remember(key string, sent receipt) error {
 	s.history.Lock()

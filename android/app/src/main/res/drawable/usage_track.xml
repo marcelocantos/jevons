@@ -1,0 +1,4 @@
+<!-- Copyright 2026 Marcelo Cantos; SPDX-License-Identifier: Apache-2.0 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#50545a" />
+</shape>

@@ -17,5 +17,9 @@ interface VoiceLink extends AutoCloseable {
   void stop();
   /** The listen has its end: what follows is not a failure. */
   void ended();
+  /** Whether the link went and is being made again (MendedLink): an end is still on its way. */
+  default boolean mending() {
+    return false;
+  }
   @Override void close();
 }

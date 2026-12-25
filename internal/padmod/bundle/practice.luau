@@ -11,6 +11,7 @@ local geo = require("geofence")
 local system = require("system")
 local decide = require("decide")
 local phrase = require("phrase")
+local acknowledge = require("acknowledge")
 local S = require("state")
 local M = {}
 
@@ -25,6 +26,9 @@ local METRES = 111195 -- mean spherical metres per degree
 local rows, rules, circles = {}, {}, {}
 local epoch, confirmed, signature = 0, 0, nil
 local status, pin, problem, motion, destination, lastMotion
+-- The note in the conversation for the place being saved, and what to call
+-- the place there, until the fix that saves it (or the end of the fixes).
+local pinNote, pinLabel
 local sampling, count, expiry, started, initial = false, 0, nil, false, false
 local reserved = false
 local held = nil
@@ -416,6 +420,10 @@ function M.event(e)
 		if count==0 then gap("no fixes") end
 		if pin then problem="No precise fix. Try again outside." end
 		if e["end"]~="ended" then problem=e["end"] end
+		if pin then
+			acknowledge.revise(pinNote,"Couldn’t save "..pinLabel..": "..string.lower(string.sub(problem,1,1))..string.sub(problem,2))
+			pinNote=nil
+		end
 		pin=nil
 		stop()
 		coverage("ended")
@@ -434,6 +442,8 @@ function M.event(e)
 				math.max(now(),if earlier then earlier.at+1 else 0)) then
 				problem=nil
 				S.show_toast("Saved a private place.")
+				acknowledge.revise(pinNote,"Saved "..pinLabel..".")
+				pinNote=nil
 			end
 			configure()
 			return
@@ -489,18 +499,35 @@ end
 
 function M.take(words)
 	local text=phrase.command(words)
-	if text=="forget trips" then M.action("practice.forget") return true end
-	if text=="stop practice" then M.action("practice.stop") return true end
+	if text=="forget trips" then
+		M.action("practice.forget")
+		if host.region_watch then acknowledge.reply("Forgot your trips.") end
+		return true
+	end
+	if text=="stop practice" then
+		M.action("practice.stop")
+		if host.region_watch then acknowledge.reply("Stopped practice.") end
+		return true
+	end
 	local name=({["this is home"]="home",["this is my home"]="home",["this is my work parking"]="work_parking"})[text]
 		or text:match("^save this place as ([%w _-]+)$")
 	if not name then return false end
 	name=name:gsub(" +","_")
+	local label=name:gsub("_"," ")
 	if not host.fix_burst or not facts.ready() or #name>40 or not name:match("^%a") then
 		S.show_toast("Use a short place name on your Android phone.",true)
+		acknowledge.reply("Couldn’t save that place. Use a short place name on your Android phone.")
 		return true
 	end
 	pin,problem=name,nil
 	sample(PIN)
+	if pin then
+		pinLabel=label
+		acknowledge.reply("Saving "..label.."… waiting for a precise fix.")
+		acknowledge.wants_id(function(id) pinNote=id end)
+	else
+		acknowledge.reply("Couldn’t save "..label..": "..string.lower(string.sub(problem or "no location fix",1,1))..string.sub(problem or "no location fix",2))
+	end
 	return true
 end
 
@@ -519,6 +546,7 @@ function M.action(id)
 		for _,r in rules do at=math.max(at,r.revision+1) end
 		if save("erase","history",{},at) then
 			epoch=at
+			if pin then acknowledge.revise(pinNote,"Didn’t save "..pinLabel..": you cleared your trips first.") pinNote=nil end
 			pin, destination, motion, lastMotion=nil,nil,nil,nil
 			M.sync()
 			stop()
@@ -538,6 +566,7 @@ function M.action(id)
 		S.show_toast("Trip ended.")
 	elseif op=="stop" then
 		for rule in rules do save("pause",rule,{reason="paused"}) end
+		if pin then acknowledge.revise(pinNote,"Didn’t save "..pinLabel..": practice was stopped first.") pinNote=nil end
 		pin=nil
 		stop()
 		configure()

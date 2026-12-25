@@ -62,7 +62,7 @@ func TestRefusedWordsOutliveThePad(t *testing.T) {
 	again.dev.write(t, "INSERT INTO owner_message(id,thread_id,text,written_at,resends) VALUES('yes','scratch','Refused words.',?,'no')", time.Now().UnixMilli())
 	again.both()
 	again.check(shown, "Refused words.:1:1")
-	const retry = "SELECT COUNT(*) FROM topic WHERE action='message:yes' AND purpose='warning'"
+	const retry = "SELECT COUNT(*) FROM topic WHERE action='message:yes' AND purpose='work'"
 	again.check(retry, "1")
 	again.check("SELECT COUNT(*) FROM topic WHERE action LIKE 'message:%'", "1")
 	f.mode.Store("up")
@@ -108,7 +108,8 @@ func TestAPictureOutlivesThePad(t *testing.T) {
 	}
 }
 
-// A new wording is asked for by a request, which goes with the pad.
+// A new wording is a row of the pad's own (owner_message, revises); one the
+// pad took back (withdrawn) is never sent, even after the service restarts.
 func TestANewWordingOutlivesThePad(t *testing.T) {
 	f := newFakeT3(t)
 	pad := pairPad(t, &f, "Fold")
@@ -121,18 +122,17 @@ func TestANewWordingOutlivesThePad(t *testing.T) {
 		pad.sync("chat", pad.chat)
 		return len(pad.chat.column(t, "SELECT pk FROM message")) == 1
 	})
-	ask := func(id, key, text string) {
-		pad.dev.write(t, "INSERT INTO pad_state(pad_id,key,value,at) VALUES('pad',?,?,CAST(unixepoch('subsec')*1000 AS INTEGER))", "request/"+id, encoded(record{"method": "POST", "path": "/v1/thread/edit",
-			"body": record{"key": key, "thread": "scratch", "text": text, "was": "Meet at the river at noon.", "of": of}}))
+	ask := func(key, text string) {
+		pad.dev.write(t, "INSERT INTO owner_message(id,thread_id,text,written_at,revises,was) VALUES(?,'scratch',?,?,?,'Meet at the river at noon.')", key, text, time.Now().UnixMilli(), of)
 		pad.sync("device", pad.dev)
 	}
 	f.mode.Store("down")
 	// One the pad took back is not sent: its owner was told it did not go.
-	ask("a", "e1", "Meet at the lake at noon.")
-	pad.dev.write(t, "DELETE FROM pad_state WHERE key = 'request/a'")
+	ask("e1", "Meet at the lake at noon.")
+	pad.dev.write(t, "UPDATE owner_message SET withdrawn=1 WHERE id='e1'")
 	pad.sync("device", pad.dev)
-	ask("b", "e2", "Meet at the bridge at noon.")
-	pad.dev.write(t, "DELETE FROM pad_state WHERE key='request/b'")
+	ask("e2", "Meet at the bridge at noon.")
+	pad.dev.write(t, "UPDATE owner_message SET withdrawn=1 WHERE id='e2'")
 	f.mode.Store("up")
 	serveAgain(t, &f, &pad)
 	pad.both()
@@ -152,10 +152,11 @@ func TestAnOlderPadsWordsAreKept(t *testing.T) {
 	pad.sync("device", pad.dev)
 	serveAgain(t, &f)
 	f.mode.Store("up")
+	f.server.deliverPending(t.Context(), time.Now().Add(liveFirst))
 	again := pairPad(t, &f, "Fold")
-	again.check("SELECT refused != '' FROM owner_words WHERE id='old'", "1")
-	if f.landed.Load() != 0 {
-		t.Fatal("restart sent old words")
+	again.check("SELECT (t3_message_id != '') || ':' || refused FROM owner_words WHERE id='old'", "1:")
+	if n := f.landed.Load(); n != 1 {
+		t.Fatalf("T3 has %d copies, want 1", n)
 	}
 }
 

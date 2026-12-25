@@ -11,7 +11,35 @@
 -- What a tap may open is decided here too (app.on_link, on a host that
 -- reports link taps): only http and https. Anything else (intent:, file:,
 -- javascript:, a custom scheme) is refused with a toast, never opened.
+-- One more kind opens: an address that names a thing in another app
+-- (app:gmail/thread/.., applink.luau), which that module turns into the
+-- app's own link or a web address.
 -- A host that does not report taps opens web links itself, and only those.
+
+-- Links to places in the app (deeplink.luau); a module set without it has none.
+local has_places, deeplink = pcall(require, "deeplink")
+if not has_places then
+	deeplink = {
+		has = function(_text: string): boolean return false end,
+		rewrite = function(text: string): string return text end,
+		is = function(_url: any): boolean return false end,
+		tap = function(_url: string, _toast: any) end,
+	}
+end
+
+-- Links into another app (applink.luau); a module set without it has none.
+local has_apps, applink = pcall(require, "applink")
+if not has_apps then
+	applink = {
+		configure = function(_cfg: any, _launch: any) end,
+		unavailable = function(_url: any): string? return nil end,
+		rewrite = function(text: string): string return text end,
+		is = function(_url: any): boolean return false end,
+		parse = function(_url: any): string? return nil end,
+		web = function(_url: any): string? return nil end,
+		open = function(_url: any, _toast: any) end,
+	}
+end
 
 local M = {}
 
@@ -67,6 +95,9 @@ local vellum: { url: string, roots: { string } }? = nil
 -- What the daemon said in links_json, decoded (or anything else: then
 -- there is no reader).
 function M.configure(cfg: any)
+	-- Whose account each outside app's links open in (applink.luau).
+	-- And the apps a link may start, by name.
+	applink.configure(if type(cfg) == "table" then cfg.apps else nil, if type(cfg) == "table" then cfg.launch else nil)
 	local v = if type(cfg) == "table" then cfg.vellum else nil
 	if type(v) ~= "table" or type(v.url) ~= "string" or not string.find(v.url, "^https?://%w[^/%s?#]*$")
 		or type(v.roots) ~= "table" then
@@ -136,6 +167,9 @@ function M.has(text: string): boolean
 	if string.find(text, "](", 1, true) ~= nil or string.find(text, "https?://%w") ~= nil then
 		return true
 	end
+	if deeplink.has(text) and string.find(deeplink.rewrite(text), "](", 1, true) ~= nil then
+		return true
+	end
 	return vellum ~= nil and M.linkify(text) ~= text
 end
 
@@ -143,7 +177,19 @@ end
 -- of a Markdown file the reader serves made a link to its page (a
 -- Markdown link to such a path too). Text with neither "://" nor ".md"
 -- costs a search or two and comes back as it was.
-function M.linkify(text: string): string
+function M.linkify(text: string, typed: boolean?): string
+	-- A link to a place in the app first (deeplink.luau): what it becomes is
+	-- a Markdown link, kept as written below. The owner's own words (typed)
+	-- are shown as they typed them, but for a `[[place]]` that is one here:
+	-- the link they put in the message (linkmenu.luau) is a link once sent.
+	if typed then
+		-- (One plain look: this is asked of every message of theirs in every view.)
+		if string.find(text, "[[", 1, true) then
+			text = deeplink.rewrite(text, true)
+		end
+	else
+		text = applink.rewrite(deeplink.rewrite(text))
+	end
 	local paths = vellum ~= nil and string.find(text, "%.[mM][aAdD]") ~= nil
 	if not paths and not string.find(text, "://", 1, true) then
 		return text
@@ -219,11 +265,32 @@ end
 -- plain text). Markdown in what they typed is the one cost: "*a* https://x"
 -- shows "a" in italics.
 function M.plain(text: string): string?
-	local linked = M.linkify(text)
+	local linked = M.linkify(text, true)
 	if linked == text and not string.find(text, "%[[^%]]+%]%(%a+[a-zA-Z0-9+.-]*://[^%s%)]+%)") then
 		return nil
 	end
 	return linked
+end
+
+-- Whether an address names a thing in another app (applink.luau): a topic's
+-- link may be one, and a tap on it goes through M.on_link like any other.
+function M.app(url: any): boolean
+	return applink.is(url) and applink.parse(url) ~= nil
+end
+
+-- Why a card's link is words and not a button on this device (an app that
+-- is not on it), or nil.
+function M.unavailable(url: any): string?
+	return if applink.is(url) then applink.unavailable(url) else nil
+end
+
+-- The web address a held link offers: itself, or for a thing in another app
+-- the same thing on the web. Nil when there is none.
+function M.held(url: any): string?
+	if applink.is(url) then
+		return applink.web(url)
+	end
+	return if type(url) == "string" then url else nil
 end
 
 -- Whether a tapped link may be opened: http or https with a host. (The
@@ -237,26 +304,35 @@ function M.allowed(url: string): boolean
 	return (scheme == "http" or scheme == "https") and string.find(url, "^%a+://%w") ~= nil
 end
 
--- A link in a text node was tapped, or held (hold = true), on a host that
--- reports link taps instead of opening them itself (app.on_link). Only web
--- links open; a hold copies the address. toast(text, is_error) tells the
--- owner what happened when it is not what they asked for, or is a copy.
+-- The web addresses in text (bare or a Markdown link's target), in order.
+function M.found(text: string): { string }
+	local out: { string } = {}
+	for url in string.gmatch(M.linkify(text), "%]%((https?://[^%)%s]+)%)") do
+		-- (A place in the app is not an address to copy or open on the Mac,
+		-- nor is a thing in another app under the name a host knows it by.)
+		if not deeplink.is(url) and not applink.is(url) then
+			table.insert(out, url)
+		end
+	end
+	return out
+end
+
+-- A link in a text node was tapped, on a host that reports link taps instead
+-- of opening them itself (app.on_link). Only web links open (a hold is the
+-- menu's: linkmenu.luau). toast(text, is_error) tells the owner what
+-- happened when it is not what they asked for.
 function M.on_link(ev: any, toast: (string, boolean?) -> ())
 	local url = if type(ev) == "table" and type(ev.url) == "string" then ev.url else ""
-	if not M.allowed(url) then
-		toast("Only web links open from here", true)
+	if deeplink.is(url) then
+		deeplink.tap(url, toast)
 		return
 	end
-	if ev.hold == true then
-		if host.set_clipboard == nil then
-			toast("Update the app to copy links", true)
-			return
-		end
-		host.set_clipboard({ text = url }, function(res: any)
-			local ok = type(res) == "table" and res.ok == true
-			toast(if ok then "Link copied" else "Could not copy the link", not ok)
-			host.invalidate()
-		end)
+	if applink.is(url) then
+		applink.open(url, toast, ev.topic)
+		return
+	end
+	if not M.allowed(url) then
+		toast("Only web links open from here", true)
 		return
 	end
 	if host.open == nil then

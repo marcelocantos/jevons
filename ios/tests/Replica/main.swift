@@ -149,8 +149,135 @@ func outgoing() async throws {
     check("and every row is there: \(held)", held.count == 3)
 }
 
+/// The pad's SQL policy (PadSQL.h) as iOS runs it: a module's write runs sqlpipe's size-check
+/// triggers, and no name a module writes passes for one (Android: PadTriggerPolicyTest).
+@MainActor
+func policy() throws {
+    let rows = try OutgoingRows(path: ":memory:", ddl: ddl)
+    let write = "w,message"
+    _ = try rows.scoped("INSERT INTO message (text) VALUES (?)", ["a"], write)
+    check("a module write runs sqlpipe's checks", rows.changes == 1)
+    let big = Data(count: 64 << 20)
+    for sql in ["INSERT INTO message (text) VALUES (?)", "UPDATE message SET text = ?"] {
+        do {
+            _ = try rows.scoped(sql, [big], write)
+            check("a 64 MiB row is refused: \(sql)", false)
+        } catch {
+            check("\(sql): \(error)", "\(error)".contains("more than one message carries"))
+        }
+    }
+    let call = "sqlpipe_row_fits('message', 1, 5, 'x')"
+    var refused = ["SELECT typeof(1)", "PRAGMA main.schema_version", "SELECT \(call)"]
+    for name in ["sqlpipe_fits_c", "SQLPIPE_FITS_C", "\"sqlpipe_fits_c\"", "[sqlpipe_fits_c]", "`sqlpipe_fits_c`"] {
+        refused.append("WITH \(name) AS (SELECT \(call) AS v) SELECT v FROM \(name)")
+    }
+    for scope in [write, "r,message"] {
+        for sql in refused {
+            do {
+                _ = try rows.scoped(sql, [], scope)
+                check("\(scope) ran \(sql)", false)
+            } catch {
+                let why = "\(error)"
+                check("\(sql): \(why)", why.contains("not authorized") || why.contains("prohibited"))
+            }
+        }
+    }
+}
+
+/// A module's table declarations (PadSchema.h) as iOS runs them (Android: PadSchemaGuardTest).
+@MainActor
+func declarations() throws {
+    // TMPDIR first: FileManager's temporary folder is the system's whatever TMPDIR says, and the
+    // gate's test sandbox (scripts/sandbox.py) lets a test write only its own.
+    let temporary = ProcessInfo.processInfo.environment["TMPDIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+        ?? FileManager.default.temporaryDirectory
+    let directory = temporary.appendingPathComponent("pad-schema-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    var device = try DeviceSync(pad: "lab", directory: directory)
+    let setting = "CREATE TABLE setting (pk INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, value TEXT)"
+    _ = try device.schema([setting])
+    func refused(_ statements: [String]) throws {
+        do {
+            _ = try device.schema(statements)
+            check("accepted: \(statements)", false)
+        } catch {
+            check("why: \(error)", "\(error)".hasPrefix("device_schema: "))
+        }
+        // The open database, and one opened afresh, both work, and nothing of it is there.
+        let write = "INSERT OR REPLACE INTO setting (name, value) VALUES ('a', '1')"
+        do {
+            check("the open database works after \(statements)", try device.exec(write, []) == 1)
+            device = try DeviceSync(pad: "lab", directory: directory)
+            _ = try device.schema([setting])
+            check("the database opens after \(statements)", try device.exec(write, []) == 1)
+            check("nothing was added by \(statements)", (try? device.query("SELECT pk FROM extra", [])) == nil
+                && (try? device.query("SELECT extra_at FROM setting", [])) == nil)
+        } catch {
+            check("after \(statements): \(error)", false)
+        }
+    }
+    let calls = ["sqlpipe_row_fits('setting', 1, 5, 'x')", "hex(1)", "typeof(1)", "randomblob(8)", "zeroblob(1)",
+                 "nobody_registered(1)"]
+    let grown = "CREATE TABLE setting (pk INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, value TEXT, "
+    for call in calls {
+        try refused(["CREATE TABLE extra (pk INTEGER PRIMARY KEY, c TEXT, CHECK (\(call) IS NOT NULL OR c IS NULL))"])
+        try refused(["CREATE TABLE extra (pk INTEGER PRIMARY KEY, c DEFAULT (\(call)))"])
+        try refused(["CREATE TABLE extra (pk INTEGER PRIMARY KEY, c TEXT, g AS (\(call)))"])
+        try refused(["CREATE TABLE extra (pk INTEGER PRIMARY KEY, c TEXT, g TEXT AS (\(call)) STORED)"])
+        try refused([grown + "extra_at DEFAULT (\(call)))"])
+    }
+    try refused([grown + "extra_at \"TEXT DEFAULT (hex(1))\")"])
+    try refused([grown + "extra_at \"TEXT CHECK (hex(extra_at) IS NOT NULL)\")"])
+    // SQLite takes these, sqlpipe does not: only the trial sqlpipe open on the changed copy refuses them.
+    try refused(["CREATE TABLE extra (a TEXT, b TEXT, PRIMARY KEY (a, b))"])
+    try refused(["CREATE TABLE extra (pk INTEGER PRIMARY KEY, c TEXT) WITHOUT ROWID"])
+    try refused(["CREATE TABLE extra (pk INTEGER PRIMARY KEY, rowid TEXT)"])
+    // A reason cut to fit its buffer ends on a whole character.
+    let long = "t" + String(repeating: "x", count: 483)
+    do {
+        _ = try device.schema(["CREATE TABLE \(long) (pk INTEGER PRIMARY KEY) " + String(repeating: "\u{1F600}", count: 8)])
+        check("accepted a syntax error", false)
+    } catch {
+        check("the reason ends on a whole character: \(error)", "\(error)" == "device_schema: \(long): unknown table option: ")
+    }
+    try refused(["CREATE TABLE sqlpipe_mine (pk INTEGER PRIMARY KEY)"])
+    try refused(["CREATE TABLE extra (pk INTEGER PRIMARY KEY); DELETE FROM setting"])
+    try refused(["CREATE TABLE extra (pk INTEGER PRIMARY KEY)",
+                 grown + "must TEXT NOT NULL)"])
+
+    let extra = "CREATE TABLE extra (pk INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK (length(kind) = 1), n INTEGER NOT NULL DEFAULT -1)"
+    let more = grown + "at INTEGER NOT NULL DEFAULT 0, \"two words\" TEXT DEFAULT 'x')"
+    check("plain declarations are applied", try device.schema([extra, more]))
+    check("and only once", try !device.schema([extra, more]))
+    check("and written", try device.exec("INSERT INTO extra (kind) VALUES ('a')", []) == 1)
+
+    let facts = try String(contentsOfFile: "../internal/padmod/bundle/facts.luau", encoding: .utf8)
+    let block = facts.components(separatedBy: "local TABLES = {")[1].components(separatedBy: "\n}")[0]
+    let tables = block.components(separatedBy: "[[").dropFirst().compactMap { part -> String? in
+        let statement = part.components(separatedBy: "]]")[0]
+        return statement.hasPrefix("CREATE TABLE") ? statement : nil
+    }
+    check("the pad's tables are read: \(tables.count)", tables.count > 30)
+    let rows = try OutgoingRows(path: directory.appendingPathComponent("facts.db").path, ddl: ddl)
+    check("the pad's own tables are accepted", try rows.declare(tables))
+
+    do {
+        _ = try device.exec("INSERT INTO setting (name) VALUES ('sqlpipe_fits_x')", [])
+        check("the reserved prefix is refused", false)
+    } catch {
+        check("the refusal names the prefix: \(error)", "\(error)".contains("a prefix reserved for sqlpipe"))
+    }
+    for sql in ["SELECT text FROM message; SELECT 1", "SELECT text FROM message; nonsense"] {
+        check("a watch takes one query: \(sql)", (try? rows.subscribe(sql, scope: "r,message")) == nil)
+    }
+    check("a plain watch is taken", (try? rows.subscribe("SELECT text FROM message;", scope: "r,message")) != nil)
+}
+
 @MainActor
 func run() async {
+    do { try declarations() } catch { failures.append("declarations: \(error)") }
+    do { try policy() } catch { failures.append("policy: \(error)") }
     do { try await replicas() } catch { failures.append("replicas: \(error)") }
     do { try await outgoing() } catch { failures.append("outgoing: \(error)") }
     check("every error sqlpipe gave out was freed", sqlpipe_faults_unfreed == 0)

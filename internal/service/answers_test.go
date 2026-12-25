@@ -37,19 +37,30 @@ func (p topicPad) tap(id, hash, label, text string) {
 	p.sync("device", p.dev)
 }
 
-func (p topicPad) oldTap(request, key, hash string) string {
+func (p topicPad) oldTap(key, hash string) string {
 	p.t.Helper()
-	return p.replay(request, key, hash, "By the river.")
+	return p.replay(key, hash, "By the river.")
 }
 
-func (p topicPad) replay(request, key, hash, text string) string {
+// replay answers as a pad does, by an owner_message row with the answer's
+// columns and no option named (key is its id; a row already there is the
+// same answer again), and says what became of it, as the request path once
+// did: "200" landed, "409" refused, "" not decided yet.
+func (p topicPad) replay(key, hash, text string) string {
 	p.t.Helper()
-	body := encoded(record{"method": "POST", "path": "/v1/thread/send", "body": record{"key": key, "thread": "scratch", "text": text, "topic": record{"id": "lunch", "title": "Lunch", "ask_hash": hash}}})
-	p.dev.write(p.t, "INSERT INTO pad_state(pad_id,key,value,at) VALUES('pad',?,?,CAST(unixepoch('subsec')*1000 AS INTEGER))", "request/"+request, body)
+	p.dev.write(p.t, "INSERT INTO owner_message(id,thread_id,text,written_at,topic_id,ask_hash) VALUES(?,'scratch',?,?,'lunch',?) ON CONFLICT(id) DO NOTHING", key, text, time.Now().UnixMilli(), hash)
 	p.sync("device", p.dev)
 	p.sync("chat", p.chat)
-	status, _ := ackOf(p.t, p.chat, request)
-	return status
+	quoted := "'" + strings.ReplaceAll(key, "'", "''") + "'"
+	landed := p.chat.column(p.t, "SELECT t3_message_id != '' FROM landing WHERE owner_message="+quoted)
+	refused := p.chat.column(p.t, "SELECT refused != '' FROM landing WHERE owner_message="+quoted)
+	switch {
+	case len(landed) == 1 && landed[0] == "1":
+		return "200"
+	case len(refused) == 1 && refused[0] == "1":
+		return "409"
+	}
+	return ""
 }
 
 func TestOneAnswerAcrossPads(t *testing.T) {
@@ -70,6 +81,48 @@ func TestOneAnswerAcrossPads(t *testing.T) {
 	b.check("SELECT answered_hash FROM topic", hash)
 }
 
+func TestCommandDoneAcrossPadsAndRestart(t *testing.T) {
+	f := newFakeT3(t)
+	a, b := twoPads(t, f)
+	cfg := f.server.config
+	cfg.TerminalDevices = []string{a.id, b.id}
+	if err := save(filepath.Join(f.server.registry.Root, "jevons.json"), cfg); err != nil {
+		t.Fatal(err)
+	}
+	serveAgain(t, &f, &a, &b)
+	card := lunchQuestion("Where?")
+	card["detail"] = "```sh run\nprintf ready\n```"
+	showLunch(t, f, a, card)
+	token := terminalDonePrefix + a.chat.scalar(t, "SELECT hash FROM terminal_block WHERE run=1")
+	words := "Done: `printf ready`"
+	if got := a.replay("done", token, words); got != "200" {
+		t.Fatalf("Done landed as %q", got)
+	}
+	a.check("SELECT done FROM terminal_block WHERE run=1", "1")
+	b.check("SELECT done FROM terminal_block WHERE run=1", "1")
+	if got := b.replay("another-pad", token, words); got != "200" {
+		t.Fatalf("second tap landed as %q", got)
+	}
+	s := serveAgain(t, &f, &a, &b)
+	projectTopics(t, s)
+	a.check("SELECT done FROM terminal_block WHERE run=1", "1")
+	a.check("SELECT answered_hash FROM topic WHERE id='lunch'", "")
+	if got := a.replay("after-restart", token, words); got != "200" {
+		t.Fatalf("tap after restart landed as %q", got)
+	}
+	if got := f.landed.Load(); got != 1 {
+		t.Fatalf("Done sent %d messages, want one", got)
+	}
+	select {
+	case msg := <-f.messages:
+		if !strings.Contains(msg, "[topic lunch]") || !strings.Contains(msg, words) {
+			t.Fatalf("unexpected Done message %q", msg)
+		}
+	default:
+		t.Fatal("missing Done message")
+	}
+}
+
 func TestReplayedChildKeepsItsIdentity(t *testing.T) {
 	f := newFakeT3(t)
 	a, b := twoPads(t, f)
@@ -78,8 +131,8 @@ func TestReplayedChildKeepsItsIdentity(t *testing.T) {
 	card := record{"id": "lunch", "title": "Lunch", "state": "waiting_on_owner", "asks": []record{child}}
 	showLunch(t, f, a, card)
 	h := a.chat.scalar(t, "SELECT json_extract(asks,'$[0].ask_hash') FROM topic")
-	for _, req := range []string{"first", "again"} {
-		if got := a.oldTap(req, "original", h); got != "200" {
+	for range 2 {
+		if got := a.oldTap("original", h); got != "200" {
 			t.Fatal(got)
 		}
 	}
@@ -186,13 +239,13 @@ func TestEarlierPadCanAnswerUnchangedQuestion(t *testing.T) {
 	card := lunchQuestion("Where?")
 	h := showLunch(t, f, a, card)
 	old := digest(encoded(card))
-	if got := a.oldTap("old", "one", old); got != "200" {
+	if got := a.oldTap("one", old); got != "200" {
 		t.Fatal("unchanged question refused", got)
 	}
 	expectAnswered(t, a, b, h)
 	newer := lunchQuestion("When?")
 	showLunch(t, f, b, newer)
-	if got := b.oldTap("stale", "two", digest(encoded(lunchQuestion("Which?")))); got != "409" {
+	if got := b.oldTap("two", digest(encoded(lunchQuestion("Which?")))); got != "409" {
 		t.Fatal("stale choice allowed", got)
 	}
 	b.check("SELECT answered_hash FROM topic", "")
@@ -260,6 +313,18 @@ func TestSimultaneousAnswers(t *testing.T) {
 		close(start)
 		<-done
 		<-done
+		// Each pad's exchange sends its own tap, but only once every earlier
+		// unsettled word on the thread is decided (submission.go, behind), and
+		// the other pad's tap, or the last round's loser, can be that word. So
+		// both exchanges can end with neither tap sent, which the next
+		// exchanges then do: one send, not none and not two. Exchange until it
+		// is there, then once more for a second that must not come.
+		for tries := 0; int(f.landed.Load()) < i+1 && tries < 50; tries++ {
+			a.sync("device", a.dev)
+			b.sync("device", b.dev)
+		}
+		a.sync("device", a.dev)
+		b.sync("device", b.dev)
 		if int(f.landed.Load()) != i+1 {
 			t.Fatalf("round %d: %d deliveries", i, f.landed.Load())
 		}
@@ -296,7 +361,7 @@ func TestAnswerSequences(t *testing.T) {
 					serveAgain(t, &f, &a, &b)
 				case 3:
 					if previous != "" {
-						if status := origin.replay(fmt.Sprint("replay", step), previous, token, words); status != "200" {
+						if status := origin.replay(previous, token, words); status != "200" {
 							t.Fatalf("step %d: original answer returned %s", step, status)
 						}
 					}
@@ -316,7 +381,7 @@ func TestAnswerSequences(t *testing.T) {
 					if !answered[n] {
 						select {
 						case msg := <-f.messages:
-							if !strings.HasSuffix(strings.TrimSuffix(msg, "\n[topic lunch]"), fmt.Sprint("stop ", n)) {
+							if !strings.HasSuffix(strings.TrimSuffix(stripRef(msg), "\n[topic lunch]"), fmt.Sprint("stop ", n)) {
 								t.Fatalf("step %d: unexpected send %s", step, msg)
 							}
 						default:
@@ -520,15 +585,15 @@ func TestEarlierPadIdentifiesOneChildAndItsFollowups(t *testing.T) {
 	showLunch(t, f, a, card)
 	whole := digest(encoded(card))
 	const steps = "The park. › Time: At noon. › East"
-	if got := a.replay("first", "one", whole, "Where?: "+steps); got != "200" {
+	if got := a.replay("one", whole, "Where?: "+steps); got != "200" {
 		t.Fatal("refused the complete path", got)
 	}
 	b.check("SELECT json_extract(asks,'$[0].answer') IS NOT NULL FROM topic", "1")
 	b.check("SELECT json_extract(asks,'$[1].answer') IS NULL FROM topic", "1")
-	if got := b.replay("short", "bad", whole, "Where else?: The park."); got != "409" {
+	if got := b.replay("bad", whole, "Where else?: The park."); got != "409" {
 		t.Fatal("accepted an incomplete path", got)
 	}
-	if got := b.replay("second", "two", whole, "Where else?: "+steps); got != "200" {
+	if got := b.replay("two", whole, "Where else?: "+steps); got != "200" {
 		t.Fatal("lost the sibling", got)
 	}
 	if f.landed.Load() != 2 {
@@ -772,7 +837,7 @@ func TestLiveThemeTokenStillWorks(t *testing.T) {
 	old := digest(encoded(card))
 	card["kind"] = "theme"
 	h := showLunch(t, f, a, card)
-	if got := a.oldTap("old", "one", old); got != "200" {
+	if got := a.oldTap("one", old); got != "200" {
 		t.Fatal("the live pad's theme token was refused", got)
 	}
 	expectAnswered(t, a, b, h)
@@ -791,7 +856,7 @@ func parkedExchange(t *testing.T, f fakeT3, mode string, first func()) func() {
 	case <-f.blocked:
 	case <-done:
 		t.Fatal("the first exchange did not wait on T3")
-	case <-time.After(5 * time.Second):
+	case <-time.After(patience):
 		t.Fatal("the first exchange did not reach T3")
 	}
 	return release
@@ -803,7 +868,7 @@ func finishWhileParked(t *testing.T, release func(), other func()) {
 	go func() { defer close(done); other() }()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(patience):
 		release()
 		<-done
 		t.Fatal("the second pad's exchange was blocked until T3 was released")
@@ -881,7 +946,7 @@ func TestIndependentPadWhileAnswerIsChecked(t *testing.T) {
 				f.thread.Lock()
 				answers := 0
 				for _, item := range f.thread.items {
-					if body, _ := item["text"].(string); strings.HasSuffix(strings.TrimSuffix(body, "\n[topic lunch]"), "By the river.") {
+					if body, _ := item["text"].(string); strings.HasSuffix(strings.TrimSuffix(stripRef(body), "\n[topic lunch]"), "By the river.") {
 						answers++
 					}
 				}

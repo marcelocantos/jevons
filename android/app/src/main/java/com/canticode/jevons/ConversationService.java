@@ -23,6 +23,8 @@ public final class ConversationService extends Service {
   private static final int NOTICE = 7404;
   private static final String CHANNEL = "jevons-conversation";
   private static final String END = "end";
+  /** The notice's key for how the car's mic is opened: CarMic.VOICE_RECOGNITION, or as a call. */
+  static final String CAR_MIC = "car_mic";
   private static int serial;
   // All access is on the main thread, including the platform callbacks.
   private static ConversationService running;
@@ -34,6 +36,7 @@ public final class ConversationService extends Service {
   private PowerManager.WakeLock cpu;
   private boolean focusLost, interrupted, watchingModes;
   private int route;
+  private CarMic carMic;
 
   static boolean holds(PadSession pad) {
     return pad == owner;
@@ -45,10 +48,14 @@ public final class ConversationService extends Service {
 
   static boolean begin(PadSession pad, Map<String, Object> spec) {
     if (holds(pad)) {
-      // The module says again what the notification shows (live or paused).
+      // The module says again what the notification shows (live or paused), and how the car's
+      // mic is to be opened, which can change while the session holds.
+      boolean rerouted = notice != null && !java.util.Objects.equals(notice.get(CAR_MIC), spec.get(CAR_MIC));
       notice = spec;
-      if (running != null)
+      if (running != null) {
         running.getSystemService(NotificationManager.class).notify(NOTICE, running.notification());
+        if (rerouted) running.routeAudio();
+      }
       return true;
     }
     if (owner != null || !PadSession.ACTIVE.equals(pad.lifecycle)
@@ -173,6 +180,8 @@ public final class ConversationService extends Service {
         "jevons:conversation");
     cpu.acquire();
     audio = getSystemService(AudioManager.class);
+    carMic = new CarMic(this, owner.main, this::routeAudio, this::carMicReport);
+    carMic.routed = this::routeToCar;
     audio.registerAudioRecordingCallback(recorders, owner.main);
     audio.registerAudioDeviceCallback(devices, owner.main);
     audio.addOnModeChangedListener(getMainExecutor(), modes);
@@ -206,6 +215,8 @@ public final class ConversationService extends Service {
     if (BuildConfig.LAB) HostLog.i("Conversation", "lab interrupted=" + held + " mode=" + audio.getMode());
     interrupted = held;
     if (held) {
+      // A call takes the car's audio: voice recognition opens again after it.
+      carMic.interrupted();
       // Do not flush a tail containing the start of someone else's call.
       owner.hosted.close();
       owner.speech.close();
@@ -238,11 +249,26 @@ public final class ConversationService extends Service {
   }
 
   private void routeAudio() {
-    if (running != this || interrupted || owner == null) return;
+    if (running != this || interrupted || owner == null || notice == null) return;
     List<AudioDeviceInfo> available = audio.getAvailableCommunicationDevices();
+    boolean recognition = CarMic.VOICE_RECOGNITION.equals(notice.get(CAR_MIC));
     for (Object name : list(notice.get("routes"))) {
       for (AudioDeviceInfo device : available) {
         if (!name.equals(names.get(device.getType()))) continue;
+        // The module asked for the car's mic in voice-recognition mode, and this is a car or
+        // headset (or the lab stands one in): no communication device, which would make it a call.
+        boolean car = recognition
+            && (device.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || carMic.labForced());
+        if (car && carMic.want(device) == CarMic.Use.VOICE_RECOGNITION) {
+          // A communication device left from before (another route, or the car's own once its
+          // link closed) would make Android open the link as a call; routeToCar's stays.
+          if (route != 0 && !(carMic.isOpen() && route == device.getId())) {
+            audio.clearCommunicationDevice();
+            route = 0;
+          }
+          return;
+        }
+        if (!car) carMic.leave();
         AudioDeviceInfo current = audio.getCommunicationDevice();
         if (BuildConfig.LAB) HostLog.i("Conversation", "lab route wanted=" + name + " current="
             + (current == null ? "none" : names.get(current.getType())));
@@ -253,9 +279,35 @@ public final class ConversationService extends Service {
         }
       }
     }
+    carMic.leave();
+  }
+
+  /**
+   * Once the car's voice-recognition audio is open: communication audio goes to it ("system" when
+   * Android routed it there itself, "set" when it had to be asked, "unrouted" when it could not).
+   */
+  private String routeToCar() {
+    AudioDeviceInfo current = audio.getCommunicationDevice();
+    if (current != null && current.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) return "system";
+    for (AudioDeviceInfo d : audio.getAvailableCommunicationDevices())
+      if (d.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO && audio.setCommunicationDevice(d)) {
+        route = d.getId();
+        return "set";
+      }
+    return "unrouted";
+  }
+
+  /** How the car's mic was opened, for the module to log (app.on_car_mic). */
+  private void carMicReport(String used, String reason, String how, int reopens) {
+    HostLog.i("Conversation", "car mic: " + used + " (" + reason + (how.isEmpty() ? "" : ", " + how) + ")");
+    if (running != this || owner == null || owner.vm == null || !owner.vm.defines("on_car_mic")) return;
+    owner.emit("on_car_mic", map("route", used, "reason", reason, "how", how, "reopens", reopens,
+        "mode", audio.getMode(), "asked", carMic == null ? "" : carMic.asked));
   }
 
   private void release() {
+    if (carMic != null) carMic.close();
+    carMic = null;
     if (cpu != null && cpu.isHeld()) cpu.release();
     if (audio != null) {
       audio.unregisterAudioRecordingCallback(recorders);

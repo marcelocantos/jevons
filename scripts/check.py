@@ -3,6 +3,7 @@
 
 """Check the checkout and the contents of signed Jevons builds."""
 
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -106,11 +107,11 @@ def packages():
 # the same change, so the count only moves by a deliberate commit.
 STORAGE_BASELINE = ROOT / "scripts" / "storage-baseline.json"
 STORAGE_PATTERNS = {
-    ".luau": re.compile(r"host\.(?:set_pref|pref|set_journal|journal|files)\s*[(,]"),
+    ".luau": re.compile(r"host\.(?:set_pref|pref|set_journal|journal|files|keychain_get|keychain_set|keychain_delete)\s*[(,]"),
     ".java": re.compile(r"getSharedPreferences\(|\.edit\(\)\.put|new FileOutputStream\(|Files\.write\(|Files\.move\("),
     ".swift": re.compile(r"UserDefaults|\.write\(to:|FileManager\.default\.(?:createFile|moveItem|copyItem)\("),
 }
-STORAGE_ROOTS = ["internal/padmod/bundle", "android/app/src/main/java", "ios/Jevons"]
+STORAGE_ROOTS = ["internal/padmod/bundle", "android/app/src/main/java", "ios/Jevons", "ios/JevonsNotify"]
 
 
 def storage_uses():
@@ -126,6 +127,71 @@ def storage_uses():
     return found
 
 
+# Nothing writes a preference. A module's host.set_pref may only delete (an
+# earlier bundle's value, taken up into a row first), and the hosts write no
+# preference of their own outside the stores below, each approved for the
+# reason given. A fact of the owner's is a row on sqlpipe; what only this run
+# needs is in memory (docs/sqlpipe-model.md, "Two kinds of state"). The
+# counts above can be rewritten; this list can only be changed by editing it
+# here, with the reason beside it.
+PREF_WRITE_ALLOWED = {
+    "android/app/src/main/java/com/canticode/jevons/SecureStore.java": "credentials: the keystore-wrapped tokens (jevons_secure)",
+    "android/app/src/main/java/com/canticode/jevons/DeviceSync.java": "device_install: the install's own identity, which keys its device rows",
+    "android/app/src/main/java/com/canticode/jevons/Speech.java": "jevons.speech muted_streams: a named exception while the speech path is reworked",
+}
+PREF_WRITE = {
+    ".java": re.compile(r"\.edit\(\)\s*\.put\w+\("),
+    ".swift": re.compile(r"\.(?:set|setValue|register|setPersistentDomain)\([^\n]*(?:forKey:|forName:|defaults:|\[)"),
+}
+
+
+def split_arguments(text):
+    """A call's arguments, split at the commas outside any brackets or quotes."""
+    parts, depth, quote, start = [], 0, "", 0
+    for i, c in enumerate(text):
+        if quote:
+            quote = "" if c == quote else quote
+        elif c in "\"'":
+            quote = c
+        elif c in "({[":
+            depth += 1
+        elif c in ")}]":
+            depth -= 1
+        elif c == "," and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return [p.strip() for p in parts if p.strip()]
+
+
+def pref_write_faults(files):
+    """files: (path, text) pairs. The places that write a preference without being approved to."""
+    faults = []
+    for rel, text in files:
+        suffix = Path(rel).suffix
+        if suffix == ".luau":
+            for m in re.finditer(r"host\.set_pref\s*\(", text):
+                args = split_arguments(call_arguments(text, m.end())[:-1])
+                if len(args) != 2 or args[1] != "nil":
+                    faults.append("%s:%d: host.set_pref writes (only host.set_pref(key, nil) is allowed)" % (rel, text.count("\n", 0, m.start()) + 1))
+        elif suffix in PREF_WRITE and rel not in PREF_WRITE_ALLOWED and (suffix != ".swift" or "UserDefaults" in text):
+            for m in PREF_WRITE[suffix].finditer(text):
+                faults.append("%s:%d: writes a preference (%s)" % (rel, text.count("\n", 0, m.start()) + 1, m.group(0).strip()))
+    return faults
+
+
+def preference_writes():
+    files = []
+    for top in STORAGE_ROOTS:
+        for path in sorted((ROOT / top).rglob("*")):
+            if path.suffix in (".luau", ".java", ".swift") and path.is_file():
+                files.append((str(path.relative_to(ROOT)), path.read_text(encoding="utf-8", errors="replace")))
+    faults = pref_write_faults(files)
+    require(not faults, "Device preferences are written outside the approved stores (docs/sqlpipe-model.md, \"Two kinds of state\"):\n  "
+            + "\n  ".join(faults) + "\nShared state goes on sqlpipe, local state in memory; rewriting the storage baseline does not allow a write. "
+            "A credential store is added to PREF_WRITE_ALLOWED in scripts/check.py with its reason.")
+
+
 def storage():
     import json
     # A reaction is a fact about a message, shared by the owner's devices
@@ -135,6 +201,19 @@ def storage():
     react = ROOT / "internal/padmod/bundle/reactions.luau"
     n = len(STORAGE_PATTERNS[".luau"].findall(react.read_text(encoding="utf-8")))
     require(n == 0, "reactions.luau stores a fact outside sqlpipe (%d uses); a reaction is a row, and rewriting the baseline does not allow it" % n)
+    # The keystore is for credentials, and no module has one of its own: the
+    # pad's token goes through host.set_pad_token. A module that writes it
+    # keeps app state on the device outside sqlpipe (car mode's choice did,
+    # 2026-12-23), so no module may, and rewriting the baseline does not
+    # allow it. A module may still read and delete what an earlier bundle
+    # kept there, to move it to its facts; those uses are in the baseline.
+    keystore_write = re.compile(r"host\.keychain_set\b")
+    wrote = sorted(str(path.relative_to(ROOT)) for path in (ROOT / "internal/padmod/bundle").rglob("*.luau")
+                   if keystore_write.search(path.read_text(encoding="utf-8")))
+    require(not wrote, "A module writes the keystore (host.keychain_set) in " + ", ".join(wrote)
+            + ": app state is a fact on sqlpipe or lives in memory (docs/sqlpipe-model.md, \"Two kinds of state\"), "
+            "and rewriting the baseline does not allow it")
+    preference_writes()
     found = storage_uses()
     if len(sys.argv) > 2 and sys.argv[2] == "--write":
         STORAGE_BASELINE.write_text(json.dumps(found, indent=1, sort_keys=True) + "\n")
@@ -235,6 +314,49 @@ def clocks():
     print("Clocks: read only in clock.luau; no boot-clock stamp written")
 
 
+# A Go test that waits by the clock (time.Sleep, time.After, time.Tick) passes or fails by how busy
+# the machine is: the gate's own machine runs at load 100 to 300, where a stall of seconds is normal
+# (patience_test.go; 🎯T1486; cv 8303, 8351, 8388). The way to wait is for the event, with patience as
+# the bound. The waits that remain are counted per file in test_clocks.json, and the count moves only
+# by a deliberate commit, either way: a new wait is a fault until it is argued, and a removed one is
+# banked so that it cannot come back unseen. `check.py test-clocks --update` rewrites the file.
+TEST_CLOCKS = ROOT / "scripts" / "test_clocks.json"
+WAIT_BY_CLOCK = re.compile(r"\btime\.(?:Sleep|After|Tick)\(")
+
+
+def clock_waits(files):
+    """{path: waits by the clock} for the given (path, text) pairs, comments left out, files with none left out."""
+    counts = {}
+    for path, text in files:
+        n = sum(len(WAIT_BY_CLOCK.findall(line.split("//", 1)[0])) for line in text.splitlines())
+        if n:
+            counts[path] = n
+    return dict(sorted(counts.items()))
+
+
+def test_clock_faults(now, banked):
+    faults = []
+    for path in sorted(set(now) | set(banked)):
+        have, was = now.get(path, 0), banked.get(path, 0)
+        if have > was:
+            faults.append(f"{path}: {have} waits by the clock, {was} banked: wait for the event instead (patience_test.go), or argue for it and update the baseline")
+        elif have < was:
+            faults.append(f"{path}: {have} waits by the clock, {was} banked: bank the gain with --update")
+    return faults
+
+
+def test_clocks():
+    now = clock_waits((str(p.relative_to(ROOT)), p.read_text(encoding="utf-8")) for p in sorted((ROOT / "internal").rglob("*_test.go")))
+    if "--update" in sys.argv:
+        TEST_CLOCKS.write_text(json.dumps(now, indent=2) + "\n", encoding="utf-8")
+        print("Test clocks: baseline written,", sum(now.values()), "waits in", len(now), "files")
+        return
+    banked = json.loads(TEST_CLOCKS.read_text(encoding="utf-8"))
+    faults = test_clock_faults(now, banked)
+    require(not faults, "Go tests that wait by the clock:\n  " + "\n  ".join(faults) + "\n(scripts/check.py test-clocks --update banks a change)")
+    print("Test clocks:", sum(now.values()), "waits by the clock in", len(now), "files, as banked")
+
+
 # Every native log line reaches the owner's Mac (HostLog ships it). A direct
 # android.util.Log, System.out/err or printStackTrace writes only to logcat on
 # the device, where nobody reads it. HostLog is the one file that may call Log.
@@ -303,4 +425,4 @@ def logs():
 
 
 if __name__ == "__main__":
-    {"origin": check_origin, "source": source, "packages": packages, "storage": storage, "clocks": clocks, "voice-audio": voice_audio, "logs": logs}[sys.argv[1]]()
+    {"origin": check_origin, "source": source, "packages": packages, "storage": storage, "clocks": clocks, "test-clocks": test_clocks, "voice-audio": voice_audio, "logs": logs}[sys.argv[1]]()

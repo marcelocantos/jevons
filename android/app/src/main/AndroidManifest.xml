@@ -17,6 +17,10 @@
          build (🎯T157, host.permission): haptic patterns, network state, being told
          of a screenshot, audio routing. -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- The fingerprint prompt of a step-up approval (StepUp, docs/design/step-up.md). -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <!-- The fingerprint's confirm screen hides other apps' overlays (StepUpConfirm). -->
+    <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.DETECT_SCREEN_CAPTURE" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
@@ -90,6 +94,16 @@
         android:usesCleartextTraffic="${cleartext}" android:supportsRtl="true"
         android:enableOnBackInvokedCallback="true">
         <meta-data android:name="com.google.android.geo.API_KEY" android:value="@string/native_map_key" />
+        <!-- Closed-app wake (SyncWake): the address is fetched only when the service says it can
+             wake this device, and nothing is reported to Firebase. -->
+        <meta-data android:name="firebase_messaging_auto_init_enabled" android:value="false" />
+        <meta-data android:name="firebase_analytics_collection_deactivated" android:value="true" />
+        <meta-data android:name="delivery_metrics_exported_to_big_query_enabled" android:value="false" />
+        <service android:name=".SyncWake" android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
         <!-- singleTask: a share or a link from another app reaches the one running activity
              (onNewIntent) instead of starting a second copy inside the other app's task. -->
         <receiver android:name=".RegionWake" android:exported="false" />
@@ -126,6 +140,18 @@
                 <data android:mimeType="application/json" />
             </intent-filter>
         </activity>
+        <!-- The home-screen usage widget: a native host surface that draws the usage rows the app's
+             chat replica already holds (UsageWidget). Its job redraws on the clock and syncs once
+             when no session is running; it needs no permission beyond the app's own. -->
+        <receiver android:name=".UsageWidget" android:label="@string/usage_widget_label" android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/usage_widget" />
+        </receiver>
+        <service android:name=".UsageWidgetJob" android:permission="android.permission.BIND_JOB_SERVICE"
+            android:exported="false" />
         <!-- Files handed to other apps: camera output, shares, drags, copied images. -->
         <provider android:name=".SharedFiles" android:authorities="${applicationId}.files"
             android:exported="false" android:grantUriPermissions="true" />

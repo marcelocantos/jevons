@@ -12,8 +12,9 @@
 //   - an exhausted window is an empty bar with a red outline, marker kept;
 //   - a window with no reading is a dashed empty outline, no marker;
 //   - a stale provider's bars are the last known reading in its band colour at
-//     half strength, no outline, no marker; the one stale rule moves a provider
-//     to that look when the served stale_at deadline passes;
+//     half strength, no outline, marker kept (only the fill is dimmed); the one
+//     stale rule moves a provider to that look when the served stale_at deadline
+//     passes;
 //   - every name, vendor and state is the meter's, served: the pad keeps no
 //     name table and no state rule (the source is scanned for them);
 //   - there is no separate look for a window with almost nothing used.
@@ -27,7 +28,7 @@ const contract = JSON.parse(readFileSync(new URL('./pace_contract.json', import.
 const NOW = Date.parse(contract.computed_at) / 1000
 const BAR_TOP = 6
 const BAR_HEIGHT = 28
-const MIN_FILL = 3
+const MIN_FILL = 1.5
 
 const dir = new URL('../../padmod/bundle/', import.meta.url)
 const modules = {}
@@ -144,12 +145,14 @@ for (const label of ['Opus', 'Haiku']) {
   const bar = barOf('Gone')
   assert.ok(bar.dashed && !bar.fill && !bar.tick)
 }
-// Stale: the last known fill in its band colour at half strength, no outline, no marker.
+// Stale: the last known fill in its band colour at half strength, no outline, marker kept.
 const BAND_HEX = { ok: '#10B981', ahead: '#D97706', hot: '#EF4444', under: '#2563EB', locked: '#7C3AED' }
 {
   const stale = windows.findIndex((w) => w.stale)
   const bar = bars[stale]
-  assert.ok(bar.fill && !bar.outline && !bar.tick, 'a stale provider draws the last reading only')
+  assert.ok(bar.fill && !bar.outline, 'a stale provider draws the last reading, with no outline')
+  assert.ok(bar.tick, 'and keeps its pace marker')
+  assert.ok(Math.abs(tickAt(bar) - windows[stale].pace_percent) < 0.01, 'at the served pace')
   assert.equal(bar.fill.fill, BAND_HEX[windows[stale].band] + '80', 'in its band colour, dimmed')
   assert.notEqual(bars[windows.findIndex((w) => w.label === 'Week')].fill.fill.length, bar.fill.fill.length, 'a fresh bar is not dimmed')
 }
@@ -163,9 +166,12 @@ const BAND_HEX = { ok: '#10B981', ahead: '#D97706', hot: '#EF4444', under: '#256
 {
   mono += 20 * 60
   const later = vm.call('meter').ops
-  const claudeTick = later.filter((op) => op.op === 'line')
-  assert.equal(claudeTick.length, 0, 'every marker is gone once every provider is past its deadline')
+  const ticks = later.filter((op) => op.op === 'line').length
+  assert.equal(ticks, ops.filter((op) => op.op === 'line').length, 'a bar going stale keeps its marker')
 }
+// A grey mark is the bar's only sign of a reading that is not current: the
+// meter draws no words (owner, 2026-12-24).
+assert.deepEqual(vm.call('meter').ops.filter((op) => op.op === 'text'), [])
 // The source holds no name table, state rule or provider filter.
 {
   const source = readFileSync(new URL('usage.luau', dir), 'utf8')

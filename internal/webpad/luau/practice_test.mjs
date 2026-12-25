@@ -5,7 +5,22 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { createVM } from '../app/vm.js'
 import { deviceFacts } from './replica.mjs'
+import { follower } from './wallclock.mjs'
+const follow = follower()
 
+// The pad's clock (clock.luau) is the real os.time() when the VM loads plus this test's own elapsed t, and
+// the day's fine-fix budget is keyed by that calendar day. The test moves t by hours, so run in the last
+// ten minutes before local midnight the VM's day rolled over mid-test, the budget reset, and a burst the
+// test counted on never came (600 !== 45; once "undefined !== 1"). Read the real clock as a fixed mid-morning
+// that goes on ticking, so the test sees the same day whenever it is run.
+{
+  const R = Date, real = R.now(), start = new R(2026, 5, 15, 9, 0, 0).getTime()
+  const now = () => start + (R.now() - real)
+  globalThis.Date = class extends R {
+    constructor(...a) { if (a.length) super(...a); else super(now()) }
+    static now() { return now() }
+  }
+}
 const dir = new URL('../../padmod/bundle/', import.meta.url)
 const modules = {}
 for (const f of readdirSync(dir)) if (f.endsWith('.luau')) modules[f.slice(0, -5)] = readFileSync(new URL(f, dir), 'utf8')
@@ -19,7 +34,7 @@ let t = 1000, watch, burst
 const api = {
   ...device.host,
   chat_query: (sql, args) => chat.prepare(sql).all(...(Array.isArray(args) ? args : [])).map(r => ({ ...r })),
-  after: () => 1, cancel: () => {}, now: () => t, invalidate: () => {},
+  after: () => 1, cancel: () => {}, now: () => follow(t), invalidate: () => {},
   region_watch: circles => { watch = circles; return circles.length ? 'watching' : 'off' },
   fix_burst: seconds => { burst = seconds; return '' },
 }

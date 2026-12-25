@@ -700,7 +700,7 @@ final class HostSurface {
         return answer
     }
 
-    /// host.media_session({title?, artist?, actions?} | nil): remote
+    /// host.media_session({title?, artist?, album?, actions?} | nil): remote
     /// commands (earbuds, the lock screen) reach the module as on_system
     /// {source = "media", name = "play" | "pause" | "toggle_play_pause" |
     /// "next_track" | "previous_track" | "stop"}. nil ends it.
@@ -724,9 +724,11 @@ final class HostSurface {
                 return .success
             })
         }
+        // (album shown; art, a display list, is drawn only by the Android host so far.)
         MPNowPlayingInfoCenter.default().nowPlayingInfo = [
             MPMediaItemPropertyTitle: (spec["title"] as? String) ?? "",
             MPMediaItemPropertyArtist: (spec["artist"] as? String) ?? "",
+            MPMediaItemPropertyAlbumTitle: (spec["album"] as? String) ?? "",
         ]
     }
 

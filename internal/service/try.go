@@ -10,6 +10,7 @@ import (
 	"maps"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 )
@@ -77,6 +78,7 @@ var revisionPattern = regexp.MustCompile("^[a-fA-F0-9]{7,40}$")
 type padBuild struct{ Name, App, Bundle, BundleRevision, Service string }
 type trial struct {
 	Since, Checked         time.Time
+	VisibleSince           time.Time
 	Inputs                 string
 	Visible, Arrived, Told bool
 }
@@ -145,6 +147,34 @@ func trialKey(t record) string {
 	return digest(encoded([]any{t["id"], t["commit"], t["device"], t["component"]}))
 }
 
+// assumedWorks is the third answer on every try card (the owner,
+// 2026-12-25): "I will verify it later, so let's just assume it works". It
+// leaves the card as a yes does, and its own words are what reaches the
+// Overseer, so the record never reads as the owner having looked.
+const assumedWorks = "Assume it works, check later"
+
+func isAssumed(option record) bool {
+	return option["send"] == assumedWorks || option["label"] == assumedWorks
+}
+
+// offerAssumed adds that answer to a try card that asks one question with
+// buttons, also one written before the answer existed, so no card has to be
+// recorded again. A card already at the pad's limit keeps its own answers.
+func offerAssumed(topic record) {
+	if topic["purpose"] != "try" || len(askList(topic["asks"])) > 0 {
+		return
+	}
+	options := askList(topic["options"])
+	if len(options) == 0 || len(options) >= cardOptions || slices.ContainsFunc(options, isAssumed) {
+		return
+	}
+	all := make([]any, 0, len(options)+1)
+	for _, o := range options {
+		all = append(all, o)
+	}
+	topic["options"] = append(all, record{"label": assumedWorks, "send": assumedWorks})
+}
+
 func containsBuild(t record, builds map[string]padBuild, bundle string) bool {
 	commit, _ := t["commit"].(string)
 	want := revisions.resolve(commit)
@@ -203,8 +233,16 @@ func (f *topicFeed) checkTrials(ctx context.Context, now time.Time) {
 			next[key] = a
 			continue
 		}
+		// A trial stored before VisibleSince keeps the observation it had:
+		// Checked moves with every bundle update, and the day would never end.
+		if a.Arrived && a.VisibleSince.IsZero() {
+			a.VisibleSince = a.Checked
+		}
 		a.Inputs, a.Checked = inputs, now
 		a.Visible = containsBuild(t, builds, f.server.bundle.Hash)
+		if a.Visible && !a.Arrived {
+			a.VisibleSince = now
+		}
 		if !a.Visible && a.Arrived {
 			// Rollback starts another wait, even after a previous success.
 			a.Since = now

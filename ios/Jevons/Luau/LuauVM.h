@@ -31,6 +31,11 @@ typedef id _Nullable (^LuauHostHandler)(NSString *name, NSArray *args, NSString 
 /// main thread past the system's watchdog.
 @property(nonatomic) double timeLimit;
 
+/// Seconds a call may run by the clock alone, whatever its CPU: 2.5 by
+/// default, the pad's. Only a test sets another, on a machine so busy that a
+/// healthy call is stretched past it; the pad never does.
+@property(nonatomic) double clockCeilingSeconds;
+
 /// Builds a VM whose global `host` table has one function per name, each
 /// dispatched to handler.
 - (instancetype)initWithHostFunctions:(NSArray<NSString *> *)names handler:(LuauHostHandler)handler;

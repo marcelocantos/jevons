@@ -461,6 +461,57 @@ enum MacLab {
                 }
                 output("three replies arrived below; the message being read stayed at \(Int(after.minY))")
                 await screenshot("reader")
+
+                // A reply taller than the view stops with its top in view, which is still the end:
+                // the next message scrolls on. The button goes by the bottom being in view, and
+                // its tap goes there.
+                func atBottom() -> Bool { scroll.contentSize.height - scroll.bounds.height - scroll.contentOffset.y < 12 }
+                func buttonShown() -> Bool { find(runtime.chrome.tree.root?.m, "chat.toend") != nil }
+                func say(_ words: String) async {
+                    field.insertText(words)
+                    await wait("chat.send")
+                    try? await Task.sleep(for: .milliseconds(300))
+                    press("\r", "Command-Return")
+                }
+                guard buttonShown(), let place = frames["chat.toend"] else { fail("scrolled up, no scroll-to-bottom button") }
+                // The count sits on the circle's top-right corner, clear of the chevron in its middle.
+                guard let count = frames["chat.toend.count"], count.midX > place.midX + 8, count.midY < place.midY - 8 else {
+                    fail("the count is not on the button's top-right corner: \(String(describing: frames["chat.toend.count"])) on \(place)")
+                }
+                // In the transcript's bottom right corner, and the only thing there that takes a touch.
+                let view = scroll.convert(scroll.bounds, to: nil)
+                guard place.maxY <= view.maxY, place.maxY > view.maxY - 40, abs(place.maxX - view.maxX) < 20 else {
+                    fail("the button is not in the transcript's bottom right corner: \(place) in \(view)")
+                }
+                guard let under = window.hitTest(CGPoint(x: view.midX, y: view.midY), with: nil), under.isDescendant(of: scroll) else {
+                    fail("a touch on the transcript does not reach it")
+                }
+                guard click(place.midX, place.midY, 1) else { fail("the button takes no click") }
+                try? await Task.sleep(for: .milliseconds(1200))
+                guard atBottom(), !buttonShown() else { fail("the button did not go to the bottom: \(scroll.contentOffset.y) of \(scroll.contentSize.height - scroll.bounds.height), button \(buttonShown())") }
+                let start = "The long answer starts here."
+                let top = scroll.convert(CGPoint(x: 0, y: scroll.contentOffset.y), to: nil).y
+                await say("Answer at length")
+                var tops: [Int] = []
+                for _ in 0..<240 {
+                    try? await Task.sleep(for: .milliseconds(50))
+                    if let line = frames[start] { tops.append(Int(line.minY - top)) }
+                }
+                await screenshot("tall-reply")
+                output("the tall reply's first line was at \(tops.reduce(into: [Int]()) { if $0.last != $1 { $0.append($1) } }) below the transcript's top as it grew")
+                guard let last = tops.last, last >= 0, last < 40, (tops.min() ?? -1) >= 0 else { fail("the tall reply's top left the view: \(tops.min() ?? -1), then \(tops.last ?? -1)") }
+                guard !atBottom(), buttonShown() else { fail("the tall reply's bottom is out of view and there is no button (at the bottom: \(atBottom()))") }
+                await say("After the tall reply")
+                try? await Task.sleep(for: .seconds(3))
+                guard atBottom(), !buttonShown() else { fail("the next message was not scrolled to: \(scroll.contentOffset.y) of \(scroll.contentSize.height - scroll.bounds.height), button \(buttonShown())") }
+                await say("Answer at length")
+                try? await Task.sleep(for: .seconds(11))
+                guard !atBottom(), buttonShown() else { fail("the second tall reply is not at its top") }
+                runtime.action("chat.toend", nil)
+                try? await Task.sleep(for: .milliseconds(1200))
+                guard atBottom(), !buttonShown() else { fail("the button did not go to the tall reply's bottom") }
+                await screenshot("tall-reply-bottom")
+                output("a tall reply kept its top in view, the next message was followed, and the button went to the bottom")
                 output("finished")
                 exit(0)
             }

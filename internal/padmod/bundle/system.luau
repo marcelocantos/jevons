@@ -336,16 +336,24 @@ end
 -- {screen, cpu}.
 --
 -- More than one part of the pad may want it awake at once (car mode, an
--- applet), each by its own holder name: the pad stays awake while any
--- holder wants it, so one letting go never puts another to sleep.
-local awake_holders: { [string]: boolean } = {}
-function M.keep_awake(on: boolean, holder: string?): any
-	awake_holders[holder or "car"] = if on then true else nil
-	on = next(awake_holders) ~= nil
-	local ui = host.system_ui({ keep_awake = on })
+-- applet, the voice), each by its own holder name: the pad stays awake
+-- while any holder wants it, so one letting go never puts another to sleep.
+-- A holder that is screen_only keeps the screen on while the app is in
+-- front and asks nothing of the CPU: it holds nothing once the app is
+-- behind or the device is locked, so it can never keep a pocket awake.
+local awake_holders: { [string]: string } = {}
+function M.keep_awake(on: boolean, holder: string?, screen_only: boolean?): any
+	awake_holders[holder or "car"] = if on then (if screen_only then "screen" else "all") else nil
+	local screen, cpu_wanted = next(awake_holders) ~= nil, false
+	for _, kind in awake_holders do
+		if kind == "all" then cpu_wanted = true end
+	end
+	-- A host without it (iOS has none) cannot keep the screen on; the wake lock,
+	-- where there is one, still keeps listening and speaking going.
+	local ui = if host.system_ui then host.system_ui({ keep_awake = screen }) else nil
 	local cpu = false
 	if M.has("wake_lock") then
-		cpu = host.wake_lock(on) == true
+		cpu = host.wake_lock(cpu_wanted) == true
 	end
 	return { screen = type(ui) == "table" and ui.keep_awake == true, cpu = cpu }
 end
@@ -370,6 +378,31 @@ function M.measure(node: any, constraints: any?): any
 		return nil
 	end
 	return host.measure(node, constraints or {})
+end
+
+-- The most of the screen's height a card on the chat takes.
+local CARD_SHARE = 0.6
+
+-- A card laid on the chat, in a scroll window no taller than itself nor than
+-- CARD_SHARE of the viewport. The chat is a column of fixed height, which the
+-- keyboard shortens: a card laid straight in it was squeezed until the field
+-- being typed into had no height, and Android then took the focus and the
+-- keyboard away. In a window the card keeps its height, what opening the
+-- keyboard changes is the window's height alone, and its buttons can always
+-- be scrolled to.
+function M.window(id: string, node: any): any
+	local sc = if host.screen then host.screen() else nil
+	local limit = if type(sc) == "table" and type(sc.height) == "number" and sc.height > 0 then math.floor(sc.height * CARD_SHARE) else 420
+	-- The chat's own margins take a little of the width: measured a little narrower, a card is
+	-- measured no shorter than it is drawn.
+	local width = if type(sc) == "table" and type(sc.width) == "number" and sc.width > 32 then sc.width - 32 else nil
+	local icons = require("icons")
+	icons.keep(node)
+	icons.resolve(node)
+	local size = M.measure(node, if width then { width = width } else {})
+	-- A measure of nothing is no measure: a window of no height would hide the card.
+	local height = if size and type(size.height) == "number" and size.height > 0 and size.height < limit then math.ceil(size.height) else limit
+	return { type = "scroll", id = id, height = height, max_width = "infinity", children = { node } }
 end
 
 return M

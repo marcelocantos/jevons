@@ -44,6 +44,9 @@ final class ActivityRequests {
   String start(Intent intent, Result result) {
     if (activity == null)
       return NO_WINDOW;
+    // Nothing is opened over an approval's screen (StepUp.showing).
+    if (StepUp.showing())
+      return StepUp.APPROVING;
     int code = code();
     results.put(code, result);
     try {
@@ -79,7 +82,8 @@ final class ActivityRequests {
       else
         missing.add(name);
     }
-    if (missing.isEmpty() || activity == null) {
+    // The system's prompt would come over an approval's screen: not while one is up.
+    if (missing.isEmpty() || activity == null || StepUp.showing()) {
       then.finished(granted);
       return;
     }

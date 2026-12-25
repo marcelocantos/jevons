@@ -1,0 +1,26 @@
+{
+ "about": "The forms a topic's repo may take, as Open on Mac reads it (terminalRepoPath, internal/service/terminal.go) and as the Overseer's record tool checks it (repoProblem, jevons-overseer scripts/runnable-blocks.cjs, which keeps a copy of this file in scripts/record-fixtures/ and fails when the two differ). under_work is the folder under ~/work it names; absolute a full path, which must also lead to a folder inside the home folder; refused a form neither accepts.",
+ "cases": [
+  {"repo": "", "under_work": ""},
+  {"repo": "github.com/squz/gamea2", "under_work": "github.com/squz/gamea2"},
+  {"repo": "github.com/canticode/storetool", "under_work": "github.com/canticode/storetool"},
+  {"repo": "squz/gamea2", "under_work": "github.com/squz/gamea2"},
+  {"repo": "bitbucket.com/team/app", "under_work": "bitbucket.com/team/app"},
+  {"repo": "org/app.v2", "under_work": "github.com/org/app.v2"},
+  {"repo": "/Users/someone/work/github.com/org/app", "absolute": true},
+  {"repo": "/Volumes/Storage/worktrees/app-task", "absolute": true},
+  {"repo": "app", "refused": true},
+  {"repo": "github.com/org", "refused": true},
+  {"repo": "github.com/org/app/sub", "refused": true},
+  {"repo": "org/app/sub", "refused": true},
+  {"repo": "../../etc", "refused": true},
+  {"repo": "org/..", "refused": true},
+  {"repo": "./org/app", "refused": true},
+  {"repo": "org//app", "refused": true},
+  {"repo": "org/app/", "refused": true},
+  {"repo": "org/has space", "refused": true},
+  {"repo": "~/work/github.com/org/app", "refused": true},
+  {"repo": "https://github.com/org/app", "refused": true},
+  {"repo": "org\\app", "refused": true}
+ ]
+}

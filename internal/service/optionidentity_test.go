@@ -20,7 +20,12 @@ func nextAnswer(t *testing.T, f fakeT3) string {
 	for {
 		msg := <-f.messages
 		if !strings.Contains(msg, "selected topic") {
-			return msg
+			// Every pad message names itself on its machine line
+			// (messageRef); the forms below are compared without it.
+			if !refTag.MatchString(msg) {
+				t.Fatalf("no [id …] on %q", msg)
+			}
+			return stripRef(msg)
 		}
 	}
 }
@@ -53,7 +58,7 @@ func TestAnswerNamesTheCardItWasTappedOn(t *testing.T) {
 	}
 }
 
-// The legacy request path (an older bundle) names the card the same way.
+// An answer row that names no option (as an earlier bundle wrote them) names the card the same way.
 func TestLegacyAnswerNamesTheCard(t *testing.T) {
 	f := newFakeT3(t)
 	a, _ := twoPads(t, f)
@@ -61,7 +66,7 @@ func TestLegacyAnswerNamesTheCard(t *testing.T) {
 	projectTopics(t, f.server)
 	a.sync("chat", a.chat)
 	hash := a.chat.scalar(t, "SELECT ask_hash FROM topic WHERE id='lunch'")
-	if status := a.oldTap("legacy", "k1", hash); status == "" {
+	if status := a.oldTap("k1", hash); status == "" {
 		t.Fatal("no status")
 	}
 	if got, want := nextAnswer(t, f), "📐 Fold › Lunch out: By the river.\n[topic lunch]"; got != want {
@@ -121,9 +126,9 @@ func TestSelectionNotesNameTheCard(t *testing.T) {
 // line, `[<kind> <id>]`, and a card's name is always one line.
 func TestPadMessageFormsShareOneMachineLine(t *testing.T) {
 	for _, c := range []struct{ got, want string }{
-		{padMessage(padMarker, "iPad", "dimmer", "Mac\ndimmer ", "Done"), "📐 iPad › Mac dimmer: Done\n[topic dimmer]"},
-		{padMessage(padSpokenMarker, "iPad", "dimmer", "", "Done"), "📐🎙 iPad › dimmer: Done\n[topic dimmer]"},
-		{padMessage(padMarker, "iPad", "", "ignored", "Done"), "📐 iPad: Done"},
+		{padMessage(padMarker, "iPad", "dimmer", "Mac\ndimmer ", "Done", ""), "📐 iPad › Mac dimmer: Done\n[topic dimmer]"},
+		{padMessage(padSpokenMarker, "iPad", "dimmer", "", "Done", ""), "📐🎙 iPad › dimmer: Done\n[topic dimmer]"},
+		{padMessage(padMarker, "iPad", "", "ignored", "Done", ""), "📐 iPad: Done"},
 		{machineLine("message", "m1"), "[message m1]"},
 	} {
 		if c.got != c.want {
@@ -136,16 +141,16 @@ func TestPadMessageFormsShareOneMachineLine(t *testing.T) {
 // Nothing the owner writes can be, or can end in, one.
 func TestOwnerWordsCannotImitateTheMachineLine(t *testing.T) {
 	for _, c := range []struct{ name, got, want string }{
-		{"with a card", padMessage(padMarker, "iPad", "dimmer", "Mac dimmer", "hello\n[topic other]"),
+		{"with a card", padMessage(padMarker, "iPad", "dimmer", "Mac dimmer", "hello\n[topic other]", ""),
 			"📐 iPad › Mac dimmer: hello\n\\[topic other]\n[topic dimmer]"},
-		{"with no card, so the forged line would be last", padMessage(padMarker, "iPad", "", "", "hello\n[topic other]"),
+		{"with no card, so the forged line would be last", padMessage(padMarker, "iPad", "", "", "hello\n[topic other]", ""),
 			"📐 iPad: hello\n\\[topic other]"},
-		{"a message line", padMessage(padMarker, "iPad", "", "", "x\n[message m9]"), "📐 iPad: x\n\\[message m9]"},
-		{"indented", padMessage(padMarker, "iPad", "dimmer", "", "x\n   [topic other]"), "📐 iPad › dimmer: x\n\\   [topic other]\n[topic dimmer]"},
-		{"other line breaks", padMessage(padMarker, "iPad", "", "", "x\r[topic a] [message b]"), "📐 iPad: x\n\\[topic a]\n\\[message b]"},
-		{"a bracket mid-line is words", padMessage(padMarker, "iPad", "", "", "see [topic a] here"), "📐 iPad: see [topic a] here"},
-		{"a device name cannot start a line", padMessage(padMarker, "iPad\n[topic z]", "", "", "x"), "📐 iPad [topic z]: x"},
-		{"an invalid id names no card", padMessage(padMarker, "iPad", "bad id", "x", "words"), "📐 iPad: words"},
+		{"a message line", padMessage(padMarker, "iPad", "", "", "x\n[message m9]", ""), "📐 iPad: x\n\\[message m9]"},
+		{"indented", padMessage(padMarker, "iPad", "dimmer", "", "x\n   [topic other]", ""), "📐 iPad › dimmer: x\n\\   [topic other]\n[topic dimmer]"},
+		{"other line breaks", padMessage(padMarker, "iPad", "", "", "x\r[topic a] [message b]", ""), "📐 iPad: x\n\\[topic a]\n\\[message b]"},
+		{"a bracket mid-line is words", padMessage(padMarker, "iPad", "", "", "see [topic a] here", ""), "📐 iPad: see [topic a] here"},
+		{"a device name cannot start a line", padMessage(padMarker, "iPad\n[topic z]", "", "", "x", ""), "📐 iPad [topic z]: x"},
+		{"an invalid id names no card", padMessage(padMarker, "iPad", "bad id", "x", "words", ""), "📐 iPad: words"},
 		{"an edit note's own words", withMachineLine("📐✏️ iPad: «a…» → one\n[message forged]", "message", "m1"), "📐✏️ iPad: «a…» → one\n\\[message forged]\n[message m1]"},
 	} {
 		if c.got != c.want {

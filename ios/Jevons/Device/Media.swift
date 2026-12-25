@@ -183,10 +183,22 @@ enum Presenter {
         return (scene?.windows.first { $0.isKeyWindow } ?? scene?.windows.first)?.rootViewController
     }
 
-    /// The topmost presented view controller of the main window.
+    /// The view controller a presentation the bundle asked for goes up from: the topmost
+    /// presented one of the main window. nil with no window, and nil while an
+    /// `ExclusivePresentation` is up: nothing the bundle asks for (a photo picker, a share
+    /// sheet, a file dialog, a scanner, a menu) is put over the host's confirmation of what a
+    /// fingerprint is about to approve, where it could hide or stand in for those words. The
+    /// caller answers as it does with no window to show in.
     static var top: UIViewController? {
         var top = root
-        while let presented = top?.presentedViewController { top = presented }
+        while let presented = top?.presentedViewController {
+            if presented is ExclusivePresentation { return nil }
+            top = presented
+        }
         return top
     }
 }
+
+/// A presentation nothing else goes up over while it is on screen (`Presenter.top`): the
+/// host's own confirmation sheet for a step-up (StepUpSheet).
+protocol ExclusivePresentation: AnyObject {}

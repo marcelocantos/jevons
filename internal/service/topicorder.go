@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"sync"
+	"time"
 )
 
 // The topic strip's order is one order across the owner's devices (the
@@ -39,6 +40,17 @@ func openTopicOrder(path string) (*topicOrder, error) {
 	}
 	if o.choices == nil {
 		o.choices = map[string]topicChoice{}
+	}
+	// Held to the clock (heldTime): a pad carries these on.
+	held, now := false, time.Now()
+	for topic, c := range o.choices {
+		if heldTime(&c.At, now) {
+			o.choices[topic] = c
+			held = true
+		}
+	}
+	if held {
+		return o, save(path, o.choices)
 	}
 	return o, nil
 }
@@ -85,10 +97,20 @@ func (l *session) takeTopicChoices() (bool, error) {
 	if l.order == nil || l.device == nil || !l.hasTable(l.device, "topic_selection") {
 		return false, nil
 	}
+	// A selection dated ahead of the clock is not taken either (aheadOfClock):
+	// ordering is only ever a convenience, but taken it would put that topic
+	// first on every device, past the owner's own touches there, for as long
+	// as it was ahead (the owner, 2026-12-18: "Why does tarnby work topic force
+	// itself to the front?"), and the pad it came from is heard again as soon
+	// as its clock is right.
 	at := map[string]int64{}
+	now := time.Now()
 	for r := range l.device.db.Rows("SELECT topic_id, selected_at FROM topic_selection") {
 		if err := r.Err(); err != nil {
 			return false, err
+		}
+		if l.aheadOfClock("topic selection", r.Text(0), r.Int64(1), now) {
+			continue
 		}
 		at[r.Text(0)] = r.Int64(1)
 	}
@@ -127,10 +149,8 @@ func (l *session) writeTopicChoices() error {
 // shareTopicOrder writes the shared order to the database of every open
 // session that holds an older version.
 func (s *Server) shareTopicOrder() {
-	for _, l := range s.openSessions() {
-		l.mu.Lock()
+	for l := range s.eachOpenSession() { // l.mu held, session open
 		err := l.writeTopicChoices()
-		l.mu.Unlock()
 		if err != nil {
 			log.Printf("topic order: %v", err)
 		}

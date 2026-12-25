@@ -63,7 +63,9 @@ func TestRefusedTopicLinksReachTheLogWithoutTheLink(t *testing.T) {
 	}
 	// Cleared, too, goes through the same words.
 	writeTopics(t, f.server, []record{{"id": "walk", "state": "in_progress"}})
+	f.server.topics.mu.Lock()
 	f.server.topics.file = nil
+	f.server.topics.mu.Unlock()
 	time.Sleep(10 * time.Millisecond)
 	if err := f.server.topics.poll(); err != nil {
 		t.Fatal(err)

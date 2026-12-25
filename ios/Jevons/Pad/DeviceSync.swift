@@ -10,6 +10,8 @@ import CSqlpipe
 final class OutgoingRows {
     private let db: OpaquePointer
     private let master: OpaquePointer
+    /// The module's subscriptions on this database (host.device_watch), made at the first one.
+    private var watch: OpaquePointer?
     private var live = false
     /// Goes up when the caller starts over, so that a round still out from before it ends without
     /// calling the rows live.
@@ -42,8 +44,43 @@ final class OutgoingRows {
     }
 
     deinit {
+        if let watch { sqlpipe_query_watch_free(watch) }
         sqlpipe_master_free(master)
         sqlite3_close(db)
+    }
+
+    /// A subscription to a query over the database, kept by sqlpipe's query watch: its own session
+    /// on this connection, so every write through it is seen, whoever made it. The statement is
+    /// first prepared as any module read is, under the module's read scope: one the policy refuses is
+    /// never subscribed. Returns sqlpipe's id for it and its rows now.
+    func subscribe(_ sql: String, scope: String) throws -> WatchRows.Result {
+        var why = [CChar](repeating: 0, count: 512)
+        guard pad_watch_check(db, scope, sql, &why, why.count) != 0 else {
+            throw PadReplica.Failure(description: "device_watch: " + String(cString: why))
+        }
+        if watch == nil {
+            var w: OpaquePointer?
+            try PadReplica.check(sqlpipe_query_watch_new(db, &w))
+            watch = w
+        }
+        var out = sqlpipe_buf()
+        defer { sqlpipe_free_buf(out) }
+        try PadReplica.check(sqlpipe_query_watch_subscribe(watch, sql, &out))
+        return try WatchRows.result(WatchRows.bytes(out))
+    }
+
+    func unsubscribe(_ id: UInt64) {
+        guard let watch else { return }
+        _ = try? PadReplica.check(sqlpipe_query_watch_unsubscribe(watch, id))
+    }
+
+    /// The subscriptions whose rows changed since the last call, and why any query failed.
+    func told() throws -> WatchRows.Told {
+        guard let watch else { return WatchRows.Told(results: [], failures: []) }
+        var out = sqlpipe_buf()
+        defer { sqlpipe_free_buf(out) }
+        try PadReplica.check(sqlpipe_query_watch_notify(watch, &out))
+        return try WatchRows.told(WatchRows.bytes(out))
     }
 
     /// Rows of one statement on this database (host.device_query/exec).
@@ -60,7 +97,7 @@ final class OutgoingRows {
 
     /// The bundle's own tables (DeviceSchema); true when something changed.
     func declare(_ statements: [String]) throws -> Bool {
-        try DeviceSchema.apply(statements) { sql in try PadReplica.rows(db, sql, []) }
+        try DeviceSchema.apply(statements, to: db)
     }
 
     func exec(_ sql: String, _ values: [String] = []) throws {
@@ -150,6 +187,8 @@ final class DeviceSync {
     private var rows: OutgoingRows
     /// The bundle's own tables (host.device_schema), applied on every open.
     private var tables = "", declared: [String] = []
+    /// The database has tables its open master does not know of.
+    private var reopen = false
     private var client: DaemonClient?
     private var session = PadReplica.newSession()
     private var task: Task<Void, Never>?
@@ -183,12 +222,23 @@ final class DeviceSync {
     /// sqlpipe's master tracks the tables it found when it opened, so it
     /// opens again over the new ones, and the service's replica adopts them.
     func schema(_ statements: [String]) throws -> Bool {
-        let changed = try rows.declare(statements)
+        if try rows.declare(statements) { reopen = true }
+        let changed = reopen
+        // The names a module may use are only those of a database that opened over them: an
+        // open that fails leaves them as they were, and the next declaration tries again.
+        if reopen {
+            rows = try OutgoingRows(path: path, ddl: Self.ddl)
+            reopen = false
+        }
         declared = DeviceSchema.merge(declared, statements)
         tables = DeviceSchema.tables(declared)
         guard changed else { return false }
-        rows = try OutgoingRows(path: path, ddl: Self.ddl)
         schedule()
+        // The database opened again holds no subscription: each is made again.
+        for (token, w) in watches {
+            w.id = nil
+            subscribe(token, w)
+        }
         return true
     }
 
@@ -197,7 +247,71 @@ final class DeviceSync {
         _ = try rows.scoped(sql, args, "w" + tables)
         let n = rows.changes
         schedule()
+        if n > 0 { told() }
         return n
+    }
+
+    // MARK: Watches (host.device_watch)
+
+    /// What a watch is told: the rows its query gives now, or nil and why it cannot be watched.
+    typealias Watcher = ([[String: Any]]?, String?) -> Void
+    private final class Watch {
+        let sql: String
+        let watcher: Watcher
+        var id: UInt64?
+        init(_ sql: String, _ watcher: @escaping Watcher) { self.sql = sql; self.watcher = watcher }
+    }
+    private var watches: [Int: Watch] = [:]
+    private var watchTokens = 0
+
+    /// Subscribes a module to a query over its own tables: the watcher is given the rows soon
+    /// after (never inside this call), and again whenever a write through this database changes
+    /// them, whoever made it. Returns the token unwatch takes.
+    func watch(_ sql: String, _ watcher: @escaping Watcher) -> Int {
+        watchTokens += 1
+        let token = watchTokens
+        let w = Watch(sql, watcher)
+        watches[token] = w
+        subscribe(token, w)
+        return token
+    }
+
+    func unwatch(_ token: Int) {
+        guard let w = watches.removeValue(forKey: token), let id = w.id else { return }
+        rows.unsubscribe(id)
+    }
+
+    private func subscribe(_ token: Int, _ w: Watch) {
+        do {
+            let first = try rows.subscribe(w.sql, scope: "r" + tables)
+            w.id = first.id
+            Task { @MainActor [weak self] in
+                if self?.watches[token] === w { w.watcher(first.rows, nil) }
+            }
+        } catch {
+            watches[token] = nil
+            let why = "\(error)"
+            Task { @MainActor in w.watcher(nil, why) }
+        }
+    }
+
+    /// After a write: the watchers whose rows it changed are given them.
+    private func told() {
+        guard !watches.isEmpty else { return }
+        do {
+            let told = try rows.told()
+            for r in told.results {
+                for (token, w) in watches where w.id == r.id {
+                    Task { @MainActor [weak self] in
+                        if self?.watches[token] === w { w.watcher(r.rows, nil) }
+                    }
+                }
+            }
+            for why in told.failures { HostLog.e("device", "a watched query failed: \(why)") }
+        } catch {
+            // Not silent: the module's reads still go to the rows, and the next write tells again.
+            HostLog.e("device", "the watches could not be told of a write: \(error)")
+        }
     }
 
     /// host.device_query(sql, args): rows of this device's own facts.
@@ -225,6 +339,7 @@ final class DeviceSync {
         }
         guard changed else { return false }
         schedule(affectsChat: false)
+        told()
         return true
     }
 
@@ -248,6 +363,7 @@ final class DeviceSync {
                 try rows.exec("DELETE FROM pad_state WHERE pad_id=? AND key=?", [pad, key])
             }
             schedule()
+            told()
             return true
         } catch {
             HostLog.w("device", "Cannot save pad state: \(error)")
@@ -282,6 +398,7 @@ final class DeviceSync {
             return
         }
         schedule(affectsChat: false)
+        told() // (also empties the watch's record of the lines just written)
     }
 
     // Reporting a timeout must not cause another pull and another attempt.
@@ -352,9 +469,10 @@ enum DeviceSchema {
         }.joined()
     }
 
-    /// True when the database changed. `run` executes one statement.
-    static func apply(_ statements: [String], run: (String) throws -> [[String: Any]]) throws -> Bool {
-        var changed = false
+    /// True when the database changed. What a table's expressions may call is checked before
+    /// anything is written (PadSchema.h); a refused declaration changes nothing.
+    static func apply(_ statements: [String], to db: OpaquePointer) throws -> Bool {
+        var names: [String] = []
         for statement in statements {
             let ns = statement as NSString
             guard let m = create.firstMatch(in: statement, range: NSRange(location: 0, length: ns.length)) else {
@@ -365,28 +483,96 @@ enum DeviceSchema {
             if reserved.contains(lower) || lower.hasPrefix("_") || lower.hasPrefix("sqlite_") {
                 throw PadReplica.Failure(description: "device_schema: \(table) is not the bundle's to declare")
             }
-            let body = ns.substring(from: m.range.location + m.range.length)
-            let have = Set(try run("PRAGMA main.table_info(\(table))").compactMap { ($0["name"] as? String)?.lowercased() })
-            if have.isEmpty {
-                _ = try run("CREATE TABLE \(table) (" + body)
-                changed = true
-                continue
-            }
-            // The declared shape, read by SQLite itself from a scratch copy.
-            let scratch = "_declared_" + table
-            _ = try run("DROP TABLE IF EXISTS temp.\(scratch)")
-            _ = try run("CREATE TEMP TABLE \(scratch) (" + body)
-            defer { _ = try? run("DROP TABLE IF EXISTS temp.\(scratch)") }
-            for col in try run("PRAGMA temp.table_info(\(scratch))") {
-                guard let name = col["name"] as? String, !have.contains(name.lowercased()) else { continue }
-                var add = "ALTER TABLE \(table) ADD COLUMN \(name)"
-                if let type = col["type"] as? String, !type.isEmpty { add += " \(type)" }
-                if (col["notnull"] as? Int64 ?? 0) != 0 { add += " NOT NULL" }
-                if let dflt = col["dflt_value"] as? String { add += " DEFAULT \(dflt)" }
-                _ = try run(add)
-                changed = true
+            names.append(table)
+        }
+        let tableCopies = names.map { strdup($0) }, statementCopies = statements.map { strdup($0) }
+        defer { (tableCopies + statementCopies).forEach { free($0) } }
+        var tablePointers: [UnsafePointer<CChar>?] = tableCopies.map { $0.map { UnsafePointer($0) } }
+        var statementPointers: [UnsafePointer<CChar>?] = statementCopies.map { $0.map { UnsafePointer($0) } }
+        var why = [CChar](repeating: 0, count: 512)
+        let changed = pad_declare(db, Int32(statements.count), &tablePointers, &statementPointers, &why, why.count)
+        guard changed >= 0 else { throw PadReplica.Failure(description: "device_schema: " + String(cString: why)) }
+        return changed > 0
+    }
+}
+
+/// sqlpipe's query results at the C boundary (sqlpipe_capi.h, sqlpipe_ffi.h), as the rows a module
+/// is given: a QueryResult is [u64 id][u32 columns][string]...[u32 rows] and then each row's
+/// values, a value a type byte (0 null, 1 integer, 2 real, 3 text, 4 blob) and its bytes; a string
+/// is [u32 length][bytes]. A blob is left out of its row, as a null is: no module table holds one.
+enum WatchRows {
+    struct Result { let id: UInt64; let rows: [[String: Any]] }
+    /// A notification: the results that changed, and why any query failed.
+    struct Told { let results: [Result]; let failures: [String] }
+    struct Short: Error, CustomStringConvertible { var description: String { "a query result was cut short" } }
+
+    static func bytes(_ buf: sqlpipe_buf) -> [UInt8] {
+        guard let p = buf.data, buf.len > 0 else { return [] }
+        return [UInt8](UnsafeBufferPointer(start: p, count: Int(buf.len)))
+    }
+
+    static func result(_ b: [UInt8]) throws -> Result {
+        var at = 0
+        return try read(b, &at)
+    }
+
+    /// [u32 count][QueryResult]..., then, when a query failed, [u32 count]([u64 id][string])...
+    static func told(_ b: [UInt8]) throws -> Told {
+        guard b.count >= 4 else { return Told(results: [], failures: []) }
+        var at = 0
+        var results: [Result] = [], failures: [String] = []
+        for _ in 0..<(try u32(b, &at)) { results.append(try read(b, &at)) }
+        if b.count - at >= 4 {
+            for _ in 0..<(try u32(b, &at)) {
+                _ = try u64(b, &at)
+                failures.append(try string(b, &at))
             }
         }
-        return changed
+        return Told(results: results, failures: failures)
+    }
+
+    private static func read(_ b: [UInt8], _ at: inout Int) throws -> Result {
+        let id = try u64(b, &at)
+        var names: [String] = []
+        for _ in 0..<(try u32(b, &at)) { names.append(try string(b, &at)) }
+        var rows: [[String: Any]] = []
+        for _ in 0..<(try u32(b, &at)) {
+            var row: [String: Any] = [:]
+            for name in names {
+                guard at < b.count else { throw Short() }
+                let kind = b[at]
+                at += 1
+                switch kind {
+                case 1: row[name] = Int64(bitPattern: try u64(b, &at))
+                case 2: row[name] = Double(bitPattern: try u64(b, &at))
+                case 3: row[name] = try string(b, &at)
+                case 4:
+                    let n = Int(try u32(b, &at))
+                    guard at + n <= b.count else { throw Short() }
+                    at += n
+                default: break
+                }
+            }
+            rows.append(row)
+        }
+        return Result(id: id, rows: rows)
+    }
+
+    private static func u32(_ b: [UInt8], _ at: inout Int) throws -> UInt32 {
+        guard at + 4 <= b.count else { throw Short() }
+        defer { at += 4 }
+        return UInt32(b[at]) | UInt32(b[at + 1]) << 8 | UInt32(b[at + 2]) << 16 | UInt32(b[at + 3]) << 24
+    }
+
+    private static func u64(_ b: [UInt8], _ at: inout Int) throws -> UInt64 {
+        let low = UInt64(try u32(b, &at))
+        return low | UInt64(try u32(b, &at)) << 32
+    }
+
+    private static func string(_ b: [UInt8], _ at: inout Int) throws -> String {
+        let n = Int(try u32(b, &at))
+        guard at + n <= b.count else { throw Short() }
+        defer { at += n }
+        return String(decoding: b[at..<at + n], as: UTF8.self)
     }
 }

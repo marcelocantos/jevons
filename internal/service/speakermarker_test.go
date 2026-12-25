@@ -117,7 +117,7 @@ func TestPictureSendCarriesTheSpeakerMarker(t *testing.T) {
 	f.c.sync("chat", chat)
 	f.thread.Lock()
 	defer f.thread.Unlock()
-	if len(f.thread.items) != 1 || f.thread.items[0]["text"] != "📐🎙🔇 Lab: hello" {
+	if len(f.thread.items) != 1 || stripRef(textOf(f.thread.items[0]["text"])) != "📐🎙🔇 Lab: hello" {
 		t.Fatalf("the agent received %v", f.thread.items)
 	}
 }

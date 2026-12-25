@@ -227,7 +227,7 @@ confirm = function(mac: string, token: any)
 				-- never from its own network's.
 				if type(who.address) == "string" and string.sub(who.address, 1, #AP_NET) ~= AP_NET
 					and (who.mac == mac or (row and row.name ~= "" and who.name == row.name)) then
-					module_row(mac, { seen_at = clock.wall_ms(), address = who.address })
+					module_row(mac, { seen_at = clock.choice_ms(), address = who.address })
 					finish(token, "done")
 					return
 				end
@@ -280,7 +280,7 @@ local function configure(token: any, to: string, who: any)
 									fail(token, "The module did not store the passphrase as sent: it may not take one of its characters. It has not been restarted; what it holds would take effect if it were.")
 								else
 									note("restarting")
-									module_row(who.mac, { home_ssid = ssid, sent_at = clock.wall_ms(), seen_at = 0, address = "" })
+									module_row(who.mac, { home_ssid = ssid, sent_at = clock.choice_ms(), seen_at = 0, address = "" })
 									-- A restarting module may not get its answer out.
 									command(token, to, "restart", function(_ok6, _res6)
 										h.wifi_leave()

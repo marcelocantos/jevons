@@ -33,7 +33,10 @@ it does not.
    codes"). A window is used once.
    The allow-list and the window are checked under the registry lock after
    the identity checks, so a revoke that lands meanwhile wins.
-4. The new device gets chat. Any earlier pairing from the same node, and the
+4. The new device is paired with chat on. Where fingerprint approval is set
+   up (`step_up_devices`), it has chat only once an enrolled device's
+   fingerprint approves that pairing (docs/design/step-up.md, "Who is
+   trusted"); until then it is answered as a pairing without chat. Any earlier pairing from the same node, and the
    session the window was waiting for (which may have been paired by code),
    is revoked in the same step, so each device holds one session.
 
@@ -163,29 +166,92 @@ addresses.
 
 ## A lost or stolen device
 
-**One step:** `jevons pad revoke <device id or node id>`, with ids listed
-by `jevons pad list`. Given a device it ends that session; given a node
-it ends every session from that node. Either way the node leaves the
-allow-list, keeps no session (a node off the list has none) and loses any open window, and any live pairing code is
-withdrawn, all under the registry lock, so the device cannot pair again,
-even before a restart and even with a pairing request or a delivered code
-in flight; revoking the device a delivered code was to replace also takes
-that code's node off the list. A device paired with an unbound (typed) code has no node on record;
-revoke its node by id as well when it is on the allow-list. Removing the node in the Tailscale admin console also
-cuts it off from the tailnet altogether.
+**Treat a lost or stolen paired device as urgent.** What a paired device
+sends into the conversation reaches the Overseer thread, and that thread
+runs with full access on the Mac: it can run commands, change files and use
+whatever the owner's account can. So a paired device's token, or the
+unlocked device itself, is as good as a session on the Mac. Revoke it the
+moment it is missing, before looking for it. (An earlier version of this
+note said the Mac was out of a paired device's reach; that is wrong, and
+none of the Open on Mac limits, which apply to the topic buttons, apply to
+a message typed into the conversation.)
+
+### Revoking fast
+
+Any one of these ends a device in one step; use whichever is to hand.
+
+1. **On the Mac:** `jevons revoke` lists the paired devices (id, name, tailnet
+   node); `jevons revoke DEVICE` ends one. DEVICE is its id, its tailnet node
+   id (that ends every session from the node) or its name when only one
+   device has it. The older `jevons pad revoke <device id or node id>` does
+   the same by id.
+2. **From another paired device:** Settings, Devices, Paired devices lists
+   them, and Revoke (then Revoke again, to confirm) on the lost one ends it.
+   This works only from a device named in `revoke_devices` in `jevons.json`
+   (pairing ids, as for `terminal_devices`), and never on the device in your
+   hand: it cannot end itself. The service acts on a fresh tap only, and
+   answers under the device ("Revoked." or why not).
+
+   **List as few devices in `revoke_devices` as you can, ideally one that
+   stays with you.** A device named there can end every other device's
+   pairing, so a stolen one that is named there can revoke the others and keep
+   itself paired: the owner's own phone is then the one cut off. Only the
+   Mac's `jevons revoke` recovers from that: run it for the stolen device first. The list is the pairing
+   ids a lost device is cut off *from*; treat a device on it as being as
+   trusted as the Mac's own command line.
+3. **In Tailscale:** remove the node in the admin console. That cuts it off
+   from the tailnet altogether, so it cannot reach the service at all, but it
+   does not end the pairing; do it as well, not instead.
+
+What a revoke does, at once (the first two together under the registry lock):
+
+- The device's token stops working. Every request is checked against
+  `devices.json`, nothing is cached, so its **very next request** is refused
+  (401); there is nothing to restart and no delay. A request that was already
+  in flight when the revoke landed is not cut short: it may still be answered
+  from the session it had found, until the service drops that session, which
+  it does within two seconds (or at once, for a revoke made from a pad); it
+  then answers 410, and the device is given no new session or conversation
+  file again.
+- Its tailnet node leaves the allow-list, keeps no session (a node off the
+  list has none) and loses any open pairing window, and any live pairing code
+  is withdrawn, so the device cannot pair itself again, even with a pairing
+  request or a delivered code in flight. Revoking the device a delivered code
+  was to replace also takes that code's node off the list. A device paired
+  with an unbound (typed) code has no node on record; revoke its node by id as
+  well when it is on the allow-list.
+- Its conversation (`chat-<hash>.db` and the files sqlite keeps beside it) is
+  deleted, so the history and pictures it was shown are not left on the Mac for
+  a device that is gone. A running service closes the device's session within
+  two seconds and deletes the file again if it was written meanwhile. Only an
+  explicit revoke deletes it: a device that merely pairs again from the same
+  node leaves the old file where it is.
+
+To bring a device back after a revoke, pair it again the usual way; a node
+that was on the allow-list has to be added to it again.
+
+Tokens are not rotated by a revoke because nothing else shares one: each
+device has its own, so revoking one never touches another.
 
 **What it can reach until then:**
 - the one configured conversation: it can read it and send into it as the
-  owner;
+  owner, and what it sends is run by an agent with full access (above);
 - the topics and their answers;
-- hosted dictation and speech, within the daily and monthly caps.
+- hosted dictation and speech, within the daily and monthly caps;
+- the home Wi-Fi's name and passphrase, only if it is named in
+  `wifi_devices` (otherwise the service answers 403).
 
-**What it cannot reach:**
-- other T3 threads;
-- T3 itself;
+**What it cannot reach directly:**
+- other T3 threads, except through the agent it can instruct;
+- T3 itself, except through that agent;
 - the service's credentials (the T3 token and provider keys stay in the
-  Mac's login keychain);
-- the Mac.
+  Mac's login keychain), except through that agent, which runs as the owner.
+
+The common thread: the agent the conversation reaches is the weak point. A
+paired device does not need to break anything to use it; it only needs to be
+unlocked, or its token copied. Whether messages from a paired device should
+reach the agent with less authority than the owner's own is a decision this
+note does not make.
 
 ## Scope
 

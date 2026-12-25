@@ -11,7 +11,10 @@ On a private emulator (never the owner's device):
 - a snooze (snoozed_until in the topic's row) takes it down, though the topic stays listed.
 - swiped away from recents (task removed, activity destroyed) with listening keeping the
   process alive, asks still post and answers still take them down;
-- an answer while the app is dead clears the surviving notification on the next launch.
+- an answer while the app is dead clears the surviving notification on the next launch;
+- an alert the owner dismissed stays dismissed when the app is stopped and started again
+  in a fresh process (the owner, 2026-12-24: "Every time I stop Jevons, I get a flurry of
+  notifications"), and a changed ask still alerts after that.
 
 Needs the lab APK built with LAB_ORIGIN http://127.0.0.1:PORT and bin/jevons. Run:
     uv run --no-project scripts/android_topic_alert_journey.py --serial emulator-5554
@@ -85,6 +88,27 @@ def wait_tag(present, description):
             return last
         time.sleep(1)
     raise AssertionError(f"{description}: tag {TAG} present={TAG in topic_tags(last)}; tags {topic_tags(last)}")
+
+
+def dismiss_shade():
+    """The owner clears the shade, as a swipe or Clear all does."""
+    base.shell("cmd", "statusbar", "expand-notifications", check=False)
+    try:
+        clear = base.wait_for("Clear all in the shade", lambda nodes: next(
+            (n for n in nodes if (n.get("text") or n.get("content-desc") or "").lower() in ("clear all", "clear all notifications")), None))
+        x, y = base.center(clear)
+        base.shell("input", "tap", str(x), str(y))
+    finally:
+        base.shell("cmd", "statusbar", "collapse", check=False)
+
+
+def kill_background():
+    """The system ends the background process; the shade outlives it."""
+    base.shell("am", "kill", PACKAGE)
+    deadline = time.monotonic() + SYNC_WAIT
+    while pid() and time.monotonic() < deadline:
+        time.sleep(0.25)
+    assert not pid(), "background app did not exit"
 
 
 def swipe_away():
@@ -321,6 +345,29 @@ def main():
         wait_tag(False, "the answered alert is removed on cold start")
         assert pid() and pid() != alive, "expected a fresh Jevons process"
         print("PASS cold start cleared the stale alert after an answer while closed", flush=True)
+        # The owner's report: an alert already received and dismissed is raised again by every
+        # fresh process. What the device raised is its own fact (alert_raised), so it is not.
+        base.home()
+        tell(lab, "ask walk Sunday | Where on Boxing Day?")
+        wait_tag(True, "an open ask before the owner dismisses it")
+        dismiss_shade()
+        wait_tag(False, "the owner dismissed the alert")
+        for turn in (1, 2):
+            first = pid()
+            kill_background()
+            base.shell("am", "start", "-n", base.ACTIVITY)
+            base.expect_chat(f"a fresh process, turn {turn}")
+            assert pid() and pid() != first, "expected a fresh Jevons process"
+            base.home()
+            wait_status(host_port, f"synced behind Home, turn {turn}", SYNC_WAIT,
+                        lambda s: s["background"] and s["waiting"])
+            time.sleep(base.SETTLE_SECONDS)
+            assert TAG not in topic_tags(), f"a fresh process raised the dismissed alert again (turn {turn})"
+        print("PASS a dismissed alert stays dismissed across fresh processes", flush=True)
+        tell(lab, "ask walk Sunday | Where on New Year's Day?")
+        wait_tag(True, "a changed ask alerts after the restarts")
+        assert "Where on New Year" in active_text(notification_dump()), "the alert does not carry the changed ask"
+        print("PASS a changed ask still alerts after a restart", flush=True)
         print("shots", SHOTS, flush=True)
     finally:
         if lab is not None and lab.poll() is None:

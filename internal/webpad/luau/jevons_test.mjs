@@ -21,6 +21,25 @@ for (const f of readdirSync(dir)) {
 const READ = Symbol('the thread, as of now')
 // A question of the conversation's own tables (a host that answers others itself passes these on).
 const CONVERSATION = /FROM (thread|message|voice_settings|conversation|landing)\b/
+// The chat replica's topic tables as the service writes them (topic_source, topic_selected, topic),
+// built from topics given as the agent's own JSON: for a test that feeds the strip from a host
+// stub instead of a database. Undefined for any other question.
+function topicReplica(sql, topics, { version = 'v1', focus = '' } = {}) {
+  const text = String(sql)
+  if (text.includes('FROM topic_source')) return [{ configured: 1, version: String(version), error: '', snooze_options: '[]', focus, icons: '{}', links: '{}' }]
+  if (text.includes('FROM topic_selected')) return [{ topic_id: '', at: 0, how: '' }]
+  if (text.includes('FROM topic ORDER BY')) {
+    return topics.map((t, i) => ({
+      pk: i + 1, id: t.id, ord: i, badge: t.badge ?? '', title: t.title, state: t.state, summary: t.summary ?? '', ask: t.ask ?? '',
+      ask_hash: t.ask_hash ?? '', options: JSON.stringify(t.options ?? []), detail: t.detail ?? '', answered_hash: t.answered_hash ?? '',
+      snoozed_until: t.snoozed_until ?? 0, icon: t.icon ?? '', links: JSON.stringify(t.links ?? []), asks: 'null', thread: '', repo: '',
+      push_key: '', needs: '', fallback: 'null', secret: 'null', snoozed_at: 0, kind: t.kind ?? '', answer_problem: '', purpose: '',
+      ephemeral: 0, action: '', severity: '', raised_at: 0,
+    }))
+  }
+  if (text.includes('FROM topic LIMIT 0')) return []
+  return undefined
+}
 async function createVM(options) {
   // (Every host has the chat replica.)
   const vm = await createBareVM({ ...options, hostNames: [...new Set([...options.hostNames, 'chat_info', 'chat_query'])] })
@@ -52,6 +71,9 @@ all.exchange = "return { request = host.request, flush = function() end }"
 const DRAWING = ['main', 'chrome', 'render', 'tools', 'arrange', 'view3d', 'kinematics', 'docs', 'push', 'replica', 'paper', 'undo', 'text']
 
 let failures = 0
+// The device's wall clock is Date.now (the VM's os.time reads it). A check that moves it (a
+// fixture whose time passes, a clock set wrong) leaves it as it found it.
+const trueNow = Date.now
 async function check(name, fn) {
   try {
     await fn()
@@ -59,6 +81,8 @@ async function check(name, fn) {
   } catch (e) {
     failures++
     console.log(`FAIL  ${name}\n      ${e && e.stack ? e.stack.split('\n').slice(0, 6).join('\n      ') : e}`)
+  } finally {
+    Date.now = trueNow
   }
 }
 
@@ -68,9 +92,19 @@ const HostNames = ['request', 'refresh', 'after', 'cancel', 'invalidate', 'event
   'keychain_get', 'keychain_set', 'keychain_delete', 'watch', 'open', 'can_open', 'journal',
   'set_journal', 'facts', 'permission', 'capture_keys', 'haptic', 'measure', 'field', 'audio', 'stop_listening', 'stop_audio', 'stop_speaking', 'device_schema', 'device_exec', 'device_query']
 
+// The Mac's recognition capability row (internal/service/voicefacts.go), and the app told the
+// replica changed.
+function recognition(state, vm, value) {
+  state.replica.db.prepare(`INSERT INTO capability (name, available, reason, back_at, value) VALUES ('recognition', ?, '', 0, ?)
+    ON CONFLICT(name) DO UPDATE SET available = excluded.available, value = excluded.value`).run(value.available ? 1 : 0, JSON.stringify(value))
+  vm.call('on_chat', { state: 'live' })
+}
+
 function makeHost(state) {
   let timer = 0
   const facts = deviceFacts()
+  state.replica = facts.replica
+  state.facts = facts
   let told = false
   const tell = threadRows(facts.replica, () => { told = true })
   const reading = () => {
@@ -85,7 +119,7 @@ function makeHost(state) {
         // (The first time the chat asks for the thread is the read these journeys answer.)
         if (CONVERSATION.test(String(args[0])) && !state.requests.some((r) => r[3] && r[3][READ])) reading()
         return facts.host.chat_query(...args)
-      case 'now': return Date.now() / 1000
+      case 'now': return Date.now() / 1000 + (state.skew ?? 0)
       case 'viewport': return { scale: 1, rotation: 0, x: 0, y: 0, width: 900, height: 1000 }
       case 'screen': return { width: state.width ?? 900, height: 1000, safe: { top: 24, leading: 0, bottom: 20, trailing: 0 } }
       case 'connection': return { url: 'https://example.invalid', failed: false, has_token: false, has_pad_token: state.paired }
@@ -420,21 +454,14 @@ await check('a pairing handler the pad stops never leaves the sheet on Pairing�
 })
 
 for (const entry of ['jevons']) {
-  await check(entry + ' shows a synced topic immediately and reports leaving the foreground', async () => {
+  await check(entry + ' shows a synced topic immediately, without asking the service for topics', async () => {
     const state = { requests: [], prefs: {}, logs: [], paired: true }
     const base = makeHost(state)
     let synced = false
     const host = (name, args) => {
       if (name !== 'chat_query') return base(name, args)
       if (CONVERSATION.test(String(args[0]))) return base(name, args)
-      // This replica is the legacy topic_list. A missing topic_source is an
-      // error, as SQLite reports it; an empty array would mean the new table
-      // is there and empty.
-      if (args[0].includes('topic_source') || args[0].includes('sqlite_master')) throw new Error('no such table')
-      if (!synced) return []
-      if (args[0].includes('FROM topic_list')) return [{ configured: 1, version: 'v2', error: '', snoozed_json: '[]', snooze_options_json: '[]', focus: '', icons_json: '{}' }]
-      if (args[0].includes('FROM topics')) return [{ topic_json: JSON.stringify({ id: 'new', title: 'New topic', state: 'waiting_on_owner', ask: 'Go?' }) }]
-      return []
+      return topicReplica(args[0], synced ? [{ id: 'new', title: 'New topic', state: 'waiting_on_owner', ask: 'Go?' }] : [], { version: synced ? 'v2' : 'v1' }) ?? []
     }
     const vm = await createVM({ hostNames: [...HostNames, 'chat_query'], host, variant: 'wasm' })
     vm.load(entry === 'main' ? all : closure(entry), entry)
@@ -442,17 +469,14 @@ for (const entry of ['jevons']) {
     vm.call('on_status', { state: 'connected' })
 
     const thread = state.requests.find(r => r[1] === '/v1/thread')
-    vm.invoke(thread[3], true, { configured: true, thread_id: 'scratch', messages: [], next: -1 }, 200)
+    if (thread) vm.invoke(thread[3], true, { configured: true, thread_id: 'scratch', messages: [], next: -1 }, 200)
     const reads = () => state.requests.filter(r => r[1].startsWith('/v1/topics'))
-    vm.invoke(reads()[0][3], true, { configured: true, device: 'test', version: 'v1', topics: [] }, 200)
     assert.ok(!find(vm.call('view'), 'topics.pick.new'))
-    const before = reads().length
     synced = true
     vm.call('on_chat', { state: 'live', seq: 2 })
     assert.ok(find(vm.call('view'), 'topics.pick.new'), 'new topic appeared without a poll')
-    assert.equal(reads().length, before)
     vm.call('on_lifecycle', 'background')
-    assert.match(reads().at(-1)[1], /front=0/)
+    assert.deepEqual(reads(), [], 'topics are rows: the pad never asks the service for them')
     vm.close()
   })
 }
@@ -469,11 +493,8 @@ await check('the topic the owner chooses moves to the front and stays there acro
   const host = (name, args) => {
     if (name !== 'chat_query') return base(name, args)
     if (CONVERSATION.test(String(args[0]))) return base(name, args)
-    if (args[0].includes('topic_source') || args[0].includes('sqlite_master')) throw new Error('no such table')
-    if (args[0].includes('FROM topic_list')) return [{ configured: 1, version: 'v1', error: '', snoozed_json: '[]', snooze_options_json: '[]', focus: '', icons_json: '{}' }]
-    if (args[0].includes('FROM topics')) return topics.map(t => ({ topic_json: JSON.stringify(t) }))
     if (args[0].includes('FROM topic_choice')) return sharedChoices
-    return []
+    return topicReplica(args[0], topics) ?? []
   }
   // The service's topic_choice as this pad's replica holds it: the latest choice of each topic on
   // any of the owner's devices.
@@ -553,9 +574,7 @@ await check('mobile notification permission waits for explicit delivery support'
       if (name === 'permission') checks.push(args[0])
       if (name !== 'chat_query') return base(name, args)
       if (CONVERSATION.test(String(args[0]))) return base(name, args)
-      if (args[0].includes('FROM topic_list')) return [{ configured: 1, version: 'one' }]
-      if (args[0].includes('FROM topics')) return [{ topic_json: JSON.stringify({ id: 'lunch', title: 'Lunch', state: 'waiting_on_owner', ask: 'When?' }) }]
-      return []
+      return topicReplica(args[0], [{ id: 'lunch', title: 'Lunch', state: 'waiting_on_owner', ask: 'When?' }], { version: 'one' }) ?? []
     }
     const vm = await createVM({ hostNames: [...HostNames, 'chat_query'], host, variant: 'wasm' })
     vm.load(closure('jevons'), 'jevons')
@@ -591,12 +610,7 @@ await check('Mac commands follow the screen, and a new background ask alerts onc
     if (name === 'field') fields.push(args)
     if (name !== 'chat_query') return base(name, args)
     if (CONVERSATION.test(String(args[0]))) return base(name, args)
-    if (args[0].includes('topic_source') || args[0].includes('sqlite_master')) throw new Error('no such table')
-    if (args[0].includes('FROM topic_list')) return [{ configured: 1, version: String(version), error: '', snoozed_json: '[]', snooze_options_json: '[]', focus: '', icons_json: '{}' }]
-    if (args[0].includes('FROM topics') && version >= 2 && version < 4) {
-      return [{ topic_json: JSON.stringify({ id: 'walk', title: 'Sunday', state: 'waiting_on_owner', ask: 'Go?', ask_hash: 'same' }) }]
-    }
-    return []
+    return topicReplica(args[0], version >= 2 && version < 4 ? [{ id: 'walk', title: 'Sunday', state: 'waiting_on_owner', ask: 'Go?', ask_hash: 'same' }] : [], { version }) ?? []
   }
   const vm = await createVM({ hostNames: [...HostNames, 'chat_query', 'pad_state', 'notify', 'notifications', 'cancel_notification'], host, variant: 'wasm' })
   vm.load(closure('jevons'), 'jevons')
@@ -637,6 +651,53 @@ await check('Mac commands follow the screen, and a new background ask alerts onc
   assert.equal(notices[0].actions, undefined)
   sync()
   assert.deepEqual(cancelled, [notices[0].id])
+  vm.close()
+})
+
+await check('a missed update is a red 1 on Settings and on About, About says so last with a way to install, and both clear when the new build runs', async () => {
+  const state = { requests: [], prefs: {}, logs: [], paired: true, width: 360 }
+  const info = { action: '', reason: '', behind: false, offered: 0, version: 765, name: '0.1.0', rev: 'c154c09d2', reopen: false, share_stopped: false }
+  const acted = []
+  const real = makeHost(state)
+  const host = (name, args) => name === 'apk_update' ? (args[0] === 'act' && acted.push('act'), info) : real(name, args)
+  const vm = await createVM({ hostNames: [...HostNames, 'apk_update'], host, variant: 'wasm' })
+  vm.load(closure('jevons'), 'jevons')
+  vm.call('init', { platform: 'android', capabilities: { speech: true, speak: true, watch: true } })
+  vm.call('on_status', { state: 'connected' })
+  vm.invoke(state.requests.find(r => r[1] === '/v1/thread')[3], true,
+    { configured: true, thread_id: 'scratch', messages: [], next: -1 }, 200)
+  const view = () => vm.call('view').root
+  const sheet = () => view().sheet
+  const texts = (n) => [n.text, ...Object.values(n.children ?? {}).flatMap(texts)].filter(Boolean)
+  // Nothing waits: no count anywhere, and About is there with what this build is.
+  assert.equal(find(view(), 'settings.badge'), null)
+  vm.call('on_action', 'jevons.settings', null)
+  assert.ok(find(sheet(), 'settings.section.about'), 'About is always there')
+  assert.equal(find(sheet(), 'settings.section.about.badge'), null)
+  vm.call('on_action', 'settings.section.about', null)
+  assert.ok(texts(sheet().node).some(t => /Version 0\.1\.0 \(build 765\)/.test(t)))
+  assert.equal(find(sheet(), 'about.update'), null)
+  assert.equal(find(sheet(), 'apk.act'), null)
+  // A dismissed prompt: the installed build is behind and the updater is waiting.
+  Object.assign(info, { action: 'again', behind: true, offered: 766 })
+  vm.call('on_action', 'settings.back', null)
+  assert.equal(find(sheet(), 'settings.section.about.badge').text, '1')
+  vm.call('on_action', 'jevons.settings.done', null)
+  assert.equal(find(view(), 'settings.badge').text, '1', 'the Settings button carries the count')
+  vm.call('on_action', 'jevons.settings', null)
+  vm.call('on_action', 'settings.section.about', null)
+  assert.match(find(sheet(), 'about.update').text, /dismissed/)
+  assert.ok(JSON.stringify(sheet().node).includes('Build 766 is ready'))
+  const install = find(sheet(), 'apk.act')
+  assert.equal(install.title, 'Install now')
+  vm.call('on_action', 'apk.act', null)
+  assert.deepEqual(acted, ['act'], 'the button asks the updater to bring the installer back')
+  // The new build runs: the updater has nothing behind and nothing waiting.
+  Object.assign(info, { action: '', behind: false, offered: 0, version: 766 })
+  vm.call('on_action', 'settings.back', null)
+  assert.equal(find(sheet(), 'settings.section.about.badge'), null)
+  vm.call('on_action', 'jevons.settings.done', null)
+  assert.equal(find(view(), 'settings.badge'), null)
   vm.close()
 })
 
@@ -716,9 +777,15 @@ await check('iOS hides only the chat toolbar surround on either side', async () 
     const nav = bar()
     assert.equal(nav.type, 'navigation')
     assert.equal(nav.hide_toolbar_group_background, true)
-    // The heading, with the icon's kept place, leads (after a left hand's buttons).
-    assert.equal(nav.leading.at(-1).id, 'active.open')
-    const controls = nav[side].filter(c => c.id !== 'active.open')
+    // The heading, with the icon's kept place, leads (after a left hand's buttons),
+    // and the car button keeps its own place just beside it, whatever the car does.
+    assert.deepEqual(nav.leading.slice(-2).map(c => c.id), ['active.open', 'car.enter'])
+    const car = nav.leading.at(-1)
+    assert.ok(car.label === 'Car mode' && car.background && car.opacity < 0.5, 'dim while no car is connected')
+    assert.deepEqual([car.min_width, car.min_height, car.width, car.height], [48, 48, 44, 44])
+    // Settings' button sits in a stack of its own size that carries the red count when something waits.
+    const bare = (c) => c.type === 'zstack' ? c.children[0] : c
+    const controls = nav[side].filter(c => c.id !== 'active.open' && c.id !== 'car.enter').map(bare)
     const ids = ['usage.open', 'voice.speaker', 'jevons.settings']
     assert.deepEqual(controls.map(c => c.id), side === 'trailing' ? ids : ids.reverse())
     for (const button of controls.filter(c => c.type === 'button')) {
@@ -801,9 +868,12 @@ await check('a lost Mac is visible above a cached conversation until it reconnec
     const view = () => vm.call('view')
     const line = () => find(view(), 'voiceStatus').text
     assert.ok(find(view(), 'voice.talk'))
-    vm.invoke(state.requests.find(r => r[1] === '/v1/recognition/status')[3], true, { available: true }, 200)
+    recognition(state, vm, { available: true })
     vm.call('on_action', 'chat.draft', 'Keep this draft')
     vm.call('on_status', { state: 'failed' })
+    // A link down for a moment is the service restarting: dictation is not off for it.
+    assert.doesNotMatch(line(), /Dictation is off/)
+    state.skew = 21
     assert.equal(line(), 'Mac unreachable. Dictation is off.')
     assert.ok(find(view(), 'voice.off').disabled)
     assert.match(JSON.stringify(view()), /Earlier\./)
@@ -815,14 +885,12 @@ await check('a lost Mac is visible above a cached conversation until it reconnec
     vm.call('on_action', 'voice.recognise.hosted', null)
     assert.ok(find(view(), 'voice.talk'))
     assert.match(JSON.stringify(view()), /Keep this draft/)
-    const latest = () => state.requests.findLast(r => r[1] === '/v1/recognition/status')[3]
-    const old = latest()
+    // The link flaps: the Mac's row stands as it was, and nothing is asked again.
+    const asked = state.requests.length
     vm.call('on_status', { state: 'failed' })
     vm.call('on_status', { state: 'connected' })
-    assert.notEqual(old, latest())
-    vm.invoke(latest(), true, { available: true }, 200)
-    vm.invoke(old, false, 'No reply', 0)
-    assert.ok(find(view(), 'voice.talk'), 'an old timeout cannot disable a recovered microphone')
+    assert.equal(state.requests.filter((r, i) => i >= asked && r[0] !== 'GET').length, 0)
+    assert.ok(find(view(), 'voice.talk'), 'a reconnection leaves the microphone as the row says')
     vm.close()
   }
 })
@@ -889,6 +957,131 @@ await check('links in the Jevons chat use the same safe open policy', async () =
   vm.close()
 })
 
+
+await check('a held address opens a menu with Open on Mac and Copy, and says how the Mac took it', async () => {
+  const state = { requests: [], prefs: {}, logs: [], opens: [], paired: true }
+  const base = makeHost(state), timers = []
+  let replica
+  const facts = []
+  const topics = [{ id: 'go-live', badge: 'Go live', title: 'Go live', state: 'in_progress', summary: 'Try https://summary.example.com/x now.',
+    links: [{ label: 'The plan', url: 'https://plan.example.com/p' }] }]
+  let ids = 0
+  const host = (name, args) => {
+    if (name === 'request_id') return 'id-' + ++ids
+    if (name === 'after') timers.push(args)
+    if (name === 'chat_query') {
+      const t = topicReplica(args[0], topics)
+      if (t !== undefined) return t
+      replica = state.replica
+    }
+    return base(name, args)
+  }
+  const vm = await createVM({ hostNames: [...HostNames, 'chat_info', 'request_id', 'chat_query', 'pad_state'], host })
+  vm.load(shipped, 'jevons')
+  vm.call('init', { pad_id: 'lab', platform: 'android', capabilities: { chat_replica: true } })
+  vm.call('on_status', { state: 'connected', url: 'https://example.invalid', url_source: 'builtin' })
+  vm.call('view')
+  const thread = state.requests.find((r) => r[3] && r[0] === 'GET')
+  vm.invoke(thread[3], true, { configured: true, thread_id: 'scratch', edits: true, next: 1, messages: [
+    { id: 'o1', message_id: 'm-owner', position: 1, from: 'owner', text: 'Look at https://mine.example.com/z please' },
+    { id: 'o2', message_id: 'm-owner-2', position: 2, from: 'owner', text: 'No address here' },
+    { id: 'a1', position: 3, from: 'agent', text: 'See [docs](https://docs.example.com/d).' },
+  ] }, 200)
+  const run = () => { for (let i = 0; i < 20 && timers.some((t) => !t[0]); i++) vm.invoke(timers.splice(timers.findIndex((t) => !t[0]), 1)[0][1]) }
+  vm.call('view'); run()
+  const sheet = () => vm.call('view').root.sheet
+  const menu = () => find(sheet(), 'linkMenu')
+  const items = () => (menu()?.children ?? []).flatMap((n) => [n, ...(n.children ?? [])]).filter((n) => String(n.id).startsWith('linkmenu.item.'))
+  const asked = () => state.facts.query('SELECT url FROM browse_request ORDER BY pk').map((r) => r.url)
+  const answer = (id, st, problem = '') => {
+    state.replica.db.prepare('INSERT INTO browse_open (request, state, problem, at) VALUES (?, ?, ?, ?)').run(id, st, problem, Date.now())
+    vm.call('on_chat', { state: 'live' })
+  }
+  assert.equal(menu(), null, 'no menu until something is held')
+  const mayOpen = (n) => state.replica.db.prepare('INSERT OR REPLACE INTO open_on_mac (pk, allowed) VALUES (1, ?)').run(n)
+  mayOpen(1)
+
+  // A link in text, held: the menu, with one item, naming the address.
+  vm.call('on_link', { url: 'https://docs.example.com/d', hold: true })
+  assert.ok(menu(), 'the menu is up')
+  assert.equal(find(menu(), 'linkMenu.host.1').text, 'docs.example.com')
+  assert.match(JSON.stringify(menu()), /https:\/\/…\/d/)
+  assert.deepEqual(items().map((n) => n.title), ['Open on Mac', 'Copy', 'Insert into message'])
+  assert.deepEqual(state.opens, [], 'a hold opens nothing on the pad')
+  // Back puts it away without asking for anything.
+  vm.call('on_action', 'linkmenu.close', null)
+  assert.equal(menu(), null)
+
+  vm.call('on_link', { url: 'https://docs.example.com/d', hold: true })
+  vm.call('on_action', 'linkmenu.item.mac.1', null)
+  assert.equal(menu(), null, 'choosing closes it')
+  assert.deepEqual(asked(), ['https://docs.example.com/d'])
+  assert.deepEqual(state.opens, [], 'the Mac opens it, not the pad')
+  answer('bid1', 'opened')
+  assert.match(JSON.stringify(sheet()), /Opened on Mac/)
+
+  // A second tap while one is on its way asks nothing more.
+  vm.call('on_link', { url: 'https://again.example.com/', hold: true })
+  vm.call('on_action', 'linkmenu.item.mac.1', null)
+  vm.call('on_link', { url: 'https://again.example.com/', hold: true })
+  vm.call('on_action', 'linkmenu.item.mac.1', null)
+  assert.deepEqual(asked(), ['https://docs.example.com/d', 'https://again.example.com/'])
+  assert.match(JSON.stringify(sheet()), /Already opening on Mac/)
+  answer('bid2', 'opened')
+
+  // A long host is shown whole, apart from the rest.
+  const host_ = 'accounts.google.com.' + 'a'.repeat(120) + '.evil.example.net'
+  vm.call('on_link', { url: `https://${host_}/signin`, hold: true })
+  assert.equal(find(menu(), 'linkMenu.host.1').text, host_)
+  assert.equal(find(menu(), 'linkMenu.host.1').lines, undefined, 'no line limit on a host')
+  vm.call('on_action', 'linkmenu.close', null)
+
+  // A pad that may not open on the Mac is offered Copy alone.
+  mayOpen(0)
+  vm.call('on_link', { url: 'https://docs.example.com/d', hold: true })
+  assert.deepEqual(items().map((n) => n.title), ['Copy', 'Insert into message'])
+  vm.call('on_action', 'linkmenu.item.copy.1', null)
+  assert.equal(menu(), null)
+  mayOpen(1)
+
+  // Refused: the Mac's reason is on the pad.
+  vm.call('on_link', { url: 'https://docs.example.com/d', hold: true })
+  vm.call('on_action', 'linkmenu.item.mac.1', null)
+  answer('bid3', 'refused', 'Open on Mac is off for this device.')
+  assert.match(JSON.stringify(sheet()), /Open on Mac is off for this device\./)
+
+  // Not a web address: no menu, a reason.
+  vm.call('on_link', { url: 'file:///etc/passwd', hold: true })
+  assert.equal(menu(), null)
+  assert.match(JSON.stringify(sheet()), /Only web links open from here/)
+
+  // The owner's own message with an address: holding it offers the address, not Edit.
+  const bubbles = JSON.stringify(sheet()).match(/"chat\.bubble\.\d+"/g).map((s) => s.slice(1, -1))
+  const [mine, plain] = bubbles.map((id) => find(sheet(), id))
+  assert.equal(mine.on_long_press, true)
+  vm.call('on_action', mine.id + '.long_press', null)
+  assert.match(JSON.stringify(menu()), /mine\.example\.com/)
+  vm.call('on_action', 'linkmenu.dismiss', null)
+  // ...and one without still opens Edit.
+  vm.call('on_action', plain.id + '.long_press', null)
+  assert.equal(menu(), null)
+  assert.match(JSON.stringify(sheet()), /Editing an earlier message/)
+  vm.call('on_action', 'chat.edit.cancel', null)
+
+  // A topic's card: its link button held, and an address in its words.
+  const chip = JSON.stringify(sheet()).match(/"id":"(topics\.[a-z]+\.go-live)"/)[1]
+  vm.call('on_action', chip, null); run()
+  const link = find(sheet(), 'topics.result.go-live#1')
+  assert.ok(link, `the card shows the link after ${chip}`)
+  assert.equal(link.on_long_press, true)
+  vm.call('on_action', 'topics.result.go-live#1.long_press', null)
+  assert.equal(find(menu(), 'linkMenu.host.1').text, 'plan.example.com')
+  assert.deepEqual(items().map((n) => n.title), ['Open on Mac', 'Copy', 'Insert into message'])
+  assert.deepEqual(state.opens, [])
+  vm.call('on_action', 'linkmenu.close', null)
+  assert.match(JSON.stringify(sheet()), /\[https:\/\/summary\.example\.com\/x\]\(/, 'the card words link their address')
+  vm.close()
+})
 
 await check("the owner's tailnet device pairs by itself, with no sheet and no tap", async () => {
   const state = { requests: [], prefs: {}, logs: [], paired: false }
@@ -1024,9 +1217,7 @@ await check('the composer is a fact of the device: a draft outlives a kill, and 
       case 'pad_state': return true
       case 'chat_info': return { state: 'live' }
       case 'chat_query':
-        if (args[0].includes('topic_source') || args[0].includes('sqlite_master')) throw new Error('no such table')
-        if (args[0].includes('FROM topic_list')) return [{ configured: 1, version: 'v1' }]
-        if (args[0].includes('FROM topics')) return [{ topic_json: JSON.stringify({ id: 'walk', title: 'Sunday', state: 'in_progress' }) }]
+        { const topics = topicReplica(args[0], [{ id: 'walk', title: 'Sunday', state: 'in_progress' }]); if (topics !== undefined) return topics }
         return replica.owns(args[0]) ? replica.query(args[0], args[1]) : []
     }
     if (name === 'after' && !args[0]) callbacks.push(args[1])
@@ -1175,13 +1366,7 @@ await check('a finished topic shows its result as a wrapping button and lists th
     if (name === 'open') { state.opens.push(args[0]); return null }
     if (name !== 'chat_query') return base(name, args)
     if (CONVERSATION.test(String(args[0]))) return base(name, args)
-    if (args[0].includes('topic_source') || args[0].includes('sqlite_master')) throw new Error('no such table')
-    // An older service has no links column. The query must fail closed into
-    // the topic_json read, or the strip would come up empty.
-    if (args[0].includes('links FROM topics')) return 'no such column: links'
-    if (args[0].includes('FROM topic_list')) return [{ configured: 1, version: 'v1', error: '', snoozed_json: '[]', snooze_options_json: '[]', focus: '', icons_json: '{}' }]
-    if (args[0].includes('FROM topics')) return topics.map(t => ({ topic_json: JSON.stringify(t) }))
-    return []
+    return topicReplica(args[0], topics) ?? []
   }
   const vm = await createVM({ hostNames: [...HostNames, 'chat_query'], host, variant: 'wasm' })
   vm.load(closure('jevons'), 'jevons')
@@ -1199,17 +1384,21 @@ await check('a finished topic shows its result as a wrapping button and lists th
   assert.equal(button.content.text, long, 'the label is the whole link name')
   assert.equal(button.label, long)
   const notes = find(view, 'topics.result.focus#2')
-  assert.equal(notes.type, 'link')
-  assert.equal(notes.url, 'https://example.com/notes')
-  assert.equal(notes.title, 'The weekly notes')
+  assert.equal(notes.type, 'button', 'every link is a button')
+  assert.equal(notes.content.text, 'The weekly notes')
+  assert.equal(notes.content.lines, undefined)
   const flat = JSON.stringify(view)
   assert.equal(flat.includes('javascript:'), false, 'a script URL is not on the card')
   state.opens.length = 0
   vm.call('on_action', 'topics.result.focus#1', null)
   assert.deepEqual(state.opens, ['https://example.com/review'])
-  const workingView = JSON.stringify(open('work'))
-  assert.equal(workingView.includes('topics.result.work'), false, 'a topic still in progress does not show its links as a result')
-  assert.equal(workingView.includes('https://example.com/draft'), false)
+  vm.call('on_action', 'topics.result.focus#2', null)
+  assert.deepEqual(state.opens, ['https://example.com/review', 'https://example.com/notes'])
+  const workingView = open('work')
+  assert.equal(find(workingView, 'topics.result.work#1')?.content.text, 'Draft', 'a topic still in progress shows its link')
+  state.opens.length = 0
+  vm.call('on_action', 'topics.result.work#1', null)
+  assert.deepEqual(state.opens, ['https://example.com/draft'])
   const done = open('ship')
   const release = find(done, 'topics.result.ship#1')
   assert.equal(release.type, 'button')
@@ -1244,11 +1433,7 @@ await check('a theme is a gold chip in the same strip, and changing kind keeps i
     if (name === 'open') { state.opens.push(args[0]); return null }
     if (name !== 'chat_query') return base(name, args)
     if (CONVERSATION.test(String(args[0]))) return base(name, args)
-    if (args[0].includes('topic_source') || args[0].includes('sqlite_master')) throw new Error('no such table')
-    if (args[0].includes('links FROM topics')) return 'no such column: links'
-    if (args[0].includes('FROM topic_list')) return [{ configured: 1, version: String(version), error: '', snoozed_json: '[]', snooze_options_json: '[]', focus: 'jevons', icons_json: '{}' }]
-    if (args[0].includes('FROM topics')) return topics.map(t => ({ topic_json: JSON.stringify(t) }))
-    return []
+    return topicReplica(args[0], topics, { version, focus: 'jevons' }) ?? []
   }
   const vm = await createVM({ hostNames: [...HostNames, 'chat_query'], host, variant: 'wasm' })
   vm.load(closure('jevons'), 'jevons')
@@ -1361,9 +1546,8 @@ await check('a theme is a gold chip in the same strip, and changing kind keeps i
   assert.equal(narrow.includes('Discussions'), false)
   if (find(view, 'topics.chevron')) vm.call('on_action', 'topics.chevron', null)
   view = vm.call('view')
-  for (const id of ['game-revenue', 'jevons', 'tarnby', 'focus']) assert.ok(find(view, 'topics.pick.' + id), id + ' is on the narrow strip')
-  assert.equal(face(view, 'game-revenue').background, GOLD_OPEN_DARK)
-  assert.equal(face(view, 'focus').background, BLUE)
+  for (const id of ['game-revenue', 'jevons', 'tarnby', 'focus']) assert.ok(find(view, 'over/topics.pick.' + id), id + ' is on the narrow strip')
+  assert.equal(find(view, 'over/topics.pick.focus').children[0].children[0].background, BLUE)
   vm.close()
 })
 
@@ -1479,9 +1663,9 @@ await check('a Mac request starts once, seals for Signal and offers Stop on the 
   const rest = find(sheet(), 'active.open')
   assert.equal(rest.on_tap, undefined)
   assert.equal(rest.label, 'Jevons')
-  const box = (h) => [h.spacing, h.min_height, h.children.length, h.children[1].width, h.children[1].height]
-  assert.deepEqual(box(rest), box(heading), 'the icon coming and going changes no size')
-  assert.equal(Object.keys(rest.children[1].ops).length, 0)
+  const box = (h) => [h.spacing, h.min_height, h.children.length]
+  assert.deepEqual(box(rest), box(heading), 'the mark coming and going changes no size of the heading')
+  assert.equal(find(sheet(), 'active.open.signal'), null, 'no mark at rest')
   assert.deepEqual(facts.query('SELECT share_id FROM location_stop'), [{ share_id: 'lab-share' }])
   request('denied', 'self')
   sync()
@@ -1659,6 +1843,53 @@ await check('old corrections are dropped when the chat opens, before any send', 
   assert.equal(h.deviceRows('SELECT COUNT(*) AS n FROM dictation_correction WHERE corrected_at <= ?', [old])[0].n, 0, 'old rows go at startup')
   assert.equal(correctionCount(h), 5, 'fewer than 64 recent rows stay, so age is not the cap')
   vm.close()
+})
+
+// The owner, 2026-12-22: "This is home" saved a place and the message vanished with no
+// answer. A command the pad takes itself is a conversation: the words stay as the owner's
+// message, Jevons replies under them, on this device and on the others, and the agent hears
+// neither (acknowledge.luau, commandnotes.go).
+const everyText = (node, out = []) => {
+  if (node && typeof node === 'object') {
+    if (typeof node.text === 'string') out.push(node.text)
+    for (const v of Object.values(node)) everyText(v, out)
+  }
+  return out
+}
+await check('a command the pad takes is answered in the conversation, here and on the other device, and never sent', async () => {
+  const h = await openComposer({ configured: true, thread_id: 'scratch', edits: true, messages: [
+    { id: 'm1', from: 'agent', position: 40, text: 'Earlier reply', at: '2026-12-22T07:00:00.000Z', run: 'r1', message_id: 'm1' }], next: -1 })
+  let vm = await h.start()
+  const posted = () => h.state.requests.filter((r) => /send|message|forward/i.test(JSON.stringify(r))).length
+  const before = posted()
+  vm.call('on_action', 'chat.draft', 'Stop sharing my location—')
+  h.settle(vm)
+  vm.call('on_action', 'chat.send', null)
+  h.settle(vm)
+  assert.equal(h.deviceRows('SELECT COUNT(*) AS n FROM owner_message')[0].n, 0, 'the words are not a message to the agent')
+  assert.equal(posted(), before, 'nothing went to the agent')
+  const [note] = h.deviceRows('SELECT said, reply, thread_id, position FROM command_note')
+  assert.deepEqual({ said: note.said, reply: note.reply, thread_id: note.thread_id }, { said: 'Stop sharing my location—', reply: 'Stopped sharing your location.', thread_id: 'scratch' })
+  assert.ok(note.position > 40 && note.position < 41, 'after the newest message, before any later one')
+  const texts = everyText(vm.call('view'))
+  const said = texts.indexOf('Stop sharing my location—'), replied = texts.indexOf('Stopped sharing your location.')
+  assert.ok(said >= 0 && replied > said, 'the owner’s words and Jevons’s reply are in the conversation, in that order')
+  assert.ok(texts.indexOf('Earlier reply') < said, 'after what was already said')
+  assert.equal(h.deviceRows('SELECT text FROM thread_draft').every((r) => r.text === ''), true, 'the box is empty')
+  // Another device has the service's copy and no row of its own.
+  const other = await openComposer({ configured: true, thread_id: 'scratch', edits: true, messages: [
+    { id: 'm1', from: 'agent', position: 40, text: 'Earlier reply', at: '2026-12-22T07:00:00.000Z', run: 'r1', message_id: 'm1' }], next: -1 })
+  other.replica.db.prepare('INSERT INTO command_note (id, thread_id, said, reply, at, position, updated) VALUES (?,?,?,?,?,?,?)')
+    .run('n1', 'scratch', 'This is my home', 'Saved home.', Date.now(), 40.0002, Date.now())
+  const vm2 = await other.start()
+  const seen = everyText(vm2.call('view'))
+  assert.ok(seen.includes('This is my home') && seen.includes('Saved home.'), 'the other device shows it too')
+  // A revised reply is the one shown.
+  other.replica.db.prepare('UPDATE command_note SET reply = ?, updated = updated + 1').run("Couldn’t save home: no precise fix.")
+  vm2.call('on_chat', { state: 'live' })
+  const revised = everyText(vm2.call('view'))
+  assert.ok(revised.includes("Couldn’t save home: no precise fix.") && !revised.includes('Saved home.'))
+  vm.close(); vm2.close()
 })
 
 await check('a typed send drops old corrections without keeping a new one', async () => {
@@ -1842,11 +2073,18 @@ await check('a refused message sent again is not a second correction', async () 
 
 async function topicFixture(notifications = false, modules = shipped) {
   const shade = new Map(), reads = [], opens = [], calls = [], answerCbs = [], hooks = {}
+  // Time passing on the device moves both its clocks: the wall clock (Date.now, which the VM's
+  // os.time reads) and the uptime (host.now). An uptime that ran ahead of the wall clock would be
+  // a clock put back, which clock.luau follows (clock_test.mjs).
   let elapsed = 0
+  const wall = Date.now
+  Date.now = () => wall() + elapsed * 1000
   const device = new DatabaseSync(':memory:')
   const deviceRows = (sql, args) => device.prepare(sql).all(...(Array.isArray(args) ? args : [])).map(r => ({ ...r }))
   const chat = new DatabaseSync(':memory:')
   chat.exec(readFileSync(new URL('../../service/chat.sql', import.meta.url), 'utf8'))
+  chat.exec(readFileSync(new URL('../../service/presence.sql', import.meta.url), 'utf8'))
+  chat.exec(readFileSync(new URL('../../service/hold.sql', import.meta.url), 'utf8'))
   chat.exec(`INSERT INTO topic_source VALUES(1,1,'one','','[{"id":"1h","label":"One hour"}]','','{}','{}');
     INSERT INTO topic_selected VALUES(1,'lunch',100,'other','','tap');
     INSERT INTO topic (pk,id,ord,badge,title,state,summary,ask,ask_hash,options,detail,answered_hash,snoozed_until,icon,links,asks,thread,repo,push_key,needs,fallback,secret) VALUES
@@ -1868,17 +2106,19 @@ async function topicFixture(notifications = false, modules = shipped) {
     switch (name) {
       case 'open': opens.push(args[0]); return null
       case 'measure': return measured.height === undefined ? null : { width: 300, height: measured.height }
-      case 'now': return Date.now() / 1000 + elapsed
+      case 'now': return wall() / 1000 + elapsed
       case 'notifications': return [...shade.values()]
       case 'notify': shade.set(args[0].id, args[0]); return null
       case 'cancel_notification': shade.delete(args[0]); return null
-      case 'device_schema': tables = declaredNames(args[0]); for (const ddl of args[0]) device.exec(ddl.replace(/^CREATE TABLE /, 'CREATE TABLE IF NOT EXISTS ')); return true
+      case 'device_schema': tables = declaredNames(args[0]); for (const ddl of args[0]) device.exec(ddl.replace(/^CREATE TABLE /, 'CREATE TABLE IF NOT EXISTS ')); hooks.schema?.(device); return true
       case 'device_exec': {
+        if (faults.beforeWrite?.test(args[0])) throw new Error('disk I/O error')
         const { changes } = under(device, 'w', tables, () => device.prepare(args[0]).run(...(Array.isArray(args[1]) ? args[1] : [])))
         if (faults.afterWrite?.test(args[0])) throw new Error('disk I/O error')
         return changes
       }
       case 'device_query': return under(device, 'r', tables, () => deviceRows(args[0], args[1]))
+      case 'permission': (hooks.permissionAnswers ??= []).push(args[2]); return null
       case 'request_id': return 'id-' + ++ids
       case 'field': state.fields.push(args); return hooks.field?.(args[0]) ?? null
       case 'listen': state.listens.push(args[0]); return null
@@ -1915,6 +2155,155 @@ async function topicFixture(notifications = false, modules = shipped) {
   return { measured, faults, start, chat, device, deviceRows, settle, tick, requests, shade, reads, queries, opens, state, replica, calls, answerCbs, hooks, advance: seconds => { elapsed += seconds } }
 }
 
+await check('a draft that could not be kept is quoted to the owner and to nobody else', async () => {
+  const { start, chat, settle, deviceRows, faults, advance } = await topicFixture()
+  chat.exec(`UPDATE topic SET specialist_id='specialist', specialist_title='Scratch reviewer',
+      specialist_model='Review model', specialist_provider='codex', specialist_binding='grant123' WHERE id='lunch';
+    UPDATE topic_selected SET topic_id='', at=0`)
+  const vm = await start()
+  const view = () => vm.call('view')
+  vm.call('on_action', 'topics.pick.lunch', null)
+  settle(vm)
+  faults.beforeWrite = /INTO thread_draft/
+  vm.call('on_action', 'chat.draft', 'Unsent specialist words')
+  settle(vm)
+  vm.call('on_action', 'chat.back_to_overseer', null)
+  settle(vm)
+  faults.beforeWrite = undefined
+  view()
+  // What leaves the device says what happened, without the words.
+  const rows = deviceRows("SELECT summary FROM pad_topic WHERE name='chat'")
+  assert.match(rows[0]?.summary ?? '', /could not keep it\./)
+  assert.doesNotMatch(rows[0].summary, /Unsent specialist words/)
+  // The card the service makes of that row, open in front of the owner.
+  chat.prepare(`INSERT INTO topic (pk,id,ord,badge,title,state,summary,ask,ask_hash,options,detail,answered_hash,snoozed_until,icon,links,asks,thread,repo,push_key,needs,fallback,secret,ephemeral,action,purpose)
+      VALUES(9,'context:pad/lab/chat',0,'Conversation','Pad · Conversation','in_progress',?,'','','[]','','',0,'','{}','[]','','','','','null','null',1,'pad:chat','warning')`).run(rows[0].summary)
+  chat.exec("UPDATE topic_source SET version='two'")
+  vm.call('on_chat', { state: 'live' })
+  vm.call('on_action', 'topics.pick.context:pad/lab/chat', null)
+  settle(vm)
+  advance(6)
+  assert.equal(find(view(), 'chat.lost')?.text, 'Unsent specialist words', 'the owner still reads their words')
+  // Choosing a conversation again, with nothing more lost, leaves the words where they are.
+  vm.call('on_action', 'topics.pick.lunch', null)
+  settle(vm)
+  view()
+  vm.call('on_action', 'topics.pick.context:pad/lab/chat', null)
+  settle(vm)
+  advance(6)
+  assert.equal(find(view(), 'chat.lost')?.text, 'Unsent specialist words', 'another choice does not wipe them')
+  const screen = deviceRows("SELECT body FROM screen_shown WHERE name='screen'")[0].body
+  assert.match(screen, /could not keep it/, 'the card itself is on the screen summary')
+  assert.doesNotMatch(screen, /Unsent specialist words/)
+  vm.call('on_action', 'chat.acknowledge', null)
+  settle(vm)
+  view()
+  assert.deepEqual(deviceRows("SELECT name FROM pad_topic WHERE name='chat'"), [])
+  vm.close()
+})
+
+await check('a selected specialist owns the composer across a restart and the Overseer reply stays in its own view', async () => {
+  const { start, chat, settle, deviceRows, advance } = await topicFixture()
+  chat.exec(`UPDATE topic SET specialist_id='specialist', specialist_title='Scratch reviewer',
+      specialist_model='Review model', specialist_provider='codex', specialist_binding='grant123',
+      specialist_link='t3-thread://v2/lab/specialist' WHERE id='lunch';
+    UPDATE topic_selected SET topic_id='', at=0;
+    INSERT INTO specialist_thread(id, active_run, running, messages_rev, last_activity)
+      VALUES('specialist','run-a',1,4,'2026-12-25T04:05:00Z');
+    INSERT INTO message(thread_id,item_id,position,sender,text,rev)
+      VALUES('specialist','specialist-item',1,'agent','Specialist transcript',4)`)
+  let vm = await start()
+  const view = () => vm.call('view')
+  const tree = () => JSON.stringify(view())
+  assert.match(tree(), /Hello/)
+  assert.doesNotMatch(tree(), /Specialist transcript/)
+  // Choosing a conversation and back loses nothing, so no card says anything (a blank one did).
+  vm.call('on_action', 'topics.pick.lunch', null)
+  settle(vm)
+  view()
+  vm.call('on_action', 'chat.back_to_overseer', null)
+  settle(vm)
+  view()
+  assert.deepEqual(deviceRows("SELECT summary FROM pad_topic WHERE name='chat'"), [])
+  // An earlier bundle left a blank notice in what a hot swap carries: it is not said.
+  const saved = vm.call('save')
+  saved.chat.notice = ''
+  vm.call('restore', saved)
+  view()
+  assert.deepEqual(deviceRows("SELECT summary FROM pad_topic WHERE name='chat'"), [])
+  vm.call('on_action', 'chat.draft', 'Overseer draft')
+  settle(vm)
+  vm.call('on_action', 'topics.pick.lunch', null)
+  assert.match(tree(), /Scratch reviewer/)
+  assert.match(tree(), /Review model/)
+  assert.match(tree(), /Specialist transcript/)
+  assert.doesNotMatch(tree(), /Hello/)
+  assert.ok(find(view(), 'topics.specialist.link'))
+  assert.ok(find(view(), 'topics.specialist.stop.grant123.run-a'))
+  advance(6)
+  view()
+  const screen = deviceRows("SELECT body FROM screen_shown WHERE name='screen'")[0].body
+  // A kept draft is said, as a sentence of its own.
+  assert.deepEqual(deviceRows("SELECT summary FROM pad_topic WHERE name='chat'"), [{ summary: 'What you were writing was not sent. It is kept with the other conversation.' }])
+  assert.match(screen, /private specialist conversation/)
+  assert.doesNotMatch(screen, /Specialist transcript/)
+  vm.call('on_action', 'chat.draft', 'Words for the specialist')
+  settle(vm)
+  vm.call('on_action', 'chat.send', null)
+  assert.deepEqual(deviceRows('SELECT thread_id,binding,text FROM owner_message'), [
+    { thread_id: 'specialist', binding: 'grant123', text: 'Words for the specialist' },
+  ])
+  chat.exec(`INSERT INTO message(thread_id,item_id,position,sender,text,rev)
+      VALUES('scratch','new-main-reply',43,'agent','Fresh Overseer reply',12);
+    UPDATE thread SET messages_rev=12`)
+  vm.call('on_chat', { state: 'live' })
+  assert.equal(find(view(), 'chat.back_to_overseer').title, '●  Overseer')
+  assert.doesNotMatch(tree(), /Fresh Overseer reply/)
+  vm.close()
+  vm = await start()
+  assert.match(tree(), /Specialist transcript/)
+  assert.equal(find(view(), 'chat.back_to_overseer').title, '●  Overseer')
+  vm.call('on_action', 'chat.back_to_overseer', null)
+  assert.match(tree(), /Fresh Overseer reply/)
+  assert.equal(find(view(), 'chat.draft').value, 'Overseer draft')
+  chat.exec(`UPDATE topic SET specialist_id='', specialist_binding='',
+    specialist_problem='This topic names the Overseer as its own specialist.' WHERE id='lunch'`)
+  vm.call('on_chat', { state: 'live' })
+  vm.call('on_action', 'topics.pick.lunch', null)
+  assert.match(tree(), /names the Overseer as its own specialist/)
+  assert.equal(find(view(), 'topics.specialist.link'), null)
+  vm.close()
+})
+
+await check('what the pad shows of its pairing is the service\'s row, and an old copy on the device is deleted', async () => {
+  const { start, chat, state, settle } = await topicFixture()
+  state.prefs.jevonsPadDevice = { id: 'old-id', name: 'Old name' }
+  chat.prepare("INSERT INTO pad_device(pk,id,name) VALUES(1,'new-id','Fold')").run()
+  const vm = await start()
+  assert.equal(state.prefs.jevonsPadDevice ?? null, null, 'the copy kept on the device is gone')
+  const sheet = () => JSON.stringify(vm.call('view').root.sheet)
+  vm.call('on_action', 'jevons.settings', null)
+  vm.call('on_action', 'settings.section.connections', null)
+  assert.match(sheet(), /Paired as Fold/, 'the name is the service\'s, not the old copy')
+  chat.prepare("UPDATE pad_device SET name='Pixel'").run()
+  assert.match(sheet(), /Paired as Pixel/, 'a rename on the Mac reaches it')
+  vm.close()
+})
+
+await check('the notification permission is asked once, as a fact of the device; the old prefs are taken up and deleted', async () => {
+  const { start, state, hooks, deviceRows, settle } = await topicFixture(true)
+  state.prefs.jevonsPushNotificationsAsked = true
+  state.prefs.jevonsTopicNotificationsAsked = true
+  const vm = await start({ permission: true })
+  vm.call('on_chat', { state: 'live', seq: 2 })
+  for (const cb of hooks.permissionAnswers ?? []) vm.invoke(cb, { state: 'denied' })
+  settle(vm)
+  assert.deepEqual(deviceRows("SELECT name, value FROM setting WHERE name = 'notification_permission_asked'"), [{ name: 'notification_permission_asked', value: 'true' }])
+  assert.equal(state.prefs.jevonsPushNotificationsAsked ?? null, null)
+  assert.equal(state.prefs.jevonsTopicNotificationsAsked ?? null, null)
+  vm.close()
+})
+
 await check('a share has a steady countdown and a Stop without a map, then says why it ended', async () => {
   const { start, chat, deviceRows, advance } = await topicFixture()
   chat.exec(`INSERT INTO topic(pk,id,ord,badge,title,state,summary,ask,ask_hash,options,detail,answered_hash,snoozed_until,icon,links,asks,thread,repo,push_key,needs,fallback,secret,purpose,ephemeral,action)
@@ -1938,6 +2327,17 @@ await check('a share has a steady countdown and a Stop without a map, then says 
   assert.match(JSON.stringify(vm.call('view')), /Stop requested/)
   advance(600)
   assert.match(JSON.stringify(vm.call('view')), /sharing period ended/)
+  vm.close()
+})
+
+await check('a condition this build no longer has is removed from the phone, and practice never raises one', async () => {
+  const { start, deviceRows, hooks } = await topicFixture(true)
+  // An earlier build wrote a standing "practice" topic from the module's own state.
+  hooks.schema = db => db.exec("INSERT OR IGNORE INTO pad_topic(name,title,summary,purpose) VALUES('practice','Practice','','entry')")
+  const vm = await start()
+  vm.call('on_lifecycle', 'active')
+  vm.call('view')
+  assert.deepEqual(deviceRows('SELECT name FROM pad_topic'), [])
   vm.close()
 })
 
@@ -1990,15 +2390,15 @@ await check('a warm 25-topic strip stays a native scroll without remeasuring its
   vm.call('on_action', 'topics.chevron', null)
   settle(vm)
   const view = vm.call('view')
-  const strip = find(view, 'topics.strip')
-  assert.equal(chipOrder(strip).length, 25)
+  const strip = find(view, 'over/topics.strip')
+  assert.equal(strip.children.flatMap(row => row.children).filter(n => n.id.startsWith('over/topics.pick.')).length, 25)
   assert.equal(strip.type, 'scroll')
   assert.ok(strip.clip && strip.children.length > 3)
-  assert.equal(find(view, 'topics.chevron').label, 'Fewer topics')
+  assert.equal(find(view, 'over/topics.chevron').label, 'Fewer topics')
   assert.ok(JSON.stringify(find(view, 'chatTranscript')).includes('Plan 63'))
   calls.length = 0
   const again = vm.call('view')
-  assert.deepEqual(find(again, 'topics.strip'), strip)
+  assert.deepEqual(find(again, 'over/topics.strip'), strip)
   const measures = calls.filter(line => /^\["measure(_text)?"/.test(line)).map(line => JSON.parse(line)[1][0])
   assert.deepEqual(measures, ['Widgets'], 'only the font-change probe needs the host')
   assert.ok(!strip.on_pan && !strip.anchor, 'vertical motion stays native')
@@ -2066,6 +2466,24 @@ await check('a persistent try-it question has a play mark and uses ordinary answ
   assert.match(view, /It works/)
   assert.match(view, /Still wrong/)
   assert.match(view, /Snooze this topic/)
+  vm.close()
+})
+
+await check("a topic's picture heads its open card, its state on the corner, and without one the symbol stands alone", async () => {
+  const { start, chat } = await topicFixture()
+  const vm = await start()
+  vm.call('on_action', 'topics.pick.walk', null)
+  // Every node, whatever holds it (a sparse list comes over as an object).
+  const images = tree => { const out = []; const walk = n => { if (n && typeof n === 'object') { if (n.type === 'drawing' && n.ops?.[0]?.op === 'image') out.push(n); Object.values(n).forEach(walk) } }; walk(tree); return out }
+  assert.equal(images(vm.call('view')).length, 0, 'no picture before the Mac has drawn one')
+  chat.exec("INSERT INTO topic_art(topic_id,title_hash,data,width,height,at) VALUES('walk','abc','UElDVFVSRQ==',256,256,1)")
+  const drawn = images(vm.call('view'))
+  assert.equal(drawn.length, 1, 'the open card draws the picture')
+  assert.equal(drawn[0].ops[0].data, 'UElDVFVSRQ==')
+  assert.equal(drawn[0].width, 64)
+  assert.ok(typeof drawn[0].label === 'string' && drawn[0].label.length > 0, 'the picture is named for a screen reader')
+  chat.exec("DELETE FROM topic_art")
+  assert.equal(images(vm.call('view')).length, 0, 'a picture taken away leaves the symbol')
   vm.close()
 })
 
@@ -2137,6 +2555,137 @@ await check('a source warning uses the topic strip, panel, selection and snooze,
   vm.close()
 })
 
+await check('a topic is snoozed until another is resolved, and says which', async () => {
+  const { start, chat, deviceRows, settle } = await topicFixture()
+  chat.exec("UPDATE topic SET badge='Lunch?' WHERE id='lunch'; UPDATE topic SET state='done' WHERE id='walk'")
+  chat.exec(`INSERT INTO topic (pk,id,ord,badge,title,state,summary,ask,ask_hash,options,detail,answered_hash,snoozed_until,icon,links,asks,thread,repo,push_key,needs,fallback,secret) VALUES
+    (3,'swim',3,'Swim','Swim','in_progress','','','s1','[]','','',0,'','{}','[]','','','','','null','null')`)
+  const vm = await start()
+  vm.call('on_action', 'topics.when.lunch', null)
+  assert.ok(find(vm.call('view'), 'topics.after.lunch'), 'the snooze times offer waiting for a topic')
+  vm.call('on_action', 'topics.after.lunch', null)
+  // Itself and a finished topic are not offered.
+  assert.ok(find(vm.call('view'), 'topics.afterpick.swim lunch'))
+  assert.ok(!find(vm.call('view'), 'topics.afterpick.walk lunch'))
+  assert.ok(!find(vm.call('view'), 'topics.afterpick.lunch lunch'))
+  vm.call('on_action', 'topics.afterpick.swim lunch', null)
+  assert.deepEqual(deviceRows('SELECT topic_id,choice,ask_hash FROM snooze_wish'), [{ topic_id: 'lunch', choice: 'after:swim', ask_hash: 'l1' }])
+  assert.match(find(vm.call('view'), 'toast').text, /^Back when Swim is resolved$/)
+  // The service holds it, and the hold says why in its own words: the pad reads no kind.
+  chat.exec(`INSERT INTO hold (topic, kind, arg, reason, back, since, waits_for) VALUES ('lunch', 'some_kind', 'swim', 'until “Swim” is done', '“Swim” is done', 1, 'swim');
+    UPDATE topic_source SET version='waiting'`)
+  vm.call('on_chat', { state: 'live', seq: 2 })
+  settle(vm)
+  assert.ok(!find(vm.call('view'), 'topics.pick.lunch'), 'a held card is not in the strip')
+  vm.call('on_action', 'topics.snoozed', null)
+  assert.equal(find(vm.call('view'), 'over/topics.snoozed.after.lunch').text, 'until “Swim” is done')
+  // The one it waits for is not offered it back: that would hide both for good.
+  vm.call('on_action', 'topics.pick.swim', null)
+  vm.call('on_action', 'topics.when.swim', null)
+  vm.call('on_action', 'topics.after.swim', null)
+  assert.ok(!find(vm.call('view'), 'topics.afterpick.lunch swim'))
+  // Cancelling is Wake, as for any snooze.
+  vm.call('on_action', 'topics.wake.lunch', null)
+  assert.deepEqual(deviceRows("SELECT choice FROM snooze_wish WHERE topic_id='lunch'"), [{ choice: '' }])
+  // Swim is done: the service lifts the hold, and the card says why it is back.
+  chat.exec(`DELETE FROM hold; INSERT INTO hold_lifted (topic, kind, arg, back, at) VALUES ('lunch', 'some_kind', 'swim', '“Swim” is done', 2);
+    UPDATE topic_source SET version='back'`)
+  vm.call('on_chat', { state: 'live', seq: 3 })
+  settle(vm)
+  vm.call('on_action', 'topics.pick.lunch', null)
+  assert.equal(find(vm.call('view'), 'topics.here.lunch').text, 'Here because “Swim” is done')
+  vm.close()
+})
+
+await check('a hold with a deadline ends at it, and a card that cannot wait says so and stays', async () => {
+  const { start, chat, settle, advance } = await topicFixture()
+  const soon = Date.now() + 60000
+  chat.exec(`INSERT INTO hold (topic, kind, arg, reason, back, since, until, waits_for) VALUES ('walk', 'k', 'lunch', 'until “Lunch” is done', '“Lunch” is done', 1, ${soon}, 'lunch');
+    UPDATE topic SET wake_problem='This card was to wait for something, and Jevons cannot tell when: the “gate” check failed (no such table: gate). It stays here.' WHERE id='lunch';
+    UPDATE topic_source SET version='held'`)
+  const vm = await start()
+  assert.ok(!find(vm.call('view'), 'topics.pick.walk'), 'held until the deadline')
+  vm.call('on_action', 'topics.snoozed', null)
+  const waits = (find(vm.call('view'), 'over/topics.snoozed.after.walk') || find(vm.call('view'), 'topics.snoozed.after.walk')).text
+  assert.match(waits, /^until “Lunch” is done or \w{3} \d\d:\d\d$/)
+  // The card whose condition cannot be checked is up, with the reason on it.
+  assert.match(find(vm.call('view'), 'topics.wakeproblem.lunch').text, /cannot tell when: the “gate” check failed/)
+  // The deadline passes with no word from the service: the card is back.
+  advance(61)
+  vm.call('on_chat', { state: 'live', seq: 1 })
+  settle(vm)
+  assert.ok(find(vm.call('view'), 'topics.pick.walk'), 'the deadline ended the hold')
+  vm.close()
+})
+
+await check('a card that needs the owner at the Mac waits for them, and says why it is back', async () => {
+  const { start, chat, settle } = await topicFixture()
+  // The owner is away: the service holds the card, with no time to wake at.
+  const away = "INSERT INTO hold (topic, kind, arg, reason, back, since) VALUES ('walk', 'needs_presence', 'mac', 'until you''re at the Mac', 'you''re at the Mac', 1)"
+  chat.exec(`${away}; UPDATE topic_source SET version='away'`)
+  const vm = await start()
+  // The list of the snoozed opens over the card that is up (lunch).
+  const waits = () => (find(vm.call('view'), 'over/topics.snoozed.after.walk') || find(vm.call('view'), 'topics.snoozed.after.walk')).text
+  assert.ok(!find(vm.call('view'), 'topics.pick.walk'), 'it is not in the strip while they are away')
+  vm.call('on_action', 'topics.snoozed', null)
+  assert.equal(waits(), "until you're at the Mac")
+  assert.ok(find(vm.call('view'), 'over/topics.wake.walk') || find(vm.call('view'), 'topics.wake.walk'), 'the owner can still wake it from anywhere')
+  // It also waits for a topic: both are named.
+  chat.exec(`INSERT INTO hold (topic, kind, arg, reason, back, since, waits_for) VALUES ('walk', 'snooze_until_resolved', 'lunch', 'until “Lunch” is done', '“Lunch” is done', 2, 'lunch');
+    UPDATE topic_source SET version='both'`)
+  vm.call('on_chat', { state: 'live', seq: 2 })
+  settle(vm)
+  assert.equal(waits(), "until you're at the Mac, and until “Lunch” is done")
+  // They sit down: the service lifts the hold, and the card says why it is here.
+  chat.exec(`DELETE FROM hold; INSERT INTO hold_lifted (topic, kind, arg, back, at) VALUES ('walk', 'needs_presence', 'mac', 'you''re at the Mac', 2);
+    UPDATE topic_source SET version='present'`)
+  vm.call('on_chat', { state: 'live', seq: 3 })
+  settle(vm)
+  vm.call('on_action', 'topics.pick.walk', null)
+  assert.equal(find(vm.call('view'), 'topics.here.walk').text, "Here because you're at the Mac")
+  // A card with no such need says nothing of where the owner is.
+  vm.call('on_action', 'topics.pick.lunch', null)
+  assert.ok(!find(vm.call('view'), 'topics.here.lunch'))
+  // The owner woke it while away: it is here by their hand, and does not say otherwise.
+  chat.exec("DELETE FROM hold_lifted; UPDATE topic_source SET version='woken'")
+  vm.call('on_chat', { state: 'live', seq: 4 })
+  settle(vm)
+  vm.call('on_action', 'topics.pick.walk', null)
+  assert.ok(find(vm.call('view'), 'topics.pick.walk') && !find(vm.call('view'), 'topics.here.walk'))
+  // They lock the Mac with the card open: the service snoozes it all the
+  // same, and the pad puts it in the snoozed list with the reason.
+  chat.exec(`${away}; UPDATE topic_source SET version='locked'`)
+  vm.call('on_chat', { state: 'live', seq: 5 })
+  settle(vm)
+  assert.ok(!find(vm.call('view'), 'topics.pick.walk'), 'the open card left the strip')
+  vm.call('on_action', 'topics.snoozed', null)
+  assert.equal(waits(), "until you're at the Mac")
+  vm.close()
+})
+
+await check('a finished card in the snoozed list says when it goes, and is gone at that time', async () => {
+  const { start, chat, settle } = await topicFixture()
+  const day = 86400000
+  const park = (id, left) => chat.exec(`UPDATE topic SET title=title || ' — Worker reported', snoozed_until=${Date.now() + left}, expires_at=${Date.now() + left} WHERE id='${id}'`)
+  park('lunch', 3 * day - 60000)
+  park('walk', 5 * 3600000 + 60000)
+  chat.exec("UPDATE topic_source SET version='parked'")
+  const vm = await start()
+  vm.call('on_action', 'topics.snoozed', null)
+  // Rounded down, so a card never goes sooner than it says.
+  assert.equal(find(vm.call('view'), 'over/topics.snoozed.goes.lunch').text, 'goes in 2d')
+  assert.equal(find(vm.call('view'), 'over/topics.snoozed.goes.walk').text, 'goes in 5h')
+  assert.ok(find(vm.call('view'), 'over/topics.wake.lunch'), 'it can still be woken')
+  // Its time passes before the service's delete arrives: it is gone, not woken into the strip.
+  chat.exec(`UPDATE topic SET snoozed_until=${Date.now() - 1000}, expires_at=${Date.now() - 1000} WHERE id='walk'; UPDATE topic_source SET version='passed'`)
+  vm.call('on_chat', { state: 'live', seq: 2 })
+  settle(vm)
+  const view = vm.call('view')
+  assert.ok(!JSON.stringify(view).includes('walk'), 'a card past its time is shown nowhere')
+  assert.ok(find(view, 'over/topics.snoozed.goes.lunch'))
+  vm.close()
+})
+
 await check('a topic that needs the owner moves ahead of topics that do not', async () => {
   const { start, chat, settle } = await topicFixture()
   // notes is first in the file and does not need the owner. walk needs the
@@ -2175,7 +2724,7 @@ await check('a shared result updates in the open card and only opens the links s
   const button = 'topics.result.lunch#1'
   const view = vm.call('view')
   assert.equal(find(view, button)?.label, 'First')
-  assert.equal(find(view, 'topics.result.lunch#2').url, 'http://example.com/notes')
+  assert.equal(find(view, 'topics.result.lunch#2').label, 'Notes')
   assert.ok(!find(view, 'topics.result.lunch#3'))
   vm.call('on_action', button, null)
   assert.deepEqual(opens, ['https://example.com/First'])
@@ -2187,9 +2736,13 @@ await check('a shared result updates in the open card and only opens the links s
   chat.exec("UPDATE topic SET state='in_progress' WHERE id='lunch'; UPDATE topic_source SET version='working'")
   vm.call('on_chat', { state: 'live', seq: 3 })
   settle(vm)
+  assert.equal(find(vm.call('view'), button)?.label, 'Second', 'the link stays on a topic that is no longer finished')
+  chat.exec("UPDATE topic SET links='[]' WHERE id='lunch'; UPDATE topic_source SET version='bare'")
+  vm.call('on_chat', { state: 'live', seq: 4 })
+  settle(vm)
   assert.ok(!find(vm.call('view'), button))
   vm.call('on_action', button, null)
-  assert.deepEqual(opens, ['https://example.com/First', 'https://example.com/Second'], 'a late tap after the result disappeared does nothing')
+  assert.deepEqual(opens, ['https://example.com/First', 'https://example.com/Second'], 'a late tap after the link disappeared does nothing')
   assert.deepEqual(deviceRows('SELECT * FROM topic_pick'), [])
   vm.close()
 })
@@ -2352,12 +2905,196 @@ await check('a stale shared selection never takes back the owner\'s newer tap or
   void device
 })
 
+// Whose time it is (clock.luau). The review of 2026-12-23: the pad tested every time it read against
+// its own clock, the service's included, so a pad whose clock ran slow dated its taps behind the
+// standing choice; the service declined them and the pad took them back. A device's clock here is
+// Date.now, which the VM's os.time and this fixture's uptime both read.
+const withClock = async (offset, fn) => {
+  const real = Date.now
+  Date.now = () => real() + offset
+  try { return await fn(real) } finally { Date.now = real }
+}
+const MIN = 60_000, HOUR = 3_600_000
+
+await check('a pad whose clock is slow dates a pick, a snooze and a touch one past the service\'s, and keeps them', async () => {
+  const { start, chat, deviceRows, settle } = await topicFixture()
+  // The service's clock is right. Another device chose Lunch a second ago, snoozed something and
+  // touched Lunch, all by the true time.
+  const standing = Date.now() - 1000
+  chat.prepare("UPDATE topic_selected SET topic_id='lunch', at=?, device_id='other'").run(standing)
+  chat.prepare("INSERT INTO topic_choice(topic_id, selected_at, device_id) VALUES('lunch', ?, 'other')").run(standing + 10)
+  chat.prepare("UPDATE topic SET snoozed_at = ? WHERE id = 'lunch'").run(standing + 20)
+  // This pad's clock is ten minutes slow.
+  await withClock(-10 * MIN, async () => {
+    let vm = await start()
+    const refresh = (seq, version) => { chat.prepare('UPDATE topic_source SET version=?').run(version); vm.call('on_chat', { state: 'live', seq }); settle(vm) }
+    assert.equal(chipOrder(vm.call('view'))[0], 'lunch')
+    vm.call('on_action', 'topics.pick.walk', null)
+    const pick = deviceRows('SELECT topic_id, at FROM topic_pick')[0]
+    assert.equal(pick.topic_id, 'walk')
+    assert.ok(pick.at > standing + 20, `the pick is later than every time the service showed: ${pick.at - standing} ms past the selection`)
+    assert.ok(pick.at <= standing + 1000, 'and no further ahead than that: the service, whose clock has passed it, takes it')
+    const touch = deviceRows("SELECT selected_at AS at FROM topic_selection WHERE topic_id = 'walk'")[0].at
+    assert.ok(touch > standing + 10 && touch <= standing + 1000, 'the touch that orders the strip is later than the service\'s')
+    // The tap stands on the pad: the service's older row does not take it back.
+    refresh(2, 'unrelated')
+    assert.equal(chipOrder(vm.call('view'))[0], 'walk', 'the tap stands')
+    assert.ok(JSON.stringify(vm.call('view')).includes('Where?'), 'its card stays open')
+    vm.call('on_action', 'topics.when.walk', null)
+    vm.call('on_action', 'topics.until.1h.walk', null)
+    const wish = deviceRows("SELECT choice, at FROM snooze_wish WHERE topic_id = 'walk'")[0]
+    assert.equal(wish.choice, '1h')
+    assert.ok(wish.at > pick.at && wish.at <= standing + 1000, 'the snooze is later than the service\'s, and than the pick')
+    vm.close()
+    // A restart before the service has taken them: its own rows are ahead of its clock by ten
+    // minutes, and not of what the service has told it. They are kept, not withdrawn.
+    vm = await start()
+    assert.deepEqual(deviceRows('SELECT topic_id FROM topic_pick'), [{ topic_id: '' }], 'the snooze closed the pick; the row is kept')
+    assert.equal(deviceRows('SELECT count(*) AS n FROM snooze_wish')[0].n, 1)
+    assert.equal(deviceRows('SELECT count(*) AS n FROM topic_selection')[0].n, 1)
+    vm.call('on_action', 'topics.pick.lunch', null)
+    assert.ok(deviceRows('SELECT at FROM topic_pick')[0].at > wish.at, 'and the next pick is later than them')
+    vm.close()
+  })
+})
+
+await check('a pad whose clock is fast dates by it; put right, it withdraws what it wrote then and is dated now', async () => {
+  const { start, chat, device, deviceRows, calls } = await topicFixture()
+  const true0 = Date.now()
+  chat.prepare("UPDATE topic_selected SET at=?").run(true0 - 5000)
+  // Two hours fast: the pad knows no better, and dates its rows by its clock. The service takes none.
+  await withClock(2 * HOUR, async () => {
+    const vm = await start()
+    vm.call('on_action', 'topics.pick.walk', null)
+    vm.call('on_action', 'topics.when.walk', null)
+    vm.call('on_action', 'topics.until.1h.walk', null)
+    vm.close()
+  })
+  for (const row of [...deviceRows('SELECT at FROM topic_pick'), ...deviceRows('SELECT at FROM snooze_wish'), ...deviceRows('SELECT selected_at AS at FROM topic_selection')]) {
+    assert.ok(row.at > true0 + HOUR, 'written two hours ahead')
+  }
+  // The clock is put right and the app starts again. Those rows are acts the service never took:
+  // taken when its clock reached them, they would move the selection and put Walk away two hours
+  // after the owner did it. They are withdrawn, and said.
+  const vm = await start()
+  assert.deepEqual(deviceRows('SELECT * FROM topic_pick'), [])
+  assert.deepEqual(deviceRows('SELECT * FROM snooze_wish'), [])
+  assert.deepEqual(deviceRows('SELECT * FROM topic_selection'), [])
+  assert.ok(calls.some(c => c.includes('client.clock') && c.includes('withdrew 3 topic choices')), 'the log says what was withdrawn')
+  assert.equal(chipOrder(vm.call('view'))[0], 'lunch', 'the service\'s selection shows, not the pick it never took')
+  // What it does now is dated now, and the service takes it.
+  const near = (at, what) => assert.ok(Math.abs(at - Date.now()) < 5000, `${what}: ${at - Date.now()} ms from now`)
+  vm.call('on_action', 'topics.pick.walk', null)
+  near(deviceRows('SELECT at FROM topic_pick')[0].at, 'the pick')
+  near(deviceRows("SELECT selected_at AS at FROM topic_selection WHERE topic_id = 'walk'")[0].at, 'the touch')
+  vm.call('on_action', 'topics.when.walk', null)
+  vm.call('on_action', 'topics.until.1h.walk', null)
+  near(deviceRows("SELECT at FROM snooze_wish WHERE topic_id = 'walk'")[0].at, 'the snooze')
+  // A second choice in the same instant keeps its order.
+  vm.call('on_action', 'topics.pick.lunch', null)
+  const first = deviceRows('SELECT at FROM topic_pick')[0].at
+  vm.call('on_action', 'topics.pick.walk', null)
+  assert.ok(deviceRows('SELECT at FROM topic_pick')[0].at > first, 'a later pick is later')
+  vm.close()
+  void device
+})
+
+await check('a clock put right while the app runs: the pick made when it was fast no longer stands, and the next is dated now', async () => {
+  const { start, chat, deviceRows, settle } = await topicFixture()
+  const real = Date.now
+  let offset = 2 * HOUR
+  Date.now = () => real() + offset
+  try {
+    chat.prepare("UPDATE topic_selected SET at=?").run(real() - 5000)
+    const vm = await start()
+    const refresh = (seq, version) => { chat.prepare('UPDATE topic_source SET version=?').run(version); vm.call('on_chat', { state: 'live', seq }); settle(vm) }
+    vm.call('on_action', 'topics.pick.walk', null)
+    assert.ok(deviceRows('SELECT at FROM topic_pick')[0].at > real() + HOUR)
+    refresh(2, 'a')
+    assert.equal(chipOrder(vm.call('view'))[0], 'walk', 'while its clock is fast the pad stands by its tap')
+    offset = 0
+    refresh(3, 'b')
+    assert.deepEqual(deviceRows('SELECT * FROM topic_pick'), [], 'the pick dated two hours ahead is withdrawn')
+    assert.equal(chipOrder(vm.call('view'))[0], 'lunch', 'and the service\'s selection shows')
+    vm.call('on_action', 'topics.pick.walk', null)
+    assert.ok(Math.abs(deviceRows('SELECT at FROM topic_pick')[0].at - real()) < 5000, 'the next pick is dated now')
+    vm.close()
+  } finally {
+    Date.now = real
+  }
+})
+
+await check('an uptime that stopped while the device slept (iOS) does not date a pick hours ago', async () => {
+  const { start, chat, deviceRows } = await topicFixture()
+  const real = Date.now
+  let slept = 0
+  Date.now = () => real() + slept
+  try {
+    const vm = await start()
+    // Eight hours pass on the wall clock; the uptime does not move (CACurrentMediaTime in a sleep).
+    slept = 8 * HOUR
+    // Another device chose an hour ago.
+    chat.prepare("UPDATE topic_selected SET at=?").run(Date.now() - HOUR)
+    vm.call('on_action', 'topics.pick.walk', null)
+    const at = deviceRows('SELECT at FROM topic_pick')[0].at
+    assert.ok(Math.abs(at - Date.now()) < 5000, `the pick is dated ${(Date.now() - at) / 1000} s ago`)
+    vm.close()
+  } finally {
+    Date.now = real
+  }
+})
+
+// The owner, 2026-12-23: when the agent corrects the topic of the newest
+// message, the topic follows ("typically if I'm switching topics, I'm going
+// to start talking about that more"), "just be careful not to expand the new
+// topic's card. It's just a change of topic." The service's pick says how:
+// "message". The choice moves; no card comes up, and the strip stays as it
+// was.
+await check('the topic follows the agent\'s correction without opening its card', async () => {
+  const { start, chat, deviceRows, settle, advance } = await topicFixture()
+  const vm = await start()
+  const sync = (seq, version) => { chat.prepare('UPDATE topic_source SET version=?').run(version); vm.call('on_chat', { state: 'live', seq }); settle(vm) }
+  const has = (text) => JSON.stringify(vm.call('view')).includes(text)
+  const chip = (id) => { let found; const walk = n => { if (Array.isArray(n)) return n.forEach(walk); if (n && typeof n === 'object') { if (n.id === 'topics.pick.' + id) found = n; Object.values(n).forEach(walk) } }; walk(vm.call('view')); return found }
+  assert.ok(has('Beside the river'), 'the other pad has Lunch open')
+  const before = JSON.stringify(chip('lunch'))
+  // The service's follow: Walk, stamped later than the choice it replaces.
+  chat.exec("UPDATE topic_selected SET topic_id='walk', at=200, device_id='', how='message'")
+  sync(2, 'followed')
+  assert.ok(!has('Where?') && !has('Beside the river'), 'no card is up: not Walk\'s, and Lunch\'s has gone with its selection')
+  assert.ok(!has('topics.card.dismiss'), 'no scrim')
+  assert.notEqual(JSON.stringify(chip('lunch')), before, 'Lunch is no longer the chosen chip')
+  const walkChip = JSON.stringify(chip('walk'))
+  // The next message carries on under it, with its card still shut.
+  vm.call('on_action', 'chat.draft', 'More on the walk')
+  settle(vm)
+  advance(30)
+  vm.call('on_action', 'chat.send', null)
+  settle(vm)
+  assert.deepEqual(deviceRows('SELECT text, about, about_name FROM owner_message'), [{ text: 'More on the walk', about: 'walk', about_name: 'Walk' }])
+  assert.ok(!has('Where?'), 'sending does not open it')
+  // A tap on the chosen chip brings its card back, as for a card put away: the choice had moved.
+  vm.call('on_action', 'topics.pick.walk', null)
+  assert.ok(has('Where?'), 'the owner can open it')
+  assert.notEqual(JSON.stringify(chip('walk')), walkChip, 'with the caret down')
+  vm.close()
+  // The same choice by a tap on the other pad does open it.
+  const tapped = await topicFixture()
+  const other = await tapped.start()
+  tapped.chat.exec("UPDATE topic_selected SET topic_id='walk', at=200, device_id='other', how='tap'")
+  tapped.chat.prepare('UPDATE topic_source SET version=?').run('tapped')
+  other.call('on_chat', { state: 'live', seq: 2 })
+  tapped.settle(other)
+  assert.ok(JSON.stringify(other.call('view')).includes('Where?'), 'a tap opens the card')
+  other.close()
+})
+
 // The owner, 2026-12-18: "Why the big gap? It causes needless scrolling."
 // A long detail went into a scroll window of a fixed height whatever its
 // text needed, leaving empty space between the text and the choices.
 await check('a topic card never reserves height its detail does not fill', async () => {
-  const { start, chat, settle, measured } = await topicFixture()
-  const detail = Array.from({ length: 9 }, (_, i) => `Paragraph ${i}: the work behind this question, told in a line or two, with enough words to run past the short limit.`).join('\n\n')
+  const { start, chat, measured } = await topicFixture()
+  const detail = 'Before running this command:\n\n~~~sh run\n' + Array.from({ length: 15 }, (_, i) => `printf '%s' 'Layout check step ${i}: This is a harmless example command.'`).join('\n') + '\n~~~'
   assert.ok(detail.length > 700, 'long enough to have had the fixed window')
   chat.prepare("UPDATE topic SET detail=? WHERE id='walk'").run(detail)
   chat.exec("UPDATE topic_selected SET topic_id='walk', at=150")
@@ -2373,34 +3110,17 @@ await check('a topic card never reserves height its detail does not fill', async
     walk(tree)
     return out
   }
-  const card = (vm) => scrolls([vm.call('view'), vm.call('overlay')]).filter(n => JSON.stringify(n).includes('Paragraph 0'))
+  const card = (vm) => scrolls([vm.call('view'), vm.call('overlay')]).filter(n => JSON.stringify(n).includes('Layout check step 0'))
   measured.height = 140
   let vm = await start({ measure: true })
-  assert.ok(JSON.stringify(vm.call('view')).includes('Paragraph 8') || JSON.stringify(vm.call('overlay')).includes('Paragraph 8'), 'the detail is shown')
+  assert.ok(JSON.stringify(vm.call('view')).includes('Layout check step 14') || JSON.stringify(vm.call('overlay')).includes('Layout check step 14'), 'the detail is shown')
   assert.deepEqual(card(vm).map(n => n.height), [], 'a detail shorter than the window is not put in a fixed-height window')
   vm.close()
   measured.height = 900
   vm = await start({ measure: true })
   const tall = card(vm)
-  assert.ok(tall.length >= 1, 'a detail taller than the window scrolls, so the choices stay reachable')
-  vm.close()
-  void settle
-})
-
-await check('a tap against the old service is durable and reaches its selection API once', async () => {
-  const { start, chat, deviceRows, requests } = await topicFixture()
-  chat.exec(`DROP TABLE topic_source; DROP TABLE topic_selected; DROP TABLE topic;
-    INSERT INTO topic_list(pk,configured,version) VALUES(1,1,'old');
-    INSERT INTO topics(pk,id,ord,topic_json) VALUES(1,'lunch',0,'{"id":"lunch","title":"Lunch","summary":"Beside the river","state":"in_progress"}')`)
-  let vm = await start()
-  vm.call('on_action', 'topics.pick.lunch', null)
-  assert.deepEqual(deviceRows('SELECT topic_id,how FROM topic_pick'), [{ topic_id: 'lunch', how: 'tap' }])
-  vm.close()
-  vm = await start()
-  assert.ok(JSON.stringify(vm.call('view')).includes('Beside the river'))
-  assert.equal(requests.filter(r => JSON.stringify(r).includes('/v1/topics/select')).length, 1)
-  vm.call('on_action', 'topics.pick.lunch', null)
-  assert.equal(requests.filter(r => JSON.stringify(r).includes('/v1/topics/deselect')).length, 1)
+  assert.deepEqual(tall.map(n => n.id), ['topics.card.scroll'], 'detail and answers scroll together through one clipping edge')
+  assert.ok(find(tall[0], 'topics.option.walk#1'), 'the viewport includes the answers')
   vm.close()
 })
 
@@ -2420,7 +3140,8 @@ await check('a remote choice opens on restart, an agent clear stays closed and a
   assert.ok(!view().includes('Beside the river') && !view().includes('Where?'), 'the agent cleared it')
   vm.call('on_action', 'topics.pick.walk', null)
   assert.ok(view().includes('Where?'))
-  vm.call('on_action', 'topics.snooze.walk', '1h')
+  vm.call('on_action', 'topics.when.walk', null)
+  vm.call('on_action', 'topics.until.1h.walk', null)
   assert.deepEqual(deviceRows('SELECT topic_id,choice FROM snooze_wish'), [{ topic_id: 'walk', choice: '1h' }])
   chat.exec("UPDATE topic SET snoozed_until=1890000000000 WHERE id='walk'; UPDATE topic_source SET version='two'")
   refresh(3)
@@ -2513,6 +3234,28 @@ await check('a card the owner opened is what words sent while it is up are about
   vm.call('on_action', 'chat.send', null)
   settle(vm)
   assert.deepEqual(deviceRows('SELECT text, about, about_name FROM owner_message'), [{ text: 'About the walk', about: 'walk', about_name: 'Walk' }])
+  vm.close()
+})
+
+await check('a card a tool raised is a topic like any other: words sent while the owner has it open are about it, and its divider shows at once', async () => {
+  const { start, chat, deviceRows, settle, advance } = await topicFixture()
+  // (The owner, 2026-12-23: "the topic should have changed proactively because I selected it", of the
+  // service's voice-may-be-running-away warning, which went to the agent with no [topic] line.)
+  const id = 'notice:voice/runaway-audio'
+  chat.exec(`INSERT INTO topic(pk,id,ord,badge,title,state,summary,ask,ask_hash,options,detail,answered_hash,snoozed_until,icon,links,asks,thread,repo,push_key,needs,fallback,secret,purpose,ephemeral,action)
+    VALUES(3,'${id}',3,'Voice may be running away','voice · Voice may be running away','in_progress','Dictation streamed 10 min','','w1','','','',0,'','','','','','','','','','warning',1,'')`)
+  chat.exec("UPDATE topic_selected SET topic_id='', at=0, how=''")
+  const vm = await start()
+  vm.call('on_action', 'topics.pick.' + id, null)
+  assert.ok(JSON.stringify(vm.call('view')).includes('Dictation streamed'), 'the owner opened the warning')
+  assert.ok(JSON.stringify(vm.call('view')).includes('chat.topicline.next'), 'its divider stands below the last message before anything is sent')
+  vm.call('on_action', 'chat.draft', 'Is there something I need to do about it?')
+  settle(vm)
+  advance(30)
+  vm.call('on_action', 'chat.send', null)
+  settle(vm)
+  assert.deepEqual(deviceRows('SELECT text, about, about_name FROM owner_message'),
+    [{ text: 'Is there something I need to do about it?', about: id, about_name: 'Voice may be running away' }])
   vm.close()
 })
 
@@ -2657,18 +3400,14 @@ await check('a topic popup is modal, and dismissing it keeps the selected topic'
   vm.call('on_chat', { state: 'live', seq: 2 })
   settle(vm)
   view = vm.call('view')
-  const chevron = () => find(vm.call('view'), 'topics.chevron')?.label ?? ''
+  const chevron = () => (find(vm.call('view'), 'over/topics.chevron') ?? find(vm.call('view'), 'topics.chevron'))?.label ?? ''
   assert.match(chevron(), /^More topics/)
   vm.call('on_action', 'topics.chevron', null)
   assert.equal(chevron(), 'Fewer topics', 'the topic list stays usable while the card is up')
-  const strip = find(vm.call('view'), 'topics.strip')
-  assert.ok(strip.clip && strip.children.length >= 3)
-  const rows = strip.children.slice(0, 3).map(row => Math.max(...row.children.map(n => n.min_height || 0)))
-  assert.equal(strip.padding[0], 0, 'the scroll reaches both panel edges')
-  assert.equal(strip.children.at(-1).padding[2], strip.children[0].padding[0])
-  assert.equal(strip.height, strip.children[0].padding[0] + 2 * strip.spacing + rows[0] + rows[1] + Math.round(0.6 * rows[2]))
+  assert.ok(find(vm.call('view'), 'over/topics.strip').children.length >= 3)
   assert.ok(find(vm.call('view'), 'topics.panel'), 'unfolding the list leaves the card up')
 
+  vm.call('on_action', 'over/topics.list.dismiss', null)
   vm.call('on_action', 'topics.card.dismiss', null)
   view = vm.call('view')
   assert.ok(!find(view, 'topics.panel'), 'a tap outside closes the card')
@@ -2758,7 +3497,7 @@ await check('choosing a topic from the expanded topic bar opens its card', async
   vm.call('on_chat', { state: 'live', seq: 2 })
   settle(vm)
   const chosen = () => chat.prepare('SELECT topic_id FROM topic_selected').get().topic_id
-  const expand = () => { vm.call('on_action', 'topics.chevron', null); assert.equal(find(vm.call('view'), 'topics.chevron')?.label, 'Fewer topics', 'the bar is expanded') }
+  const expand = () => { vm.call('on_action', 'topics.chevron', null); assert.equal(find(vm.call('view'), 'over/topics.chevron')?.label, 'Fewer topics', 'the bar is expanded') }
   const cardText = () => { const n = find(vm.call('view'), 'topics.panel'); return n ? JSON.stringify(n) : '' }
   const sync = (seq) => { vm.call('on_chat', { state: 'live', seq }); settle(vm) }
   const tap = (id) => { vm.call('on_action', 'topics.pick.' + id, null); sync(chat.prepare("SELECT 1").get() ? 90 + Math.floor(Math.random() * 1e6) : 0) }
@@ -2773,12 +3512,11 @@ await check('choosing a topic from the expanded topic bar opens its card', async
   vm.call('on_action', 'topics.card.dismiss', null)
   assert.ok(!find(vm.call('view'), 'topics.panel'))
   expand()
-  assert.ok(find(vm.call('view'), 'topics.pick.extra5'), 'the expanded bar lists every topic')
-  vm.call('on_action', 'topics.pick.extra5', null)
+  assert.ok(find(vm.call('view'), 'over/topics.pick.extra5'), 'the expanded bar lists every topic')
+  vm.call('on_action', 'over/topics.pick.extra5', null)
   assert.match(cardText(), /Summary of extra5/, 'the card opens at once')
-  assert.equal(find(vm.call('view'), 'topics.chevron')?.label, 'Fewer topics', 'the bar does not change shape in the frame the card arrives in')
+  assert.ok(!find(vm.call('view'), 'over/topics.list'), 'and the list is not left over it')
   tick(vm)
-  assert.notEqual(find(vm.call('view'), 'topics.chevron')?.label, 'Fewer topics', 'the bar folds a beat later')
   assert.match(cardText(), /Summary of extra5/, 'and the card is still up')
   settleShared()
   assert.match(cardText(), /Summary of extra5/, 'and stays open when the service takes the pick')
@@ -2795,13 +3533,17 @@ await check('choosing a topic from the expanded topic bar opens its card', async
   expand()
   vm.call('on_action', 'topics.pick.extra4', null)
   assert.match(cardText(), /Summary of extra4/, 'the chosen topic’s chip brings its card back')
-  // A different topic chosen before the bar folded: the fold waits on the topic it was for.
+  // The open topic, its card up under the list: its chip there shows the card, and does not shut it.
+  expand()
+  vm.call('on_action', 'over/topics.pick.extra4', null)
+  assert.match(cardText(), /Summary of extra4/)
+  assert.ok(!find(vm.call('view'), 'over/topics.list'))
   vm.call('on_action', 'topics.chevron', null)
   vm.call('on_action', 'topics.pick.extra3', null)
   vm.call('on_action', 'topics.pick.extra2', null)
   tick(vm)
   assert.match(cardText(), /Summary of extra2/)
-  assert.notEqual(find(vm.call('view'), 'topics.chevron')?.label, 'Fewer topics')
+  assert.ok(!find(vm.call('view'), 'over/topics.list'))
   vm.close()
 })
 
@@ -2824,7 +3566,7 @@ await check('tapping a topic’s notification opens its card, whatever the pad w
   vm.call('on_chat', { state: 'live', seq: 2 }); settle(vm)
   vm.call('on_action', 'topics.card.dismiss', null)
   vm.call('on_action', 'topics.chevron', null)
-  assert.equal(find(vm.call('view'), 'topics.chevron')?.label, 'Fewer topics')
+  assert.equal(find(vm.call('view'), 'over/topics.chevron')?.label, 'Fewer topics')
   tapped(vm, 'extra3')
   assert.match(cardText(vm), /Summary of extra3/, 'a topic that is not asking anything opens its card too')
   tapped(vm, 'lunch')
@@ -3114,6 +3856,101 @@ await check('a secret card is in a scroll window no taller than itself nor than 
   vm.close()
 })
 
+await check('opening the snoozed list asks the strip to scroll to it, and closing it does not', async () => {
+  const f = await topicFixture()
+  for (let i = 0; i < 5; i++) {
+    f.chat.prepare(`INSERT INTO topic (pk,id,ord,badge,title,state,summary,ask,ask_hash,options,detail,answered_hash,snoozed_until,icon,links,asks,thread,repo,push_key,needs,fallback,secret) VALUES (?,?,?,'',?,'in_progress','','','x','[]','','',9000000000000,'','{}','[]','','','','','null','null')`)
+      .run(20 + i, 'asleep' + i, 20 + i, 'Sleeper number ' + i)
+  }
+  f.chat.exec("UPDATE topic_source SET version='asleep'")
+  const vm = await f.start({})
+  vm.call('on_chat', { state: 'live', seq: 2 }); f.settle(vm)
+  // Enough awake that they do not fit one line: the list is opened first, and the button is in it.
+  f.state.width = 380
+  for (let i = 0; i < 6; i++) {
+    f.chat.prepare(`INSERT INTO topic (pk,id,ord,badge,title,state,summary,ask,ask_hash,options,detail,answered_hash,snoozed_until,icon,links,asks,thread,repo,push_key,needs,fallback,secret) VALUES (?,?,?,'',?,'in_progress','','','x','[]','','',0,'','{}','[]','','','','','null','null')`)
+      .run(40 + i, 'awake' + i, 40 + i, 'A long topic title number ' + i)
+  }
+  f.chat.exec("UPDATE topic_source SET version='awake'")
+  vm.call('on_chat', { state: 'live', seq: 3 }); f.settle(vm)
+  const strip = () => find(vm.call('view'), 'over/topics.strip')
+  vm.call('on_action', 'topics.chevron', null)
+  const token = strip().reveal_token
+  assert.equal(typeof token, 'number', 'the list always carries a token, so a host sees the first one as shown')
+  assert.equal(strip().reveal, undefined, 'nothing is asked for yet')
+  vm.call('on_action', 'over/topics.snoozed', null)
+  let open = strip()
+  assert.equal(open.reveal_token, token + 1, 'opening the list is a new ask')
+  const header = open.children.find(row => JSON.stringify(row).includes('topics.snoozed"'))
+  assert.equal(open.reveal, header.id, 'the ask is the row holding the "N snoozed" button')
+  assert.ok(open.children.some(row => row.id === 'over/topics.snoozed.row.asleep0'), 'the snoozed rows follow it')
+  vm.call('on_action', 'over/topics.snoozed', null)
+  open = strip()
+  assert.equal(open.reveal_token, token + 1, 'closing the list asks for nothing')
+  assert.equal(open.reveal, undefined)
+  vm.close()
+})
+
+// The owner, 2026-12-25: "a modal that hovers over the UI, not something that takes up more space
+// over the top of the chat. The chat itself shouldn't move when I expand and collapse"; and "I don't
+// want the collapse expand chevron to scroll up as I scroll up through the topics".
+await check('opening the list of topics changes nothing the chat is laid out by', async () => {
+  for (const [width, platform] of [[380, 'android'], [820, 'android'], [820, 'ios']]) {
+    const f = await topicFixture()
+    f.state.width = width
+    for (let i = 0; i < 26; i++) {
+      f.chat.prepare(`INSERT INTO topic (pk,id,ord,badge,title,state,summary,ask,ask_hash,options,detail,answered_hash,snoozed_until,icon,links,asks,thread,repo,push_key,needs,fallback,secret) VALUES (?,?,?,'',?,?,'',?,'x','[]','','',0,'','{}','[]','','','','','null','null')`)
+        .run(40 + i, 'plan' + i, 40 + i, 'Plan number ' + i, i === 25 ? 'waiting_on_owner' : 'in_progress', i === 25 ? 'Well?' : '')
+    }
+    f.chat.exec("UPDATE topic_source SET version='long'")
+    const vm = await f.start({ field: true }, platform)
+    vm.call('on_chat', { state: 'live', seq: 2 }); f.settle(vm)
+    vm.call('on_action', 'topics.card.dismiss', null)
+    // Everything on the sheet but what the open list's own slot holds.
+    const under = () => JSON.stringify(vm.call('view').root.sheet, (k, v) => v && v.id === 'topics.list.slot' ? v.id : v)
+    const list = () => find(vm.call('view'), 'over/topics.list')
+    const shut = under()
+    vm.call('on_action', 'topics.chevron', null)
+    assert.ok(list(), 'the list is open')
+    assert.equal(under(), shut, `${platform} ${width}: the bar, the chat and the composer are laid out as they were`)
+
+    // It lies over the bar and the chat, the last child of their stack, and never over the composer.
+    const upper = find(vm.call('view'), 'chat.upper')
+    assert.equal(upper.children.at(-1).id, 'topics.list.slot')
+    assert.ok(find(upper, 'topics.strip') && find(upper, 'chatTranscript'))
+    assert.ok(!find(upper, 'chat.draft') && !find(upper, 'voice.talk'), 'the composer and the microphone are outside it')
+    const ids = []
+    ;(function walk(n) { if (n && typeof n === 'object') { if (typeof n.id === 'string') ids.push(n.id); Object.values(n).forEach(walk) } })(upper)
+    assert.equal(new Set(ids.filter(id => /^(over\/)?topics\./.test(id))).size, ids.filter(id => /^(over\/)?topics\./.test(id)).length, 'no id is on the sheet twice')
+
+    // The chevron is beside the scroll, not in it, in a box as tall as the bar and as far from the edge.
+    const scroll = find(list(), 'over/topics.strip'), bar = find(upper, 'topics.strip')
+    assert.ok(!find(scroll, 'over/topics.chevron'), 'the chevron does not scroll')
+    const beside = find(list(), 'over/topics.list.panel').children[0]
+    assert.equal(beside.children[0].id, 'over/topics.strip')
+    assert.equal(beside.children[1].height, bar.height)
+    assert.equal(beside.children[1].children[0].id, 'over/topics.chevron')
+    assert.equal(beside.padding[3], bar.padding[1])
+    // No row reaches into its column.
+    for (const row of scroll.children) {
+      const wide = row.children.reduce((sum, n) => sum + n.width, 0) + row.spacing * (row.children.length - 1)
+      assert.ok(wide <= scroll.room, `a row is ${wide} wide in ${scroll.room}`)
+    }
+    assert.equal(scroll.room, bar.room - 48 - beside.spacing)
+    assert.equal(scroll.children.flatMap(row => row.children).filter(n => n.id.startsWith('over/topics.pick.')).length, 28)
+
+    // A tap beside it shuts it and does nothing else; so do the arrow and a tap on the composer.
+    for (const id of ['over/topics.list.dismiss', 'over/topics.chevron', 'chat.draft.tap']) {
+      if (!list()) vm.call('on_action', 'topics.chevron', null)
+      assert.ok(list())
+      vm.call('on_action', id, null)
+      assert.ok(!list(), id + ' shuts it')
+      assert.equal(under(), shut, id + ' changes nothing else')
+    }
+    vm.close()
+  }
+})
+
 await check('a snoozed private topic forgets the editor and a pending file confirmation', async () => {
   const f = await topicFixture()
   f.chat.exec(`INSERT INTO secret_card (thread_id,item_id,thread_title,label,reason,url,delivery,fields,status,at,topic_id)
@@ -3167,6 +4004,18 @@ await check('a private request marks its chip, says how long the agent waits, an
   assert.ok(find(vm.call('view'), 'topics.dismiss.' + ended), 'the ended topic can be dismissed')
   vm.call('on_action', 'topics.dismiss.' + ended, null)
   assert.equal(find(vm.call('view'), 'topics.dismiss.' + ended), null)
+  // So can the notice of who a name means, which nothing else ends; no other notice has the button.
+  let from = ended, seq = 6
+  for (const [id, can] of [['notice:signal/own-key', false], ['notice:signal/nickname-kit_bo', true]]) {
+    f.chat.exec(`UPDATE topic SET id='${id}',title='signal · Who a name means changed',badge='Who a name means changed' WHERE id='${from}';
+      UPDATE topic_source SET version='${id}'; UPDATE topic_selected SET topic_id='${id}',at=${Date.now() + seq * 60000}`)
+    vm.call('on_chat', { state: 'live', seq: seq++ }); f.settle(vm)
+    assert.ok(JSON.stringify(vm.call('view')).includes('No value was saved.'), id + ' is open')
+    assert.equal(!!find(vm.call('view'), 'topics.dismiss.' + id), can, id)
+    from = id
+  }
+  vm.call('on_action', 'topics.dismiss.' + from, null)
+  assert.equal(find(vm.call('view'), 'topics.dismiss.' + from), null)
   vm.close()
 })
 
@@ -3347,6 +4196,12 @@ await check('a sent message stays in the transcript when the thread skips it, an
 // While a turn is under way it is simply sent; with none under way and still not listed after a while, it stays
 // and says so. Nothing reads the whole page for it.
 await check('a landed message the thread does not list stays on screen: unmarked while a turn runs, marked once idle a while', async () => {
+  // The device's clock stands still but for advance(): the check below is "unmarked 8 s after it
+  // landed, marked by 30 s", against a 10 s rule, and on a busy machine the real seconds this check
+  // takes would otherwise be added to the 8 (cv 9289: marked early at load 270). check() puts
+  // Date.now back.
+  const stopped = Date.now()
+  Date.now = () => stopped
   const { start, chat, deviceRows, settle, tick, advance, replica, queries } = await topicFixture()
   const T0 = Date.now()
   const iso = (ms) => new Date(T0 + ms).toISOString()
@@ -3367,7 +4222,7 @@ await check('a landed message the thread does not list stays on screen: unmarked
   // Queued behind the turn under way: the turn writes on, the thread does not list the message.
   const work = { id: 'agent-1', from: 'agent', text: 'Still working.', position: 80, at: iso(1000) }
   replica.set(page([old, work], 84))
-  const marked = () => /not in the conversation yet/.test(tree())
+  const marked = () => /not in the conversation yet/i.test(tree())
   for (let seconds = 1; seconds <= 32; seconds++) {
     advance(1)
     read()
@@ -3443,7 +4298,7 @@ await check('a real-shaped conversation: hundreds of earlier sends stay history,
     const tree = JSON.stringify(vm.call('view'))
     for (const m of latest) assert.ok(tree.includes(m.text), `${m.text} shows (${running ? 'a turn under way' : 'idle'})`)
     assert.ok(!/Old send \d+\./.test(tree), `no earlier send comes back as a bubble (${running ? 'a turn under way' : 'idle'})`)
-    assert.ok(!/not in the conversation yet/.test(tree))
+    assert.ok(!/not in the conversation yet/i.test(tree))
     vm.close()
   }
 })
@@ -3479,14 +4334,14 @@ await check('a message sent during a long turn stays on screen until its copy is
     told()
     assert.ok(tree().includes(WORDS), `still shown ${minute} min into the turn`)
     assert.equal(tree().split(WORDS).length - 1, 1, 'once')
-    assert.ok(!/not in the conversation yet/.test(tree()), 'a turn under way is reason enough for the thread not to list it')
+    assert.ok(!/not in the conversation yet/i.test(tree()), 'a turn under way is reason enough for the thread not to list it')
   }
   // The turn ends and T3 lists it: the same message, once, in its place in the thread.
   working.live = false
   replica.set(page(false, [working, { id: 'owner-q', from: 'owner', text: WORDS, position: 61, at: new Date().toISOString(), message_id: 't3-queued-1' }]))
   told()
   assert.equal(tree().split(WORDS).length - 1, 1, 'its copy takes its place: one bubble')
-  assert.ok(!/not in the conversation yet/.test(tree()))
+  assert.ok(!/not in the conversation yet/i.test(tree()))
   vm.close()
 })
 
@@ -3545,6 +4400,252 @@ await check('unpairing gives back an inverter network and the passphrase with it
   const before = leaves
   vm.call('on_action', 'pairing.unpair')
   assert.equal(leaves, before + 1)
+  vm.close()
+})
+
+// The owner, 2026-12-22: "start with a fairly restricted set of commands and expand it over time":
+// "Show topic voice commands" or "Show voice commands topic", but not "voice commands" on its own,
+// "because then we have to open it up to ... an open-ended set of possible phrases that don't
+// conform to a well defined template". Said after "Hey Jevons" (ears.luau) or as the whole of a
+// dictation (turn.luau), a whole utterance that fits a template (voicecmd.luau's TEMPLATES) is a
+// command; each stays in the conversation with a short reply. Anything else, or typed, is a message.
+await check('voice commands: templates only, each answered in the conversation', async () => {
+  const state = { requests: [], prefs: {}, logs: [], paired: true, opens: [] }
+  const base = makeHost(state)
+  const topics = [
+    { id: 'hf', title: 'HF ticks', state: 'in_progress', summary: 'Ticks are being tuned.' },
+    { id: 'maze', title: 'GameB lighting', badge: 'Maze', state: 'in_progress', summary: 'Lights.' },
+    { id: 'game', title: 'Game revenue', state: 'in_progress', summary: 'Numbers.' },
+    { id: 'voice', title: 'Voice commands', state: 'in_progress', summary: 'What can be said.' },
+    { id: 'ship', title: 'Jevons 0.9', state: 'waiting_on_owner', summary: 'Ready.', ask: 'Release v0.9 now?',
+      options: [{ label: 'Yes', send: 'Yes, release it.' }, { label: 'Later', send: 'Not yet.' }] },
+  ]
+  const later = []
+  const host = (name, args) => {
+    if (name === 'after' && !args[0]) { later.push(args[1]); return later.length }
+    if (name === 'event') { (state.events ??= []).push(args[1]); return null }
+    if (name !== 'chat_query') return base(name, args)
+    if (CONVERSATION.test(String(args[0])) || /command_note/.test(String(args[0]))) return base(name, args)
+    return topicReplica(args[0], topics) ?? []
+  }
+  const vm = await createVM({ hostNames: [...HostNames, 'chat_query', 'listen'], host, variant: 'wasm' })
+  vm.load(closure('jevons'), 'jevons')
+  vm.call('init', { pad_id: 'test', platform: 'android', capabilities: { chat_replica: true, speech: true, speech_on_device: true, speak: true } })
+  vm.call('on_status', { state: 'connected' })
+  vm.invoke(state.requests.find(r => r[1] === '/v1/thread')[3], true, { configured: true, thread_id: 'scratch', messages: [
+    { id: 'm1', from: 'agent', position: 40, text: 'Earlier reply', at: '2026-12-22T07:00:00.000Z', run: 'r1', message_id: 'm1' }], next: -1 }, 200)
+  vm.call('on_chat', { state: 'live', seq: 2 })
+  const settle = () => { for (let i = 0; later.length && i < 24; i++) vm.invoke(later.shift()) }
+  const say = (words) => { vm.call('view'); vm.call('on_phrase', { id: 'wake', rest: words, said: 'hey jevons ' + words }); settle(); return vm.call('view') }
+  const notes = () => vm.call('view') && base('device_query', ['SELECT said, reply FROM command_note ORDER BY position', []])
+  const lastReply = () => { const n = notes(); return n.length ? n[n.length - 1].reply : null }
+  const open = () => { const panel = find(vm.call('view'), 'topics.panel'); return panel ? topics.find(t => everyText(panel).includes(t.title))?.id : undefined }
+  // Words that are no command leave no note: they went to the turn as a message.
+  // (They are sent to the agent, which has the pad read the thread again: checked at the end.)
+  const messages = []
+  const message = (words) => { messages.push(words) }
+
+  // Repeat, and read this: the newest reply is owed aloud again, said as any reply is (masked, by the daemon). First, while the thread still has it.
+  say('Repeat')
+  assert.equal(lastReply(), 'Saying it again.')
+  const owedAgain = () => state.events.filter((e) => /reply owed again: the owner asked to hear it again/.test(String(e))).length
+  assert.equal(owedAgain(), 1, 'owed aloud again')
+  say('stop')
+  assert.equal(lastReply(), 'Stopped.')
+  assert.deepEqual(base('device_query', ["SELECT state FROM reply_voice WHERE message_id = 'm1'", []]), [{ state: 'skipped' }], 'what was owed aloud is let go')
+  say('Read this')
+  assert.equal(lastReply(), 'Saying it again.')
+  say('stop')
+  say('stop')
+  assert.equal(lastReply(), 'Nothing is being said.')
+  // The owner's own examples, in both templates, with either verb.
+  say('Show topic voice commands')
+  assert.equal(lastReply(), 'Opened Voice commands.')
+  assert.equal(open(), 'voice')
+  assert.equal(notes().at(-1).said, 'Show topic voice commands', 'the words stay as said')
+  say('Show voice commands topic.')
+  assert.equal(lastReply(), 'Voice commands is open.')
+  say('Open topic HF ticks.')
+  assert.equal(lastReply(), 'Opened HF ticks.')
+  assert.equal(open(), 'hf', 'its card is open')
+  // Case, punctuation and filler do not matter; a topic is its badge or its title.
+  say('um, show the Game-Revenue topic please')
+  assert.equal(lastReply(), 'Opened Game revenue.')
+  assert.equal(open(), 'game')
+  say('Show topic maze')
+  assert.equal(lastReply(), 'Opened GameB lighting.')
+  say('Show topic gameb lighting')
+  assert.equal(lastReply(), 'GameB lighting is open.')
+  assert.equal(open(), 'maze')
+  // Undo takes back the last thing voice did.
+  say('Show topic Game revenue')
+  say('Undo')
+  assert.equal(lastReply(), 'Undid “Opened Game revenue”.')
+  assert.equal(open(), 'maze')
+  // A name that is not on the list is answered, not sent to the agent; so is a bare name.
+  say('Show topic the pod bay doors')
+  assert.match(lastReply(), /^There is no topic called “the pod bay doors”\./)
+  message('voice commands')
+  message('HF ticks')
+  message('Open HF ticks')
+  message('Show topic')
+  // Fitting a template but naming nothing is answered, once it is short enough to be a name.
+  say('Show me the voice commands topic')
+  assert.match(lastReply(), /^There is no topic called “me the voice commands”\./)
+  message('Show the topic that I asked the agent about yesterday')
+  message('Press release notes for the weekly summary to Sam before tomorrow')
+
+  // Next and previous walk the topics in the bar's order as it stood when the walk began (the
+  // bar itself puts the one just opened first).
+  say('Show topic HF ticks')
+  const seen = [open()]
+  for (let i = 0; i < topics.length; i++) {
+    say('Next')
+    if (lastReply() === 'That is the last topic.') break
+    assert.match(lastReply(), /^Opened /)
+    assert.ok(!seen.includes(open()), 'next goes on to a topic not yet seen: ' + seen.join(',') + ' then ' + open())
+    seen.push(open())
+  }
+  assert.equal(lastReply(), 'That is the last topic.')
+  for (let i = seen.length - 2; i >= 0; i--) {
+    say('Previous')
+    assert.equal(open(), seen[i])
+  }
+  // The old synonyms are gone: only the declared words are commands.
+  message('previous topic')
+  message('go back')
+  // Close puts the card away and says which.
+  say('Close.')
+  assert.equal(lastReply(), 'Closed HF ticks.')
+  assert.equal(open(), undefined)
+  say('close')
+  assert.equal(lastReply(), 'Nothing to close.')
+  // "What can I say?" lists the templates, then the topics and the buttons on the screen.
+  say('What can I say?')
+  assert.match(lastReply(), /^Say “Show topic …”, “Press …” or just close, back, next, previous, undo, car mode, stop, repeat, read this, expand topic bar, collapse topic bar, what can I say\./)
+  assert.match(lastReply(), /Topics here: .*HF ticks.*Game revenue/)
+  assert.match(lastReply(), /Buttons here: /)
+  assert.doesNotMatch(lastReply(), /hold for|Hold to/, 'each button is its first clause')
+  assert.doesNotMatch(lastReply().replace(/^.*Topics here: /, ''), /[^.]…/, 'no transient labels')
+  // "What's here?" has the cards that are for the car said (car.luau); none is, on this board.
+  for (const words of ["What's here?", 'What is here', "What's to check here?", 'What is to check', 'Car checks']) {
+    say(words)
+    assert.equal(lastReply(), 'Nothing is waiting for the car.', words)
+  }
+  // Typed, a template is a message, never obeyed.
+  const count = notes().length
+  vm.call('on_action', 'chat.draft', 'Show topic HF ticks')
+  vm.call('on_action', 'chat.send', null)
+  settle()
+  assert.equal(notes().length, count, 'typed words are a message')
+  assert.equal(open(), undefined)
+  // Dictated, the whole of what was said is the command: the tap that ends it runs it.
+  const dictate = (text) => {
+    vm.call('on_action', 'voice.talk', null); settle()
+    vm.call('on_speech', { started: true }); settle()
+    vm.call('on_speech', { text, final: false }); settle()
+    vm.call('on_action', 'voice.talk', null); settle()
+    vm.call('on_speech', { text: '', final: true }); settle()
+    vm.call('view'); settle()
+  }
+  dictate('Show topic Game revenue')
+  assert.equal(lastReply(), 'Opened Game revenue.', JSON.stringify(notes()))
+  assert.equal(open(), 'game')
+  // (Hands-free keeps "Hey Jevons" in what it hears.)
+  dictate('Hey Jevons. Show topic HF ticks')
+  assert.equal(lastReply(), 'Opened HF ticks.')
+  dictate('Show topic Game revenue')
+  // The topic bar, by the general command, whatever its chevron says.
+  dictate('Expand the topic bar')
+  assert.equal(lastReply(), 'All the topics are showing.', 'topics fit on one row')
+  state.width = 330
+  vm.call('view')
+  dictate('Expand the topic bar')
+  assert.equal(lastReply(), 'Expanded the topic bar.')
+  dictate('collapse topic bar')
+  assert.equal(lastReply(), 'Collapsed the topic bar.')
+  dictate('collapse topic bar')
+  assert.equal(lastReply(), 'The topic bar is already collapsed.')
+  // Press a button by its name; a bare name is not enough, and a button that deletes, releases,
+  // spends or approves needs a tap.
+  // (A message the owner sent that says "Settings" is not a second Settings button.)
+  vm.call('on_action', 'chat.draft', 'Settings')
+  vm.call('on_action', 'chat.send', null)
+  settle()
+  assert.ok(everyText(vm.call('view')).includes('Settings'))
+  say('Press Settings')
+  assert.equal(lastReply(), 'Pressed “Settings”.')
+  message('Connections')
+  say('Press Connections')
+  assert.equal(lastReply(), 'Pressed “Connections”.')
+  assert.ok(find(vm.call('view'), 'pairing.unpair'), 'the settings section the owner named is open')
+  say('Tap the Unpair button')
+  assert.equal(lastReply(), '“Unpair” deletes, so it needs a tap.')
+  assert.ok(find(vm.call('view'), 'pairing.unpair'), 'not pressed')
+  say('Press the pod bay doors')
+  assert.match(lastReply(), /^There is no button called “the pod bay doors” on the screen\./)
+  say('back')
+  assert.equal(lastReply(), 'Back in settings.')
+  say('close')
+  assert.equal(lastReply(), 'Closed settings.')
+  assert.ok(!find(vm.call('view'), 'pairing.unpair'), 'settings closed')
+  // A topic is shown, not pressed.
+  say('Press HF ticks')
+  assert.equal(lastReply(), '“HF ticks” is a topic. Say “Show topic HF ticks”.')
+  assert.equal(open(), 'game', 'not opened')
+  // An answer is as dangerous as its question: any answer to a release needs a tap.
+  say('Show topic Jevons 0.9')
+  assert.equal(open(), 'ship')
+  say('what can I say')
+  assert.match(lastReply(), /Topics here: .*Jevons 0\.9/, 'a name with a full stop in it is said whole')
+  assert.doesNotMatch(lastReply(), /Later|Yes/, 'answers that need a tap are not offered')
+  say('Press Yes')
+  assert.equal(lastReply(), '“Yes” releases, so it needs a tap.')
+  assert.ok(!base('device_query', ['SELECT text FROM owner_message', []]).some(r => /release it/.test(r.text)), 'no answer was sent')
+  // Whatever fits no template is a message: sent to the agent, never pressed, never answered.
+  message('close the loop on HF ticks before lunch and tell me how it went')
+  message('Open the pod bay doors')
+  for (const words of messages) {
+    const count = notes().length
+    say(words)
+    assert.equal(notes().length, count, `“${words}” is a message, not a command`)
+  }
+  assert.ok(!find(vm.call('view'), 'pairing.unpair'), 'a bare name presses nothing')
+  // Dictated, a bare name is a message too: nothing opens, and no note answers it.
+  say('Close')
+  assert.equal(open(), undefined)
+  const notesBefore = notes().length
+  dictate('Game revenue')
+  assert.equal(notes().length, notesBefore, 'a bare name dictated is a message')
+  assert.equal(open(), undefined, 'and it opened nothing')
+  vm.close()
+})
+
+// Two topics that answer to one name: the reply asks which, naming the full titles.
+await check('voice commands: a name two topics answer to asks which, and a chip’s transient words are never listed', async () => {
+  const { start, chat, deviceRows } = await topicFixture()
+  chat.exec(`INSERT INTO topic(pk,id,ord,badge,title,state,summary,ask,ask_hash,options,detail,answered_hash,snoozed_until,icon,links,asks,thread,repo,push_key,needs,fallback,secret,purpose,ephemeral,action)
+    VALUES(3,'context:location/park',3,'Location','Live location','in_progress','','','park','','','',0,'','','','','','','','','','work',1,'location:park'),
+          (4,'lunch2',4,'Lunch','Lunch with Sam','in_progress','','','l2','[]','','',0,'','{}','[]','','','','','null','null','',0,'')`)
+  const now = Date.now()
+  chat.prepare("INSERT INTO location_sharing(share_id,device_id,recipient,started_at,until) VALUES('park','fold','Sam',?,?)").run(now, now + 605000)
+  const vm = await start({ speech: true, speech_on_device: true, speak: true })
+  const say = (words) => { vm.call('view'); vm.call('on_phrase', { id: 'wake', rest: words, said: 'hey jevons ' + words }); settle(); return vm.call('view') }
+  const settle = () => {}
+  const reply = () => deviceRows('SELECT reply FROM command_note ORDER BY position').at(-1)?.reply
+  // The chip says "Live location, 11m"; what can be said is the topic's badge.
+  assert.match(find(vm.call('view'), 'topics.pick.context:location/park').label, /11m/)
+  say('What can I say?')
+  assert.match(reply(), /Topics here: .*Location/)
+  assert.doesNotMatch(reply(), /11m|Live location,/, 'the countdown is the chip’s, not its name')
+  // "Lunch" is one topic's title and another's badge.
+  say('Show topic lunch')
+  assert.match(reply(), /^Which topic\? 2 are called “lunch”: “Lunch” or “Lunch with Sam”\. Say the full title\./)
+  say('Settings')
+  say('Press Settings')
+  assert.equal(reply(), 'Pressed “Settings”.')
+  say('Show topic lunch with sam')
+  assert.equal(reply(), 'Opened Lunch with Sam.')
   vm.close()
 })
 

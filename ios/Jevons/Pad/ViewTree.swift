@@ -267,10 +267,22 @@ struct NodeView: View, Equatable {
                 HStack(alignment: Self.vAlign(n.string("align")), spacing: n.cg("spacing")) { children(n.children) }
             }
         case "zstack":
-            ZStack(alignment: ChromeTree.alignment(n.string("align"))) { children(n.children) }
+            // A child that states its own `frame_align` sits where that says within the stack (as the
+            // Android host places it by gravity); the rest sit by the stack's `align`.
+            if n.children.contains(where: { $0.m["frame_align"] is String }) {
+                PlacedStack(fallback: n.string("align")) {
+                    ForEach(n.children) { child in
+                        NodeView(node: child, onAction: onAction).layoutValue(key: PlacedStack.Place.self, value: child.m["frame_align"] as? String)
+                    }
+                }
+            } else {
+                ZStack(alignment: ChromeTree.alignment(n.string("align"))) { children(n.children) }
+            }
         case "scroll":
             if n.string("anchor") == "bottom" {
                 BottomAnchoredScroll(node: n, onAction: onAction)
+            } else if (n.string("axis") ?? "vertical") == "vertical" && n.m["reveal_token"] != nil {
+                RevealScroll(node: n, onAction: onAction)
             } else {
                 ScrollView(Self.axes(n.string("axis")), showsIndicators: !n.bool("hide_indicators")) {
                     if n.string("axis") == "horizontal" {
@@ -366,6 +378,11 @@ struct NodeView: View, Equatable {
             Spacer(minLength: n.cg("min"))
         case "divider":
             Divider()
+        case "level_meter":
+            LevelMeterNode(bars: Int(n.num("bars") ?? 7), inner: n.num("inner") ?? 12, dot: n.num("dot") ?? 4,
+                           reach: n.num("reach") ?? 11.5, tint: PadValue.color(n.m["tint"]) ?? .accentColor,
+                           over: n.num("over") ?? 1.5, full: n.num("full") ?? 0.45,
+                           period: n.num("period") ?? 3, counting: n.bool("counting"))
         case "drawing":
             // A display list in the node's own coordinates (points).
             DrawingNode(ops: DisplayList.parse(n.m["ops"]))
@@ -378,6 +395,11 @@ struct NodeView: View, Equatable {
     @ViewBuilder
     private func button(_ n: NodeContent) -> some View {
         let b = Button(role: n.string("role") == "destructive" ? .destructive : n.string("role") == "cancel" ? .cancel : nil) {
+            // The owner's tap on an approval button, which alone lets an approval begin, and only
+            // by what this activation runs (StepUp.tapped).
+            let approval = n.bool("fingerprint")
+            if approval { StepUp.tapped() }
+            defer { if approval { StepUp.tapDone() } }
             onAction(n.actionID, nil)
         } label: {
             #if targetEnvironment(macCatalyst)
@@ -758,6 +780,7 @@ private struct NodeModifiers: ViewModifier {
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { rect in
                 guard frames == nil else { return }
                 if n.type == "button" { MacLab.frames[n.actionID] = rect }
+                if n.m["id"] as? String == "chat.toend.count" { MacLab.frames["chat.toend.count"] = rect }
                 if n.bool("selectable"), let text = n.string("text") { MacLab.frames[text] = rect }
             }
             #endif
@@ -793,6 +816,7 @@ private struct NodeModifiers: ViewModifier {
             .ifSome(Self.truncation(n.string("truncation"))) { $0.truncationMode($1) }
             .ifSome(n.bool("selectable") ? true : nil) { v, _ in v.textSelection(.enabled) }
             .modifier(SelectionPress(node: n, onAction: onAction))
+            .modifier(SwipeReporter(node: n, onAction: onAction))
             .ifSome(Self.safeAreaRegions(n.string("ignore_safe_area"))) { $0.ignoresSafeArea($1) }
             // Changes to `animate_key` animate (e.g. a toast appearing).
             .ifSome(n.m["animate_key"].map { "\($0)" }) { $0.animation(.easeInOut(duration: 0.2), value: $1) }
@@ -929,9 +953,34 @@ private struct NodeModifiers: ViewModifier {
 
 private var selectionPressKey: UInt8 = 0
 
+/// What a hold on a link in text does (the module's link menu, app.on_link
+/// with hold). The system's own tap that may follow the lift is swallowed
+/// (LinkHold.tapped).
+struct LinkHoldKey: EnvironmentKey { static let defaultValue: ((URL) -> Void)? = nil }
+
+extension EnvironmentValues {
+    var holdLink: ((URL) -> Void)? {
+        get { self[LinkHoldKey.self] }
+        set { self[LinkHoldKey.self] = newValue }
+    }
+}
+
+enum LinkHold {
+    /// The address held, and when: its tap on lift is not a tap.
+    @MainActor static var last: (url: URL, at: Date)?
+    @MainActor static func swallows(_ url: URL) -> Bool {
+        guard let held = last, held.url == url, Date().timeIntervalSince(held.at) < 1.5 else { return false }
+        last = nil
+        return true
+    }
+}
+
 /// `selection_press`: a long press is reported and not taken, so the
 /// system's selection handles and Copy still appear. A button's
 /// `on_long_press` is a different gesture and does consume the touch.
+///
+/// The same recognizer finds a hold on a link of Markdown text (LinkHit), which
+/// goes to the link menu instead of the rail.
 ///
 /// The recognizer sits on the window and recognizes beside the system's
 /// selection. SwiftUI's long-press gesture does not fire again while those
@@ -939,22 +988,53 @@ private var selectionPressKey: UInt8 = 0
 private struct SelectionPress: ViewModifier {
     let node: NodeContent
     let onAction: NodeAction
+    @Environment(\.holdLink) private var holdLink
+
+    private var holdsLinks: Bool {
+        holdLink != nil && node.bool("markdown") && (node.string("text")?.contains("](") ?? false)
+    }
+
     func body(content: Content) -> some View {
-        if node.bool("selection_press") {
-            content.background(SelectionCatcherHost { gesture in
-                onAction(node.actionID + ".long_press", [
-                    "phase": "recognized",
-                    "gesture": gesture,
-                ])
+        if node.bool("selection_press") || holdsLinks {
+            content.background(SelectionCatcherHost { gesture, point, size in
+                if holdsLinks, let url = link(at: point, in: size) {
+                    LinkHold.last = (url, Date())
+                    holdLink?(url)
+                } else if node.bool("selection_press") {
+                    onAction(node.actionID + ".long_press", [
+                        "phase": "recognized",
+                        "gesture": gesture,
+                    ])
+                }
             })
         } else {
             content
         }
     }
+
+    /// The link under a point of the node's box: its words lie inside the
+    /// node's padding, from the leading edge.
+    private func link(at point: CGPoint, in size: CGSize) -> URL? {
+        guard let raw = node.string("text"), let styled = NodeView.markdown(raw) else { return nil }
+        let pad = NodeContent.insets(node.m["padding"]) ?? EdgeInsets()
+        let spec = node.m["font"] as? [String: Any]
+        let points = PadValue.cg(spec?["size"]) ?? node.cg("font_size")
+        let body = UIFont.preferredFont(forTextStyle: .body)
+        let weight: UIFont.Weight = switch spec?["weight"] as? String {
+        case "medium": .medium
+        case "semibold": .semibold
+        case "bold": .bold
+        default: .regular
+        }
+        let font = points.map { UIFont.systemFont(ofSize: $0, weight: weight) } ?? body
+        // (A point of slack: SwiftUI rounds the box to the words.)
+        return LinkHit.url(in: styled, font: font, width: size.width - pad.leading - pad.trailing + 1,
+                           at: CGPoint(x: point.x - pad.leading, y: point.y - pad.top))
+    }
 }
 
 private struct SelectionCatcherHost: UIViewRepresentable {
-    let onRecognized: (Int) -> Void
+    let onRecognized: (Int, CGPoint, CGSize) -> Void
 
     func makeUIView(context: Context) -> SelectionCatcher {
         let view = SelectionCatcher()
@@ -1044,7 +1124,7 @@ private final class SelectionLongPress: UILongPressGestureRecognizer, UIGestureR
 
     fileprivate func began() {
         guard state == .began, let catcher = containing(location(in: view)) else { return }
-        catcher.onRecognized?(HostSurface.pointerGesture())
+        catcher.onRecognized?(HostSurface.pointerGesture(), catcher.convert(location(in: view), from: view), catcher.bounds.size)
     }
 }
 
@@ -1054,7 +1134,7 @@ private final class SelectionPressTarget: NSObject {
 }
 
 private final class SelectionCatcher: UIView {
-    var onRecognized: ((Int) -> Void)?
+    var onRecognized: ((Int, CGPoint, CGSize) -> Void)?
     private weak var host: UIView?
 
     func install() {
@@ -1307,6 +1387,76 @@ private struct AnimatedRow: View {
     }
 }
 
+/// A vertical `scroll` that may be asked to bring one of its rows into view:
+/// `reveal` is the row's id and `reveal_token` a number that changes with each
+/// ask (the topic strip, when the snoozed topics are listed below its last
+/// visible row). The view animates until the row is at its top, or as far as
+/// the content allows (a short list ends at the bottom). A token met for the
+/// first time is taken as shown: a rebuilt screen does not scroll again.
+private struct RevealScroll: View {
+    let node: NodeContent
+    let onAction: NodeAction
+    /// How long the scroll to the revealed row takes.
+    private static let duration = 0.3
+    /// How long the rows take to be laid out after the token changes.
+    private static let layoutWait = 0.1
+    /// The token each scroll last showed, by id, and the views on screen. A modifier that comes
+    /// and goes with the node (clip, when the list is opened) replaces this view with a new
+    /// one, and the old one is told of the change too: the new one must be the one that scrolls.
+    private static var shown: [String: Double] = [:]
+    private static var live: Set<UUID> = []
+    @State private var uid = UUID()
+
+    private func ask(_ proxy: ScrollViewProxy) {
+        let n = node
+        guard let id = n.string("id"), let token = n.num("reveal_token"), Self.shown[id] != token else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.layoutWait) {
+            guard Self.live.contains(uid), Self.shown[id] != token else { return }
+            Self.shown[id] = token
+            guard let target = n.string("reveal"), !target.isEmpty else { return }
+            withAnimation(.easeInOut(duration: Self.duration)) {
+                proxy.scrollTo(target, anchor: .top)
+            }
+        }
+    }
+
+    var body: some View {
+        let n = node
+        ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: !n.bool("hide_indicators")) {
+                VStack(alignment: NodeView.hAlign(n.string("align")), spacing: n.cg("spacing")) {
+                    ForEach(n.children) { NodeView(node: $0, onAction: onAction) }
+                }
+            }
+            .scrollClipDisabled(n.m["clip"] as? Bool == false)
+            .onAppear {
+                Self.live.insert(uid)
+                // A token met first is taken as shown.
+                if let id = n.string("id"), let token = n.num("reveal_token"), Self.shown[id] == nil {
+                    Self.shown[id] = token
+                } else {
+                    ask(proxy)
+                }
+            }
+            .onDisappear { Self.live.remove(uid) }
+            .onChange(of: n.num("reveal_token")) { _, _ in ask(proxy) }
+        }
+    }
+}
+
+/// `on_end = true` reports `<id>.end` {at_end: the bottom of the content is in view, following:
+/// what comes next will be scrolled to} when either changes (and once on first showing, and for a
+/// new `on_end_token`); a change of `to_end_token` eases to the bottom of the content.
+/// `end_row` names the newest message's row: the end that is followed never takes that row's top
+/// off the top of the view (FollowBottom). With `end_row_pulls` it is followed even by a reader
+/// part way down the newest message before it.
+/// `on_place = true` reports `<id>.place` where the reader stands once it has stayed so for
+/// `placeSettle` seconds: {row: the row at the top of the view, offset: points from the top of the
+/// view down to that row's top}, or {at_end: true}, at once, where what comes next is followed.
+/// `place = {row, offset, token}` is an ask to put that row there, carried out once for each token
+/// (a rebuilt screen does not scroll again) as soon as the rows are laid out. The host only
+/// scrolls: with no such row nothing moves. Either way the module is then told where the reader
+/// stands. The same contract as Android's EndFollower.bindPlace.
 /// A vertical `scroll` with `anchor = "bottom"`: it opens at the end and
 /// follows content added there, as a transcript does, but only while the
 /// owner is already within about 24 points of the end. Scrolling up to
@@ -1325,6 +1475,117 @@ private struct BottomAnchoredScroll: View {
 
     @State private var follow = FollowBottom()
     @State private var reader = ReaderAnchor()
+    /// `on_end`: what the module was last told (nil: nothing yet, so the first reading is
+    /// always said), and the last `to_end_token` acted on.
+    @State private var said: Said?
+    @State private var toEndShown: Double?
+    /// `on_place`: the last measurement and what the module was last told, kept off the view's
+    /// state: they change at every frame of a scroll, and must not redraw it.
+    @State private var places = Places()
+    /// The `place` token each scroll last carried out, by id: a rebuilt view does not scroll again.
+    private static var placed: [String: Double] = [:]
+    /// How long the reader's place must stay as it is before the module is told of it.
+    private static let placeSettle = 0.5
+
+    private struct Said: Equatable { var atEnd: Bool, following: Bool }
+    private struct Place: Equatable { var atEnd = false, row = "", offset = 0 }
+    private final class Places {
+        var metrics: Metrics?
+        var now: Place?
+        var said: Place?
+        var due: DispatchWorkItem?
+    }
+
+    /// `on_place`: notes where the reader stands now, and tells the module once that has held
+    /// (at once at the end, or when `now` says so: a place carried out, a module that took over).
+    private func notePlace(now: Bool = false) {
+        guard node.bool("on_place") else { return }
+        let place: Place?
+        if follow.following {
+            place = Place(atEnd: true)
+        } else if let r = reader.reading {
+            place = Place(row: r.id, offset: Int(r.offset.rounded()))
+        } else {
+            place = nil
+        }
+        places.now = place
+        places.due?.cancel()
+        places.due = nil
+        guard let place, place != places.said else { return }
+        let action = node.actionID + ".place"
+        let send = { [places, onAction] in
+            guard let p = places.now, p != places.said else { return }
+            places.said = p
+            onAction(action, p.atEnd ? ["at_end": true] : ["row": p.row, "offset": Double(p.offset)])
+        }
+        if now || place.atEnd {
+            send()
+        } else {
+            let item = DispatchWorkItem(block: send)
+            places.due = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.placeSettle, execute: item)
+        }
+    }
+
+    /// `place`: the ask still to be carried out, or nil.
+    private func placeAsked() -> (row: String, offset: CGFloat, token: Double)? {
+        guard let ask = node.m["place"] as? [String: Any], let token = PadValue.num(ask["token"]),
+              Self.placed[node.id] != token, let row = ask["row"] as? String else { return nil }
+        return (row, PadValue.cg(ask["offset"]) ?? 0, token)
+    }
+
+    /// Where the transcript goes for a measurement: the end followed, the row being read held,
+    /// or a place the module asked for.
+    private func settle(_ m: Metrics, _ proxy: ScrollViewProxy) {
+        let n = node
+        places.metrics = m
+        let rows = m.rows.sorted { $0.top < $1.top }
+        // An ask for a place is carried out once the rows are laid out, instead of the end.
+        var placedNow = false
+        if let ask = placeAsked(), !rows.isEmpty {
+            Self.placed[n.id] = ask.token
+            placedNow = true
+            if rows.contains(where: { $0.id == ask.row }) {
+                follow.leave()
+                reader.place(id: ask.row, offset: ask.offset)
+            }
+        }
+        let newest = n.string("end_row").flatMap { id in rows.first { $0.id == id } }
+        let gap = n.cg("spacing") ?? 0
+        // (How far the content is scrolled: its height less where its end is in the view.)
+        let scrollY = m.contentHeight - m.contentEnd
+        let target = follow.update(contentHeight: m.contentHeight, scrollY: scrollY, viewport: m.viewport,
+            newest: newest.map { .init(id: $0.id, top: $0.top, pulls: n.bool("end_row_pulls")) }, gap: gap)
+        let move = reader.update(rows: rows, contentHeight: m.contentHeight,
+            scrollY: scrollY, viewport: m.viewport, atEnd: follow.following)
+        if let target {
+            if let newest, target < m.contentHeight - m.viewport - 0.5 {
+                proxy.scrollTo(Self.row(newest.id), anchor: Self.anchor(newest, viewport: m.viewport, gap: gap))
+            } else {
+                proxy.scrollTo(Self.end, anchor: .bottom)
+            }
+        } else if let move {
+            proxy.scrollTo(Self.row(move.id), anchor: UnitPoint(x: 0.5, y: move.anchor))
+        }
+        report()
+        notePlace(now: placedNow)
+    }
+
+    /// `on_end`: the module is told when either changes.
+    private func report() {
+        let now = Said(atEnd: follow.bottomShown, following: follow.following)
+        guard node.bool("on_end"), said != now else { return }
+        said = now
+        onAction(node.actionID + ".end", ["at_end": now.atEnd, "following": now.following])
+    }
+
+    /// The scroll anchor that puts a row's top `gap` below the viewport's: a fraction of the
+    /// row's height and of the viewport's, as scrollTo takes it (the row's own top when the
+    /// two are as tall as each other).
+    private static func anchor(_ row: ReaderAnchor.Row, viewport: CGFloat, gap: CGFloat) -> UnitPoint {
+        let span = viewport - row.height
+        return UnitPoint(x: 0.5, y: abs(span) < 1 ? 0 : gap / span)
+    }
 
     /// The content's height and the bottom of the content in the scroll
     /// view's own coordinates, and the viewport's height.
@@ -1378,14 +1639,29 @@ private struct BottomAnchoredScroll: View {
             .modifier(PanReporter(node: n, onAction: onAction))
             .onPreferenceChange(MetricsKey.self) { m in
                 guard m.viewport > 0 else { return }
-                let toEnd = follow.update(contentHeight: m.contentHeight, distanceToEnd: m.contentEnd - m.viewport, viewport: m.viewport)
-                // (How far the content is scrolled: its height less where its end is in the view.)
-                let move = reader.update(rows: m.rows.sorted { $0.top < $1.top }, contentHeight: m.contentHeight,
-                    scrollY: m.contentHeight - m.contentEnd, viewport: m.viewport, atEnd: toEnd || follow.following)
-                if toEnd {
+                settle(m, proxy)
+            }
+            // A `place` asked of a transcript already laid out: nothing changes size, so it is
+            // carried out from the last measurement.
+            .onChange(of: (n.m["place"] as? [String: Any]).flatMap { PadValue.num($0["token"]) }) { _, _ in
+                if let m = places.metrics, placeAsked() != nil { settle(m, proxy) }
+            }
+            // A new `on_end_token` is a module that has not been told (a bundle that took over).
+            .onChange(of: n.num("on_end_token")) { _, _ in
+                said = nil
+                report()
+                places.said = nil
+                notePlace(now: true)
+            }
+            // `to_end_token`: each change is an ask to ease to the end. A token met first is
+            // taken as shown, so a rebuilt screen does not scroll again.
+            .onAppear { toEndShown = n.num("to_end_token") }
+            .onChange(of: n.num("to_end_token")) { _, token in
+                guard let token, toEndShown != token else { return }
+                toEndShown = token
+                follow.easeToBottom()
+                withAnimation(.easeInOut(duration: 0.3)) {
                     proxy.scrollTo(Self.end, anchor: .bottom)
-                } else if let move {
-                    proxy.scrollTo(Self.row(move.id), anchor: UnitPoint(x: 0.5, y: move.anchor))
                 }
             }
         }
@@ -1542,7 +1818,86 @@ private struct FingerPad: UIViewRepresentable {
     }
 }
 
+/// A level_meter node: a ring about its middle (Orbit). A bar enters at 12
+/// o'clock and glides clockwise round in `period` seconds: a dot when silent,
+/// else a spike that grows outwards only. It redraws only itself. With Reduce
+/// Motion it moves only as levels arrive.
+private struct LevelMeterNode: View {
+    let bars: Int
+    let inner: Double, dot: Double, reach: Double
+    let tint: Color
+    let over: Double, full: Double
+    let period: Double
+    let counting: Bool
+    @ObservedObject private var loudness = Loudness.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(paused: reduceMotion)) { _ in
+            let now = ProcessInfo.processInfo.systemUptime
+            let ring = loudness.orbit.at(now, period: period, count: bars, counting: counting,
+                                         quiet: loudness.quiet(over), full: full)
+            Canvas { ctx, size in
+                for bar in ring {
+                    // The square root lifts quiet speech clear of the dot.
+                    let long = dot + bar.height.squareRoot() * (reach - dot)
+                    var spike = ctx
+                    spike.translateBy(x: size.width / 2, y: size.height / 2)
+                    spike.rotate(by: .radians((now - bar.born) / period * 2 * .pi))
+                    spike.fill(Path(roundedRect: CGRect(x: -dot / 2, y: -inner - long, width: dot, height: long), cornerRadius: dot / 2),
+                               with: .color(tint))
+                }
+            }
+        }
+        // What it shows is said by the microphone button under it.
+        .accessibilityHidden(true)
+    }
+}
+
 /// A display list drawn in the node's own coordinates.
+/// A stack in depth whose children each sit at their own alignment (`frame_align`), else the stack's.
+/// SwiftUI's ZStack takes one alignment for all of them, and a frame's alignment on a child that is
+/// no larger than itself moves nothing: a badge asked to sit at a button's top-right corner sat in
+/// its middle, over the icon. Like ZStack, the stack is as large as its largest child.
+private struct PlacedStack: Layout {
+    struct Place: LayoutValueKey { static let defaultValue: String? = nil }
+    let fallback: String?
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        var size = CGSize.zero
+        for view in subviews {
+            let fit = view.sizeThatFits(proposal)
+            size = CGSize(width: max(size.width, fit.width), height: max(size.height, fit.height))
+        }
+        return size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let room = ProposedViewSize(bounds.size)
+        for view in subviews {
+            let fit = view.sizeThatFits(room)
+            let (x, y) = Self.fractions(view[Place.self] ?? fallback)
+            view.place(at: CGPoint(x: bounds.minX + (bounds.width - fit.width) * x, y: bounds.minY + (bounds.height - fit.height) * y),
+                       anchor: .topLeading, proposal: room)
+        }
+    }
+
+    /// How far along the free room a child sits, across and down, for the names ChromeTree.alignment knows.
+    private static func fractions(_ name: String?) -> (CGFloat, CGFloat) {
+        switch name {
+        case "topLeading": return (0, 0)
+        case "top": return (0.5, 0)
+        case "topTrailing": return (1, 0)
+        case "leading": return (0, 0.5)
+        case "trailing": return (1, 0.5)
+        case "bottomLeading": return (0, 1)
+        case "bottom": return (0.5, 1)
+        case "bottomTrailing": return (1, 1)
+        default: return (0.5, 0.5)
+        }
+    }
+}
+
 private struct DrawingNode: View {
     let ops: [DrawOp]
     @ObservedObject private var images = ImageCache.shared
@@ -1629,6 +1984,39 @@ private struct PanReporter: ViewModifier {
     private func report(_ said: PanTracker.Report) {
         let phase = said == .began ? "began" : said == .moved ? "moved" : "ended"
         onAction(node.actionID, ["dx": Double(tracker.left), "phase": phase])
+    }
+}
+
+/// `on_swipe = {dir, min_dx, max_ms, ratio}` on a stack: one finger that goes at least `min_dx`
+/// points sideways, within `max_ms` of the drag beginning and with no more than 1/`ratio` of that up
+/// or down, is reported as the stack's own action "<id>.swipe", {dir: "left" | "right", dx, dy, ms}.
+/// What it means, and how it looks, is the module's (Android's SwipeWatch makes the same decision
+/// as the finger moves; here it is made as the finger lifts, and the drag is not taken from what is
+/// under it, so taps, long presses and the caret are as they were).
+private struct SwipeReporter: ViewModifier {
+    let node: NodeContent
+    let onAction: NodeAction
+
+    @State private var began: Date?
+
+    func body(content: Content) -> some View {
+        if let ask = node.m["on_swipe"] as? [String: Any], !node.id.isEmpty {
+            let minDx = PadValue.cg(ask["min_dx"]) ?? 200
+            let maxMs = PadValue.num(ask["max_ms"]) ?? 300
+            let ratio = PadValue.cg(ask["ratio"]) ?? 3
+            let allowed = ask["dir"] as? String ?? "both"
+            content.simultaneousGesture(DragGesture(minimumDistance: 10)
+                .onChanged { _ in if began == nil { began = Date() } }
+                .onEnded { value in
+                    defer { began = nil }
+                    let ms = (began.map { Date().timeIntervalSince($0) } ?? 0) * 1000
+                    let dx = value.translation.width, dy = value.translation.height
+                    guard ms <= maxMs, abs(dx) >= minDx, abs(dx) >= ratio * abs(dy) else { return }
+                    let dir = dx > 0 ? "right" : "left"
+                    guard allowed == "both" || allowed == dir else { return }
+                    onAction(node.actionID + ".swipe", ["dir": dir, "dx": Double(abs(dx)), "dy": Double(abs(dy)), "ms": ms])
+                })
+        } else { content }
     }
 }
 

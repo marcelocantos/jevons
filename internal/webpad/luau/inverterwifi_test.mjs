@@ -11,6 +11,8 @@
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
 import { createVM } from '../app/vm.js'
+import { follower } from './wallclock.mjs'
+const follow = follower()
 
 const source = name => readFileSync(new URL('../../padmod/bundle/' + name + '.luau', import.meta.url), 'utf8')
 // The host takes the tables a bundle may touch from its last declaration, so only one module
@@ -83,7 +85,7 @@ async function world(quirk = {}, env = {}) {
               onWifi: env.onWifi ?? true, invalidations: 0 }
   const tell = (cb, result) => { w.told.push(JSON.stringify(result)); w.pending.push(() => w.vm.invoke(cb, result)) }
   const api = {
-    now: () => w.now,
+    now: () => follow(w.now),
     after: (delay, fn) => { w.timers.push({ at: w.now + delay, fn }); return w.timers.length },
     cancel: () => {},
     invalidate: () => { w.invalidations++ },

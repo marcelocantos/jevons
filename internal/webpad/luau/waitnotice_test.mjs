@@ -9,6 +9,8 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createVM } from '../app/vm.js'
+import { follower } from './wallclock.mjs'
+const follow = follower()
 
 const source = name => readFileSync(new URL('../../padmod/bundle/' + name + '.luau', import.meta.url), 'utf8')
 
@@ -19,7 +21,7 @@ let timers = new Map()
 const calls = []
 let refuse = false
 const api = {
-  now: () => up,
+  now: () => follow(up),
   after(delay, fn) {
     const id = nextTimer++
     timers.set(id, { delay, fn })
@@ -40,6 +42,7 @@ const api = {
 const vm = await createVM({ hostNames: Object.keys(api), host: (name, args) => api[name](...args) })
 vm.load({
   clock: source('clock'),
+  held: source('held'),
   state: source('state'),
   waitnotice: source('waitnotice'),
   probe: `

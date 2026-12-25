@@ -403,8 +403,10 @@ final class HostedListener {
         do {
             try openCapture(self, mine)
         } catch {
-            fail(mine, ["error": Self.captureFailed])
+            return fail(mine, ["error": Self.captureFailed])
         }
+        // The microphone is open: only now is the owner being listened to.
+        if mine == session, live { onEvent(["started": true]) }
     }
 
     /// The direct link in use, or nil: relayed, or nobody has spoken yet.
@@ -457,11 +459,13 @@ final class HostedListener {
             guard failure == nil, out.frameLength > 0, let samples = out.int16ChannelData else { return }
             let pcm = Data(bytes: samples[0], count: Int(out.frameLength) * 2)
             let frames = capture.chunker.append(pcm)
-            let level = PCMChunker.level(of: pcm)
             DispatchQueue.main.async { [weak self] in
                 guard let self, mine == self.session, self.live, !self.stopping || self.tailing else { return }
-                for frame in frames { self.sendAudio(frame) }
-                self.onLevel(level)
+                // A level for each frame, ten a second: not for each buffer.
+                for frame in frames {
+                    self.sendAudio(frame)
+                    self.onLevel(PCMChunker.level(of: frame))
+                }
             }
         }
         tapInstalled = true
@@ -508,6 +512,7 @@ final class HostedListener {
             tapInstalled = false
         }
         BusyState.shared.capturing = false
+        Loudness.shared.ended()
     }
 
     private func send(_ m: [String: Any]) {

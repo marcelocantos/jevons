@@ -376,13 +376,11 @@ func (l *session) writeSecretCards() error {
 // shareSecretCards writes the book to every open session that holds an older
 // version.
 func (s *Server) shareSecretCards() {
-	for _, l := range s.openSessions() {
-		l.mu.Lock()
+	for l := range s.eachOpenSession() { // l.mu held, session open
 		var err error
 		if !l.closed {
 			err = l.writeSecretCards()
 		}
-		l.mu.Unlock()
 		if err != nil {
 			log.Printf("secret prompts: %v", err)
 		}

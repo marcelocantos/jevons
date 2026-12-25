@@ -25,7 +25,8 @@ public class TranscriptAnchorTest {
     final List<Integer> heights = new ArrayList<>();
     int viewport = 1500;
     int scrollY;
-    boolean wasAtEnd;
+    PadViews.Stand stand;
+    String settledRow = "";
     String anchor = "";
     int anchorOffset;
 
@@ -59,7 +60,8 @@ public class TranscriptAnchorTest {
     /** Settled state, as EndFollower notes it after each move. */
     void settle(int y) {
       scrollY = Math.max(0, Math.min(y, content() - viewport));
-      wasAtEnd = PadViews.nearBottom(content(), viewport, scrollY, NEAR);
+      stand = PadViews.standAt(scrollY, end(), bottom(), NEAR);
+      settledRow = newest();
       anchor = "";
       for (int i = 0; i < ids.size(); i++)
         if (top(i) + heights.get(i) > scrollY) {
@@ -71,6 +73,10 @@ public class TranscriptAnchorTest {
 
     /** One update, then the follower's move, as in onPreDraw. */
     void update(Runnable change, boolean readerCaused) {
+      update(change, readerCaused, false);
+    }
+
+    void update(Runnable change, boolean readerCaused, boolean pulls) {
       int rows = ids.size();
       String last = ids.get(rows - 1);
       int lastHeight = heights.get(rows - 1);
@@ -80,16 +86,29 @@ public class TranscriptAnchorTest {
           && last.equals(ids.get(ids.size() - 1)) && lastHeight == heights.get(ids.size() - 1);
       // The ScrollView clamps its offset to the new content first.
       int clamped = Math.max(0, Math.min(scrollY, content() - viewport));
-      settle(PadViews.settleTarget(wasAtEnd, readerCaused, aboveEnd, content(), viewport,
-          clamped, topOf(anchor), anchorOffset));
+      settle(PadViews.settleTarget(stand, !newest().equals(settledRow), pulls, readerCaused,
+          aboveEnd, end(), bottom(), clamped, topOf(anchor), anchorOffset));
     }
 
     void update(Runnable change) {
       update(change, false);
     }
 
-    int end() {
+    String newest() {
+      return ids.isEmpty() ? "" : ids.get(ids.size() - 1);
+    }
+
+    int bottom() {
       return Math.max(0, content() - viewport);
+    }
+
+    int end() {
+      return PadViews.endOffset(content(), viewport, topOf(newest()), GAP);
+    }
+
+    /** How far below the view's top the newest message begins. */
+    int newestTop() {
+      return topOf(newest()) - scrollY;
     }
   }
 
@@ -137,6 +156,86 @@ public class TranscriptAnchorTest {
     m.update(() -> m.heights.set(1, 1500));
     m.update(() -> m.add("m6", 400));
     atEnd(m, "a message after an earlier one grew");
+  }
+
+  /**
+   * The owner, 2026-12-23: "the top of the card never disappears off the top of the view ... it
+   * should be logically considered to be at the bottom. Such that when the next message comes
+   * through, either from me or from you, it continues scrolling up."
+   */
+  @Test
+  public void aMessageTallerThanTheViewStopsWithItsTopInView() {
+    Model m = new Model(400, 900, 300);
+    m.update(() -> m.add("tall", 4000));
+    assertEquals("a tall reply arrives: its top is at the top of the view", GAP, m.newestTop());
+    assertEquals(PadViews.Stand.AT_END, m.stand);
+    m.update(() -> m.add("mine", 200));
+    assertEquals("the next message goes to the bottom", m.bottom(), m.scrollY);
+    m.update(() -> m.add("tall2", 300));
+    for (int h = 400; h <= 4000; h += 90) {
+      int grown = h;
+      m.update(() -> m.heights.set(5, grown));
+      assertEquals("a reply being written: at the bottom until its top would go",
+          Math.min(m.bottom(), m.topOf("tall2") - GAP), m.scrollY);
+    }
+    m.update(() -> m.viewport = 900);
+    assertEquals("the keyboard", GAP, m.newestTop());
+    m.update(() -> m.viewport = 1500);
+    assertEquals("and it going", GAP, m.newestTop());
+    m.update(() -> m.add("tall3", 5000));
+    assertEquals("one tall message after another", GAP, m.newestTop());
+    m.update(() -> m.heights.set(6, 600));
+    assertEquals("it folding", m.bottom(), m.scrollY);
+  }
+
+  @Test
+  public void aReaderPartWayDownATallMessageKeepsTheirPlaceUntilTheySpeak() {
+    Model m = new Model(400, 900, 300);
+    m.update(() -> m.add("tall", 6000));
+    int reading = m.scrollY + 1200;
+    m.settle(reading);
+    assertEquals(PadViews.Stand.WITHIN, m.stand);
+    m.update(() -> m.heights.set(3, 6600));
+    assertEquals("it growing", reading, m.scrollY);
+    m.update(() -> m.add("reply", 300));
+    assertEquals("a reply after it", reading, m.scrollY);
+    assertEquals(PadViews.Stand.AWAY, m.stand);
+
+    Model n = new Model(400, 900, 300);
+    n.update(() -> n.add("tall", 6000));
+    n.settle(n.scrollY + 1200);
+    n.update(() -> n.add("mine", 200), false, true);
+    assertEquals("the reader's own message is followed", n.bottom(), n.scrollY);
+
+    Model up = new Model(400, 900, 300, 1200, 800);
+    up.settle(100);
+    up.update(() -> up.add("mine", 200), false, true);
+    assertEquals("but not from above the end", 100, up.scrollY);
+  }
+
+  @Test
+  public void atTheBottomOfATallMessageTheBottomIsKeptUntilTheNext() {
+    Model m = new Model(400, 900, 300);
+    m.update(() -> m.add("tall", 4000));
+    m.settle(m.bottom());
+    assertEquals(PadViews.Stand.AT_BOTTOM, m.stand);
+    m.update(() -> m.viewport = 900);
+    assertEquals("the keyboard", m.bottom(), m.scrollY);
+    m.update(() -> m.heights.set(3, 4400));
+    assertEquals("it growing", m.bottom(), m.scrollY);
+    m.update(() -> m.add("next", 5000));
+    assertEquals("the next message, tall too", GAP, m.newestTop());
+  }
+
+  /** One only a little taller than the view: its top stays, though its bottom is near. */
+  @Test
+  public void aMessageJustTallerThanTheViewKeepsItsTop() {
+    Model m = new Model(400, 900, 300);
+    m.update(() -> m.add("new", 1480));
+    m.update(() -> m.heights.set(3, 1520));
+    assertEquals(GAP, m.newestTop());
+    m.update(() -> m.heights.set(3, 1700));
+    assertEquals(GAP, m.newestTop());
   }
 
   @Test

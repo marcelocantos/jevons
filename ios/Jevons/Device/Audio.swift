@@ -28,6 +28,8 @@ enum Microphone {
 final class AudioDesk: NSObject, AVAudioPlayerDelegate {
     private var player: AVAudioPlayer?
     private var played: CheckedContinuation<[String: Any], Never>?
+    /// A sound the module named (playback = id) is being heard.
+    var onStarted: (String) -> Void = { _ in }
 
     override init() {
         super.init()
@@ -70,6 +72,7 @@ final class AudioDesk: NSObject, AVAudioPlayerDelegate {
             played = c
             if p.play() {
                 BusyState.shared.playing = true
+                if let id = source["playback"] as? String { onStarted(id) }
             } else {
                 finishPlaying(["error": "the audio could not be played"])
             }
@@ -191,8 +194,14 @@ final class SpeechListener {
         do {
             try AVAudioSession.sharedInstance().setCategory(.record, mode: .measurement, options: .duckOthers)
             try AVAudioSession.sharedInstance().setActive(true, options: .notifyOthersOnDeactivation)
-            input.installTap(onBus: 0, bufferSize: Self.tapBufferFrames, format: format) { buffer, _ in
+            let meter = TapMeter()
+            input.installTap(onBus: 0, bufferSize: Self.tapBufferFrames, format: format) { [weak self] buffer, _ in
                 req.append(buffer)
+                guard let level = meter.take(buffer) else { return }
+                DispatchQueue.main.async {
+                    guard let self, mine == self.session, self.request != nil, !self.stopping else { return }
+                    Loudness.shared.heard(level)
+                }
             }
             engine.prepare()
             try engine.start()
@@ -210,6 +219,25 @@ final class SpeechListener {
             let final = result?.isFinal ?? false
             let message = error?.localizedDescription
             Task { @MainActor in self?.recognised(mine, text: text, final: final, error: message) }
+        }
+        // The microphone is open: only now is the owner being listened to.
+        emit(["started": true])
+    }
+
+    /// The level of what the tap gives, ten times a second: the square root
+    /// of the RMS, as a hosted listen's (PCMChunker.level). It runs on the
+    /// tap's own thread.
+    private final class TapMeter: @unchecked Sendable {
+        private var sum = 0.0
+        private var count = 0
+
+        func take(_ buffer: AVAudioPCMBuffer) -> Double? {
+            guard let samples = buffer.floatChannelData?[0] else { return nil }
+            for i in 0..<Int(buffer.frameLength) { sum += Double(samples[i] * samples[i]) }
+            count += Int(buffer.frameLength)
+            guard Double(count) >= buffer.format.sampleRate / 10 else { return nil }
+            defer { sum = 0; count = 0 }
+            return min(1, (sum / Double(count)).squareRoot().squareRoot())
         }
     }
 
@@ -257,6 +285,7 @@ final class SpeechListener {
         task = nil
         request = nil
         BusyState.shared.listening = false
+        Loudness.shared.ended()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 }
@@ -273,6 +302,9 @@ final class SpeechVoice: NSObject, AVSpeechSynthesizerDelegate {
     private let synthesizer = AVSpeechSynthesizer()
     private var current: ObjectIdentifier?
     private var spoken: CheckedContinuation<[String: Any], Never>?
+    /// Speech the module named (playback = id) is being heard.
+    var onStarted: (String) -> Void = { _ in }
+    private var playback: String?
 
     override init() {
         super.init()
@@ -391,7 +423,7 @@ final class SpeechVoice: NSObject, AVSpeechSynthesizerDelegate {
     /// its answer carries so a module can show what was heard.
     private var speaking: [String: Any] = [:]
 
-    func speak(_ text: String, voice: String? = nil, locale: String?, rate: Double?) async -> [String: Any] {
+    func speak(_ text: String, voice: String? = nil, locale: String?, rate: Double?, playback: String? = nil) async -> [String: Any] {
         stop()
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !words.isEmpty else { return ["error": "nothing to say"] }
@@ -408,6 +440,7 @@ final class SpeechVoice: NSObject, AVSpeechSynthesizerDelegate {
             return ["error": error.localizedDescription]
         }
         current = ObjectIdentifier(utterance)
+        self.playback = playback
         return await withCheckedContinuation { c in
             spoken = c
             synthesizer.speak(utterance)
@@ -425,7 +458,9 @@ final class SpeechVoice: NSObject, AVSpeechSynthesizerDelegate {
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
         let id = ObjectIdentifier(utterance)
         Task { @MainActor in
-            if self.current == id { BusyState.shared.speaking = true }
+            guard self.current == id else { return }
+            BusyState.shared.speaking = true
+            if let playback = self.playback { self.onStarted(playback) }
         }
     }
 

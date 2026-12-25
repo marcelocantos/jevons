@@ -20,9 +20,15 @@ import { Worker } from 'node:worker_threads'
 import { createVM } from '../app/vm.js'
 
 const WAIT_MS = 400
-// CPU another thread burns while the call waits: more than the limit (vm.cpp, 250 ms), so a
+// CPU other threads burn while the call waits: more than the limit (vm.cpp, 250 ms), so a
 // limit that counted the process's CPU would stop the call.
 const BURN_MS = 400
+// ... burnt by this many threads, not one. The call is also stopped by the clock alone, at 2.5 s
+// (ClockCeilingMilliseconds), and a thread on a machine at load 100 to 250 gets a fiftieth of a
+// core: one thread takes 20 s of wall clock to burn 400 ms, and the ceiling stopped the call, as it
+// should (cv 7748). A process's threads share what it gets, so BURNERS of them burn the same CPU
+// in a BURNERS-th of the wall clock.
+const BURNERS = 16
 // Only so that a burner that never runs cannot hang the test: far longer
 // than any load makes it wait.
 const HANG_MS = 600_000
@@ -40,24 +46,25 @@ const NAP_MS = 20
 const NAPS = 400
 let naps = 0
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
-// [0] the burning thread's own CPU in ms, [1] set to stop it.
-const shared = new Int32Array(new SharedArrayBuffer(8))
+// [0] set to stop the burners, [1..BURNERS] each one's own CPU in ms.
+const shared = new Int32Array(new SharedArrayBuffer(4 * (1 + BURNERS)))
+const burntSoFar = () => { let n = 0; for (let i = 1; i <= BURNERS; i++) n += Atomics.load(shared, i); return n }
 let burnt = 0
 const host = (name) => {
   if (name === 'wait') pause(WAIT_MS)
   if (name === 'nap') { naps++; pause(NAP_MS) }
   if (name === 'burn') {
     // Waits until the other thread has burnt BURN_MS of its own CPU, however starved it is.
-    const from = Atomics.load(shared, 0), start = performance.now()
-    while (Atomics.load(shared, 0) - from < BURN_MS || performance.now() - start < WAIT_MS) {
+    const from = burntSoFar(), start = performance.now()
+    while (burntSoFar() - from < BURN_MS || performance.now() - start < WAIT_MS) {
       if (performance.now() - start > HANG_MS) break
       pause(10)
     }
-    burnt = Atomics.load(shared, 0) - from
+    burnt = burntSoFar() - from
   }
   return null
 }
-const vm = await createVM({ hostNames: ['wait', 'burn', 'nap'], host })
+const vm = await createVM({ hostNames: ['wait', 'burn', 'nap'], host, clockCeilingMs: 2500 })
 vm.load({ main: `
 local app = {}
 local function work() local n = 0 for i = 1, 1000 do n += i end return n end
@@ -80,20 +87,20 @@ return app` }, 'main')
 
 assert.equal(vm.call('waits'), 500500, `a call that waited ${WAIT_MS} ms without working ran to its end`)
 
-const burner = new Worker(`
+const burners = Array.from({ length: BURNERS }, (_, i) => new Worker(`
 const { workerData } = require('node:worker_threads')
-const s = new Int32Array(workerData)
-while (Atomics.load(s, 1) === 0) {
+const s = new Int32Array(workerData.buffer)
+while (Atomics.load(s, 0) === 0) {
   for (let i = 0; i < 1e5; i++);
   const u = process.threadCpuUsage()
-  Atomics.store(s, 0, Math.max(1, Math.floor((u.user + u.system) / 1000)))
-}`, { eval: true, workerData: shared.buffer })
-for (const start = performance.now(); Atomics.load(shared, 0) === 0 && performance.now() - start < HANG_MS;) pause(10)
+  Atomics.store(s, workerData.slot, Math.max(1, Math.floor((u.user + u.system) / 1000)))
+}`, { eval: true, workerData: { buffer: shared.buffer, slot: i + 1 } }))
+for (const start = performance.now(); burntSoFar() === 0 && performance.now() - start < HANG_MS;) pause(10)
 try {
   assert.equal(vm.call('burns'), 500500, 'a call that waited while another thread of the process worked ran to its end')
 } finally {
-  Atomics.store(shared, 1, 1)
-  await burner.terminate()
+  Atomics.store(shared, 0, 1)
+  await Promise.all(burners.map((w) => w.terminate()))
 }
 assert.ok(burnt >= BURN_MS, `the other thread burnt ${burnt} ms of CPU during the wait (${BURN_MS} needed for the check to mean anything)`)
 // Soon after the limit by this thread's own CPU, which is what the limit

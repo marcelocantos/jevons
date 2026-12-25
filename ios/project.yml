@@ -28,6 +28,10 @@ targets:
         platformFilter: iOS
       - package: Sqlpipe
         product: CSqlpipe
+      # The notification extension: alert wakes (docs/design/wake.md). iOS only;
+      # the Mac app has none.
+      - target: JevonsNotify
+        platformFilter: iOS
     postBuildScripts:
       - name: Embed restricted Maps credential
         showEnvVars: false
@@ -43,24 +47,18 @@ targets:
             grep -Eq '^AIza[A-Za-z0-9_-]{35}$' "$dest" || { rm -f "$dest"; exit 1; }
           fi
     preBuildScripts:
-      - name: Derive Jevons build number
+      - &buildNumber
+        name: Derive Jevons build number
         basedOnDependencyAnalysis: false
         showEnvVars: false
         outputFiles:
           - $(DERIVED_FILE_DIR)/JevonsBuildNumber.h
         script: |
-          if [ "$(git -C "$SRCROOT" rev-parse --is-shallow-repository)" != false ] ||
-             ! count=$(git -C "$SRCROOT" rev-list --first-parent --count HEAD); then
-              echo "error: A full Git checkout is required to derive the Jevons build number" >&2
+          version=$(/usr/bin/python3 -I -B "$SRCROOT/../scripts/build_number.py" --apple) || {
+              echo "error: cannot derive the Jevons build number (scripts/build_number.py)" >&2
               exit 1
-          fi
-          if [ "$count" -lt 1 ] || [ "$count" -ge 99990000 ]; then
-              echo "error: First-parent count is out of range for CFBundleVersion: $count" >&2
-              exit 1
-          fi
-          # Encode the count as ordered components with at most 4, 2 and 2 digits.
-          printf '#define JEVONS_BUILD_NUMBER %s.%s.%s\n' "$((1 + count / 10000))" \
-              "$((count / 100 % 100))" "$((count % 100))" > "$SCRIPT_OUTPUT_FILE_0"
+          }
+          printf '#define JEVONS_BUILD_NUMBER %s\n' "$version" > "$SCRIPT_OUTPUT_FILE_0"
     sources:
       - path: ../internal/padmod/bundle
         type: folder
@@ -89,11 +87,12 @@ targets:
           - $(SRCROOT)/../vendor/github.com/luau-lang/luau/VM/include
           - $(SRCROOT)/Jevons/Luau
         CLANG_CXX_LANGUAGE_STANDARD: c++17
+        JEVONS_BUNDLE_ID: com.canticode.jevons
         SWIFT_OBJC_BRIDGING_HEADER: Jevons/Jevons-Bridging-Header.h
         INFOPLIST_FILE: Jevons/Info.plist
         CODE_SIGN_ENTITLEMENTS: Jevons/Jevons.entitlements
         PRODUCT_NAME: Jevons
-        PRODUCT_BUNDLE_IDENTIFIER: com.canticode.jevons
+        PRODUCT_BUNDLE_IDENTIFIER: $(JEVONS_BUNDLE_ID)
         PROVISIONING_PROFILE_SPECIFIER: "match Development com.canticode.jevons"
         GENERATE_INFOPLIST_FILE: false
         INFOPLIST_PREPROCESS: "YES"
@@ -109,6 +108,58 @@ targets:
         "CODE_SIGN_IDENTITY[sdk=macosx*]": "Developer ID Application"
         "PROVISIONING_PROFILE_SPECIFIER[sdk=macosx*]": ""
         "ENABLE_HARDENED_RUNTIME[sdk=macosx*]": "YES"
+  # Turns an alert wake's fixed line into the alert's own words, fetched from
+  # the service with the pad's token and made by the bundle's topicpush module
+  # (docs/design/wake.md, "Alert wakes"). It shares the app's Keychain access
+  # group, so it reads the token the app already keeps, and keeps nothing.
+  JevonsNotify:
+    type: app-extension
+    platform: iOS
+    preBuildScripts:
+      - *buildNumber
+    sources:
+      - path: JevonsNotify
+        excludes:
+          - Info.plist
+          - "*.entitlements"
+      - path: Jevons/Device/AlertWake.swift
+      - path: Jevons/Device/WakeHint.swift
+      - path: Jevons/Luau/LuauVM.mm
+      - path: ../vendor/github.com/luau-lang/luau/Common/src
+        compilerFlags: ["-O2", "-w"]
+      - path: ../vendor/github.com/luau-lang/luau/Ast/src
+        compilerFlags: ["-O2", "-w"]
+      - path: ../vendor/github.com/luau-lang/luau/Bytecode/src
+        compilerFlags: ["-O2", "-w"]
+      - path: ../vendor/github.com/luau-lang/luau/Compiler/src
+        compilerFlags: ["-O2", "-w"]
+      - path: ../vendor/github.com/luau-lang/luau/VM/src
+        compilerFlags: ["-O2", "-w"]
+    settings:
+      base:
+        HEADER_SEARCH_PATHS:
+          - $(SRCROOT)/../vendor/github.com/luau-lang/luau/Common/include
+          - $(SRCROOT)/../vendor/github.com/luau-lang/luau/Ast/include
+          - $(SRCROOT)/../vendor/github.com/luau-lang/luau/Bytecode/include
+          - $(SRCROOT)/../vendor/github.com/luau-lang/luau/Compiler/include
+          - $(SRCROOT)/../vendor/github.com/luau-lang/luau/VM/include
+          - $(SRCROOT)/Jevons/Luau
+        CLANG_CXX_LANGUAGE_STANDARD: c++17
+        SWIFT_OBJC_BRIDGING_HEADER: JevonsNotify/JevonsNotify-Bridging-Header.h
+        INFOPLIST_FILE: JevonsNotify/Info.plist
+        CODE_SIGN_ENTITLEMENTS: JevonsNotify/JevonsNotify.entitlements
+        JEVONS_BUNDLE_ID: com.canticode.jevons
+        PRODUCT_NAME: JevonsNotify
+        PRODUCT_BUNDLE_IDENTIFIER: $(JEVONS_BUNDLE_ID).notify
+        PROVISIONING_PROFILE_SPECIFIER: "match Development com.canticode.jevons.notify"
+        GENERATE_INFOPLIST_FILE: false
+        INFOPLIST_PREPROCESS: "YES"
+        INFOPLIST_PREFIX_HEADER: $(DERIVED_FILE_DIR)/JevonsBuildNumber.h
+        ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+        MARKETING_VERSION: "0.1.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: "NO"
+        APPLICATION_EXTENSION_API_ONLY: "YES"
 schemes:
   Jevons:
     build:

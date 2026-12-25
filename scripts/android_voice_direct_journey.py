@@ -11,8 +11,7 @@ from this Mac's login keychain (`jevons lab --live-voice`):
 - direct: each dictation reaches Soniox from the device itself (the host's "dictation direct"
   timing lines) with the key the service kept warm on the Mac before the tap and a start message
   (the owner's context) made at the tap, its words land in the transcript, and no key comes to
-  the device ahead of a tap; a hosted voice sample is fetched from Google by the device ("speech
-  direct");
+  the device ahead of a tap; a hosted voice sample is asked of the Mac, which keeps it once made;
 - relayed: the same with the lab refusing every direct credential (`--relay-voice`); the words
   still land, through the Mac, and the owner is shown why ("Direct voice link failed");
 - direct, last: the owner leaves the app mid-dictation (Home) and comes back; that is the fourth
@@ -381,7 +380,7 @@ def run_route(args, route, keys, shots):
             assert handed == ["warm"] * len(SENTENCES), f"the keys handed over do not match the taps: {handed}"
             assert any(r == "direct" and "first_words_ms" in f for kind, r, f in lines if kind == "dictation"), \
                 "no direct dictation reached Soniox"
-            assert any(kind == "speech" and r == "direct" for kind, r, f in lines), "no spoken sample came direct"
+            assert not any(kind == "speech" and r == "direct" for kind, r, f in lines), "a spoken sample went direct, not through the Mac"
             # The dictation left by going Home is the fourth within a key's life: the service said to
             # use the relay, and the host did, quietly (no notice, nothing failed). No other relay.
             relays = re.findall(r"relayed through the Mac( quietly)?", text)
@@ -412,9 +411,7 @@ def run_route(args, route, keys, shots):
         first = [int(f["first_words_ms"]) for f in dictation if "first_words_ms" in f][:len(SENTENCES)]
         final = [int(f["stop_to_final_ms"]) for f in dictation if "stop_to_final_ms" in f][:len(SENTENCES)]
         credential_all = [int(f["credential_ms"]) for f in dictation if "credential_ms" in f][:len(SENTENCES)]
-        if route == "direct":
-            speech = [int(f["credential_ms"]) + int(f["provider_ms"]) for kind, r, f in lines if kind == "speech"]
-        elif refused:
+        if refused:
             speech = []
         else:
             speech = module_ms(files, scratch, "hosted voice sample answered")

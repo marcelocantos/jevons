@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-#include "../../../../../ios/Jevons/Pad/PadSQL.h"
+#include "../../../../../ios/Jevons/Pad/PadSchema.h"
 #include "sqlpipe_capi.h"
 
 extern "C" int sqldeep_register_sqlite(sqlite3* db);
@@ -19,15 +19,30 @@ struct Handle {
   sqlite3* db = nullptr;
   sqlpipe_replica* replica = nullptr;
   sqlpipe_master* master = nullptr;
+  // The module's subscriptions on this database (host.device_watch), made at the first one.
+  sqlpipe_query_watch* watch = nullptr;
   std::string scope;
   pad_access access{};
 };
 
 Handle* handle(jlong h) { return reinterpret_cast<Handle*>(h); }
 
+jstring jstr(JNIEnv* e, const unsigned char* text, int len);
+
+// The message crosses as UTF-8 bytes, not through ThrowNew: SQLite's text can hold what JNI's
+// modified UTF-8 cannot (a NUL, a character outside the Basic Multilingual Plane, a character
+// cut short), and CheckJNI aborts a debuggable app on it.
 void throwIO(JNIEnv* e, const std::string& message) {
   jclass cls = e->FindClass("java/io/IOException");
-  e->ThrowNew(cls, message.c_str());
+  jmethodID ctor = e->GetMethodID(cls, "<init>", "(Ljava/lang/String;)V");
+  jstring text = jstr(e, reinterpret_cast<const unsigned char*>(message.data()), static_cast<int>(message.size()));
+  if (text) {
+    auto error = static_cast<jthrowable>(e->NewObject(cls, ctor, text));
+    if (error) e->Throw(error);
+    e->DeleteLocalRef(error);
+    e->DeleteLocalRef(text);
+  }
+  e->DeleteLocalRef(cls);
 }
 
 // Throws for a failed sqlpipe call; true when it failed.
@@ -39,11 +54,23 @@ bool failed(JNIEnv* e, sqlpipe_error err) {
   return true;
 }
 
+// A Java string as UTF-8. GetStringUTFChars gives modified UTF-8 instead, which writes a
+// character outside the Basic Multilingual Plane as two surrogate halves and NUL as two bytes:
+// SQLite would store and match those bytes, not the text.
 std::string utf8(JNIEnv* e, jstring s) {
   if (!s) return {};
-  const char* c = e->GetStringUTFChars(s, nullptr);
-  std::string out(c ? c : "");
-  if (c) e->ReleaseStringUTFChars(s, c);
+  jclass cls = e->GetObjectClass(s);
+  jmethodID getBytes = e->GetMethodID(cls, "getBytes", "(Ljava/lang/String;)[B");
+  jstring charset = e->NewStringUTF("UTF-8");
+  auto bytes = static_cast<jbyteArray>(e->CallObjectMethod(s, getBytes, charset));
+  std::string out;
+  if (bytes && !e->ExceptionCheck()) {
+    out.resize(e->GetArrayLength(bytes));
+    e->GetByteArrayRegion(bytes, 0, static_cast<jsize>(out.size()), reinterpret_cast<jbyte*>(out.data()));
+  }
+  e->DeleteLocalRef(bytes);
+  e->DeleteLocalRef(charset);
+  e->DeleteLocalRef(cls);
   return out;
 }
 
@@ -127,8 +154,9 @@ sqlite3_stmt* prepare(JNIEnv* e, Handle* h, jstring sql, jobjectArray args) {
   }
   std::string text = utf8(e, sql);
   sqlite3_stmt* stmt = nullptr;
-  if (sqlite3_prepare_v2(h->db, text.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
-    throwIO(e, std::string("replica prepare: ") + sqlite3_errmsg(h->db));
+  int rc = pad_prepare(h->db, &h->access, text.c_str(), &stmt, nullptr);
+  if (rc != SQLITE_OK) {
+    throwIO(e, std::string("replica prepare: ") + sqlite3_errmsg(h->db) + pad_why(&h->access, rc));
     return nullptr;
   }
   if (!stmt || (h->replica && !sqlite3_stmt_readonly(stmt))) {
@@ -136,7 +164,6 @@ sqlite3_stmt* prepare(JNIEnv* e, Handle* h, jstring sql, jobjectArray args) {
     throwIO(e, "expected a read-only replica query");
     return nullptr;
   }
-  h->access.prepared = 1;
   bind(e, stmt, args);
   return stmt;
 }
@@ -216,6 +243,7 @@ JNIEXPORT jlong JNICALL Java_com_canticode_jevons_SqlReplica_open(
 JNIEXPORT void JNICALL Java_com_canticode_jevons_SqlReplica_close(JNIEnv*, jclass, jlong hp) {
   Handle* h = handle(hp);
   if (!h) return;
+  if (h->watch) sqlpipe_query_watch_free(h->watch);
   if (h->replica) sqlpipe_replica_free(h->replica);
   if (h->master) sqlpipe_master_free(h->master);
   if (h->db) sqlite3_close(h->db);
@@ -272,7 +300,9 @@ JNIEXPORT void JNICALL Java_com_canticode_jevons_SqlReplica_query(
   jclass cString = e->FindClass("java/lang/String");
   jobjectArray names = e->NewObjectArray(n, cString, nullptr);
   for (int i = 0; i < n; i++) {
-    jstring name = e->NewStringUTF(sqlite3_column_name(stmt, i));
+    const char* column = sqlite3_column_name(stmt, i);
+    if (!column) column = "";
+    jstring name = jstr(e, reinterpret_cast<const unsigned char*>(column), static_cast<int>(strlen(column)));
     e->SetObjectArrayElement(names, i, name);
     e->DeleteLocalRef(name);
   }
@@ -331,6 +361,34 @@ JNIEXPORT jlong JNICALL Java_com_canticode_jevons_DeviceSync_open(
   return reinterpret_cast<jlong>(new Handle{db, nullptr, master});
 }
 
+// host.device_schema (PadSchema.h): tables[i] is what statements[i] declares.
+JNIEXPORT jboolean JNICALL Java_com_canticode_jevons_DeviceSync_declare(
+    JNIEnv* e, jclass, jlong hp, jobjectArray tables, jobjectArray statements) {
+  Handle* h = handle(hp);
+  jsize n = e->GetArrayLength(statements);
+  std::vector<std::string> names, sql;
+  for (jsize i = 0; i < n; i++) {
+    auto name = static_cast<jstring>(e->GetObjectArrayElement(tables, i));
+    auto statement = static_cast<jstring>(e->GetObjectArrayElement(statements, i));
+    names.push_back(utf8(e, name));
+    sql.push_back(utf8(e, statement));
+    e->DeleteLocalRef(name);
+    e->DeleteLocalRef(statement);
+  }
+  std::vector<const char*> name_ptrs, sql_ptrs;
+  for (jsize i = 0; i < n; i++) {
+    name_ptrs.push_back(names[i].c_str());
+    sql_ptrs.push_back(sql[i].c_str());
+  }
+  char why[512];
+  int changed = pad_declare(h->db, n, name_ptrs.data(), sql_ptrs.data(), why, sizeof why);
+  if (changed < 0) {
+    throwIO(e, std::string("device_schema: ") + why);
+    return JNI_FALSE;
+  }
+  return changed ? JNI_TRUE : JNI_FALSE;
+}
+
 // A second connection to the same database, for reading only: it sees every commit made before
 // the read, and never waits for the one being made.
 JNIEXPORT jlong JNICALL Java_com_canticode_jevons_DeviceSync_openReader(JNIEnv* e, jclass, jstring path) {
@@ -360,6 +418,42 @@ JNIEXPORT jbyteArray JNICALL Java_com_canticode_jevons_DeviceSync_messages(
     e->GetByteArrayRegion(message, 0, wire.size(), reinterpret_cast<jbyte*>(wire.data()));
     if (failed(e, sqlpipe_master_handle_message(master, wire.data(), wire.size(), &out))) return nullptr;
   } else if (failed(e, sqlpipe_master_flush(master, &out))) return nullptr;
+  return takeBuf(e, out);
+}
+
+// host.device_watch: a subscription to a query over the device database, kept by sqlpipe's query
+// watch (its own session on the writer's connection, so every write through it is seen, whoever
+// made it). The statement is first prepared as any module read is, under the module's read scope:
+// one the policy refuses is never subscribed. Returns the encoded QueryResult: the subscription's
+// id and its rows now.
+JNIEXPORT jbyteArray JNICALL Java_com_canticode_jevons_DeviceSync_watchSubscribe(
+    JNIEnv* e, jclass, jlong hp, jstring sql, jstring scope) {
+  Handle* h = handle(hp);
+  char why[512];
+  if (!pad_watch_check(h->db, utf8(e, scope).c_str(), utf8(e, sql).c_str(), why, sizeof why)) {
+    throwIO(e, std::string("device_watch: ") + why);
+    return nullptr;
+  }
+  if (!h->watch && failed(e, sqlpipe_query_watch_new(h->db, &h->watch))) return nullptr;
+  sqlpipe_buf out{};
+  if (failed(e, sqlpipe_query_watch_subscribe(h->watch, utf8(e, sql).c_str(), &out))) return nullptr;
+  return takeBuf(e, out);
+}
+
+JNIEXPORT void JNICALL Java_com_canticode_jevons_DeviceSync_watchUnsubscribe(
+    JNIEnv* e, jclass, jlong hp, jlong id) {
+  Handle* h = handle(hp);
+  if (h->watch) failed(e, sqlpipe_query_watch_unsubscribe(h->watch, static_cast<uint64_t>(id)));
+}
+
+// The subscriptions whose rows changed since the last call, encoded [u32 count][QueryResult]...
+// and then the queries that failed; null when nothing is watched or nothing changed.
+JNIEXPORT jbyteArray JNICALL Java_com_canticode_jevons_DeviceSync_watchNotify(JNIEnv* e, jclass, jlong hp) {
+  Handle* h = handle(hp);
+  if (!h->watch) return nullptr;
+  sqlpipe_buf out{};
+  if (failed(e, sqlpipe_query_watch_notify(h->watch, &out))) return nullptr;
+  if (!out.data) return nullptr;
   return takeBuf(e, out);
 }
 

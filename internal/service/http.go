@@ -34,6 +34,10 @@ const replicaHeader = "X-Jevons-Replica"
 const maxRetiredListens = 16
 
 type session struct {
+	// stored is what the pad was last given of the service's store: where
+	// the owner is, and what holds which card (presence.go, holds.go).
+	stored given
+
 	reportedSettings             bool
 	settingsTables, settingsRows int
 	user                         *personal
@@ -47,15 +51,15 @@ type session struct {
 	deviceMu         sync.Mutex
 	code, token      string
 	offline, refused bool
-	labPairing       string // second synthetic pairing in a two-pad journey
+	labPairing       string    // second synthetic pairing in a two-pad journey
+	labOutage        time.Time // lab outage: nothing is answered before this (LabOutages)
 	device, chat     *link
 	listen           *listen
 	retiredListens   []string // ids of listens a newer one replaced, newest last
 	seen             map[string]any
 	messages         []record
-	onScreen         map[string]string // the text each reply had when voice.OnScreen was said for it (spokenWordsWhy)
-	briefRows        []record          // projected messages plus nil for each unknown input
-	messageGap       bool              // a failed read left a gap in the thread
+	briefRows        []record // projected messages plus nil for each unknown input
+	messageGap       bool     // a failed read left a gap in the thread
 	topics           []record
 	known            map[string]string
 	questions        map[string]questionSet
@@ -75,10 +79,61 @@ type session struct {
 	reactions        *sharedReactions
 	reactionsWritten int
 	reactionsChanged func()
+	// commands is what the owner said that a pad took as a command, and
+	// what Jevons answered, shared by their devices (commandnotes.go), with
+	// the same two beside it.
+	commands        *sharedCommandNotes
+	commandsWritten int
+	commandsChanged func()
+	// parked is the drafts the owner set aside, shared by their devices
+	// (parkeddrafts.go), with the same two beside it.
+	parked        *sharedParkedDrafts
+	parkedWritten int
+	parkedChanged func()
+	// replyImages is the pictures agents' replies name, shared by the
+	// devices (replyimages.go); replySrcs those this pad's newest messages
+	// name, newest first, and replyWritten what its chat database holds of
+	// each.
+	replyImages  *replyImageBook
+	replySrcs    []string
+	replyWritten map[string]string
+	// replyOver is those named that are not drawn, newest first, and
+	// replyRefused those that are not read.
+	replyOver    []string
+	replyRefused []string
+	// messageImages is every picture the messages name, newest first;
+	// cardImages and cardImagesRefused those the cards' words name.
+	messageImages      []string
+	messageImagesKnown bool
+	cardImages         []string
+	cardImagesRefused  []string
+	// topicArt is the topics' pictures, shared by the devices
+	// (topicart.go); artWritten what this pad's chat database holds, the
+	// title hash by topic id.
+	topicArt   *topicArtBook
+	artWritten map[string]string
+	// drawingProblems is what was already logged of topics' drawings
+	// (topicdrawings.go), so each is said once.
+	drawingProblems map[string]bool
 	// cars is which paired devices the owner counts as cars, shared by
 	// their devices (cars.go), with the same two beside it.
 	cars        *sharedCars
 	carsWritten int
+	// voiceBudgetWritten is the version of the voice budgets last written
+	// to this pad's chat database (voicebudget.go); capsWritten each
+	// capability row as last written (voicefacts.go).
+	voiceBudgetWritten int
+	capsWritten        map[string]string
+	// fetchesTaken is the speech_fetch rows already settled, by id, with
+	// their time (voicefacts.go).
+	fetchesTaken map[string]int64
+	// loggedOnce is the lines already logged about a row a device wrote
+	// (logOnce), so a row read again is not logged again.
+	loggedOnce     map[string]struct{}
+	loggedOnceFull bool
+	// aheadLogged counts, by kind, the rows logged as dated ahead of the
+	// clock (aheadOfClock, maxAheadLogged).
+	aheadLogged map[string]int
 	carsChanged func()
 	// Last authenticated chat pull, including held reads. Device
 	// facts may be unchanged for hours and Synced is persisted sparingly.
@@ -96,28 +151,45 @@ type session struct {
 	// forwardTimer holds waiting words when device exchanges stop.
 	forwardTimer *time.Timer
 	closed       bool
+	// gone is closed for a reader that holds none of the session's locks: the
+	// voice paths must not wait on them (TestVoicePathsDoNotWaitOnTheSessionLock).
+	// Set in Close together with closed, never cleared.
+	gone atomic.Bool
 	// focus is the topic the agent marked as under discussion (topics.json).
 	focus string
 	voice record
-	// wrote is what this run has written of each message's row, by item id
-	// (messages.go), for the thread wroteThread; wroteFacts the thread row
-	// and wroteVoice the voice settings row.
-	wrote                               map[string]string
-	wroteThread, wroteFacts, wroteVoice string
-	// wroteRev is the number of the last change written to the rows;
-	// idleSince when this run last saw idleThread's agent stop.
-	wroteRev, idleSince int64
-	idleThread          string
-	feed                *topicFeed
-	topicRevision       uint64
-	topicVersion        string
-	topicChanged        bool
-	observedWishes      map[string]int64 // last complete snooze_wish read from this replica
-	refusedPick         pick             // the last pick this session declined, logged once
+	threadWrite
+	wroteVoice               string
+	specialistWrites         map[string]*threadWrite
+	refusedSpecialistChoices map[string]bool
+	// sentTopics is what each of the owner's pad messages on the page said
+	// of its topic as it was sent, by T3 message id (messagetopic.go); nil
+	// until this run has read a page. topicFixes are the agent's
+	// corrections from the topic file and topicNames its cards' names.
+	// wroteTopics is what this run has written of each message_topic row.
+	sentTopics  map[string]sentTopic
+	topicFixes  map[string]*string
+	topicNames  map[string]string
+	wroteTopics map[string]string
+
+	// ownerNewest is the T3 id of the owner's newest message on the page and
+	// ownerNewestAt when it was sent (ms), "" and 0 when there is none or
+	// this run has read no page (followCorrection).
+	ownerNewest   string
+	ownerNewestAt int64
+
+	feed           *topicFeed
+	topicRevision  uint64
+	topicVersion   string
+	topicChanged   bool
+	observedWishes map[string]int64 // last complete snooze_wish read from this replica
+	refusedPick    pick             // the last pick this session declined, logged once
 	// padLogSeen is the newest pad_log row already relayed to the log;
 	// padFaults counts repeats of each fault the pad reports.
 	padLogSeen int64
-	powerAt    int64
+	// exitLogAt is how far a lab, which has no persisted device, has logged exits (padexits.go).
+	exitLogAt int64
+	powerAt   int64
 	// The last device schema observed on a live replica, independent of
 	// which bundle the pad reported before or after the schema change.
 	observedSchema sqlpipe.SchemaVersion
@@ -128,6 +200,9 @@ type session struct {
 	dictationEnded int64
 	// correctionSeen is the latest composer correction read from this replica.
 	correctionSeen int64
+	// evidenceSeen is the latest dictation_message row copied to owner.db
+	// (dictationevidence.go).
+	evidenceSeen int64
 	// removalSeen is the latest removal of a learned word read from this
 	// replica, and learnedWritten the version of the learned words this
 	// pad's chat database holds (recognition_learning.go).
@@ -136,14 +211,17 @@ type session struct {
 	padFaults      map[string]*padFault
 	// wordsWritten and rememberedWritten are the versions of the owner's
 	// words and settings this pad's chat database holds (ownerwords.go,
-	// remembered.go). editsAsked is the new wordings the device last asked
-	// for, by name, and lastDevice when it last synced its facts.
+	// remembered.go), and lastDevice when the device last synced its facts.
 	wordsWritten, rememberedWritten int
-	editsAsked                      map[string]bool
-	lastDevice                      time.Time
+	// padSettingsKept is what this device's Settings held when the service
+	// last kept it (padsettings.go): unchanged, it is not written again.
+	padSettingsKept string
+	lastDevice      time.Time
 	// sendRetry is when a send that T3 did not take may be tried again,
 	// by its message key.
 	sendRetry map[string]sendRetry
+	// checking is the Check status tap of each message being answered.
+	checking map[string]int64
 	// live is the lab's real voice providers (UseLiveVoice); nil for a
 	// paired device's session and for a lab without them.
 	live *Server
@@ -159,6 +237,8 @@ type session struct {
 	planUsageWritten string
 	// machineWritten is the revision of Loadmon's status already in this chat.
 	machineWritten int64
+	// carWritten is the car facts' revision and problem already in this chat.
+	carWritten string
 	// refuseVoice: the lab's own provider refuses the socket or the start
 	// (RefuseVoice).
 	refuseVoice string
@@ -189,6 +269,15 @@ type session struct {
 	// labHeldReply names the conversation whose synthetic reply a journey
 	// will finish after switching away (Control, hold-reply).
 	labHeldReply string
+	// labDictating stands in for the Mac's dictation (`mac-dictation`).
+	labDictating bool
+	// labReplyText, when set (lab control "reply-text <file>"), is what the
+	// lab answers each sent message with, in place of labReply's line: a
+	// reply long enough to be spoken over (scripts/android_barge_journey.py).
+	labReplyText string
+	// labSpeech, when set (lab control "speech-file <file>"), is the clip the
+	// lab's hosted voice answers with, in place of its short silence.
+	labSpeech []byte
 	// pictureDir holds image bytes by their SHA-256. pictureTemp is a lab
 	// directory this session created, removed when the session closes.
 	pictureDir  string
@@ -206,19 +295,61 @@ type session struct {
 	secretsWritten int
 	// labT3Secrets is the lab's stand-in for T3's secret prompts.
 	labT3Secrets *labSecrets
+	// labTerminal is the lab's Open on Mac, which opens nothing (terminal.go).
+	labTerminal *terminalBook
+	// labMacOff is a journey's word that the lab pad may not open on the Mac.
+	labMacOff bool
+	// stepUpWritten is the version of the step-up book this pad's chat
+	// database holds (stepup_wire.go). labStepUp is the lab's own book, and
+	// labStepUpOff a journey's word that the lab pad is not listed.
+	stepUpWritten int
+	// outboundWritten is the version of the outbound book this pad's chat
+	// database holds (outbound_wire.go).
+	outboundWritten int
+	labStepUp       *stepUpBook
+	labStepUpOff    atomic.Bool
+	// labPlay is the lab's Play (play.go), on spyder's own games and a lab
+	// device named by JEVONS_LAB_PLAY_DEVICE; nil when that is unset.
+	labPlay *playBook
+	// labWake is the lab's closed-app wakes (wake.go), nil unless --wake-fcm or --wake-apns.
+	labWake *wakeBook
 }
 
+// Close ends the session: its databases are closed and nothing may use them
+// again. It is safe to call twice. Every use of a session from outside it
+// takes one of its locks and then checks closed (lockOpen, eachOpenSession,
+// pipe): closed is only written with all three held, so any one of them is
+// enough to read it, and a request that held the session past this Close
+// is answered 410 instead of reaching a handle that was freed.
 func (l *session) Close() {
+	// A lab session's own books run goroutines that write into this
+	// session's databases and take its lock: they are stopped, and waited for,
+	// before either is touched (background says why, and in what order).
+	l.mu.Lock()
+	labTerminal, labPlay := l.labTerminal, l.labPlay
+	l.mu.Unlock()
+	labTerminal.stop()
+	labPlay.stop()
 	l.deviceMu.Lock()
 	defer l.deviceMu.Unlock()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.audio.Lock()
+	defer l.audio.Unlock()
+	if l.closed {
+		return
+	}
 	l.closed = true
+	l.gone.Store(true)
+	// A pad that goes while its owner spoke holds nobody else's replies.
+	if l.user != nil {
+		if _, was := l.user.service.speakers.LoadAndDelete(l); was {
+			go l.user.service.shareReplies()
+		}
+	}
 	if l.forwardTimer != nil {
 		l.forwardTimer.Stop()
 	}
-	l.audio.Lock()
-	defer l.audio.Unlock()
 	l.device.close()
 	l.chat.close()
 	l.listen.close()
@@ -236,6 +367,34 @@ func (l *session) Close() {
 	}
 }
 
+// lockOpen takes lock (one of the session's three) and says whether the
+// session is still open. When it is not, the lock is released: the caller
+// answers 410 (or does nothing) and never touches the session's databases.
+func (l *session) lockOpen(lock *sync.Mutex) bool {
+	lock.Lock()
+	if l.closed {
+		lock.Unlock()
+		return false
+	}
+	return true
+}
+
+// lockDevice takes the session's device lock and then its lock, in the order
+// a device exchange does, and says whether the session is still open; when it
+// is not, both are released. unlockDevice releases both.
+func (l *session) lockDevice() bool {
+	l.deviceMu.Lock()
+	if !l.lockOpen(&l.mu) {
+		l.deviceMu.Unlock()
+		return false
+	}
+	return true
+}
+func (l *session) unlockDevice() {
+	l.mu.Unlock()
+	l.deviceMu.Unlock()
+}
+
 func NewLab(code string, offline bool) (*session, error) {
 	if !regexp.MustCompile("^[A-Z]{8}$").MatchString(code) {
 		return nil, errors.New("lab expects eight uppercase letters")
@@ -247,10 +406,22 @@ func NewLab(code string, offline bool) (*session, error) {
 	mux := http.NewServeMux()
 	order, _ := openTopicOrder("")
 	reactions, _ := openReactions("")
+	commands, _ := openCommandNotes("")
+	parked, _ := openParkedDrafts("")
+	replyImages := newReplyImageBook()
 	cars, _ := openCars("")
 	relay, key := os.Getenv("JEVONS_LAB_LOCATION_RELAY"), os.Getenv("JEVONS_LAB_LOCATION_KEY")
 	location, _ := openLocation("", relay)
-	l := &session{feed: &topicFeed{}, mux: mux, code: code, offline: offline, seen: map[string]any{}, order: order, reactions: reactions, cars: cars, location: location, locationRelay: relay, locationKey: key, bundle: b}
+	l := &session{feed: &topicFeed{}, mux: mux, code: code, offline: offline, seen: map[string]any{}, order: order, reactions: reactions, commands: commands, parked: parked, replyImages: replyImages, cars: cars, location: location, locationRelay: relay, locationKey: key, bundle: b}
+	replyImages.changed = func() {
+		go func() {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			if err := l.writeReplyImages(); err != nil {
+				log.Printf("reply images: %v", err)
+			}
+		}()
+	}
 	if l.device, err = openLink(":memory:", deviceDDL, false); err != nil {
 		return nil, err
 	}
@@ -265,6 +436,9 @@ func NewLab(code string, offline bool) (*session, error) {
 	if err = l.publishServedBundle(b.Hash, time.Now().UnixMilli()); err != nil {
 		l.Close()
 		return nil, err
+	}
+	if l.labPlay = labPlayBook(l); l.labPlay != nil {
+		l.labPlay.life.start(l.labPlay.watch)
 	}
 	mux.HandleFunc("GET /v1/pad/bundle", func(w http.ResponseWriter, r *http.Request) {
 		l.mu.Lock()
@@ -370,20 +544,51 @@ func NewLab(code string, offline bool) (*session, error) {
 		defer l.mu.Unlock()
 		if l.allow(w, r) {
 			l.labStatus++
-			sendJSON(w, record{"app": "jevons", "version": "lab", "bundle_hash": l.bundle.Hash, "device": record{"id": "lab", "name": "Lab"}})
+			status := record{"app": "jevons", "version": "lab", "bundle_hash": l.bundle.Hash, "device": record{"id": "lab", "name": "Lab"}}
+			if l.labWake.ready(r.Header.Get(clientHeader)) {
+				status["remote_notifications"] = true
+			}
+			sendJSON(w, status)
 		}
 	})
 	mux.HandleFunc("POST /v1/pipe/{kind}", l.pipe)
+	mux.HandleFunc("GET /v1/pad/alert", l.labAlert)
+	// The ref an alert wake for this topic would carry, for a journey that
+	// delivers the push itself (scripts/ios_alert_wake_journey.py). A ref is
+	// opaque and reads back only with the pad's token.
+	mux.HandleFunc("GET /lab/alert-ref", func(w http.ResponseWriter, r *http.Request) {
+		l.mu.Lock()
+		if l.labWake == nil {
+			l.labWake = &wakeBook{}
+		}
+		book := l.labWake
+		l.mu.Unlock()
+		sendJSON(w, record{"ref": book.ref("lab", r.URL.Query().Get("topic"))})
+	})
 	mux.HandleFunc("POST /v1/voice/credential", l.credential)
 	mux.HandleFunc("POST /v1/wifi/network", l.wifiNetwork)
 	mux.HandleFunc("POST /v1/wifi/credential", l.wifiCredential)
 	mux.HandleFunc("POST /v1/secrets/answer", l.secretAnswer)
 	mux.HandleFunc("GET /lab/secrets", l.labSecretReport)
+	mux.HandleFunc("GET /lab/stepup", l.labStepUpReport)
 	mux.HandleFunc("GET /lab/applets", l.labAppletReport)
 	mux.HandleFunc("POST /v1/location/create", l.locationCreate)
 	mux.HandleFunc("POST /v1/voice/dictation", l.dictation)
 	mux.HandleFunc("POST /v1/voice/context", l.dictationContext)
 	mux.HandleFunc("GET /lab/provider/{mode}", l.labProvider)
+	// The lab's closed-app wake report. It must stay this small: whether the
+	// device registered, its platform, and the book's counters. It carries no
+	// address, no alert content and no credential, and it is not
+	// authenticated, so anything added here is added to every caller's view.
+	mux.HandleFunc("GET /lab/wake", func(w http.ResponseWriter, r *http.Request) {
+		l.mu.Lock()
+		report := l.labWakeReport()
+		a, _, ok := l.readWakeAddress()
+		l.mu.Unlock()
+		report["registered"] = ok && a.valid()
+		report["platform"] = a.Platform
+		sendJSON(w, report)
+	})
 	return l, nil
 }
 func (l *session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -445,15 +650,23 @@ func (l *session) pipe(w http.ResponseWriter, r *http.Request) {
 	// Provider IO and conversation reads can take seconds. Neither is
 	// allowed to stall a stop, cancel, or frame on the microphone link.
 	kind := r.PathValue("kind")
-	if kind == "device" {
-		l.deviceMu.Lock()
-	}
 	lock := &l.mu
 	if kind == "mic" || kind == "words" {
 		lock = &l.audio
 	}
 	var tickers []AppletCommand
-	lock.Lock()
+	// A session closed after the request found it (its device was revoked)
+	// is gone: Close freed the handles every kind below uses.
+	if kind == "device" {
+		l.deviceMu.Lock()
+	}
+	if !l.lockOpen(lock) {
+		if kind == "device" {
+			l.deviceMu.Unlock()
+		}
+		w.WriteHeader(http.StatusGone)
+		return
+	}
 	defer func() {
 		if l.user == nil {
 			for _, t := range tickers {
@@ -609,6 +822,8 @@ func (l *session) serveChat(w http.ResponseWriter, r *http.Request, raw []byte, 
 		w.WriteHeader(http.StatusGone)
 		return
 	}
+	// This request is the pad's word that the response before it arrived.
+	l.chatAcknowledged(replica)
 	watch := chat.watch
 	watch.interrupt() // a new exchange supersedes a stranded connection
 	mode := r.Header.Get(waitHeader)
@@ -620,7 +835,10 @@ func (l *session) serveChat(w http.ResponseWriter, r *http.Request, raw []byte, 
 		}
 		w.Header().Set(waitHeader, mode)
 	}
-	chat.replica = replica
+	if chat.replica != replica {
+		chat.protocol = 0
+		chat.replica = replica
+	}
 	data, err := chat.exchange(raw)
 	if hold && err == nil && len(data) == 4 {
 		deadline := time.Now().Add(chatHold)
@@ -699,5 +917,21 @@ func (l *session) serveChat(w http.ResponseWriter, r *http.Request, raw []byte, 
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
+	// What this response carries counts as the pad's only when its next
+	// request says it arrived: a write that returns no error is not a
+	// delivery, and a handshake round carries nothing (wake.go).
+	l.chatDelivered(replica, time.Now())
 	_, _ = w.Write(data)
+}
+
+type threadWrite struct {
+	// wrote is what this run has written of each message's row, by item id
+	// (messages.go), for the thread wroteThread; wroteFacts the thread row
+	// and wroteVoice the voice settings row.
+	wrote                   map[string]string
+	wroteThread, wroteFacts string
+	// wroteRev is the number of the last change written to the rows;
+	// idleSince when this run last saw idleThread's agent stop.
+	wroteRev, idleSince int64
+	idleThread          string
 }

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/marcelocantos/jevons/internal/voice"
 	"github.com/marcelocantos/sqlpipe/go/sqlpipe"
 )
 
@@ -23,12 +24,15 @@ type rememberedTable struct {
 }
 
 var rememberedTables = map[string]rememberedTable{
+	expertVoiceSource: {key: "thread_id", at: "at", shared: true, cols: []string{"thread_id", "voice", "at"}},
 	"setting":         {key: "name", at: "at", cols: []string{"name", "value", "at"}},
 	"ears":            {key: "pk", at: "at", cols: []string{"pk", "listening", "at"}},
 	"output_mute":     {key: "pk", at: "at", cols: []string{"pk", "muted", "at"}},
 	"voice_check":     {key: "phrase", at: "at", cols: []string{"phrase", "weights", "bias", "threshold", "span", "dim", "fitted_at", "enabled", "tested", "rejected", "rejected_at", "at"}},
 	"location_person": {key: "name", at: "at", shared: true, cols: []string{"name", "spoken", "channel", "at"}},
 	"inverter_module": {key: "mac", at: "max(sent_at, seen_at)", shared: true, cols: []string{"mac", "name", "home_ssid", "sent_at", "seen_at", "address"}},
+	// The owner's voice, learnt on every device (owner.luau): the same on all of them.
+	"owner_pitch": {key: "slot", at: "at", shared: true, cols: []string{"slot", "hz", "seconds", "at"}},
 }
 
 // voiceSettings is the source of the settings the service holds itself
@@ -77,6 +81,26 @@ func (f *rememberedFacts) note(device string, rows []rememberedRow) (bool, error
 	return changed, nil
 }
 
+// hold holds every remembered time to the clock (heldTime), as the service
+// starts: a pad carries these on (it compares its own row with the time in
+// the value, and the voice settings' with the row's), and one an earlier
+// service took far ahead would stand over every later choice until the clock
+// reached it. The time inside a value is held with the row's.
+func (f *rememberedFacts) hold(now time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	limit, at := now.Add(deviceClockSlack).UnixMilli(), now.UnixMilli()
+	for _, column := range []string{"at", "sent_at", "seen_at"} {
+		path := "$." + column
+		if err := f.db.Exec(`UPDATE remembered SET value = json_set(value, ?, ?)
+			WHERE json_valid(value) AND json_type(value) = 'object' AND json_type(value, ?) = 'integer' AND json_extract(value, ?) > ?`,
+			path, at, path, path, limit); err != nil {
+			return err
+		}
+	}
+	return f.db.Exec("UPDATE remembered SET at = ? WHERE at > ?", at, limit)
+}
+
 // takeRemembered reads this pad's choices into the service's own. It says
 // whether any was new. The caller holds l.mu.
 func (l *session) takeRemembered() (bool, error) {
@@ -85,6 +109,7 @@ func (l *session) takeRemembered() (bool, error) {
 	}
 	var rows []rememberedRow
 	readable := 0
+	now := time.Now()
 	for table, t := range rememberedTables {
 		if !l.hasDeviceColumns(table, t.cols...) {
 			continue
@@ -103,6 +128,17 @@ func (l *session) takeRemembered() (bool, error) {
 			if table == "setting" && (strings.HasPrefix(r.Text(0), "jevonsVoice") || r.Text(0) == "jevonsHandsFreeQuiet") {
 				continue
 			}
+			if l.aheadOfClock(table, r.Text(0), r.Int64(1), now) {
+				continue
+			}
+			if table == expertVoiceSource {
+				var choice struct{ Voice string }
+				if !validID(r.Text(0)) || len(r.Text(0)) > 256 || r.Text(0) == l.user.service.config.Thread ||
+					json.Unmarshal([]byte(r.Text(2)), &choice) != nil || !(voice.Google{}).VoiceValid(choice.Voice) {
+					l.logOnce("bad expert voice", "device %s: ignored an invalid expert voice choice", l.deviceID())
+					continue
+				}
+			}
 			rows = append(rows, rememberedRow{source: table, key: r.Text(0), at: r.Int64(1), value: r.Text(2), shared: t.shared})
 		}
 	}
@@ -111,7 +147,10 @@ func (l *session) takeRemembered() (bool, error) {
 			if err := r.Err(); err != nil {
 				return false, err
 			}
-			if spec, ok := rememberedTables[r.Text(0)]; ok {
+			if l.aheadOfClock("setting removal", r.Text(0)+"/"+r.Text(1), r.Int64(2), now) {
+				continue
+			}
+			if spec, ok := rememberedTables[r.Text(0)]; ok && r.Text(0) != expertVoiceSource {
 				rows = append(rows, rememberedRow{source: r.Text(0), key: r.Text(1), at: r.Int64(2), shared: spec.shared, value: encoded(record{"removed": true, "at": r.Int64(2)})})
 			}
 		}
@@ -130,6 +169,10 @@ func (l *session) writeRemembered() error {
 		return nil
 	}
 	f := l.user.service.remembered
+	// The capabilities are made, if no one has yet, before f.mu is taken:
+	// making them reads the month's usage under the same lock (f.mu is the
+	// words lock), and writeCapability below asks for them.
+	l.user.service.currentVoiceCaps()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.version == l.rememberedWritten {
@@ -139,9 +182,15 @@ func (l *session) writeRemembered() error {
 		if err := r.Err(); err != nil {
 			return err
 		}
+		value := r.Text(2)
+		if r.Text(0) == nicknameSource {
+			if value = nicknamePadValue(value); value == "" {
+				continue
+			}
+		}
 		if err := l.chat.db.Exec(`INSERT INTO remembered (source, key, value, at) VALUES (?, ?, ?, ?)
 			ON CONFLICT(source, key) DO UPDATE SET value = excluded.value, at = excluded.at WHERE excluded.at != remembered.at`,
-			r.Text(0), r.Text(1), r.Text(2), r.Int64(3)); err != nil {
+			r.Text(0), r.Text(1), value, r.Int64(3)); err != nil {
 			return err
 		}
 	}
@@ -153,26 +202,32 @@ func (l *session) writeRemembered() error {
 	if err := l.writeVoiceSettings(); err != nil {
 		return err
 	}
+	// The hosted voice's name follows the voice chosen.
+	if err := l.writeCapability(); err != nil {
+		return err
+	}
 	l.rememberedWritten = f.version
 	return nil
 }
 
 func (s *Server) shareRemembered() {
-	for _, l := range s.openSessions() {
-		l.mu.Lock()
+	s.keepGlobalSettings(time.Now())
+	for l := range s.eachOpenSession() { // l.mu held, session open
 		if !l.closed {
 			if err := l.writeRemembered(); err != nil {
 				s.storageProblem()
 			}
 		}
-		l.mu.Unlock()
 	}
 }
 
-// Each voice field has its own clock. A legacy adoption can fill an
+// Each voice field has its own clock, which voice_settings carries as
+// "at" (the time of each choice, by key): a pad takes a value only when it is
+// later than its own choice of it (voice.luau). A legacy adoption can fill an
 // absent field but never supersede a choice made on the other pad.
 func (f *rememberedFacts) voice() (record, error) {
 	v := record{}
+	at := record{}
 	var rev int64
 	for r := range f.db.Rows("SELECT key,value,at FROM remembered WHERE device='' AND source=?", voiceSettings) {
 		if err := r.Err(); err != nil {
@@ -183,11 +238,13 @@ func (f *rememberedFacts) voice() (record, error) {
 			return nil, err
 		}
 		v[r.Text(0)] = x
+		at[r.Text(0)] = r.Int64(2)
 		// A change to any one field advances the projection, even if another clock is ahead.
 		rev += r.Int64(2)
 	}
 	if rev > 0 {
 		v["rev"] = rev
+		v["at"] = at
 	}
 	return v, nil
 }
@@ -195,7 +252,7 @@ func (f *rememberedFacts) voice() (record, error) {
 func (f *rememberedFacts) importVoice(voice record, at int64) error {
 	var rows []rememberedRow
 	for k, v := range voice {
-		if k != "rev" {
+		if k != "rev" && k != "at" {
 			rows = append(rows, rememberedRow{source: voiceSettings, key: k, value: encoded(v), at: at, shared: true})
 		}
 	}
@@ -257,5 +314,8 @@ func (l *session) changeVoice(key string, value any, adopt bool, at int64) error
 		go l.user.service.shareRemembered()
 	}
 	l.voice = v
-	return l.writeVoiceSettings()
+	if err := l.writeVoiceSettings(); err != nil {
+		return err
+	}
+	return l.writeCapability()
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -29,8 +30,6 @@ import (
 // (reactions.luau, kind client.reaction): a tap that changes nothing on
 // screen leaves this line, so "I tapped the emoji and it didn't appear"
 // (19 Dec) is answered from the Mac.
-const padVoiceKind = "client.voice"
-
 // padRelayed says whether the service log carries a pad_log event kind:
 // everything the pad's client and topic modules say about themselves.
 // Modules write a summary of metadata (states, counts, ids, statuses),
@@ -52,12 +51,19 @@ func (l *session) relayPadVoice(now time.Time) error {
 	if p == nil {
 		return nil
 	}
-	newest := p.state.VoiceLogAt
-	for r := range l.device.db.Rows("SELECT at, line, pk FROM pad_log WHERE source = 'event' AND at > ? ORDER BY at, pk", p.state.VoiceLogAt) {
+	// How far the log has got never passes the service's clock: a line dated
+	// far ahead is left until the clock reaches it (aheadOfClock), or it would
+	// hide every later line, and a cursor an earlier service left past the
+	// clock is brought back to it (settledCursor).
+	newest := settledCursor(p.state.VoiceLogAt, now)
+	for r := range l.device.db.Rows("SELECT at, line, pk FROM pad_log WHERE source = 'event' AND at > ? ORDER BY at, pk", newest) {
 		if err := r.Err(); err != nil {
 			return err
 		}
 		l.padLogSeen = max(l.padLogSeen, r.Int64(2))
+		if l.aheadOfClock("pad log line", strconv.FormatInt(r.Int64(2), 10), r.Int64(0), now) {
+			continue
+		}
 		var e struct {
 			Kind, Summary string
 			Detail        json.RawMessage

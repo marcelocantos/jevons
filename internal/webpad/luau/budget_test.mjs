@@ -23,10 +23,10 @@ import { conversationReplica } from './replica.mjs'
 // Spread, ten back-to-back runs and three beside eight busy cores: 0 steps, 0 bytes.
 const MEASURED = {
   init: [60, 1_169],
-  on_status: [7_009, 941_321], // the conversation is read
-  on_action: [1_260, 59_177], // a keystroke
-  view: [141_922, 638_175], // the heading, and what is active read for its icon
-  callback: [10_691, 258_404], // a change told, or a timer
+  on_status: [7_075, 941_321], // the conversation is read, and what Open on Mac says of each command
+  on_action: [1_358, 59_177], // a keystroke; measured again (2026-12-25, 1,352 to 1,358): every event is asked whether it is a topic's Drawing button (drawings.action, one match of the id), none of it per message, and the earlier additions below had used all but three steps of the margin over 1,291; +4 steps (2026-12-25, 1,348 to 1,352 measured): every event is asked whether it is the open_url card's Open or Don't open (openlink.action, two compares of the id), none of it per message; +27 steps (2026-12-24, 1,311 to 1,338 measured): every event notes which field has the cursor and asks viewstate.sync, which returns at once here (no device database; onscreen_test.mjs measures it with one)
+  view: [142_542, 713_447], // +32 steps (2026-12-25, 142,510 to 142,542 measured; the 48 between 142,462 and 142,510 were earlier changes inside the margin): each owner bubble is looked at for a "[[" (one plain string.find, 32 bubbles), since a link to a place the owner put in a message is drawn as a link (linkmenu.luau, Insert into message); +75 steps (2026-12-25, 142,387 to 142,462 measured): the open topic list's slot over the bar and the chat (always in the tree, as the card's is), none of it per message; +70 steps (2026-12-24, 142,317 to 142,387 measured): a reply's row is looked at for the cards it names (replycard.go); +70 steps (2026-12-24, 142,247 to 142,317 measured): quote blocks: each owner bubble is looked at for a ">" (one string.find, 32 bubbles), and a reply's leading quotes and first paragraph are a list; +64,720 bytes (2026-12-24, 648,727 to 713,447 measured) in the first view only (the second is 592,130 and each after falls): it appears once jevons.luau requires the outbound module beside the settings one, and is not per message; +111 steps (2026-12-24, 142,114 to 142,225 measured): each owner bubble's delivery label from the rows, the newest turn's "In thread", and the heading's sync line (🎯T1540); the newest message's row told to the host (end_row: 8 steps), the scroll-to-bottom button's slot (always in the tree: 85 steps), the heading, what is active read for its icon, a fence closed only by as many backticks, and the car button drawn for the first time (about 6,100 bytes once; icons.keep hands it back after); +15 steps (2026-12-23, 142,121 to 142,136 measured): the service's times are heard by source, replacing what each held
+  callback: [10_926, 258_404], // +87 (10,839 to 10,926, 2026-12-24; 10,790 before this change): the latest 100 messages are looked at for the cards replies name (replycard.go); a change told, or a timer; +68 steps (2026-12-24, 3b3861608): openlink.sync reads the open requests on every change told; +80 steps (10,759 to 10,839): each change reads the outbound message cards' four tables (outbound.refresh), none of it per message
 }
 // Room above that measurement. 64 steps is below one step per message, so a
 // loop that adds a step for every message fails. 4,096 bytes is below the
@@ -174,7 +174,7 @@ function tick() {
   }
 }
 
-counted('init', () => vm.call('init', { pad_id: 'budget', platform: 'android', capabilities: { chat_replica: true } }))
+counted('init', () => vm.call('init', { pad_id: 'budget', platform: 'android', capabilities: { chat_replica: true, end_row: true } }))
 counted('on_status', () => vm.call('on_status', { state: 'connected' }))
 counted('view', () => vm.call('view'))
 for (let i = 0; i < 4; i++) tick()

@@ -7,269 +7,377 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		000AF03724C67AE2854875B4 /* lbuiltins.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 45FC2CB7AEF30E768C3B4517 /* lbuiltins.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		0233ED529142C44822C12D9A /* lstate.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 19F557A4F4ED9E7E593D6792 /* lstate.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		02B51883C31C14CF22BE68C6 /* BytecodeWire.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 366F67FA0B436DC23C170B69 /* BytecodeWire.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		084B87B1F1837B6A0ECF81C2 /* ValueTracking.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 7CB98608B53491B790F15153 /* ValueTracking.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		098D3CE461AF02B6BA7D5725 /* Location.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 0C30CA85B208EF5ED214AB76 /* Location.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		09B8A2CAB166E4858CD478FB /* ludata.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8AD81C3C556D2EBDDB923013 /* ludata.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		0A08275A8FF3CEC3C5CC5C70 /* lbuflib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = FC1C97EA175B421976A6FA11 /* lbuflib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		0C33BB7F8DC208F1C6F20DF7 /* lnumprint.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 2C60F56B86A4A7F0074FF731 /* lnumprint.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		0F034D7D7B2DEBBADE71998A /* ldo.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 157A29D49EB97F1911407021 /* ldo.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		0003388B29ADACAA13D68D14 /* Confusables.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 85F4EC66E5BE4A8AA6A49162 /* Confusables.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		00501494BBA60DF934D33AF0 /* Location.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 3424A1ADA5D7291E6CF3FED4 /* Location.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		01CB475D7DF42826C30A460B /* lstate.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CD24C8CED2FE737DF7224A30 /* lstate.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		04F2D57AA4A61DA340B4EF8E /* lobject.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 6A5DD2A74A4EBD887CA181C4 /* lobject.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		05D983E0084EB75850C59892 /* StringUtils.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8ADDEF9CF0AA7ED0436ADA3D /* StringUtils.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		07EF10544061E5E8383CD2AE /* Parser.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 941201224D935026274BE5A0 /* Parser.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		08DABA6C3B5F6EE4AACE4219 /* lbuffer.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8FC8319A9A7E863CC7472A0C /* lbuffer.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		08DB9BBA0409F41ADD9289E6 /* ltable.cpp in Sources */ = {isa = PBXBuildFile; fileRef = AFAA5BAEF79404D26D93587F /* ltable.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		08F948CE026EA99128116C58 /* lmathlib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = E6AF67382A278082FBFB3FF7 /* lmathlib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		09CF332C2A5F0B620BA30C79 /* BytecodeBuilder.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 663B4A7929F53661EFBBA3FC /* BytecodeBuilder.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		0B43A51E8139074B88B67BF1 /* Sccp.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 552EE34570CDCB4C7B23F7EE /* Sccp.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		0C83AE1833A242F99D5EB0A0 /* lclass.cpp in Sources */ = {isa = PBXBuildFile; fileRef = DE5F2FA3C779902D459FF2B1 /* lclass.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		0EF46223B009FB01E6703B36 /* ltablib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = AC2A0DE4B6ACA73D66F6CC8A /* ltablib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		0F0C4A74BC3ADC7C9E63E53D /* BytecodeBuilder.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 663B4A7929F53661EFBBA3FC /* BytecodeBuilder.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		0F36D7AE78FDE8FF17156CF5 /* DaemonClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77023D554D6C7053D3CF2C80 /* DaemonClient.swift */; };
-		D1EC7701A5E2F0B3C4D5E6F7 /* DirectVoice.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1EC7702A5E2F0B3C4D5E6F7 /* DirectVoice.swift */; };
-		D1EC7701A5E2F0B3C4D5F2F7 /* WaitingStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1EC7702A5E2F0B3C4D5F2F7 /* WaitingStream.swift */; };
-		D1EC7701A5E2F0B3C4D5F1F7 /* FirstSpeech.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1EC7702A5E2F0B3C4D5F1F7 /* FirstSpeech.swift */; };
-		B0570C01A5E2F0B3C4D5E6F7 /* HostLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0570C02A5E2F0B3C4D5E6F7 /* HostLog.swift */; };
-		D1EC7703A5E2F0B3C4D5E6F7 /* ProviderAddress.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1EC7704A5E2F0B3C4D5E6F7 /* ProviderAddress.swift */; };
 		0FCAFFCAD8A29CFA6B6D4E3F /* HostedRecognition.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4DB34AB3108F1666FA374BB /* HostedRecognition.swift */; };
-		4C70F0BDD5920B841121D080 /* LocationReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = FEB4E10F3210CF7944EA5F63 /* LocationReader.swift */; };
-		E50EDD3C897E562D393A8E28 /* NativeMap.swift in Sources */ = {isa = PBXBuildFile; fileRef = 08B6CAABD8F53DB109D38B50 /* NativeMap.swift */; };
 		109350A5AE8B0DB76B755007 /* ViewTree.swift in Sources */ = {isa = PBXBuildFile; fileRef = B72AE24973DDB13F31CA1091 /* ViewTree.swift */; };
-		11B63CC88969A2348DC56DDB /* Confusables.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 9EDE0F6D630E9AA5BC4F33B6 /* Confusables.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		127DF6B87737A270AC7A5B5A /* Notifications.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8568041910A051F58745302C /* Notifications.swift */; };
-		155D5B5C493D0AB038B96606 /* ltablib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8C5A210413999F0F4088509D /* ltablib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		14155AF591192F874F1F1000 /* TimeTrace.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 3C94535A70F17996A47E3E56 /* TimeTrace.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		14459B0BDE266382EC37299D /* BuiltinFolding.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5DCC770F1E8DE0A26AA02C9E /* BuiltinFolding.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		150C5DC5147E8E49C4B0019A /* AlertWake.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD41938CC781DD540E9C3116 /* AlertWake.swift */; };
+		1517803113468597798A7E6A /* TableShape.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F9CD2B03DF9B41F25BE32E4E /* TableShape.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		155C6397A09763C12D060E2F /* TimeTrace.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 3C94535A70F17996A47E3E56 /* TimeTrace.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		15AA60322D2D47D2F9100957 /* HostSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = C525876B22679203CE6FC168 /* HostSurface.swift */; };
-		15DBE111757EBED3C731EE9E /* Compiler.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 1C9FF4E3783A8A08AC069199 /* Compiler.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		26304C9106537F3394295F21 /* lclasslib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 167F5651169154FC80079A2A /* lclasslib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		2B7834304EB12C9F770D1C5A /* linit.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C606DCB9770F0351A81968F0 /* linit.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		1991C19D8BABDF567CD6EA83 /* Builtins.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 170D7540C338DAD24187F220 /* Builtins.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		1AD68B7FE6B05AF5308E0D3D /* ludata.cpp in Sources */ = {isa = PBXBuildFile; fileRef = EB0B01368ACDF00C463237E0 /* ludata.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		1C16CCE526BE9938F3A9CB32 /* Sccp.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 552EE34570CDCB4C7B23F7EE /* Sccp.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		1D8599842EEF5EA328936E6E /* BytecodeWire.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C3406C2F1875ABEE1C1B5D1 /* BytecodeWire.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		23E87BAF2565E7039A3E419C /* ltable.cpp in Sources */ = {isa = PBXBuildFile; fileRef = AFAA5BAEF79404D26D93587F /* ltable.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		27615BEE2FE66A24C5250EC7 /* bundle in Resources */ = {isa = PBXBuildFile; fileRef = 211E2430744D94B6AC8001F4 /* bundle */; };
+		27F1A1F97457C03BF0353FAC /* lvmexecute.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 7C9A5F98713A8CB53149275E /* lvmexecute.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		2F6FBC75C52E1D4F053CB385 /* BuiltinFolding.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5DCC770F1E8DE0A26AA02C9E /* BuiltinFolding.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		316028C7147178E360E153D0 /* Haptics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8DF5780CD963F06FC8AB145F /* Haptics.swift */; };
+		31EB479780D30612D358FC0F /* loslib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = DEB3BB6EB8D4FB58FFD89545 /* loslib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		331C699318E732F14FB15044 /* lcode.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 4E01133953E850384E2E0236 /* lcode.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		33510A92EB8DC42F96EDB42C /* MacLab.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79BA7BCD1BD0D39A3478883D /* MacLab.swift */; };
-		37F8F3AD7A4764003BAEF51A /* Lexer.cpp in Sources */ = {isa = PBXBuildFile; fileRef = BEEDF5849A9345E74D6B99FC /* Lexer.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		351096E287ACA78E26226C74 /* ldo.cpp in Sources */ = {isa = PBXBuildFile; fileRef = E2C218E3B204962A0E620F81 /* ldo.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		3801C9DD4697B1DEB278EA8C /* Allocator.cpp in Sources */ = {isa = PBXBuildFile; fileRef = E05DEB80BF99C5FEA30A3B99 /* Allocator.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		3A1092AE65E586B1F733AC66 /* HostLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8911784B2FC32E276AFFCE6B /* HostLog.swift */; };
 		3B3D6E74053C885DD28722E2 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97FD8A4D238F562A2227219F /* ContentView.swift */; };
+		3BB59906BE5FC5B2D926B667 /* Builtins.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 170D7540C338DAD24187F220 /* Builtins.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		3CB6FBD19E369987CE91006D /* PrettyPrinter.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A1E30D5EDFFC4385F7B3B2A4 /* PrettyPrinter.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		3DBD4874989107D2BED82B4E /* PadRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8ABD8A1BD31A9D845322D010 /* PadRuntime.swift */; };
-		A10000000000000000000002 /* BundleFollow.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000001 /* BundleFollow.swift */; };
-		A1F0110B0000000000000002 /* FollowBottom.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1F0110B0000000000000001 /* FollowBottom.swift */; };
-		B0570C03A5E2F0B3C4D5E6F7 /* StateHolds.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0570C04A5E2F0B3C4D5E6F7 /* StateHolds.swift */; };
-		C5EC7E01A5E2F0B3C4D5E6F7 /* SecretAnswer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5EC7E02A5E2F0B3C4D5E6F7 /* SecretAnswer.swift */; };
-		C5EC7E03A5E2F0B3C4D5E6F7 /* SecretFields.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5EC7E04A5E2F0B3C4D5E6F7 /* SecretFields.swift */; };
-		C5EC7E0BA5E2F0B3C4D5E6F7 /* SecretKeyboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5EC7E0CA5E2F0B3C4D5E6F7 /* SecretKeyboard.swift */; };
-		C5EC7E05A5E2F0B3C4D5E6F7 /* SecretShots.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5EC7E06A5E2F0B3C4D5E6F7 /* SecretShots.swift */; };
-		C5EC7E07A5E2F0B3C4D5E6F7 /* FieldCommands.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5EC7E08A5E2F0B3C4D5E6F7 /* FieldCommands.swift */; };
-		A1F0110C0000000000000002 /* PanTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1F0110C0000000000000001 /* PanTracker.swift */; };
-		2C339C6E2EB1FF9A369C968E /* bundle in Resources */ = {isa = PBXBuildFile; fileRef = E82C89A4705776E185CBE501 /* bundle */; };
-		A10000000000000000000004 /* SimLab.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000003 /* SimLab.swift */; };
-		3E1ABCACB7A946341FA04579 /* ConstantFolding.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C2EDCDE02B9CC78F1410B7F3 /* ConstantFolding.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		41EEFDEEB236686620190FEB /* lvector.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 4CBCE8BF2C8FA4D404CF1030 /* lvector.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		3E3138BEB5F12CE489264F0B /* ltablib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = AC2A0DE4B6ACA73D66F6CC8A /* ltablib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		414DABC7316DB25E1C4A6558 /* BytecodeWire.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5C3406C2F1875ABEE1C1B5D1 /* BytecodeWire.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		416C119E1BBC5C13FE0CBB11 /* lvmutils.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 6387EA45D9DE6F25DC1D3200 /* lvmutils.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		4282B593DA548EEB678A10A6 /* PhotoCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52DC688FEA429AD357E63F0D /* PhotoCapture.swift */; };
-		4356C8C59D0A03226DA77429 /* lgcdebug.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8D33AE2808D0F1C53E544CBD /* lgcdebug.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		45865A31EAEDC59D14BD85BC /* lbuffer.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8FC8319A9A7E863CC7472A0C /* lbuffer.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		45D649491977F68BB4A4B5B6 /* ContentReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D519409DA761195DC30E8AD /* ContentReceiver.swift */; };
-		4CFD280AC27940DC25A6B6F2 /* Ast.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 3FD3A22ABE7BC9E2059E8B7B /* Ast.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		539A63BBD9AE77CEE68161BE /* CostModel.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 192E53B667EB0622E252D510 /* CostModel.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		46242425B7C6BBA1F9D46215 /* lnumprint.cpp in Sources */ = {isa = PBXBuildFile; fileRef = BAA80A44FFD056FAAC9788B3 /* lnumprint.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		4630B987B8513630922A7598 /* ldebug.cpp in Sources */ = {isa = PBXBuildFile; fileRef = AFCBBE90936A2A82C42C0F48 /* ldebug.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		4BAC145697170ADDDFADB004 /* lclasslib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 944C6A1F6DD0CC259CC89120 /* lclasslib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		4C70F0BDD5920B841121D080 /* LocationReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = FEB4E10F3210CF7944EA5F63 /* LocationReader.swift */; };
+		4E8D4D757E6DAA6ACAA003CC /* ldo.cpp in Sources */ = {isa = PBXBuildFile; fileRef = E2C218E3B204962A0E620F81 /* ldo.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		5092B3E9D74A9EFBB0A79FE1 /* ludata.cpp in Sources */ = {isa = PBXBuildFile; fileRef = EB0B01368ACDF00C463237E0 /* ludata.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		50A0202382C2CD477AA3E36A /* ValueTracking.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 1F588F0DEA0D22F7ABB53304 /* ValueTracking.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		52B76CF780F48936493A3347 /* lgc.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 423B1C02BB157ED2F4A07C3D /* lgc.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		5653BC0A5B95730D118BCAA8 /* Location.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 3424A1ADA5D7291E6CF3FED4 /* Location.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		5A3659D3D0D11976C7608583 /* WaitingStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07D70EC8AD3CC95D3F5AD2A8 /* WaitingStream.swift */; };
+		5A3659D3D0D11976C7608A17 /* Loudness.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07D70EC8AD3CC95D3F5ADA17 /* Loudness.swift */; };
+		5A6DA6E6B91DB4EB1BDCC733 /* PrettyPrinter.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A1E30D5EDFFC4385F7B3B2A4 /* PrettyPrinter.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		5BCB52AB42D3BEF8ABB670C8 /* FollowBottom.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41564AEED8A05D0C830604CA /* FollowBottom.swift */; };
 		5C6B4625CC60CF70C9F65BED /* PadValue.swift in Sources */ = {isa = PBXBuildFile; fileRef = CFF7595F5464C4D86BBACD46 /* PadValue.swift */; };
-		5F8404030A3C30F370C2EEE9 /* lbitlib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 289F7CFFB069F7CBED7E6B0B /* lbitlib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		5C9CDDD7571F4DB8E5A2C7EA /* BytecodeDump.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 64E402D1B1D5E76810DC974A /* BytecodeDump.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		5D0314F212C559A26DE37F45 /* BundleFollow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 58CA72DEB3536D8736A8A066 /* BundleFollow.swift */; };
+		5DB648E99B60206A74A6C43D /* Confusables.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 85F4EC66E5BE4A8AA6A49162 /* Confusables.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		5E1663F6E9BCF8E2F57FD7F3 /* linit.cpp in Sources */ = {isa = PBXBuildFile; fileRef = D52080658AE635DC19EAE478 /* linit.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		5E8D1D171246080CF63D474D /* ValueTracking.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 1F588F0DEA0D22F7ABB53304 /* ValueTracking.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		61C301DBB2554D34DFFFCA2A /* Ast.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 35CCC03FB2CFCDA3E03C455D /* Ast.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		62AA827B4566ED974D866EED /* JevonsApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A047E337AD6FD2FE39EEA50 /* JevonsApp.swift */; };
-		638DAEE22961BA55A9E6BE76 /* lbuffer.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 56273567F9BF9B36DD017EAF /* lbuffer.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		668C0AA17673B12D1486D56D /* lapi.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 68C1E77E50F7E3C4DBF46EE9 /* lapi.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		63FA58467B2FEC0BDBB174C5 /* lmathlib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = E6AF67382A278082FBFB3FF7 /* lmathlib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		6523BC4CE03177B47B2EF580 /* lbaselib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 56905E97E27D7813F2D5EAF4 /* lbaselib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		6856B420F30E944FBA2265D3 /* StringUtils.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8ADDEF9CF0AA7ED0436ADA3D /* StringUtils.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		69F9567E27B06BF413716320 /* Cst.cpp in Sources */ = {isa = PBXBuildFile; fileRef = AA8FF3428101E59B2060BD46 /* Cst.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		6A4625DD0840FFEE71E46813 /* DeviceHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCD0FB3783E9F536AB7E69B9 /* DeviceHost.swift */; };
-		6D41BAF4DD7B7662E546F1FD /* lgc.cpp in Sources */ = {isa = PBXBuildFile; fileRef = E4D4153EF4571FC015AD6618 /* lgc.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		700F9628340EC41FB80F02B6 /* Cst.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 3C792D22725C9386C5366787 /* Cst.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		757035AC5FCA036E449D3C92 /* Sccp.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8128EFC90B06E1C4DE28F20B /* Sccp.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		6BA26F01E6F9B4F9DF56EDC6 /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB61F5EB74BEFA24FD03CB80 /* NotificationService.swift */; };
+		6CD7CFCBDB5B6B5BECF052BE /* laux.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C9C41353BB51DD9D57C93A21 /* laux.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		6DBA2B9BD074017992610908 /* lnumprint.cpp in Sources */ = {isa = PBXBuildFile; fileRef = BAA80A44FFD056FAAC9788B3 /* lnumprint.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		6EE446F05A6002ABCA8F0078 /* DirectVoice.swift in Sources */ = {isa = PBXBuildFile; fileRef = 241A0D5BB63DF8D08D5EC25A /* DirectVoice.swift */; };
+		73B7AAE22588B501D24B7DAE /* lutf8lib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = BDCE4613A882772F3DA12B79 /* lutf8lib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		75C43A0F2B116FCDE45716B4 /* lgc.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 423B1C02BB157ED2F4A07C3D /* lgc.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		78047E22C08004026C248945 /* linit.cpp in Sources */ = {isa = PBXBuildFile; fileRef = D52080658AE635DC19EAE478 /* linit.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		78E4E64CFF753A654A8CECC5 /* ImageCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30C46CC4FA043DC1FB9265FD /* ImageCache.swift */; };
-		79216CBA770B1F6BA647A7A3 /* Parser.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 85A851B34BECF3BAE2EE7F83 /* Parser.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		7CF8BA94A7625AA37AADD4A8 /* lvmexecute.cpp in Sources */ = {isa = PBXBuildFile; fileRef = AB1BC2421E03B967604693C4 /* lvmexecute.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		7AB0EE75600B04B178B02DB5 /* Compiler.cpp in Sources */ = {isa = PBXBuildFile; fileRef = FD7184FF759572AA385E398F /* Compiler.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		7BBB75FE5A23BD0F528C40B9 /* lvmutils.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 6387EA45D9DE6F25DC1D3200 /* lvmutils.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		7C502EF613F397937BF274CA /* ConstantFolding.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 2323F8CCB693B7FC19A2F4D4 /* ConstantFolding.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		7F77DDD071CD2115436FDCC5 /* lapi.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 2A98900E6FE40594FB5A4992 /* lapi.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		80D4F295D7C10D177E9F5BFD /* DeviceSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = 404642F0FCE9C25114043C3D /* DeviceSync.swift */; };
-		82C519D857971004AC1E911F /* lintlib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = DFDF77994733553078F1A942 /* lintlib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		82E4E92CAED13945ACBD9308 /* TableShape.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F9CD2B03DF9B41F25BE32E4E /* TableShape.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		82F52A1C077F5EC4EEE4F90A /* lveclib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = EA0B968CFC5E5CCB12EBA11E /* lveclib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		84033838A691934E749FA4A4 /* lfunc.cpp in Sources */ = {isa = PBXBuildFile; fileRef = D2197FD5A1B450F54159492E /* lfunc.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		84FD2E81D70814D1DFC7709F /* Location.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53847529547D0E11163B48D5 /* Location.swift */; };
 		85BB12061476A290E301AFEB /* DisplayList.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00E6D689EC4138A49D0FB901 /* DisplayList.swift */; };
-		8615B5FEFDE9A67DDC61AB53 /* lvmload.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F65A236795F6C8A0BEF948A6 /* lvmload.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		862676854074273EACA79CDC /* Screenshots.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5995641D27E5BC5F2768A5CA /* Screenshots.swift */; };
-		88F7FF5F154AE7FCDD625636 /* ldblib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 33F9DCC596D5ACD00F960310 /* ldblib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		89528E01A9E3F035679E6EAA /* lfunc.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 68D0D91243947024806CD58D /* lfunc.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		896EEB63DC47F9179B6A416D /* ldebug.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 02950020EB1D954072F4053C /* ldebug.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		8A586E5A4C38FB758E9DEBAE /* ltm.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 2CA55252955E85B2827AEB14 /* ltm.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		9102887C9E4CB59BD2C78A3C /* lveclib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8F4F1F171CD8D3D15409860D /* lveclib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		9169D6C1602FFBAA444448D7 /* loslib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = B9D7A946ABD41C740590AAFC /* loslib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		87C4980FD9DC1E3429B47684 /* lgcdebug.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 3938399C5842A7F3C7CCF4C8 /* lgcdebug.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		896077D048574DE66FDCD903 /* lperf.cpp in Sources */ = {isa = PBXBuildFile; fileRef = BA0003873541726F16F4A328 /* lperf.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		8D94C49A22BC197F721D5EB6 /* lstrlib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 781EE9547D4103109B0FC743 /* lstrlib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		8F610DEF8FE872932CA68FB4 /* LuauVM.mm in Sources */ = {isa = PBXBuildFile; fileRef = F189889A22741DF22B9A7AD3 /* LuauVM.mm */; };
+		91E28E30CB82BD02C01FCB3D /* lbuiltins.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8F16AC6D33ED43818010713B /* lbuiltins.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		9462925B4E21510E4E2FFE36 /* LuauVM.mm in Sources */ = {isa = PBXBuildFile; fileRef = F189889A22741DF22B9A7AD3 /* LuauVM.mm */; };
-		9698EE6E5475A7638C2B495D /* PrettyPrinter.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8982AC4FBE6A17629C0C20E8 /* PrettyPrinter.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		96BB93676E9932ADDF8DD2FA /* lbaselib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 1C43DE392D79604E16C9A360 /* lbaselib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		9FBCE313B5DC15D02C215262 /* BytecodeDump.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 2D5EA6B553686485F48F9164 /* BytecodeDump.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		957F912F5A46855E4FB3F035 /* SecretFields.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7483F2440BC7443A5AD6C23 /* SecretFields.swift */; };
+		9789789EB3B16955A08B43C5 /* ltm.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 894A7374548C315F39AC5879 /* ltm.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		99D6AB3F1791E336920A1C5B /* ProviderAddress.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1F1E3DF9F8697B3C63731F02 /* ProviderAddress.swift */; };
+		9A6D216FC511A25A6644AC85 /* lintlib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 7A9503AE34E2AB92DE254C19 /* lintlib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		9C133B56F67328DD3C9DC69D /* Lexer.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 771FB46C57786121A00736BE /* Lexer.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		9E0E12BBB09F7174322F8E3B /* lbaselib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 56905E97E27D7813F2D5EAF4 /* lbaselib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		9ECADAEF1A5190136D9C874F /* ldblib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A70101151BA8AA388043CD75 /* ldblib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		A206AFF1810E1040358D6F4A /* lbitlib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 3196F9CE7E20643F6A2ACD34 /* lbitlib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		A29157AE4D550E4A30C37068 /* lvmexecute.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 7C9A5F98713A8CB53149275E /* lvmexecute.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		A2E46638386B4E3B12FCCD4A /* lfunc.cpp in Sources */ = {isa = PBXBuildFile; fileRef = D2197FD5A1B450F54159492E /* lfunc.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		A3BADEDB7991837A3560F6EE /* PadReplica.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D8A0929EBB190A668534BE7 /* PadReplica.swift */; };
+		A3BDA62B88765157E05E3E43 /* Compiler.cpp in Sources */ = {isa = PBXBuildFile; fileRef = FD7184FF759572AA385E398F /* Compiler.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		A52F702540F0F22EB5788190 /* FirstSpeech.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABE6860FECD37D71F20F09CB /* FirstSpeech.swift */; };
 		A54407A6F753493E78DEB08B /* MediaPickers.swift in Sources */ = {isa = PBXBuildFile; fileRef = 735385479C85680367D1B87F /* MediaPickers.swift */; };
-		AC399114514C4738E50BCBC3 /* lvmutils.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 4EC7D7B441F587C01BB12B7B /* lvmutils.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		AC88939CCB79C66FB4887B47 /* BuiltinFolding.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 99BE7B1A4A860F2BBF286114 /* BuiltinFolding.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		AE92730EF1D3A802AFDA9557 /* lclass.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 84BB890EC812227EC6DC3EFD /* lclass.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		AF51A4F8A9A14699F0667134 /* TableShape.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 92B6DA7F105B39BD5948FD66 /* TableShape.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		B10093F9BE8F2BDD1F9C106A /* lstring.cpp in Sources */ = {isa = PBXBuildFile; fileRef = DDF4D8232A6A9D84D035ED3F /* lstring.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		A889C664C32C7DEFA0B1D0CF /* lbitlib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 3196F9CE7E20643F6A2ACD34 /* lbitlib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		AA789B62BFDCAB69EF6BC7CA /* Types.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 21F01F09ED09BCE61DA9CF80 /* Types.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		AC069641A1737FC41A83E5C7 /* lstate.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CD24C8CED2FE737DF7224A30 /* lstate.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		ADFA1CC1D9799A9239FDCA4F /* Parser.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 941201224D935026274BE5A0 /* Parser.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		AEED5DAE17FBF34C003D6A60 /* lmem.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 6078F76316860083923B62F9 /* lmem.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		AFAC26D46E67E63606954DCE /* ldebug.cpp in Sources */ = {isa = PBXBuildFile; fileRef = AFCBBE90936A2A82C42C0F48 /* ldebug.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		B081FD46448B8429886FF5A0 /* SecretShots.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF647F019A8E194356FE6641 /* SecretShots.swift */; };
+		B13D6ED923F03A1865B357B3 /* laux.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C9C41353BB51DD9D57C93A21 /* laux.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		B1C2627E3D94788C935806D5 /* lcode.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 4E01133953E850384E2E0236 /* lcode.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		B2533EF6BEE629D8D16563EF /* GoogleMaps in Frameworks */ = {isa = PBXBuildFile; platformFilter = ios; productRef = EE6C46D7541B4F62BC95F265 /* GoogleMaps */; };
-		FF59AA6047440F59863678E8 /* CSqlpipe in Frameworks */ = {isa = PBXBuildFile; productRef = 4B454BCAC9B4C1743A4B8444 /* CSqlpipe */; };
-		B9DFD5D88B91346DAF4AA892 /* Allocator.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 7F6A6E4604068424BAA72E96 /* Allocator.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		BB10F02F047985E57A57FFBD /* TimeTrace.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 0B3BB79EAFDFA76A19A39A36 /* TimeTrace.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		BCAA793A069367293BEC1A9E /* lperf.cpp in Sources */ = {isa = PBXBuildFile; fileRef = D03D2B4DE15533D1AE840013 /* lperf.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		BE109ABA81D18191D44524C9 /* laux.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 2A8B7B8A74CCC0797711BF30 /* laux.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		BFEBBB39EE58172E6250778A /* Builtins.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 95E57CA9590B8D59AA17C1DC /* Builtins.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		B309D3812FBEFCD060F5D4D6 /* lstring.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 07F70C4A647C7EEBE16E8FF6 /* lstring.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		B518D6EC9D651CE45A53334D /* CostModel.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 4081D1894C2B3C31830AF248 /* CostModel.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		B59A9ECC076502FBD90A07E4 /* lclasslib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 944C6A1F6DD0CC259CC89120 /* lclasslib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		B67877930660BBDB24EBAD5A /* lcorolib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = FA76D9438632412BC075A9D1 /* lcorolib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		B87592BCD7DCC0246D92EDAB /* BusyState.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA79E1149FC8695A7EB41534 /* BusyState.swift */; };
+		B9ACFD1EDE5CAD46423FC5B7 /* lcorolib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = FA76D9438632412BC075A9D1 /* lcorolib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		BA9C2A5518D6C1AD528EE8F2 /* SimLab.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8F053812835B3A86F38628B /* SimLab.swift */; };
+		BF8B22F90E83251655EEE674 /* lclass.cpp in Sources */ = {isa = PBXBuildFile; fileRef = DE5F2FA3C779902D459FF2B1 /* lclass.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		C0BC261D76DE220E661246A9 /* Allocator.cpp in Sources */ = {isa = PBXBuildFile; fileRef = E05DEB80BF99C5FEA30A3B99 /* Allocator.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		C0E56717A7FE0F823858A693 /* lvmload.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A7B00304C36D82A4C4EB8AD6 /* lvmload.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		C13530B2FCF9E09EED82BE75 /* ApsEnvironment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00AB9BB501D272769E26A494 /* ApsEnvironment.swift */; };
+		C5770D1C6C722068481DF8CA /* lapi.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 2A98900E6FE40594FB5A4992 /* lapi.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		C652442354CC747D458A5439 /* Media.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11893F86E52711565E75892A /* Media.swift */; };
-		C89BB18F45111E83AC199F32 /* lcode.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 2CF9A61F639D5CB38E0CBD9C /* lcode.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		C92992214C987AE05A2E11DE /* lutf8lib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 43CD05338628CCC31AD9250F /* lutf8lib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		C96F8CCF807FFC8D7383509E /* PadToken.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC13DB172FA45ECBD10A4389 /* PadToken.swift */; };
+		CB46799E1E3392E5C581A63C /* lintlib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 7A9503AE34E2AB92DE254C19 /* lintlib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		CC4E3F3EB8B3A5686B13AEC8 /* Lexer.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 771FB46C57786121A00736BE /* Lexer.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		CE82F10094065FA41683B9D5 /* lstrlib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 781EE9547D4103109B0FC743 /* lstrlib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		D0F9F1B53FC9DAFBB83E1023 /* Audio.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70D744D1F3FF3154C943784C /* Audio.swift */; };
-		4E64E759B3A4CE836C3492A4 /* BusyState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61865340BCA1C4851F9AB94E /* BusyState.swift */; };
-		D418E9EA6A7DF122FC085D3F /* lobject.cpp in Sources */ = {isa = PBXBuildFile; fileRef = B9C398FB58464DECDBBBD10B /* lobject.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		D281C82C58A835DD0EC3EC47 /* lstring.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 07F70C4A647C7EEBE16E8FF6 /* lstring.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		D2CD40B41219D4C7D68C5415 /* BytecodeGraph.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 27FFAF88313F05124D0E900F /* BytecodeGraph.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		D4E5F738BE2DBC423215ABE7 /* lbuflib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = B3D28BC81FE818D403BA98EC /* lbuflib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		D59B6851284DB2F73A134883 /* SecretKeyboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D2C8E2DE4AA78328A375079 /* SecretKeyboard.swift */; };
 		D68695342A3199D12BA7678E /* Capabilities.swift in Sources */ = {isa = PBXBuildFile; fileRef = 037363EACA84AAE03D82FD92 /* Capabilities.swift */; };
+		D78A31F85FBD32C89B091849 /* lperf.cpp in Sources */ = {isa = PBXBuildFile; fileRef = BA0003873541726F16F4A328 /* lperf.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		D7A050A72AE815BAD7A8AD42 /* SecretAnswer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 878FEC176D3AA5799F9AB608 /* SecretAnswer.swift */; };
+		C5EC7E13A5E2F0B3C4D5E6F7 /* StepUpChallenge.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5EC7E14A5E2F0B3C4D5E6F7 /* StepUpChallenge.swift */; };
+		C5EC7E11A5E2F0B3C4D5E6F7 /* StepUp.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5EC7E12A5E2F0B3C4D5E6F7 /* StepUp.swift */; };
+		D7DD9724632E8C74279147E0 /* Types.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 21F01F09ED09BCE61DA9CF80 /* Types.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		D7FA8A1AF9545479EC997447 /* ldblib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A70101151BA8AA388043CD75 /* ldblib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		D8DBA35441CED400C2CE26D6 /* Ast.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 35CCC03FB2CFCDA3E03C455D /* Ast.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		D8ED584136F02060FD5F3679 /* HostFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 39B79F57520EAAAD4659343F /* HostFiles.swift */; };
-		A1C0DE5E0000000000000001 /* SavedClips.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1C0DE5E0000000000000002 /* SavedClips.swift */; };
-		DDA84D93A5C8E498FF9D2341 /* lmathlib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = DD1CB01919848E12A516E6E6 /* lmathlib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		DFAB93EB28EE1C8BE953C7A3 /* lmem.cpp in Sources */ = {isa = PBXBuildFile; fileRef = CCAA6EBBD8D1CDF66E2AEC75 /* lmem.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		E34B80AF41F6F29788F94E2E /* Types.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 169981463D1B717ABC9A260E /* Types.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		D923D209EFE4E433F1F41510 /* lgcdebug.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 3938399C5842A7F3C7CCF4C8 /* lgcdebug.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		DC4691E775E3C7CE9BF99224 /* WakeHint.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6041EB226C14B067DD120658 /* WakeHint.swift */; };
+		DCFF3122C95FD43473BCF9A3 /* FieldCommands.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6424E6EC85F8F0CBE530FFDB /* FieldCommands.swift */; };
+		E00804E47E7529804DCEF1FC /* BytecodeGraph.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 27FFAF88313F05124D0E900F /* BytecodeGraph.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		E25FB8846159F5A7E57F1357 /* WakeHint.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6041EB226C14B067DD120658 /* WakeHint.swift */; };
 		E3D097F64A8070547AA9F697 /* SceneModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11DF0CF263D6355735C0D2FB /* SceneModel.swift */; };
-		E58B3BBE3F56C790AD8B62EA /* lstrlib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 880812593A8733101B593236 /* lstrlib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		E5B9603C3656B7ED0869D59A /* StringUtils.cpp in Sources */ = {isa = PBXBuildFile; fileRef = AED3438AE13C1322D1656B0E /* StringUtils.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		E3DA029397FFC936A96E5C25 /* BytecodeDump.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 64E402D1B1D5E76810DC974A /* BytecodeDump.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		E4BBF29856821C5997301921 /* loslib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = DEB3BB6EB8D4FB58FFD89545 /* loslib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		E50EDD3C897E562D393A8E28 /* NativeMap.swift in Sources */ = {isa = PBXBuildFile; fileRef = 08B6CAABD8F53DB109D38B50 /* NativeMap.swift */; };
+		E5187572AC5191219A8BFE56 /* SavedClips.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3C24DE79C6B752173845996 /* SavedClips.swift */; };
+		E5BA337C8EC3748B86A615C9 /* lvector.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 74037683EE65ABA9F4E05D19 /* lvector.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		E60BBCADE430B798635315D0 /* AlertWake.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD41938CC781DD540E9C3116 /* AlertWake.swift */; };
 		E735E398298C2A5E55EEBD0F /* DeviceFacts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A8898A98223FF4762675599 /* DeviceFacts.swift */; };
 		E7E327E8F541705F3BB39C07 /* Motion.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF01184AE6E7A7D62D27250A /* Motion.swift */; };
+		E8B45398D5AB588BC85E2323 /* PanTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1955785E4220BFF3820E59C1 /* PanTracker.swift */; };
+		1A7C0E5B9D2F4A6E8C3B5D02 /* LinkHit.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A7C0E5B9D2F4A6E8C3B5D01 /* LinkHit.swift */; };
+		E934C10651837F043E812806 /* lbuflib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = B3D28BC81FE818D403BA98EC /* lbuflib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		E9552B0878B91B6263230B14 /* CostModel.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 4081D1894C2B3C31830AF248 /* CostModel.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		EA02E944534D502929831BC0 /* lutf8lib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = BDCE4613A882772F3DA12B79 /* lutf8lib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		EB3EE47105D1280E0B8E21C1 /* lbuiltins.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8F16AC6D33ED43818010713B /* lbuiltins.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		EB5E523CB330A8F8CDD73161 /* Cst.cpp in Sources */ = {isa = PBXBuildFile; fileRef = AA8FF3428101E59B2060BD46 /* Cst.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		EBD3CA8BD843E94E8EEDC8B5 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 0FE68FD795B7D1524FC4C5D5 /* Assets.xcassets */; };
-		EE0E6ED9299A0A81E067D359 /* lcorolib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 608D0F612D359AE4EAEB8B6C /* lcorolib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		F366D43BCD8C133AC83827DD /* ltable.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5CC32EC7BF38C50464316C18 /* ltable.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		F5B7ABDDF852ECB87E8954B4 /* BytecodeBuilder.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 753DF053198F4DBC852BFF15 /* BytecodeBuilder.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
-		F9B80C55387C746CACBFCFBF /* BytecodeGraph.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 0EBC30BBC22140D4659F0D50 /* BytecodeGraph.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		EBF084ABA721F6FE339F910B /* ConstantFolding.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 2323F8CCB693B7FC19A2F4D4 /* ConstantFolding.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		EEE310F058C759A63EC0E43B /* ltm.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 894A7374548C315F39AC5879 /* ltm.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		F400B261D39C82F9587732FC /* lvector.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 74037683EE65ABA9F4E05D19 /* lvector.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		F5573A4A42CE597BFCFA6C9D /* lmem.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 6078F76316860083923B62F9 /* lmem.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		F707E7835FF07219E288A092 /* lobject.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 6A5DD2A74A4EBD887CA181C4 /* lobject.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		F85FA7BD8BE9FAB85E1AE612 /* lveclib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = EA0B968CFC5E5CCB12EBA11E /* lveclib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		F9039258D4ADB6EFC5984D28 /* lvmload.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A7B00304C36D82A4C4EB8AD6 /* lvmload.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
+		FC873F2732B6F529E412F381 /* StateHolds.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2094621A97F3D70C617E71C8 /* StateHolds.swift */; };
+		FF33AA622D778643C36CB4BF /* JevonsNotify.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = EFB47E178B4BCD65A141EC03 /* JevonsNotify.appex */; platformFilter = ios; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		FF59AA6047440F59863678E8 /* CSqlpipe in Frameworks */ = {isa = PBXBuildFile; productRef = 4B454BCAC9B4C1743A4B8444 /* CSqlpipe */; };
 /* End PBXBuildFile section */
 
+/* Begin PBXContainerItemProxy section */
+		EC66D83C9038CCD4818E69A3 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 3574BC8C31C603170060A85B /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = EEE4A9FFFF5DF232F446EEF3;
+			remoteInfo = JevonsNotify;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		A49C059C8EF5963C119D9795 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				FF33AA622D778643C36CB4BF /* JevonsNotify.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
 /* Begin PBXFileReference section */
+		00AB9BB501D272769E26A494 /* ApsEnvironment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApsEnvironment.swift; sourceTree = "<group>"; };
 		00E6D689EC4138A49D0FB901 /* DisplayList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DisplayList.swift; sourceTree = "<group>"; };
-		02950020EB1D954072F4053C /* ldebug.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = ldebug.cpp; sourceTree = "<group>"; };
 		037363EACA84AAE03D82FD92 /* Capabilities.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Capabilities.swift; sourceTree = "<group>"; };
-		0B3BB79EAFDFA76A19A39A36 /* TimeTrace.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = TimeTrace.cpp; sourceTree = "<group>"; };
-		0C30CA85B208EF5ED214AB76 /* Location.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Location.cpp; sourceTree = "<group>"; };
-		0D32A6D1E8D0CA3D3CF1B553 /* ldo.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ldo.h; sourceTree = "<group>"; };
+		07D70EC8AD3CC95D3F5AD2A8 /* WaitingStream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaitingStream.swift; sourceTree = "<group>"; };
+		07D70EC8AD3CC95D3F5ADA17 /* Loudness.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Loudness.swift; sourceTree = "<group>"; };
+		07F70C4A647C7EEBE16E8FF6 /* lstring.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lstring.cpp; sourceTree = "<group>"; };
+		08B6CAABD8F53DB109D38B50 /* NativeMap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMap.swift; sourceTree = "<group>"; };
+		0D2C8E2DE4AA78328A375079 /* SecretKeyboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecretKeyboard.swift; sourceTree = "<group>"; };
 		0D519409DA761195DC30E8AD /* ContentReceiver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentReceiver.swift; sourceTree = "<group>"; };
-		0DFC2217A1402EF44D545E1A /* lclass.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lclass.h; sourceTree = "<group>"; };
-		0EBC30BBC22140D4659F0D50 /* BytecodeGraph.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = BytecodeGraph.cpp; sourceTree = "<group>"; };
+		0EF83615930701052F850908 /* lbytecode.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lbytecode.h; sourceTree = "<group>"; };
 		0FE68FD795B7D1524FC4C5D5 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		11893F86E52711565E75892A /* Media.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Media.swift; sourceTree = "<group>"; };
 		11DF0CF263D6355735C0D2FB /* SceneModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneModel.swift; sourceTree = "<group>"; };
-		14600F869574A297F85EDD0A /* BuiltinFolding.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = BuiltinFolding.h; sourceTree = "<group>"; };
-		157A29D49EB97F1911407021 /* ldo.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = ldo.cpp; sourceTree = "<group>"; };
-		167F5651169154FC80079A2A /* lclasslib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lclasslib.cpp; sourceTree = "<group>"; };
-		169981463D1B717ABC9A260E /* Types.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Types.cpp; sourceTree = "<group>"; };
-		192E53B667EB0622E252D510 /* CostModel.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = CostModel.cpp; sourceTree = "<group>"; };
-		19F557A4F4ED9E7E593D6792 /* lstate.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lstate.cpp; sourceTree = "<group>"; };
+		1497A1D12FFC9A6AB0A901D9 /* BytecodeGraphParser.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = BytecodeGraphParser.h; sourceTree = "<group>"; };
+		170D7540C338DAD24187F220 /* Builtins.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Builtins.cpp; sourceTree = "<group>"; };
+		188C39109EAD661709AF9481 /* lfunc.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lfunc.h; sourceTree = "<group>"; };
+		18ABCBC5C60E17FFFF00BCD7 /* lmem.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lmem.h; sourceTree = "<group>"; };
+		1955785E4220BFF3820E59C1 /* PanTracker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanTracker.swift; sourceTree = "<group>"; };
+		1A7C0E5B9D2F4A6E8C3B5D01 /* LinkHit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkHit.swift; sourceTree = "<group>"; };
 		1A8898A98223FF4762675599 /* DeviceFacts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceFacts.swift; sourceTree = "<group>"; };
-		1C43DE392D79604E16C9A360 /* lbaselib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lbaselib.cpp; sourceTree = "<group>"; };
-		1C9FF4E3783A8A08AC069199 /* Compiler.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Compiler.cpp; sourceTree = "<group>"; };
-		26BAFCFDAB7F6C8D8DC81D99 /* CostModel.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = CostModel.h; sourceTree = "<group>"; };
+		1EECDC820ED8412AAB783284 /* lobject.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lobject.h; sourceTree = "<group>"; };
+		1F1E3DF9F8697B3C63731F02 /* ProviderAddress.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderAddress.swift; sourceTree = "<group>"; };
+		1F588F0DEA0D22F7ABB53304 /* ValueTracking.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = ValueTracking.cpp; sourceTree = "<group>"; };
+		2094621A97F3D70C617E71C8 /* StateHolds.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StateHolds.swift; sourceTree = "<group>"; };
+		211E2430744D94B6AC8001F4 /* bundle */ = {isa = PBXFileReference; lastKnownFileType = folder; name = bundle; path = ../internal/padmod/bundle; sourceTree = SOURCE_ROOT; };
+		21F01F09ED09BCE61DA9CF80 /* Types.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Types.cpp; sourceTree = "<group>"; };
+		2323F8CCB693B7FC19A2F4D4 /* ConstantFolding.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = ConstantFolding.cpp; sourceTree = "<group>"; };
+		241A0D5BB63DF8D08D5EC25A /* DirectVoice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectVoice.swift; sourceTree = "<group>"; };
+		26B37CACAC3FFCDD08E86CEC /* lnumutils.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lnumutils.h; sourceTree = "<group>"; };
+		27B363C480371A1EB86FD2A0 /* BytecodeGraphSerializer.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = BytecodeGraphSerializer.h; sourceTree = "<group>"; };
+		27FFAF88313F05124D0E900F /* BytecodeGraph.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = BytecodeGraph.cpp; sourceTree = "<group>"; };
 		2842301F1D40C6F8C9646EC1 /* sqlpipe */ = {isa = PBXFileReference; lastKnownFileType = folder; name = sqlpipe; path = ../vendor/github.com/marcelocantos/sqlpipe; sourceTree = SOURCE_ROOT; };
-		289F7CFFB069F7CBED7E6B0B /* lbitlib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lbitlib.cpp; sourceTree = "<group>"; };
-		2A8B7B8A74CCC0797711BF30 /* laux.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = laux.cpp; sourceTree = "<group>"; };
-		2C60F56B86A4A7F0074FF731 /* lnumprint.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lnumprint.cpp; sourceTree = "<group>"; };
-		2CA55252955E85B2827AEB14 /* ltm.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = ltm.cpp; sourceTree = "<group>"; };
-		2CF9A61F639D5CB38E0CBD9C /* lcode.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lcode.cpp; sourceTree = "<group>"; };
-		2D5EA6B553686485F48F9164 /* BytecodeDump.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = BytecodeDump.cpp; sourceTree = "<group>"; };
+		2A98900E6FE40594FB5A4992 /* lapi.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lapi.cpp; sourceTree = "<group>"; };
 		30C46CC4FA043DC1FB9265FD /* ImageCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageCache.swift; sourceTree = "<group>"; };
+		3196F9CE7E20643F6A2ACD34 /* lbitlib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lbitlib.cpp; sourceTree = "<group>"; };
 		32C50BBEB9931ECE93823EDC /* Jevons.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Jevons.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		33F9DCC596D5ACD00F960310 /* ldblib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = ldblib.cpp; sourceTree = "<group>"; };
-		366F67FA0B436DC23C170B69 /* BytecodeWire.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = BytecodeWire.cpp; sourceTree = "<group>"; };
+		3424A1ADA5D7291E6CF3FED4 /* Location.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Location.cpp; sourceTree = "<group>"; };
+		35CCC03FB2CFCDA3E03C455D /* Ast.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Ast.cpp; sourceTree = "<group>"; };
 		378D7C46CCC89F74F5596E4A /* Jevons-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "Jevons-Bridging-Header.h"; sourceTree = "<group>"; };
+		3811256D11A5175AE9313C3D /* Builtins.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Builtins.h; sourceTree = "<group>"; };
 		393182903F1EFB1411EC866E /* LuauVM.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = LuauVM.h; sourceTree = "<group>"; };
+		3938399C5842A7F3C7CCF4C8 /* lgcdebug.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lgcdebug.cpp; sourceTree = "<group>"; };
 		39B79F57520EAAAD4659343F /* HostFiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostFiles.swift; sourceTree = "<group>"; };
-		A1C0DE5E0000000000000002 /* SavedClips.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SavedClips.swift; sourceTree = "<group>"; };
-		3C792D22725C9386C5366787 /* Cst.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Cst.cpp; sourceTree = "<group>"; };
-		3FD3A22ABE7BC9E2059E8B7B /* Ast.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Ast.cpp; sourceTree = "<group>"; };
+		3C94535A70F17996A47E3E56 /* TimeTrace.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = TimeTrace.cpp; sourceTree = "<group>"; };
 		404642F0FCE9C25114043C3D /* DeviceSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceSync.swift; sourceTree = "<group>"; };
-		43CD05338628CCC31AD9250F /* lutf8lib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lutf8lib.cpp; sourceTree = "<group>"; };
-		45FC2CB7AEF30E768C3B4517 /* lbuiltins.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lbuiltins.cpp; sourceTree = "<group>"; };
-		47E26456559CA19B1B3C9AEF /* lvector.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lvector.h; sourceTree = "<group>"; };
-		4AF056DB24B2431217B528CD /* lnumutils.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lnumutils.h; sourceTree = "<group>"; };
-		4CBCE8BF2C8FA4D404CF1030 /* lvector.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lvector.cpp; sourceTree = "<group>"; };
-		4EC7D7B441F587C01BB12B7B /* lvmutils.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lvmutils.cpp; sourceTree = "<group>"; };
+		4081D1894C2B3C31830AF248 /* CostModel.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = CostModel.cpp; sourceTree = "<group>"; };
+		41564AEED8A05D0C830604CA /* FollowBottom.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FollowBottom.swift; sourceTree = "<group>"; };
+		41EF3E1F5AF8DC85F8D8E1BA /* lvector.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lvector.h; sourceTree = "<group>"; };
+		423B1C02BB157ED2F4A07C3D /* lgc.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lgc.cpp; sourceTree = "<group>"; };
+		4E01133953E850384E2E0236 /* lcode.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lcode.cpp; sourceTree = "<group>"; };
+		4EC2D55A2C68612D9E9B2AC2 /* lbuiltins.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lbuiltins.h; sourceTree = "<group>"; };
+		52D1FD0FE742CCA97973246A /* lgc.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lgc.h; sourceTree = "<group>"; };
 		52DC688FEA429AD357E63F0D /* PhotoCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoCapture.swift; sourceTree = "<group>"; };
 		53847529547D0E11163B48D5 /* Location.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Location.swift; sourceTree = "<group>"; };
-		56273567F9BF9B36DD017EAF /* lbuffer.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lbuffer.cpp; sourceTree = "<group>"; };
+		53FBAAE70F95D56C8314C247 /* CostModel.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = CostModel.h; sourceTree = "<group>"; };
+		552EE34570CDCB4C7B23F7EE /* Sccp.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Sccp.cpp; sourceTree = "<group>"; };
+		56905E97E27D7813F2D5EAF4 /* lbaselib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lbaselib.cpp; sourceTree = "<group>"; };
+		58CA72DEB3536D8736A8A066 /* BundleFollow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BundleFollow.swift; sourceTree = "<group>"; };
 		5995641D27E5BC5F2768A5CA /* Screenshots.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Screenshots.swift; sourceTree = "<group>"; };
-		59DB6722A8211CFF6C96C8E0 /* lapi.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lapi.h; sourceTree = "<group>"; };
-		5B8936DA4E3241CCF11D5D88 /* lbytecode.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lbytecode.h; sourceTree = "<group>"; };
-		5CC32EC7BF38C50464316C18 /* ltable.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = ltable.cpp; sourceTree = "<group>"; };
+		5C3406C2F1875ABEE1C1B5D1 /* BytecodeWire.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = BytecodeWire.cpp; sourceTree = "<group>"; };
 		5D8A0929EBB190A668534BE7 /* PadReplica.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PadReplica.swift; sourceTree = "<group>"; };
-		608D0F612D359AE4EAEB8B6C /* lcorolib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lcorolib.cpp; sourceTree = "<group>"; };
-		68C1E77E50F7E3C4DBF46EE9 /* lapi.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lapi.cpp; sourceTree = "<group>"; };
-		68D0D91243947024806CD58D /* lfunc.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lfunc.cpp; sourceTree = "<group>"; };
-		6DE60E1434B9D8FE54DFEE2C /* lcommon.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lcommon.h; sourceTree = "<group>"; };
+		5DCC770F1E8DE0A26AA02C9E /* BuiltinFolding.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = BuiltinFolding.cpp; sourceTree = "<group>"; };
+		6041EB226C14B067DD120658 /* WakeHint.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WakeHint.swift; sourceTree = "<group>"; };
+		6078F76316860083923B62F9 /* lmem.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lmem.cpp; sourceTree = "<group>"; };
+		620FC102C6BC28E70348899D /* lclass.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lclass.h; sourceTree = "<group>"; };
+		6217FA49F6A5D35B51A4C0DB /* lstate.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lstate.h; sourceTree = "<group>"; };
+		6387EA45D9DE6F25DC1D3200 /* lvmutils.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lvmutils.cpp; sourceTree = "<group>"; };
+		6424E6EC85F8F0CBE530FFDB /* FieldCommands.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FieldCommands.swift; sourceTree = "<group>"; };
+		64E402D1B1D5E76810DC974A /* BytecodeDump.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = BytecodeDump.cpp; sourceTree = "<group>"; };
+		65ADB23EB98D29F4F64FD9A9 /* ltm.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ltm.h; sourceTree = "<group>"; };
+		663B4A7929F53661EFBBA3FC /* BytecodeBuilder.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = BytecodeBuilder.cpp; sourceTree = "<group>"; };
+		6A5DD2A74A4EBD887CA181C4 /* lobject.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lobject.cpp; sourceTree = "<group>"; };
+		6E4397EBBE14C45B28857FA6 /* PadSQL.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PadSQL.h; sourceTree = "<group>"; };
 		70D744D1F3FF3154C943784C /* Audio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Audio.swift; sourceTree = "<group>"; };
-		61865340BCA1C4851F9AB94E /* BusyState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BusyState.swift; sourceTree = "<group>"; };
+		734CAC30FA133456D35BD50A /* lapi.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lapi.h; sourceTree = "<group>"; };
 		735385479C85680367D1B87F /* MediaPickers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaPickers.swift; sourceTree = "<group>"; };
-		753DF053198F4DBC852BFF15 /* BytecodeBuilder.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = BytecodeBuilder.cpp; sourceTree = "<group>"; };
+		74037683EE65ABA9F4E05D19 /* lvector.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lvector.cpp; sourceTree = "<group>"; };
 		77023D554D6C7053D3CF2C80 /* DaemonClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DaemonClient.swift; sourceTree = "<group>"; };
-		79ADB43B89F48C3C7E8BB746 /* Types.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Types.h; sourceTree = "<group>"; };
+		771FB46C57786121A00736BE /* Lexer.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Lexer.cpp; sourceTree = "<group>"; };
+		781EE9547D4103109B0FC743 /* lstrlib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lstrlib.cpp; sourceTree = "<group>"; };
 		79BA7BCD1BD0D39A3478883D /* MacLab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacLab.swift; sourceTree = "<group>"; };
-		79C4064186B3259D355FCEC9 /* ConstantFolding.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ConstantFolding.h; sourceTree = "<group>"; };
-		7CB98608B53491B790F15153 /* ValueTracking.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = ValueTracking.cpp; sourceTree = "<group>"; };
-		7F6A6E4604068424BAA72E96 /* Allocator.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Allocator.cpp; sourceTree = "<group>"; };
-		80D643E194043423186EE561 /* ludata.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ludata.h; sourceTree = "<group>"; };
-		8128EFC90B06E1C4DE28F20B /* Sccp.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Sccp.cpp; sourceTree = "<group>"; };
-		84BB890EC812227EC6DC3EFD /* lclass.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lclass.cpp; sourceTree = "<group>"; };
+		7A9503AE34E2AB92DE254C19 /* lintlib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lintlib.cpp; sourceTree = "<group>"; };
+		7C9A5F98713A8CB53149275E /* lvmexecute.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lvmexecute.cpp; sourceTree = "<group>"; };
+		7F36D36F12EA3D29EAED0074 /* lcommon.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lcommon.h; sourceTree = "<group>"; };
 		8568041910A051F58745302C /* Notifications.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Notifications.swift; sourceTree = "<group>"; };
-		85A851B34BECF3BAE2EE7F83 /* Parser.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Parser.cpp; sourceTree = "<group>"; };
-		880812593A8733101B593236 /* lstrlib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lstrlib.cpp; sourceTree = "<group>"; };
-		885CC22521B357AC317DC632 /* Utils.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Utils.h; sourceTree = "<group>"; };
-		8982AC4FBE6A17629C0C20E8 /* PrettyPrinter.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = PrettyPrinter.cpp; sourceTree = "<group>"; };
+		85F4EC66E5BE4A8AA6A49162 /* Confusables.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Confusables.cpp; sourceTree = "<group>"; };
+		86CAC956ECEE1C0FA80E83CE /* ludata.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ludata.h; sourceTree = "<group>"; };
+		878FEC176D3AA5799F9AB608 /* SecretAnswer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecretAnswer.swift; sourceTree = "<group>"; };
+		C5EC7E14A5E2F0B3C4D5E6F7 /* StepUpChallenge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StepUpChallenge.swift; sourceTree = "<group>"; };
+		C5EC7E12A5E2F0B3C4D5E6F7 /* StepUp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StepUp.swift; sourceTree = "<group>"; };
+		8911784B2FC32E276AFFCE6B /* HostLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostLog.swift; sourceTree = "<group>"; };
+		894A7374548C315F39AC5879 /* ltm.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = ltm.cpp; sourceTree = "<group>"; };
 		8ABD8A1BD31A9D845322D010 /* PadRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PadRuntime.swift; sourceTree = "<group>"; };
-		A10000000000000000000001 /* BundleFollow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BundleFollow.swift; sourceTree = "<group>"; };
-		A1F0110B0000000000000001 /* FollowBottom.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FollowBottom.swift; sourceTree = "<group>"; };
-		B0570C04A5E2F0B3C4D5E6F7 /* StateHolds.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StateHolds.swift; sourceTree = "<group>"; };
-		C5EC7E02A5E2F0B3C4D5E6F7 /* SecretAnswer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecretAnswer.swift; sourceTree = "<group>"; };
-		C5EC7E04A5E2F0B3C4D5E6F7 /* SecretFields.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecretFields.swift; sourceTree = "<group>"; };
-		C5EC7E0CA5E2F0B3C4D5E6F7 /* SecretKeyboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecretKeyboard.swift; sourceTree = "<group>"; };
-		C5EC7E06A5E2F0B3C4D5E6F7 /* SecretShots.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecretShots.swift; sourceTree = "<group>"; };
-		C5EC7E08A5E2F0B3C4D5E6F7 /* FieldCommands.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FieldCommands.swift; sourceTree = "<group>"; };
-		A1F0110C0000000000000001 /* PanTracker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanTracker.swift; sourceTree = "<group>"; };
-		E82C89A4705776E185CBE501 /* bundle */ = {isa = PBXFileReference; lastKnownFileType = folder; name = bundle; path = ../internal/padmod/bundle; sourceTree = SOURCE_ROOT; };
-		A10000000000000000000003 /* SimLab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SimLab.swift; sourceTree = "<group>"; };
-		8AD81C3C556D2EBDDB923013 /* ludata.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = ludata.cpp; sourceTree = "<group>"; };
-		8B061B7957C7857F34472749 /* lbuiltins.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lbuiltins.h; sourceTree = "<group>"; };
-		8C5A210413999F0F4088509D /* ltablib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = ltablib.cpp; sourceTree = "<group>"; };
-		8D33AE2808D0F1C53E544CBD /* lgcdebug.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lgcdebug.cpp; sourceTree = "<group>"; };
-		8DBD18C90C289C89A8BD8D45 /* BytecodeGraphParser.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = BytecodeGraphParser.h; sourceTree = "<group>"; };
+		8ADDEF9CF0AA7ED0436ADA3D /* StringUtils.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = StringUtils.cpp; sourceTree = "<group>"; };
 		8DF5780CD963F06FC8AB145F /* Haptics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Haptics.swift; sourceTree = "<group>"; };
-		8F4F1F171CD8D3D15409860D /* lveclib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lveclib.cpp; sourceTree = "<group>"; };
-		92B6DA7F105B39BD5948FD66 /* TableShape.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = TableShape.cpp; sourceTree = "<group>"; };
-		9427093ACA2EE0AAA55C95E0 /* lstate.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lstate.h; sourceTree = "<group>"; };
-		95E57CA9590B8D59AA17C1DC /* Builtins.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Builtins.cpp; sourceTree = "<group>"; };
+		8DFE6BBCBBAE7F9C90EECFCE /* ldo.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ldo.h; sourceTree = "<group>"; };
+		8F16AC6D33ED43818010713B /* lbuiltins.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lbuiltins.cpp; sourceTree = "<group>"; };
+		8FC8319A9A7E863CC7472A0C /* lbuffer.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lbuffer.cpp; sourceTree = "<group>"; };
+		941201224D935026274BE5A0 /* Parser.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Parser.cpp; sourceTree = "<group>"; };
+		944C6A1F6DD0CC259CC89120 /* lclasslib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lclasslib.cpp; sourceTree = "<group>"; };
+		9792ED2B0CA17209A6A9843E /* BuiltinFolding.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = BuiltinFolding.h; sourceTree = "<group>"; };
 		97FD8A4D238F562A2227219F /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
-		99BE7B1A4A860F2BBF286114 /* BuiltinFolding.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = BuiltinFolding.cpp; sourceTree = "<group>"; };
 		9A047E337AD6FD2FE39EEA50 /* JevonsApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JevonsApp.swift; sourceTree = "<group>"; };
-		9EDE0F6D630E9AA5BC4F33B6 /* Confusables.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Confusables.cpp; sourceTree = "<group>"; };
-		A5F284D441E6E9793439CAF6 /* ldebug.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ldebug.h; sourceTree = "<group>"; };
-		AB1BC2421E03B967604693C4 /* lvmexecute.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lvmexecute.cpp; sourceTree = "<group>"; };
-		AED3438AE13C1322D1656B0E /* StringUtils.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = StringUtils.cpp; sourceTree = "<group>"; };
-		D1EC7702A5E2F0B3C4D5E6F7 /* DirectVoice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectVoice.swift; sourceTree = "<group>"; };
-		D1EC7702A5E2F0B3C4D5F2F7 /* WaitingStream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaitingStream.swift; sourceTree = "<group>"; };
-		D1EC7702A5E2F0B3C4D5F1F7 /* FirstSpeech.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FirstSpeech.swift; sourceTree = "<group>"; };
-		B0570C02A5E2F0B3C4D5E6F7 /* HostLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostLog.swift; sourceTree = "<group>"; };
-		D1EC7704A5E2F0B3C4D5E6F7 /* ProviderAddress.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderAddress.swift; sourceTree = "<group>"; };
+		A1E30D5EDFFC4385F7B3B2A4 /* PrettyPrinter.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = PrettyPrinter.cpp; sourceTree = "<group>"; };
+		A2DEF1B019C253171D7AF31E /* ldebug.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ldebug.h; sourceTree = "<group>"; };
+		A3C24DE79C6B752173845996 /* SavedClips.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SavedClips.swift; sourceTree = "<group>"; };
+		A70101151BA8AA388043CD75 /* ldblib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = ldblib.cpp; sourceTree = "<group>"; };
+		A7483F2440BC7443A5AD6C23 /* SecretFields.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecretFields.swift; sourceTree = "<group>"; };
+		A7B00304C36D82A4C4EB8AD6 /* lvmload.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lvmload.cpp; sourceTree = "<group>"; };
+		AA79E1149FC8695A7EB41534 /* BusyState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BusyState.swift; sourceTree = "<group>"; };
+		AA8FF3428101E59B2060BD46 /* Cst.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Cst.cpp; sourceTree = "<group>"; };
+		ABE6860FECD37D71F20F09CB /* FirstSpeech.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FirstSpeech.swift; sourceTree = "<group>"; };
+		AC2A0DE4B6ACA73D66F6CC8A /* ltablib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = ltablib.cpp; sourceTree = "<group>"; };
+		AFAA5BAEF79404D26D93587F /* ltable.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = ltable.cpp; sourceTree = "<group>"; };
+		AFCBBE90936A2A82C42C0F48 /* ldebug.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = ldebug.cpp; sourceTree = "<group>"; };
+		B3D28BC81FE818D403BA98EC /* lbuflib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lbuflib.cpp; sourceTree = "<group>"; };
 		B4DB34AB3108F1666FA374BB /* HostedRecognition.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostedRecognition.swift; sourceTree = "<group>"; };
-		08B6CAABD8F53DB109D38B50 /* NativeMap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMap.swift; sourceTree = "<group>"; };
-		FEB4E10F3210CF7944EA5F63 /* LocationReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocationReader.swift; sourceTree = "<group>"; };
 		B72AE24973DDB13F31CA1091 /* ViewTree.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewTree.swift; sourceTree = "<group>"; };
-		B8DD8212B6AC37017CA42487 /* lgc.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lgc.h; sourceTree = "<group>"; };
-		B9A807B2B4B60825B3EE5259 /* lstring.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lstring.h; sourceTree = "<group>"; };
-		B9C398FB58464DECDBBBD10B /* lobject.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lobject.cpp; sourceTree = "<group>"; };
-		B9D7A946ABD41C740590AAFC /* loslib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = loslib.cpp; sourceTree = "<group>"; };
-		BCEA391BFA8D194218AE3FCE /* ltable.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ltable.h; sourceTree = "<group>"; };
-		BD01861CC65576C94E6733D8 /* lmem.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lmem.h; sourceTree = "<group>"; };
-		BEEDF5849A9345E74D6B99FC /* Lexer.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Lexer.cpp; sourceTree = "<group>"; };
-		C2EDCDE02B9CC78F1410B7F3 /* ConstantFolding.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = ConstantFolding.cpp; sourceTree = "<group>"; };
+		BA0003873541726F16F4A328 /* lperf.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lperf.cpp; sourceTree = "<group>"; };
+		BAA80A44FFD056FAAC9788B3 /* lnumprint.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lnumprint.cpp; sourceTree = "<group>"; };
+		BD41938CC781DD540E9C3116 /* AlertWake.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlertWake.swift; sourceTree = "<group>"; };
+		BDCE4613A882772F3DA12B79 /* lutf8lib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lutf8lib.cpp; sourceTree = "<group>"; };
+		BE99FC4A27566CAEAD9DA22F /* TableShape.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = TableShape.h; sourceTree = "<group>"; };
 		C525876B22679203CE6FC168 /* HostSurface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostSurface.swift; sourceTree = "<group>"; };
-		C5D9BC05E70485744E4B431B /* lvm.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lvm.h; sourceTree = "<group>"; };
-		C606DCB9770F0351A81968F0 /* linit.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = linit.cpp; sourceTree = "<group>"; };
-		C65730069B790056629C7B54 /* lobject.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lobject.h; sourceTree = "<group>"; };
-		C98F4C605FB04D19515768CB /* TableShape.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = TableShape.h; sourceTree = "<group>"; };
-		CC1B6C30C72989022198DDE3 /* Builtins.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Builtins.h; sourceTree = "<group>"; };
-		CCAA6EBBD8D1CDF66E2AEC75 /* lmem.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lmem.cpp; sourceTree = "<group>"; };
-		CDDF6DBC8ED0256DC7680DE7 /* lfunc.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lfunc.h; sourceTree = "<group>"; };
+		C8F053812835B3A86F38628B /* SimLab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SimLab.swift; sourceTree = "<group>"; };
+		C9C41353BB51DD9D57C93A21 /* laux.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = laux.cpp; sourceTree = "<group>"; };
+		CBF5700DCFED6D16CA189B4A /* lbuffer.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lbuffer.h; sourceTree = "<group>"; };
+		CD24C8CED2FE737DF7224A30 /* lstate.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lstate.cpp; sourceTree = "<group>"; };
+		CF647F019A8E194356FE6641 /* SecretShots.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecretShots.swift; sourceTree = "<group>"; };
 		CFF7595F5464C4D86BBACD46 /* PadValue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PadValue.swift; sourceTree = "<group>"; };
-		D03D2B4DE15533D1AE840013 /* lperf.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lperf.cpp; sourceTree = "<group>"; };
-		D65351265E122683CDBE7C9C /* lbuffer.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lbuffer.h; sourceTree = "<group>"; };
+		D2197FD5A1B450F54159492E /* lfunc.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lfunc.cpp; sourceTree = "<group>"; };
+		D237E7C211C9241DF90A5001 /* JevonsNotify-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "JevonsNotify-Bridging-Header.h"; sourceTree = "<group>"; };
+		D436E3C7B42A48998821FE70 /* ltable.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ltable.h; sourceTree = "<group>"; };
+		D52080658AE635DC19EAE478 /* linit.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = linit.cpp; sourceTree = "<group>"; };
+		DC44C37BBA0515B640057BB8 /* lstring.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lstring.h; sourceTree = "<group>"; };
 		DCD0FB3783E9F536AB7E69B9 /* DeviceHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceHost.swift; sourceTree = "<group>"; };
-		DD1CB01919848E12A516E6E6 /* lmathlib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lmathlib.cpp; sourceTree = "<group>"; };
-		DDF4D8232A6A9D84D035ED3F /* lstring.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lstring.cpp; sourceTree = "<group>"; };
-		DFDF77994733553078F1A942 /* lintlib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lintlib.cpp; sourceTree = "<group>"; };
-		E4D4153EF4571FC015AD6618 /* lgc.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lgc.cpp; sourceTree = "<group>"; };
-		E5F0E5F7B5FC2F02486DBD7C /* ltm.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ltm.h; sourceTree = "<group>"; };
+		DE5F2FA3C779902D459FF2B1 /* lclass.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lclass.cpp; sourceTree = "<group>"; };
+		DEB3BB6EB8D4FB58FFD89545 /* loslib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = loslib.cpp; sourceTree = "<group>"; };
+		DEDAB1825A4AE9D069733DF8 /* lvm.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lvm.h; sourceTree = "<group>"; };
+		E05DEB80BF99C5FEA30A3B99 /* Allocator.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Allocator.cpp; sourceTree = "<group>"; };
+		E0F4B541564ECDA86C53F2BA /* ValueTracking.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ValueTracking.h; sourceTree = "<group>"; };
+		E2C218E3B204962A0E620F81 /* ldo.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = ldo.cpp; sourceTree = "<group>"; };
+		E6AF67382A278082FBFB3FF7 /* lmathlib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lmathlib.cpp; sourceTree = "<group>"; };
+		EA0B968CFC5E5CCB12EBA11E /* lveclib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lveclib.cpp; sourceTree = "<group>"; };
+		EA16906A53AF28DD979DE67C /* ConstantFolding.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ConstantFolding.h; sourceTree = "<group>"; };
+		EB0B01368ACDF00C463237E0 /* ludata.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = ludata.cpp; sourceTree = "<group>"; };
+		EB3C49606D008D4CFDE5C16A /* Types.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Types.h; sourceTree = "<group>"; };
 		EF01184AE6E7A7D62D27250A /* Motion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Motion.swift; sourceTree = "<group>"; };
+		EFB47E178B4BCD65A141EC03 /* JevonsNotify.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = JevonsNotify.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		F189889A22741DF22B9A7AD3 /* LuauVM.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = LuauVM.mm; sourceTree = "<group>"; };
-		F65A236795F6C8A0BEF948A6 /* lvmload.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lvmload.cpp; sourceTree = "<group>"; };
-		FAF0BFE1D1690679777D0877 /* BytecodeGraphSerializer.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = BytecodeGraphSerializer.h; sourceTree = "<group>"; };
-		FBF45EEDB71ADE770228CA74 /* ValueTracking.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ValueTracking.h; sourceTree = "<group>"; };
+		F9CD2B03DF9B41F25BE32E4E /* TableShape.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = TableShape.cpp; sourceTree = "<group>"; };
+		FA76D9438632412BC075A9D1 /* lcorolib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lcorolib.cpp; sourceTree = "<group>"; };
+		FB61F5EB74BEFA24FD03CB80 /* NotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
 		FC13DB172FA45ECBD10A4389 /* PadToken.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PadToken.swift; sourceTree = "<group>"; };
-		FC1C97EA175B421976A6FA11 /* lbuflib.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lbuflib.cpp; sourceTree = "<group>"; };
+		FD7184FF759572AA385E398F /* Compiler.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Compiler.cpp; sourceTree = "<group>"; };
+		FE44E11248791717312B5AA5 /* Utils.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Utils.h; sourceTree = "<group>"; };
+		FEB4E10F3210CF7944EA5F63 /* LocationReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocationReader.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -296,23 +404,27 @@
 		10895527B2F997FA12F80E40 /* Pad */ = {
 			isa = PBXGroup;
 			children = (
+				58CA72DEB3536D8736A8A066 /* BundleFollow.swift */,
 				404642F0FCE9C25114043C3D /* DeviceSync.swift */,
 				00E6D689EC4138A49D0FB901 /* DisplayList.swift */,
+				6424E6EC85F8F0CBE530FFDB /* FieldCommands.swift */,
+				41564AEED8A05D0C830604CA /* FollowBottom.swift */,
 				30C46CC4FA043DC1FB9265FD /* ImageCache.swift */,
-				5D8A0929EBB190A668534BE7 /* PadReplica.swift */,
-				A10000000000000000000001 /* BundleFollow.swift */,
-				A1F0110B0000000000000001 /* FollowBottom.swift */,
-				B0570C04A5E2F0B3C4D5E6F7 /* StateHolds.swift */,
-				C5EC7E02A5E2F0B3C4D5E6F7 /* SecretAnswer.swift */,
-				C5EC7E04A5E2F0B3C4D5E6F7 /* SecretFields.swift */,
-				C5EC7E0CA5E2F0B3C4D5E6F7 /* SecretKeyboard.swift */,
-				C5EC7E06A5E2F0B3C4D5E6F7 /* SecretShots.swift */,
-				C5EC7E08A5E2F0B3C4D5E6F7 /* FieldCommands.swift */,
-				A1F0110C0000000000000001 /* PanTracker.swift */,
-				8ABD8A1BD31A9D845322D010 /* PadRuntime.swift */,
-				CFF7595F5464C4D86BBACD46 /* PadValue.swift */,
 				FEB4E10F3210CF7944EA5F63 /* LocationReader.swift */,
 				08B6CAABD8F53DB109D38B50 /* NativeMap.swift */,
+				5D8A0929EBB190A668534BE7 /* PadReplica.swift */,
+				8ABD8A1BD31A9D845322D010 /* PadRuntime.swift */,
+				6E4397EBBE14C45B28857FA6 /* PadSQL.h */,
+				CFF7595F5464C4D86BBACD46 /* PadValue.swift */,
+				1955785E4220BFF3820E59C1 /* PanTracker.swift */,
+				1A7C0E5B9D2F4A6E8C3B5D01 /* LinkHit.swift */,
+				878FEC176D3AA5799F9AB608 /* SecretAnswer.swift */,
+				C5EC7E14A5E2F0B3C4D5E6F7 /* StepUpChallenge.swift */,
+				C5EC7E12A5E2F0B3C4D5E6F7 /* StepUp.swift */,
+				A7483F2440BC7443A5AD6C23 /* SecretFields.swift */,
+				0D2C8E2DE4AA78328A375079 /* SecretKeyboard.swift */,
+				CF647F019A8E194356FE6641 /* SecretShots.swift */,
+				2094621A97F3D70C617E71C8 /* StateHolds.swift */,
 				B72AE24973DDB13F31CA1091 /* ViewTree.swift */,
 			);
 			path = Pad;
@@ -321,149 +433,73 @@
 		176F66638D0AF1290F12C8CB /* Device */ = {
 			isa = PBXGroup;
 			children = (
+				BD41938CC781DD540E9C3116 /* AlertWake.swift */,
+				00AB9BB501D272769E26A494 /* ApsEnvironment.swift */,
 				70D744D1F3FF3154C943784C /* Audio.swift */,
-				61865340BCA1C4851F9AB94E /* BusyState.swift */,
+				AA79E1149FC8695A7EB41534 /* BusyState.swift */,
 				037363EACA84AAE03D82FD92 /* Capabilities.swift */,
 				0D519409DA761195DC30E8AD /* ContentReceiver.swift */,
 				1A8898A98223FF4762675599 /* DeviceFacts.swift */,
 				DCD0FB3783E9F536AB7E69B9 /* DeviceHost.swift */,
+				241A0D5BB63DF8D08D5EC25A /* DirectVoice.swift */,
+				ABE6860FECD37D71F20F09CB /* FirstSpeech.swift */,
 				8DF5780CD963F06FC8AB145F /* Haptics.swift */,
-				D1EC7702A5E2F0B3C4D5E6F7 /* DirectVoice.swift */,
-				D1EC7702A5E2F0B3C4D5F2F7 /* WaitingStream.swift */,
-				D1EC7702A5E2F0B3C4D5F1F7 /* FirstSpeech.swift */,
-				B0570C02A5E2F0B3C4D5E6F7 /* HostLog.swift */,
-				D1EC7704A5E2F0B3C4D5E6F7 /* ProviderAddress.swift */,
 				B4DB34AB3108F1666FA374BB /* HostedRecognition.swift */,
 				39B79F57520EAAAD4659343F /* HostFiles.swift */,
-				A1C0DE5E0000000000000002 /* SavedClips.swift */,
+				8911784B2FC32E276AFFCE6B /* HostLog.swift */,
 				C525876B22679203CE6FC168 /* HostSurface.swift */,
 				53847529547D0E11163B48D5 /* Location.swift */,
 				11893F86E52711565E75892A /* Media.swift */,
 				735385479C85680367D1B87F /* MediaPickers.swift */,
 				EF01184AE6E7A7D62D27250A /* Motion.swift */,
 				8568041910A051F58745302C /* Notifications.swift */,
+				1F1E3DF9F8697B3C63731F02 /* ProviderAddress.swift */,
+				A3C24DE79C6B752173845996 /* SavedClips.swift */,
 				5995641D27E5BC5F2768A5CA /* Screenshots.swift */,
+				07D70EC8AD3CC95D3F5AD2A8 /* WaitingStream.swift */,
+				07D70EC8AD3CC95D3F5ADA17 /* Loudness.swift */,
+				6041EB226C14B067DD120658 /* WakeHint.swift */,
 			);
 			path = Device;
 			sourceTree = "<group>";
 		};
-		215C94E205F533FA236FE7BC /* jevons */ = {
+		1B53174CE003615AA2D48ACE /* src */ = {
 			isa = PBXGroup;
 			children = (
-				840A10DDA9F7D59141C3CE7A /* vendor */,
-			);
-			name = jevons;
-			path = ..;
-			sourceTree = "<group>";
-		};
-		228159A3C3D1F133B020C3B1 /* Common */ = {
-			isa = PBXGroup;
-			children = (
-				4E7BE8A98D49CE21D6925D19 /* src */,
-			);
-			path = Common;
-			sourceTree = "<group>";
-		};
-		22944174A56E590F3F51D8A0 /* Compiler */ = {
-			isa = PBXGroup;
-			children = (
-				7E2A21E6E1C3DBF1D21D4E15 /* src */,
-			);
-			path = Compiler;
-			sourceTree = "<group>";
-		};
-		23128AA6A3368E2263AFBC7B /* luau */ = {
-			isa = PBXGroup;
-			children = (
-				91A30FAA38508DEF2010A4E4 /* Ast */,
-				34F572D56957BC6946568F0E /* Bytecode */,
-				228159A3C3D1F133B020C3B1 /* Common */,
-				22944174A56E590F3F51D8A0 /* Compiler */,
-				B1751FBDEA5AD5E34B133B57 /* VM */,
-			);
-			path = luau;
-			sourceTree = "<group>";
-		};
-		2AABF96374693AF40A1DA466 /* src */ = {
-			isa = PBXGroup;
-			children = (
-				68C1E77E50F7E3C4DBF46EE9 /* lapi.cpp */,
-				59DB6722A8211CFF6C96C8E0 /* lapi.h */,
-				2A8B7B8A74CCC0797711BF30 /* laux.cpp */,
-				1C43DE392D79604E16C9A360 /* lbaselib.cpp */,
-				289F7CFFB069F7CBED7E6B0B /* lbitlib.cpp */,
-				56273567F9BF9B36DD017EAF /* lbuffer.cpp */,
-				D65351265E122683CDBE7C9C /* lbuffer.h */,
-				FC1C97EA175B421976A6FA11 /* lbuflib.cpp */,
-				45FC2CB7AEF30E768C3B4517 /* lbuiltins.cpp */,
-				8B061B7957C7857F34472749 /* lbuiltins.h */,
-				5B8936DA4E3241CCF11D5D88 /* lbytecode.h */,
-				84BB890EC812227EC6DC3EFD /* lclass.cpp */,
-				0DFC2217A1402EF44D545E1A /* lclass.h */,
-				167F5651169154FC80079A2A /* lclasslib.cpp */,
-				6DE60E1434B9D8FE54DFEE2C /* lcommon.h */,
-				608D0F612D359AE4EAEB8B6C /* lcorolib.cpp */,
-				33F9DCC596D5ACD00F960310 /* ldblib.cpp */,
-				02950020EB1D954072F4053C /* ldebug.cpp */,
-				A5F284D441E6E9793439CAF6 /* ldebug.h */,
-				157A29D49EB97F1911407021 /* ldo.cpp */,
-				0D32A6D1E8D0CA3D3CF1B553 /* ldo.h */,
-				68D0D91243947024806CD58D /* lfunc.cpp */,
-				CDDF6DBC8ED0256DC7680DE7 /* lfunc.h */,
-				E4D4153EF4571FC015AD6618 /* lgc.cpp */,
-				B8DD8212B6AC37017CA42487 /* lgc.h */,
-				8D33AE2808D0F1C53E544CBD /* lgcdebug.cpp */,
-				C606DCB9770F0351A81968F0 /* linit.cpp */,
-				DFDF77994733553078F1A942 /* lintlib.cpp */,
-				DD1CB01919848E12A516E6E6 /* lmathlib.cpp */,
-				CCAA6EBBD8D1CDF66E2AEC75 /* lmem.cpp */,
-				BD01861CC65576C94E6733D8 /* lmem.h */,
-				2C60F56B86A4A7F0074FF731 /* lnumprint.cpp */,
-				4AF056DB24B2431217B528CD /* lnumutils.h */,
-				B9C398FB58464DECDBBBD10B /* lobject.cpp */,
-				C65730069B790056629C7B54 /* lobject.h */,
-				B9D7A946ABD41C740590AAFC /* loslib.cpp */,
-				D03D2B4DE15533D1AE840013 /* lperf.cpp */,
-				19F557A4F4ED9E7E593D6792 /* lstate.cpp */,
-				9427093ACA2EE0AAA55C95E0 /* lstate.h */,
-				DDF4D8232A6A9D84D035ED3F /* lstring.cpp */,
-				B9A807B2B4B60825B3EE5259 /* lstring.h */,
-				880812593A8733101B593236 /* lstrlib.cpp */,
-				5CC32EC7BF38C50464316C18 /* ltable.cpp */,
-				BCEA391BFA8D194218AE3FCE /* ltable.h */,
-				8C5A210413999F0F4088509D /* ltablib.cpp */,
-				2CA55252955E85B2827AEB14 /* ltm.cpp */,
-				E5F0E5F7B5FC2F02486DBD7C /* ltm.h */,
-				8AD81C3C556D2EBDDB923013 /* ludata.cpp */,
-				80D643E194043423186EE561 /* ludata.h */,
-				43CD05338628CCC31AD9250F /* lutf8lib.cpp */,
-				8F4F1F171CD8D3D15409860D /* lveclib.cpp */,
-				4CBCE8BF2C8FA4D404CF1030 /* lvector.cpp */,
-				47E26456559CA19B1B3C9AEF /* lvector.h */,
-				C5D9BC05E70485744E4B431B /* lvm.h */,
-				AB1BC2421E03B967604693C4 /* lvmexecute.cpp */,
-				F65A236795F6C8A0BEF948A6 /* lvmload.cpp */,
-				4EC7D7B441F587C01BB12B7B /* lvmutils.cpp */,
+				5C3406C2F1875ABEE1C1B5D1 /* BytecodeWire.cpp */,
+				8ADDEF9CF0AA7ED0436ADA3D /* StringUtils.cpp */,
+				3C94535A70F17996A47E3E56 /* TimeTrace.cpp */,
 			);
 			path = src;
 			sourceTree = "<group>";
 		};
-		34F572D56957BC6946568F0E /* Bytecode */ = {
+		2466243641455C2A367246AE /* src */ = {
 			isa = PBXGroup;
 			children = (
-				6E357BA1880E0F221E844D37 /* src */,
-			);
-			path = Bytecode;
-			sourceTree = "<group>";
-		};
-		4E7BE8A98D49CE21D6925D19 /* src */ = {
-			isa = PBXGroup;
-			children = (
-				366F67FA0B436DC23C170B69 /* BytecodeWire.cpp */,
-				AED3438AE13C1322D1656B0E /* StringUtils.cpp */,
-				0B3BB79EAFDFA76A19A39A36 /* TimeTrace.cpp */,
+				663B4A7929F53661EFBBA3FC /* BytecodeBuilder.cpp */,
+				64E402D1B1D5E76810DC974A /* BytecodeDump.cpp */,
+				27FFAF88313F05124D0E900F /* BytecodeGraph.cpp */,
+				1497A1D12FFC9A6AB0A901D9 /* BytecodeGraphParser.h */,
+				27B363C480371A1EB86FD2A0 /* BytecodeGraphSerializer.h */,
+				552EE34570CDCB4C7B23F7EE /* Sccp.cpp */,
 			);
 			path = src;
+			sourceTree = "<group>";
+		};
+		375DFC79B80D803AD67CBBAD /* VM */ = {
+			isa = PBXGroup;
+			children = (
+				A1F9F98353739EA13EC567CA /* src */,
+			);
+			path = VM;
+			sourceTree = "<group>";
+		};
+		4C94EB29F0F25DAB35712D07 /* Ast */ = {
+			isa = PBXGroup;
+			children = (
+				960297C0ACBCD65783813FA8 /* src */,
+			);
+			path = Ast;
 			sourceTree = "<group>";
 		};
 		63E485BEC4593172AF2DA879 /* Jevons */ = {
@@ -478,12 +514,24 @@
 				FC13DB172FA45ECBD10A4389 /* PadToken.swift */,
 				52DC688FEA429AD357E63F0D /* PhotoCapture.swift */,
 				11DF0CF263D6355735C0D2FB /* SceneModel.swift */,
-				A10000000000000000000003 /* SimLab.swift */,
+				C8F053812835B3A86F38628B /* SimLab.swift */,
 				176F66638D0AF1290F12C8CB /* Device */,
 				68CE61766FB52FAB90B60B79 /* Luau */,
 				10895527B2F997FA12F80E40 /* Pad */,
 			);
 			path = Jevons;
+			sourceTree = "<group>";
+		};
+		670BA4F4F4F96CDD042BA795 /* luau */ = {
+			isa = PBXGroup;
+			children = (
+				4C94EB29F0F25DAB35712D07 /* Ast */,
+				FABED7FBDC9E00502CDE19AC /* Bytecode */,
+				BD2F791E5BD4137F7FB14979 /* Common */,
+				DB6A9259B015561E6596B664 /* Compiler */,
+				375DFC79B80D803AD67CBBAD /* VM */,
+			);
+			path = luau;
 			sourceTree = "<group>";
 		};
 		68CE61766FB52FAB90B60B79 /* Luau */ = {
@@ -495,115 +543,210 @@
 			path = Luau;
 			sourceTree = "<group>";
 		};
-		6E357BA1880E0F221E844D37 /* src */ = {
+		6AAEA6654845E45630567796 /* internal */ = {
 			isa = PBXGroup;
 			children = (
-				753DF053198F4DBC852BFF15 /* BytecodeBuilder.cpp */,
-				2D5EA6B553686485F48F9164 /* BytecodeDump.cpp */,
-				0EBC30BBC22140D4659F0D50 /* BytecodeGraph.cpp */,
-				8DBD18C90C289C89A8BD8D45 /* BytecodeGraphParser.h */,
-				FAF0BFE1D1690679777D0877 /* BytecodeGraphSerializer.h */,
-				8128EFC90B06E1C4DE28F20B /* Sccp.cpp */,
+				D48AC03BC3E9F2C5BF474FA4 /* padmod */,
 			);
-			path = src;
+			path = internal;
 			sourceTree = "<group>";
 		};
-		79B6DDBFA213158913A09F05 /* github.com */ = {
+		76BC001BB1B0EAC688E7331F /* github.com */ = {
 			isa = PBXGroup;
 			children = (
-				DFE462AA5DC0D5EAC6714D55 /* luau-lang */,
+				BD59E488CA4005A7388EE297 /* luau-lang */,
 			);
 			path = github.com;
 			sourceTree = "<group>";
 		};
-		7E2A21E6E1C3DBF1D21D4E15 /* src */ = {
+		8015B4B98D7384E0BBA54307 /* jevons-ipad-wake */ = {
 			isa = PBXGroup;
 			children = (
-				99BE7B1A4A860F2BBF286114 /* BuiltinFolding.cpp */,
-				14600F869574A297F85EDD0A /* BuiltinFolding.h */,
-				95E57CA9590B8D59AA17C1DC /* Builtins.cpp */,
-				CC1B6C30C72989022198DDE3 /* Builtins.h */,
-				1C9FF4E3783A8A08AC069199 /* Compiler.cpp */,
-				C2EDCDE02B9CC78F1410B7F3 /* ConstantFolding.cpp */,
-				79C4064186B3259D355FCEC9 /* ConstantFolding.h */,
-				192E53B667EB0622E252D510 /* CostModel.cpp */,
-				26BAFCFDAB7F6C8D8DC81D99 /* CostModel.h */,
-				2CF9A61F639D5CB38E0CBD9C /* lcode.cpp */,
-				92B6DA7F105B39BD5948FD66 /* TableShape.cpp */,
-				C98F4C605FB04D19515768CB /* TableShape.h */,
-				169981463D1B717ABC9A260E /* Types.cpp */,
-				79ADB43B89F48C3C7E8BB746 /* Types.h */,
-				885CC22521B357AC317DC632 /* Utils.h */,
-				7CB98608B53491B790F15153 /* ValueTracking.cpp */,
-				FBF45EEDB71ADE770228CA74 /* ValueTracking.h */,
+				6AAEA6654845E45630567796 /* internal */,
+				8C6D4D0B71004F3705758E4B /* vendor */,
 			);
-			path = src;
+			name = "jevons-ipad-wake";
+			path = ..;
 			sourceTree = "<group>";
 		};
-		840A10DDA9F7D59141C3CE7A /* vendor */ = {
+		8C6D4D0B71004F3705758E4B /* vendor */ = {
 			isa = PBXGroup;
 			children = (
-				79B6DDBFA213158913A09F05 /* github.com */,
+				76BC001BB1B0EAC688E7331F /* github.com */,
 			);
 			path = vendor;
 			sourceTree = "<group>";
 		};
-		91A30FAA38508DEF2010A4E4 /* Ast */ = {
+		960297C0ACBCD65783813FA8 /* src */ = {
 			isa = PBXGroup;
 			children = (
-				C166EF7685CE32D0B0AB8FD6 /* src */,
-			);
-			path = Ast;
-			sourceTree = "<group>";
-		};
-		B1751FBDEA5AD5E34B133B57 /* VM */ = {
-			isa = PBXGroup;
-			children = (
-				2AABF96374693AF40A1DA466 /* src */,
-			);
-			path = VM;
-			sourceTree = "<group>";
-		};
-		C166EF7685CE32D0B0AB8FD6 /* src */ = {
-			isa = PBXGroup;
-			children = (
-				7F6A6E4604068424BAA72E96 /* Allocator.cpp */,
-				3FD3A22ABE7BC9E2059E8B7B /* Ast.cpp */,
-				9EDE0F6D630E9AA5BC4F33B6 /* Confusables.cpp */,
-				3C792D22725C9386C5366787 /* Cst.cpp */,
-				BEEDF5849A9345E74D6B99FC /* Lexer.cpp */,
-				0C30CA85B208EF5ED214AB76 /* Location.cpp */,
-				85A851B34BECF3BAE2EE7F83 /* Parser.cpp */,
-				8982AC4FBE6A17629C0C20E8 /* PrettyPrinter.cpp */,
+				E05DEB80BF99C5FEA30A3B99 /* Allocator.cpp */,
+				35CCC03FB2CFCDA3E03C455D /* Ast.cpp */,
+				85F4EC66E5BE4A8AA6A49162 /* Confusables.cpp */,
+				AA8FF3428101E59B2060BD46 /* Cst.cpp */,
+				771FB46C57786121A00736BE /* Lexer.cpp */,
+				3424A1ADA5D7291E6CF3FED4 /* Location.cpp */,
+				941201224D935026274BE5A0 /* Parser.cpp */,
+				A1E30D5EDFFC4385F7B3B2A4 /* PrettyPrinter.cpp */,
 			);
 			path = src;
+			sourceTree = "<group>";
+		};
+		A1F9F98353739EA13EC567CA /* src */ = {
+			isa = PBXGroup;
+			children = (
+				2A98900E6FE40594FB5A4992 /* lapi.cpp */,
+				734CAC30FA133456D35BD50A /* lapi.h */,
+				C9C41353BB51DD9D57C93A21 /* laux.cpp */,
+				56905E97E27D7813F2D5EAF4 /* lbaselib.cpp */,
+				3196F9CE7E20643F6A2ACD34 /* lbitlib.cpp */,
+				8FC8319A9A7E863CC7472A0C /* lbuffer.cpp */,
+				CBF5700DCFED6D16CA189B4A /* lbuffer.h */,
+				B3D28BC81FE818D403BA98EC /* lbuflib.cpp */,
+				8F16AC6D33ED43818010713B /* lbuiltins.cpp */,
+				4EC2D55A2C68612D9E9B2AC2 /* lbuiltins.h */,
+				0EF83615930701052F850908 /* lbytecode.h */,
+				DE5F2FA3C779902D459FF2B1 /* lclass.cpp */,
+				620FC102C6BC28E70348899D /* lclass.h */,
+				944C6A1F6DD0CC259CC89120 /* lclasslib.cpp */,
+				7F36D36F12EA3D29EAED0074 /* lcommon.h */,
+				FA76D9438632412BC075A9D1 /* lcorolib.cpp */,
+				A70101151BA8AA388043CD75 /* ldblib.cpp */,
+				AFCBBE90936A2A82C42C0F48 /* ldebug.cpp */,
+				A2DEF1B019C253171D7AF31E /* ldebug.h */,
+				E2C218E3B204962A0E620F81 /* ldo.cpp */,
+				8DFE6BBCBBAE7F9C90EECFCE /* ldo.h */,
+				D2197FD5A1B450F54159492E /* lfunc.cpp */,
+				188C39109EAD661709AF9481 /* lfunc.h */,
+				423B1C02BB157ED2F4A07C3D /* lgc.cpp */,
+				52D1FD0FE742CCA97973246A /* lgc.h */,
+				3938399C5842A7F3C7CCF4C8 /* lgcdebug.cpp */,
+				D52080658AE635DC19EAE478 /* linit.cpp */,
+				7A9503AE34E2AB92DE254C19 /* lintlib.cpp */,
+				E6AF67382A278082FBFB3FF7 /* lmathlib.cpp */,
+				6078F76316860083923B62F9 /* lmem.cpp */,
+				18ABCBC5C60E17FFFF00BCD7 /* lmem.h */,
+				BAA80A44FFD056FAAC9788B3 /* lnumprint.cpp */,
+				26B37CACAC3FFCDD08E86CEC /* lnumutils.h */,
+				6A5DD2A74A4EBD887CA181C4 /* lobject.cpp */,
+				1EECDC820ED8412AAB783284 /* lobject.h */,
+				DEB3BB6EB8D4FB58FFD89545 /* loslib.cpp */,
+				BA0003873541726F16F4A328 /* lperf.cpp */,
+				CD24C8CED2FE737DF7224A30 /* lstate.cpp */,
+				6217FA49F6A5D35B51A4C0DB /* lstate.h */,
+				07F70C4A647C7EEBE16E8FF6 /* lstring.cpp */,
+				DC44C37BBA0515B640057BB8 /* lstring.h */,
+				781EE9547D4103109B0FC743 /* lstrlib.cpp */,
+				AFAA5BAEF79404D26D93587F /* ltable.cpp */,
+				D436E3C7B42A48998821FE70 /* ltable.h */,
+				AC2A0DE4B6ACA73D66F6CC8A /* ltablib.cpp */,
+				894A7374548C315F39AC5879 /* ltm.cpp */,
+				65ADB23EB98D29F4F64FD9A9 /* ltm.h */,
+				EB0B01368ACDF00C463237E0 /* ludata.cpp */,
+				86CAC956ECEE1C0FA80E83CE /* ludata.h */,
+				BDCE4613A882772F3DA12B79 /* lutf8lib.cpp */,
+				EA0B968CFC5E5CCB12EBA11E /* lveclib.cpp */,
+				74037683EE65ABA9F4E05D19 /* lvector.cpp */,
+				41EF3E1F5AF8DC85F8D8E1BA /* lvector.h */,
+				DEDAB1825A4AE9D069733DF8 /* lvm.h */,
+				7C9A5F98713A8CB53149275E /* lvmexecute.cpp */,
+				A7B00304C36D82A4C4EB8AD6 /* lvmload.cpp */,
+				6387EA45D9DE6F25DC1D3200 /* lvmutils.cpp */,
+			);
+			path = src;
+			sourceTree = "<group>";
+		};
+		A53C932F305EE6F0F8024CAD /* src */ = {
+			isa = PBXGroup;
+			children = (
+				5DCC770F1E8DE0A26AA02C9E /* BuiltinFolding.cpp */,
+				9792ED2B0CA17209A6A9843E /* BuiltinFolding.h */,
+				170D7540C338DAD24187F220 /* Builtins.cpp */,
+				3811256D11A5175AE9313C3D /* Builtins.h */,
+				FD7184FF759572AA385E398F /* Compiler.cpp */,
+				2323F8CCB693B7FC19A2F4D4 /* ConstantFolding.cpp */,
+				EA16906A53AF28DD979DE67C /* ConstantFolding.h */,
+				4081D1894C2B3C31830AF248 /* CostModel.cpp */,
+				53FBAAE70F95D56C8314C247 /* CostModel.h */,
+				4E01133953E850384E2E0236 /* lcode.cpp */,
+				F9CD2B03DF9B41F25BE32E4E /* TableShape.cpp */,
+				BE99FC4A27566CAEAD9DA22F /* TableShape.h */,
+				21F01F09ED09BCE61DA9CF80 /* Types.cpp */,
+				EB3C49606D008D4CFDE5C16A /* Types.h */,
+				FE44E11248791717312B5AA5 /* Utils.h */,
+				1F588F0DEA0D22F7ABB53304 /* ValueTracking.cpp */,
+				E0F4B541564ECDA86C53F2BA /* ValueTracking.h */,
+			);
+			path = src;
+			sourceTree = "<group>";
+		};
+		A6CA42336E39DC26A6D16B17 /* JevonsNotify */ = {
+			isa = PBXGroup;
+			children = (
+				D237E7C211C9241DF90A5001 /* JevonsNotify-Bridging-Header.h */,
+				FB61F5EB74BEFA24FD03CB80 /* NotificationService.swift */,
+			);
+			path = JevonsNotify;
+			sourceTree = "<group>";
+		};
+		BD2F791E5BD4137F7FB14979 /* Common */ = {
+			isa = PBXGroup;
+			children = (
+				1B53174CE003615AA2D48ACE /* src */,
+			);
+			path = Common;
+			sourceTree = "<group>";
+		};
+		BD59E488CA4005A7388EE297 /* luau-lang */ = {
+			isa = PBXGroup;
+			children = (
+				670BA4F4F4F96CDD042BA795 /* luau */,
+			);
+			path = "luau-lang";
 			sourceTree = "<group>";
 		};
 		D0EA7E4F75F21DDDE9CB749F = {
 			isa = PBXGroup;
 			children = (
 				63E485BEC4593172AF2DA879 /* Jevons */,
-				E82C89A4705776E185CBE501 /* bundle */,
-				215C94E205F533FA236FE7BC /* jevons */,
+				8015B4B98D7384E0BBA54307 /* jevons-ipad-wake */,
+				A6CA42336E39DC26A6D16B17 /* JevonsNotify */,
 				0B66810A328873C567E094CF /* Packages */,
 				E2CD69C56B171365D73C119C /* Products */,
 			);
 			sourceTree = "<group>";
 		};
-		DFE462AA5DC0D5EAC6714D55 /* luau-lang */ = {
+		D48AC03BC3E9F2C5BF474FA4 /* padmod */ = {
 			isa = PBXGroup;
 			children = (
-				23128AA6A3368E2263AFBC7B /* luau */,
+				211E2430744D94B6AC8001F4 /* bundle */,
 			);
-			path = "luau-lang";
+			path = padmod;
+			sourceTree = "<group>";
+		};
+		DB6A9259B015561E6596B664 /* Compiler */ = {
+			isa = PBXGroup;
+			children = (
+				A53C932F305EE6F0F8024CAD /* src */,
+			);
+			path = Compiler;
 			sourceTree = "<group>";
 		};
 		E2CD69C56B171365D73C119C /* Products */ = {
 			isa = PBXGroup;
 			children = (
 				32C50BBEB9931ECE93823EDC /* Jevons.app */,
+				EFB47E178B4BCD65A141EC03 /* JevonsNotify.appex */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		FABED7FBDC9E00502CDE19AC /* Bytecode */ = {
+			isa = PBXGroup;
+			children = (
+				2466243641455C2A367246AE /* src */,
+			);
+			path = Bytecode;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -616,12 +759,14 @@
 				86E2CB4BC6582F3742AE71EE /* Derive Jevons build number */,
 				A9DCD600994E5FFF5894E976 /* Sources */,
 				019065D1B86003E71D5321F4 /* Resources */,
-				2B9338E0E6CC2874D18A063D /* Embed restricted Maps credential */,
 				904EFF5A97C61635C5960B56 /* Frameworks */,
+				A49C059C8EF5963C119D9795 /* Embed Foundation Extensions */,
+				2B9338E0E6CC2874D18A063D /* Embed restricted Maps credential */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				B1C8DCA53710B37845D3E9A1 /* PBXTargetDependency */,
 			);
 			name = Jevons;
 			packageProductDependencies = (
@@ -631,6 +776,24 @@
 			productName = Jevons;
 			productReference = 32C50BBEB9931ECE93823EDC /* Jevons.app */;
 			productType = "com.apple.product-type.application";
+		};
+		EEE4A9FFFF5DF232F446EEF3 /* JevonsNotify */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 047946201A7D1C4D2AB7743B /* Build configuration list for PBXNativeTarget "JevonsNotify" */;
+			buildPhases = (
+				4AB344000264E62E90075E66 /* Derive Jevons build number */,
+				88878A0ECF6A4794C10C3A24 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = JevonsNotify;
+			packageProductDependencies = (
+			);
+			productName = JevonsNotify;
+			productReference = EFB47E178B4BCD65A141EC03 /* JevonsNotify.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
 
@@ -642,6 +805,10 @@
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					7FCFF071F502C72CE6766180 = {
+						DevelopmentTeam = "$(JEVONS_TEAM_ID)";
+						ProvisioningStyle = Manual;
+					};
+					EEE4A9FFFF5DF232F446EEF3 = {
 						DevelopmentTeam = "$(JEVONS_TEAM_ID)";
 						ProvisioningStyle = Manual;
 					};
@@ -666,6 +833,7 @@
 			projectRoot = "";
 			targets = (
 				7FCFF071F502C72CE6766180 /* Jevons */,
+				EEE4A9FFFF5DF232F446EEF3 /* JevonsNotify */,
 			);
 		};
 /* End PBXProject section */
@@ -676,34 +844,13 @@
 			buildActionMask = 2147483647;
 			files = (
 				EBD3CA8BD843E94E8EEDC8B5 /* Assets.xcassets in Resources */,
-				2C339C6E2EB1FF9A369C968E /* bundle in Resources */,
+				27615BEE2FE66A24C5250EC7 /* bundle in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
-		86E2CB4BC6582F3742AE71EE /* Derive Jevons build number */ = {
-			isa = PBXShellScriptBuildPhase;
-			alwaysOutOfDate = 1;
-			buildActionMask = 2147483647;
-			files = (
-			);
-			inputFileListPaths = (
-			);
-			inputPaths = (
-			);
-			name = "Derive Jevons build number";
-			outputFileListPaths = (
-			);
-			outputPaths = (
-				"$(DERIVED_FILE_DIR)/JevonsBuildNumber.h",
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-			shellPath = /bin/sh;
-			shellScript = "if [ \"$(git -C \"$SRCROOT\" rev-parse --is-shallow-repository)\" != false ] ||\n   ! count=$(git -C \"$SRCROOT\" rev-list --first-parent --count HEAD); then\n    echo \"error: A full Git checkout is required to derive the Jevons build number\" >&2\n    exit 1\nfi\nif [ \"$count\" -lt 1 ] || [ \"$count\" -ge 99990000 ]; then\n    echo \"error: First-parent count is out of range for CFBundleVersion: $count\" >&2\n    exit 1\nfi\n# Encode the count as ordered components with at most 4, 2 and 2 digits.\nprintf '#define JEVONS_BUILD_NUMBER %s.%s.%s\\n' \"$((1 + count / 10000))\" \\\n    \"$((count / 100 % 100))\" \"$((count % 100))\" > \"$SCRIPT_OUTPUT_FILE_0\"\n";
-			showEnvVarsInLog = 0;
-		};
 		2B9338E0E6CC2874D18A063D /* Embed restricted Maps credential */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
@@ -724,127 +871,257 @@
 			shellScript = "set -eu\ndest=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/MapsKey\"\nrm -f \"$dest\"\nif [ \"$PLATFORM_NAME\" = iphoneos ] && [ \"$PRODUCT_BUNDLE_IDENTIFIER\" = com.canticode.jevons ] &&\n   [ \"$JEVONS_ORIGIN\" != https://verify.jevons.invalid ]; then\n  umask 077\n  /usr/bin/security find-generic-password -a \"${JEVONS_MAPS_ACCOUNT:-jevons}\" -s jevons-google-maps-ios -w > \"$dest\"\n  grep -Eq '^AIza[A-Za-z0-9_-]{35}$' \"$dest\" || { rm -f \"$dest\"; exit 1; }\nfi\n";
 			showEnvVarsInLog = 0;
 		};
+		4AB344000264E62E90075E66 /* Derive Jevons build number */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Derive Jevons build number";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(DERIVED_FILE_DIR)/JevonsBuildNumber.h",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "version=$(/usr/bin/python3 -I -B \"$SRCROOT/../scripts/build_number.py\" --apple) || {\n    echo \"error: cannot derive the Jevons build number (scripts/build_number.py)\" >&2\n    exit 1\n}\nprintf '#define JEVONS_BUILD_NUMBER %s\\n' \"$version\" > \"$SCRIPT_OUTPUT_FILE_0\"\n";
+			showEnvVarsInLog = 0;
+		};
+		86E2CB4BC6582F3742AE71EE /* Derive Jevons build number */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Derive Jevons build number";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(DERIVED_FILE_DIR)/JevonsBuildNumber.h",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "version=$(/usr/bin/python3 -I -B \"$SRCROOT/../scripts/build_number.py\" --apple) || {\n    echo \"error: cannot derive the Jevons build number (scripts/build_number.py)\" >&2\n    exit 1\n}\nprintf '#define JEVONS_BUILD_NUMBER %s\\n' \"$version\" > \"$SCRIPT_OUTPUT_FILE_0\"\n";
+			showEnvVarsInLog = 0;
+		};
 /* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
+		88878A0ECF6A4794C10C3A24 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				150C5DC5147E8E49C4B0019A /* AlertWake.swift in Sources */,
+				C0BC261D76DE220E661246A9 /* Allocator.cpp in Sources */,
+				D8DBA35441CED400C2CE26D6 /* Ast.cpp in Sources */,
+				2F6FBC75C52E1D4F053CB385 /* BuiltinFolding.cpp in Sources */,
+				1991C19D8BABDF567CD6EA83 /* Builtins.cpp in Sources */,
+				09CF332C2A5F0B620BA30C79 /* BytecodeBuilder.cpp in Sources */,
+				E3DA029397FFC936A96E5C25 /* BytecodeDump.cpp in Sources */,
+				E00804E47E7529804DCEF1FC /* BytecodeGraph.cpp in Sources */,
+				1D8599842EEF5EA328936E6E /* BytecodeWire.cpp in Sources */,
+				A3BDA62B88765157E05E3E43 /* Compiler.cpp in Sources */,
+				5DB648E99B60206A74A6C43D /* Confusables.cpp in Sources */,
+				EBF084ABA721F6FE339F910B /* ConstantFolding.cpp in Sources */,
+				E9552B0878B91B6263230B14 /* CostModel.cpp in Sources */,
+				69F9567E27B06BF413716320 /* Cst.cpp in Sources */,
+				CC4E3F3EB8B3A5686B13AEC8 /* Lexer.cpp in Sources */,
+				00501494BBA60DF934D33AF0 /* Location.cpp in Sources */,
+				8F610DEF8FE872932CA68FB4 /* LuauVM.mm in Sources */,
+				6BA26F01E6F9B4F9DF56EDC6 /* NotificationService.swift in Sources */,
+				07EF10544061E5E8383CD2AE /* Parser.cpp in Sources */,
+				3CB6FBD19E369987CE91006D /* PrettyPrinter.cpp in Sources */,
+				0B43A51E8139074B88B67BF1 /* Sccp.cpp in Sources */,
+				6856B420F30E944FBA2265D3 /* StringUtils.cpp in Sources */,
+				82E4E92CAED13945ACBD9308 /* TableShape.cpp in Sources */,
+				14155AF591192F874F1F1000 /* TimeTrace.cpp in Sources */,
+				AA789B62BFDCAB69EF6BC7CA /* Types.cpp in Sources */,
+				5E8D1D171246080CF63D474D /* ValueTracking.cpp in Sources */,
+				E25FB8846159F5A7E57F1357 /* WakeHint.swift in Sources */,
+				C5770D1C6C722068481DF8CA /* lapi.cpp in Sources */,
+				B13D6ED923F03A1865B357B3 /* laux.cpp in Sources */,
+				9E0E12BBB09F7174322F8E3B /* lbaselib.cpp in Sources */,
+				A206AFF1810E1040358D6F4A /* lbitlib.cpp in Sources */,
+				08DABA6C3B5F6EE4AACE4219 /* lbuffer.cpp in Sources */,
+				E934C10651837F043E812806 /* lbuflib.cpp in Sources */,
+				EB3EE47105D1280E0B8E21C1 /* lbuiltins.cpp in Sources */,
+				0C83AE1833A242F99D5EB0A0 /* lclass.cpp in Sources */,
+				4BAC145697170ADDDFADB004 /* lclasslib.cpp in Sources */,
+				B1C2627E3D94788C935806D5 /* lcode.cpp in Sources */,
+				B67877930660BBDB24EBAD5A /* lcorolib.cpp in Sources */,
+				9ECADAEF1A5190136D9C874F /* ldblib.cpp in Sources */,
+				AFAC26D46E67E63606954DCE /* ldebug.cpp in Sources */,
+				351096E287ACA78E26226C74 /* ldo.cpp in Sources */,
+				A2E46638386B4E3B12FCCD4A /* lfunc.cpp in Sources */,
+				52B76CF780F48936493A3347 /* lgc.cpp in Sources */,
+				D923D209EFE4E433F1F41510 /* lgcdebug.cpp in Sources */,
+				78047E22C08004026C248945 /* linit.cpp in Sources */,
+				9A6D216FC511A25A6644AC85 /* lintlib.cpp in Sources */,
+				08F948CE026EA99128116C58 /* lmathlib.cpp in Sources */,
+				AEED5DAE17FBF34C003D6A60 /* lmem.cpp in Sources */,
+				46242425B7C6BBA1F9D46215 /* lnumprint.cpp in Sources */,
+				04F2D57AA4A61DA340B4EF8E /* lobject.cpp in Sources */,
+				31EB479780D30612D358FC0F /* loslib.cpp in Sources */,
+				D78A31F85FBD32C89B091849 /* lperf.cpp in Sources */,
+				01CB475D7DF42826C30A460B /* lstate.cpp in Sources */,
+				B309D3812FBEFCD060F5D4D6 /* lstring.cpp in Sources */,
+				8D94C49A22BC197F721D5EB6 /* lstrlib.cpp in Sources */,
+				08DB9BBA0409F41ADD9289E6 /* ltable.cpp in Sources */,
+				3E3138BEB5F12CE489264F0B /* ltablib.cpp in Sources */,
+				EEE310F058C759A63EC0E43B /* ltm.cpp in Sources */,
+				5092B3E9D74A9EFBB0A79FE1 /* ludata.cpp in Sources */,
+				EA02E944534D502929831BC0 /* lutf8lib.cpp in Sources */,
+				F85FA7BD8BE9FAB85E1AE612 /* lveclib.cpp in Sources */,
+				F400B261D39C82F9587732FC /* lvector.cpp in Sources */,
+				27F1A1F97457C03BF0353FAC /* lvmexecute.cpp in Sources */,
+				F9039258D4ADB6EFC5984D28 /* lvmload.cpp in Sources */,
+				7BBB75FE5A23BD0F528C40B9 /* lvmutils.cpp in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		A9DCD600994E5FFF5894E976 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				B9DFD5D88B91346DAF4AA892 /* Allocator.cpp in Sources */,
-				4CFD280AC27940DC25A6B6F2 /* Ast.cpp in Sources */,
+				E60BBCADE430B798635315D0 /* AlertWake.swift in Sources */,
+				3801C9DD4697B1DEB278EA8C /* Allocator.cpp in Sources */,
+				C13530B2FCF9E09EED82BE75 /* ApsEnvironment.swift in Sources */,
+				61C301DBB2554D34DFFFCA2A /* Ast.cpp in Sources */,
 				D0F9F1B53FC9DAFBB83E1023 /* Audio.swift in Sources */,
-				4E64E759B3A4CE836C3492A4 /* BusyState.swift in Sources */,
-				AC88939CCB79C66FB4887B47 /* BuiltinFolding.cpp in Sources */,
-				BFEBBB39EE58172E6250778A /* Builtins.cpp in Sources */,
-				F5B7ABDDF852ECB87E8954B4 /* BytecodeBuilder.cpp in Sources */,
-				9FBCE313B5DC15D02C215262 /* BytecodeDump.cpp in Sources */,
-				F9B80C55387C746CACBFCFBF /* BytecodeGraph.cpp in Sources */,
-				02B51883C31C14CF22BE68C6 /* BytecodeWire.cpp in Sources */,
+				14459B0BDE266382EC37299D /* BuiltinFolding.cpp in Sources */,
+				3BB59906BE5FC5B2D926B667 /* Builtins.cpp in Sources */,
+				5D0314F212C559A26DE37F45 /* BundleFollow.swift in Sources */,
+				B87592BCD7DCC0246D92EDAB /* BusyState.swift in Sources */,
+				0F0C4A74BC3ADC7C9E63E53D /* BytecodeBuilder.cpp in Sources */,
+				5C9CDDD7571F4DB8E5A2C7EA /* BytecodeDump.cpp in Sources */,
+				D2CD40B41219D4C7D68C5415 /* BytecodeGraph.cpp in Sources */,
+				414DABC7316DB25E1C4A6558 /* BytecodeWire.cpp in Sources */,
 				D68695342A3199D12BA7678E /* Capabilities.swift in Sources */,
-				15DBE111757EBED3C731EE9E /* Compiler.cpp in Sources */,
-				11B63CC88969A2348DC56DDB /* Confusables.cpp in Sources */,
-				3E1ABCACB7A946341FA04579 /* ConstantFolding.cpp in Sources */,
+				7AB0EE75600B04B178B02DB5 /* Compiler.cpp in Sources */,
+				0003388B29ADACAA13D68D14 /* Confusables.cpp in Sources */,
+				7C502EF613F397937BF274CA /* ConstantFolding.cpp in Sources */,
 				45D649491977F68BB4A4B5B6 /* ContentReceiver.swift in Sources */,
 				3B3D6E74053C885DD28722E2 /* ContentView.swift in Sources */,
-				539A63BBD9AE77CEE68161BE /* CostModel.cpp in Sources */,
-				700F9628340EC41FB80F02B6 /* Cst.cpp in Sources */,
+				B518D6EC9D651CE45A53334D /* CostModel.cpp in Sources */,
+				EB5E523CB330A8F8CDD73161 /* Cst.cpp in Sources */,
 				0F36D7AE78FDE8FF17156CF5 /* DaemonClient.swift in Sources */,
 				E735E398298C2A5E55EEBD0F /* DeviceFacts.swift in Sources */,
 				6A4625DD0840FFEE71E46813 /* DeviceHost.swift in Sources */,
 				80D4F295D7C10D177E9F5BFD /* DeviceSync.swift in Sources */,
+				6EE446F05A6002ABCA8F0078 /* DirectVoice.swift in Sources */,
 				85BB12061476A290E301AFEB /* DisplayList.swift in Sources */,
+				DCFF3122C95FD43473BCF9A3 /* FieldCommands.swift in Sources */,
+				A52F702540F0F22EB5788190 /* FirstSpeech.swift in Sources */,
+				5BCB52AB42D3BEF8ABB670C8 /* FollowBottom.swift in Sources */,
 				316028C7147178E360E153D0 /* Haptics.swift in Sources */,
 				D8ED584136F02060FD5F3679 /* HostFiles.swift in Sources */,
-				A1C0DE5E0000000000000001 /* SavedClips.swift in Sources */,
+				3A1092AE65E586B1F733AC66 /* HostLog.swift in Sources */,
 				15AA60322D2D47D2F9100957 /* HostSurface.swift in Sources */,
-				D1EC7701A5E2F0B3C4D5E6F7 /* DirectVoice.swift in Sources */,
-				D1EC7701A5E2F0B3C4D5F2F7 /* WaitingStream.swift in Sources */,
-				D1EC7701A5E2F0B3C4D5F1F7 /* FirstSpeech.swift in Sources */,
-				B0570C01A5E2F0B3C4D5E6F7 /* HostLog.swift in Sources */,
-				D1EC7703A5E2F0B3C4D5E6F7 /* ProviderAddress.swift in Sources */,
 				0FCAFFCAD8A29CFA6B6D4E3F /* HostedRecognition.swift in Sources */,
 				78E4E64CFF753A654A8CECC5 /* ImageCache.swift in Sources */,
 				62AA827B4566ED974D866EED /* JevonsApp.swift in Sources */,
-				37F8F3AD7A4764003BAEF51A /* Lexer.cpp in Sources */,
-				098D3CE461AF02B6BA7D5725 /* Location.cpp in Sources */,
+				9C133B56F67328DD3C9DC69D /* Lexer.cpp in Sources */,
+				5653BC0A5B95730D118BCAA8 /* Location.cpp in Sources */,
 				84FD2E81D70814D1DFC7709F /* Location.swift in Sources */,
+				4C70F0BDD5920B841121D080 /* LocationReader.swift in Sources */,
 				9462925B4E21510E4E2FFE36 /* LuauVM.mm in Sources */,
 				33510A92EB8DC42F96EDB42C /* MacLab.swift in Sources */,
 				C652442354CC747D458A5439 /* Media.swift in Sources */,
 				A54407A6F753493E78DEB08B /* MediaPickers.swift in Sources */,
 				E7E327E8F541705F3BB39C07 /* Motion.swift in Sources */,
+				E50EDD3C897E562D393A8E28 /* NativeMap.swift in Sources */,
 				127DF6B87737A270AC7A5B5A /* Notifications.swift in Sources */,
 				A3BADEDB7991837A3560F6EE /* PadReplica.swift in Sources */,
 				3DBD4874989107D2BED82B4E /* PadRuntime.swift in Sources */,
-				A10000000000000000000002 /* BundleFollow.swift in Sources */,
-				A1F0110B0000000000000002 /* FollowBottom.swift in Sources */,
-				B0570C03A5E2F0B3C4D5E6F7 /* StateHolds.swift in Sources */,
-				C5EC7E01A5E2F0B3C4D5E6F7 /* SecretAnswer.swift in Sources */,
-				C5EC7E03A5E2F0B3C4D5E6F7 /* SecretFields.swift in Sources */,
-				C5EC7E0BA5E2F0B3C4D5E6F7 /* SecretKeyboard.swift in Sources */,
-				C5EC7E05A5E2F0B3C4D5E6F7 /* SecretShots.swift in Sources */,
-				C5EC7E07A5E2F0B3C4D5E6F7 /* FieldCommands.swift in Sources */,
-				A1F0110C0000000000000002 /* PanTracker.swift in Sources */,
-				A10000000000000000000004 /* SimLab.swift in Sources */,
 				C96F8CCF807FFC8D7383509E /* PadToken.swift in Sources */,
 				5C6B4625CC60CF70C9F65BED /* PadValue.swift in Sources */,
-				79216CBA770B1F6BA647A7A3 /* Parser.cpp in Sources */,
+				E8B45398D5AB588BC85E2323 /* PanTracker.swift in Sources */,
+				1A7C0E5B9D2F4A6E8C3B5D02 /* LinkHit.swift in Sources */,
+				ADFA1CC1D9799A9239FDCA4F /* Parser.cpp in Sources */,
 				4282B593DA548EEB678A10A6 /* PhotoCapture.swift in Sources */,
-				9698EE6E5475A7638C2B495D /* PrettyPrinter.cpp in Sources */,
-				757035AC5FCA036E449D3C92 /* Sccp.cpp in Sources */,
+				5A6DA6E6B91DB4EB1BDCC733 /* PrettyPrinter.cpp in Sources */,
+				99D6AB3F1791E336920A1C5B /* ProviderAddress.swift in Sources */,
+				E5187572AC5191219A8BFE56 /* SavedClips.swift in Sources */,
+				1C16CCE526BE9938F3A9CB32 /* Sccp.cpp in Sources */,
 				E3D097F64A8070547AA9F697 /* SceneModel.swift in Sources */,
 				862676854074273EACA79CDC /* Screenshots.swift in Sources */,
-				E5B9603C3656B7ED0869D59A /* StringUtils.cpp in Sources */,
-				AF51A4F8A9A14699F0667134 /* TableShape.cpp in Sources */,
-				BB10F02F047985E57A57FFBD /* TimeTrace.cpp in Sources */,
-				E34B80AF41F6F29788F94E2E /* Types.cpp in Sources */,
-				084B87B1F1837B6A0ECF81C2 /* ValueTracking.cpp in Sources */,
-				4C70F0BDD5920B841121D080 /* LocationReader.swift in Sources */,
-				E50EDD3C897E562D393A8E28 /* NativeMap.swift in Sources */,
+				D7A050A72AE815BAD7A8AD42 /* SecretAnswer.swift in Sources */,
+				C5EC7E13A5E2F0B3C4D5E6F7 /* StepUpChallenge.swift in Sources */,
+				C5EC7E11A5E2F0B3C4D5E6F7 /* StepUp.swift in Sources */,
+				957F912F5A46855E4FB3F035 /* SecretFields.swift in Sources */,
+				D59B6851284DB2F73A134883 /* SecretKeyboard.swift in Sources */,
+				B081FD46448B8429886FF5A0 /* SecretShots.swift in Sources */,
+				BA9C2A5518D6C1AD528EE8F2 /* SimLab.swift in Sources */,
+				FC873F2732B6F529E412F381 /* StateHolds.swift in Sources */,
+				05D983E0084EB75850C59892 /* StringUtils.cpp in Sources */,
+				1517803113468597798A7E6A /* TableShape.cpp in Sources */,
+				155C6397A09763C12D060E2F /* TimeTrace.cpp in Sources */,
+				D7DD9724632E8C74279147E0 /* Types.cpp in Sources */,
+				50A0202382C2CD477AA3E36A /* ValueTracking.cpp in Sources */,
 				109350A5AE8B0DB76B755007 /* ViewTree.swift in Sources */,
-				668C0AA17673B12D1486D56D /* lapi.cpp in Sources */,
-				BE109ABA81D18191D44524C9 /* laux.cpp in Sources */,
-				96BB93676E9932ADDF8DD2FA /* lbaselib.cpp in Sources */,
-				5F8404030A3C30F370C2EEE9 /* lbitlib.cpp in Sources */,
-				638DAEE22961BA55A9E6BE76 /* lbuffer.cpp in Sources */,
-				0A08275A8FF3CEC3C5CC5C70 /* lbuflib.cpp in Sources */,
-				000AF03724C67AE2854875B4 /* lbuiltins.cpp in Sources */,
-				AE92730EF1D3A802AFDA9557 /* lclass.cpp in Sources */,
-				26304C9106537F3394295F21 /* lclasslib.cpp in Sources */,
-				C89BB18F45111E83AC199F32 /* lcode.cpp in Sources */,
-				EE0E6ED9299A0A81E067D359 /* lcorolib.cpp in Sources */,
-				88F7FF5F154AE7FCDD625636 /* ldblib.cpp in Sources */,
-				896EEB63DC47F9179B6A416D /* ldebug.cpp in Sources */,
-				0F034D7D7B2DEBBADE71998A /* ldo.cpp in Sources */,
-				89528E01A9E3F035679E6EAA /* lfunc.cpp in Sources */,
-				6D41BAF4DD7B7662E546F1FD /* lgc.cpp in Sources */,
-				4356C8C59D0A03226DA77429 /* lgcdebug.cpp in Sources */,
-				2B7834304EB12C9F770D1C5A /* linit.cpp in Sources */,
-				82C519D857971004AC1E911F /* lintlib.cpp in Sources */,
-				DDA84D93A5C8E498FF9D2341 /* lmathlib.cpp in Sources */,
-				DFAB93EB28EE1C8BE953C7A3 /* lmem.cpp in Sources */,
-				0C33BB7F8DC208F1C6F20DF7 /* lnumprint.cpp in Sources */,
-				D418E9EA6A7DF122FC085D3F /* lobject.cpp in Sources */,
-				9169D6C1602FFBAA444448D7 /* loslib.cpp in Sources */,
-				BCAA793A069367293BEC1A9E /* lperf.cpp in Sources */,
-				0233ED529142C44822C12D9A /* lstate.cpp in Sources */,
-				B10093F9BE8F2BDD1F9C106A /* lstring.cpp in Sources */,
-				E58B3BBE3F56C790AD8B62EA /* lstrlib.cpp in Sources */,
-				F366D43BCD8C133AC83827DD /* ltable.cpp in Sources */,
-				155D5B5C493D0AB038B96606 /* ltablib.cpp in Sources */,
-				8A586E5A4C38FB758E9DEBAE /* ltm.cpp in Sources */,
-				09B8A2CAB166E4858CD478FB /* ludata.cpp in Sources */,
-				C92992214C987AE05A2E11DE /* lutf8lib.cpp in Sources */,
-				9102887C9E4CB59BD2C78A3C /* lveclib.cpp in Sources */,
-				41EEFDEEB236686620190FEB /* lvector.cpp in Sources */,
-				7CF8BA94A7625AA37AADD4A8 /* lvmexecute.cpp in Sources */,
-				8615B5FEFDE9A67DDC61AB53 /* lvmload.cpp in Sources */,
-				AC399114514C4738E50BCBC3 /* lvmutils.cpp in Sources */,
+				5A3659D3D0D11976C7608583 /* WaitingStream.swift in Sources */,
+				5A3659D3D0D11976C7608A17 /* Loudness.swift in Sources */,
+				DC4691E775E3C7CE9BF99224 /* WakeHint.swift in Sources */,
+				7F77DDD071CD2115436FDCC5 /* lapi.cpp in Sources */,
+				6CD7CFCBDB5B6B5BECF052BE /* laux.cpp in Sources */,
+				6523BC4CE03177B47B2EF580 /* lbaselib.cpp in Sources */,
+				A889C664C32C7DEFA0B1D0CF /* lbitlib.cpp in Sources */,
+				45865A31EAEDC59D14BD85BC /* lbuffer.cpp in Sources */,
+				D4E5F738BE2DBC423215ABE7 /* lbuflib.cpp in Sources */,
+				91E28E30CB82BD02C01FCB3D /* lbuiltins.cpp in Sources */,
+				BF8B22F90E83251655EEE674 /* lclass.cpp in Sources */,
+				B59A9ECC076502FBD90A07E4 /* lclasslib.cpp in Sources */,
+				331C699318E732F14FB15044 /* lcode.cpp in Sources */,
+				B9ACFD1EDE5CAD46423FC5B7 /* lcorolib.cpp in Sources */,
+				D7FA8A1AF9545479EC997447 /* ldblib.cpp in Sources */,
+				4630B987B8513630922A7598 /* ldebug.cpp in Sources */,
+				4E8D4D757E6DAA6ACAA003CC /* ldo.cpp in Sources */,
+				84033838A691934E749FA4A4 /* lfunc.cpp in Sources */,
+				75C43A0F2B116FCDE45716B4 /* lgc.cpp in Sources */,
+				87C4980FD9DC1E3429B47684 /* lgcdebug.cpp in Sources */,
+				5E1663F6E9BCF8E2F57FD7F3 /* linit.cpp in Sources */,
+				CB46799E1E3392E5C581A63C /* lintlib.cpp in Sources */,
+				63FA58467B2FEC0BDBB174C5 /* lmathlib.cpp in Sources */,
+				F5573A4A42CE597BFCFA6C9D /* lmem.cpp in Sources */,
+				6DBA2B9BD074017992610908 /* lnumprint.cpp in Sources */,
+				F707E7835FF07219E288A092 /* lobject.cpp in Sources */,
+				E4BBF29856821C5997301921 /* loslib.cpp in Sources */,
+				896077D048574DE66FDCD903 /* lperf.cpp in Sources */,
+				AC069641A1737FC41A83E5C7 /* lstate.cpp in Sources */,
+				D281C82C58A835DD0EC3EC47 /* lstring.cpp in Sources */,
+				CE82F10094065FA41683B9D5 /* lstrlib.cpp in Sources */,
+				23E87BAF2565E7039A3E419C /* ltable.cpp in Sources */,
+				0EF46223B009FB01E6703B36 /* ltablib.cpp in Sources */,
+				9789789EB3B16955A08B43C5 /* ltm.cpp in Sources */,
+				1AD68B7FE6B05AF5308E0D3D /* ludata.cpp in Sources */,
+				73B7AAE22588B501D24B7DAE /* lutf8lib.cpp in Sources */,
+				82F52A1C077F5EC4EEE4F90A /* lveclib.cpp in Sources */,
+				E5BA337C8EC3748B86A615C9 /* lvector.cpp in Sources */,
+				A29157AE4D550E4A30C37068 /* lvmexecute.cpp in Sources */,
+				C0E56717A7FE0F823858A693 /* lvmload.cpp in Sources */,
+				416C119E1BBC5C13FE0CBB11 /* lvmutils.cpp in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		B1C8DCA53710B37845D3E9A1 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			platformFilter = ios;
+			target = EEE4A9FFFF5DF232F446EEF3 /* JevonsNotify */;
+			targetProxy = EC66D83C9038CCD4818E69A3 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		2AC91A272E09EA34F31E468C /* Release */ = {
@@ -907,6 +1184,42 @@
 			};
 			name = Release;
 		};
+		4967DC3E192AAD78901291BF /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_CXX_LANGUAGE_STANDARD = "c++17";
+				CODE_SIGN_ENTITLEMENTS = JevonsNotify/JevonsNotify.entitlements;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(SRCROOT)/../vendor/github.com/luau-lang/luau/Common/include",
+					"$(SRCROOT)/../vendor/github.com/luau-lang/luau/Ast/include",
+					"$(SRCROOT)/../vendor/github.com/luau-lang/luau/Bytecode/include",
+					"$(SRCROOT)/../vendor/github.com/luau-lang/luau/Compiler/include",
+					"$(SRCROOT)/../vendor/github.com/luau-lang/luau/VM/include",
+					"$(SRCROOT)/Jevons/Luau",
+				);
+				INFOPLIST_FILE = JevonsNotify/Info.plist;
+				INFOPLIST_PREFIX_HEADER = "$(DERIVED_FILE_DIR)/JevonsBuildNumber.h";
+				INFOPLIST_PREPROCESS = YES;
+				JEVONS_BUNDLE_ID = com.canticode.jevons;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(JEVONS_BUNDLE_ID).notify";
+				PRODUCT_NAME = JevonsNotify;
+				PROVISIONING_PROFILE_SPECIFIER = "match Development com.canticode.jevons.notify";
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_OBJC_BRIDGING_HEADER = "JevonsNotify/JevonsNotify-Bridging-Header.h";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
 		508C586EE80D3ED025FA2C44 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -931,12 +1244,13 @@
 				INFOPLIST_FILE = Jevons/Info.plist;
 				INFOPLIST_PREFIX_HEADER = "$(DERIVED_FILE_DIR)/JevonsBuildNumber.h";
 				INFOPLIST_PREPROCESS = YES;
+				JEVONS_BUNDLE_ID = com.canticode.jevons;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 0.1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.canticode.jevons;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(JEVONS_BUNDLE_ID)";
 				PRODUCT_NAME = Jevons;
 				PROVISIONING_PROFILE_SPECIFIER = "match Development com.canticode.jevons";
 				"PROVISIONING_PROFILE_SPECIFIER[sdk=macosx*]" = "";
@@ -971,12 +1285,13 @@
 				INFOPLIST_FILE = Jevons/Info.plist;
 				INFOPLIST_PREFIX_HEADER = "$(DERIVED_FILE_DIR)/JevonsBuildNumber.h";
 				INFOPLIST_PREPROCESS = YES;
+				JEVONS_BUNDLE_ID = com.canticode.jevons;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 0.1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.canticode.jevons;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(JEVONS_BUNDLE_ID)";
 				PRODUCT_NAME = Jevons;
 				PROVISIONING_PROFILE_SPECIFIER = "match Development com.canticode.jevons";
 				"PROVISIONING_PROFILE_SPECIFIER[sdk=macosx*]" = "";
@@ -986,6 +1301,42 @@
 				TARGETED_DEVICE_FAMILY = "1,2,6";
 			};
 			name = Release;
+		};
+		F0B7DAE6A0438D35B4A82E46 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_CXX_LANGUAGE_STANDARD = "c++17";
+				CODE_SIGN_ENTITLEMENTS = JevonsNotify/JevonsNotify.entitlements;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(SRCROOT)/../vendor/github.com/luau-lang/luau/Common/include",
+					"$(SRCROOT)/../vendor/github.com/luau-lang/luau/Ast/include",
+					"$(SRCROOT)/../vendor/github.com/luau-lang/luau/Bytecode/include",
+					"$(SRCROOT)/../vendor/github.com/luau-lang/luau/Compiler/include",
+					"$(SRCROOT)/../vendor/github.com/luau-lang/luau/VM/include",
+					"$(SRCROOT)/Jevons/Luau",
+				);
+				INFOPLIST_FILE = JevonsNotify/Info.plist;
+				INFOPLIST_PREFIX_HEADER = "$(DERIVED_FILE_DIR)/JevonsBuildNumber.h";
+				INFOPLIST_PREPROCESS = YES;
+				JEVONS_BUNDLE_ID = com.canticode.jevons;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(JEVONS_BUNDLE_ID).notify";
+				PRODUCT_NAME = JevonsNotify;
+				PROVISIONING_PROFILE_SPECIFIER = "match Development com.canticode.jevons.notify";
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_OBJC_BRIDGING_HEADER = "JevonsNotify/JevonsNotify-Bridging-Header.h";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
 		};
 		FEBA7851374E0D35BC64DC46 /* Debug */ = {
 			isa = XCBuildConfiguration;
@@ -1057,6 +1408,15 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
+		047946201A7D1C4D2AB7743B /* Build configuration list for PBXNativeTarget "JevonsNotify" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F0B7DAE6A0438D35B4A82E46 /* Debug */,
+				4967DC3E192AAD78901291BF /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
 		0CE77FB409A9DF59C4DA556E /* Build configuration list for PBXNativeTarget "Jevons" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (

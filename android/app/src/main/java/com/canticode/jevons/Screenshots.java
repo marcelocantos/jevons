@@ -47,7 +47,10 @@ final class Screenshots {
   static final String READ_IMAGES = Manifest.permission.READ_MEDIA_IMAGES;
   /** Android 14's "selected photos" access. */
   static final String READ_SELECTED = "android.permission.READ_MEDIA_VISUAL_USER_SELECTED";
+  /** Where earlier builds kept "the owner has been asked" (AskedFlags takes it up once). */
   static final String ASKED = "screenshots.asked";
+  /** The name it goes by among the permissions asked for (AskedFlags). */
+  static final String ASKED_AS = "screenshots";
   /** A thumbnail's long edge when the module names none. */
   static final int THUMB_PIXELS = 256;
   /** The folder every Android maker saves screenshots in, under Pictures or DCIM. */
@@ -72,7 +75,7 @@ final class Screenshots {
         && granted(context, READ_SELECTED))
       return PARTIAL;
     Activity activity = session.requests.activity;
-    boolean asked = session.preferences.getBoolean(ASKED, false);
+    boolean asked = session.asked.asked(ASKED_AS, ASKED);
     return asked && activity != null && !activity.shouldShowRequestPermissionRationale(READ_IMAGES)
         ? BLOCKED
         : DENIED;
@@ -85,7 +88,7 @@ final class Screenshots {
       answer.send(map("access", now));
       return;
     }
-    session.preferences.edit().putBoolean(ASKED, true).apply();
+    session.asked.mark(ASKED_AS);
     String[] names = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
         ? new String[] {READ_IMAGES, READ_SELECTED}
         : new String[] {READ_IMAGES};

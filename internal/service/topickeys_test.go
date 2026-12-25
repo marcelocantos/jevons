@@ -191,7 +191,7 @@ func TestTopicKeysAreTheTopics(t *testing.T) {
 		t.Fatal(err)
 	}
 	directSync(t, master, pad)
-	if got := strings.Join(pad.column(t, "SELECT id || ':' || pk FROM topics ORDER BY pk"), ","); got != "a:1,c:3,b:4,d:5,x:6" {
+	if got := strings.Join(pad.column(t, "SELECT id || ':' || pk FROM topic ORDER BY pk"), ","); got != "a:1,c:3,b:4,d:5,x:6" {
 		t.Fatal("the master must keep its active keys and adopt retired ones:", got)
 	}
 }

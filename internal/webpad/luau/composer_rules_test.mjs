@@ -16,6 +16,8 @@ import { pathToFileURL } from 'node:url'
 import { createVM } from '../app/vm.js'
 import { declaredNames, under } from './policy.mjs'
 import { conversationReplica } from './replica.mjs'
+import { follower } from './wallclock.mjs'
+const follow = follower()
 
 const dir = process.env.JEVONS_BUNDLE_DIR ? pathToFileURL(process.env.JEVONS_BUNDLE_DIR + '/') : new URL('../../padmod/bundle/', import.meta.url)
 const shipped = {}
@@ -80,7 +82,7 @@ async function start(d, saved, entry) {
     app.calls.push([name, args])
     const act = () => {
       switch (name) {
-        case 'now': return d.clock
+        case 'now': return follow(d.clock)
         case 'viewport': return { scale: 1, rotation: 0, x: 0, y: 0, width: 900, height: 1000 }
         case 'screen': return { width: 900, height: 1000, safe: { top: 24, leading: 0, bottom: 20, trailing: 0 } }
         case 'connection': return { url: 'https://example.invalid', failed: false, has_token: false, has_pad_token: d.paired }
@@ -201,9 +203,21 @@ function cutAt(app, n, { after, sticky }, run) {
 const CUTS = [{ after: false, sticky: true }, { after: true, sticky: true }, { after: false, sticky: false }, { after: true, sticky: false }]
 const describe = (n, how) => `cut ${how.after ? 'after' : 'before'} host call ${n}, ${how.sticky ? 'for good' : 'once'}`
 
+// The gate runs the two exhaustive checks (every host call cut, one by one) and the rest as three
+// processes at once (scripts/gate.py): JEVONS_CHECKS_ONLY / JEVONS_CHECKS_SKIP are |-separated parts
+// of check names. Each process says how many of the file's checks it ran, so the gate can hold the
+// three to all of them.
+const only = (process.env.JEVONS_CHECKS_ONLY ?? '').split('|').filter(Boolean)
+const skip = (process.env.JEVONS_CHECKS_SKIP ?? '').split('|').filter(Boolean)
 let failures = 0
+let registered = 0
+let ran = 0
 async function check(name, fn) {
+  registered++
   if (process.argv[2] && !name.includes(process.argv[2])) return
+  if (only.length && !only.some((part) => name.includes(part))) return
+  if (skip.some((part) => name.includes(part))) return
+  ran++
   try {
     await fn()
     console.log(`ok    ${name}`)
@@ -227,31 +241,114 @@ await check('a populated field still says why it cannot take input', async () =>
   app.kill()
 })
 
-await check('Chat ended stays beside a draft', async () => {
-  const d = device({ page: { configured: false, messages: [] } })
-  const app = await start(d)
-  const answer = (path, status, result) => {
-    const hit = [...d.pending.entries()].find(([, body]) => body && String(body.path || '').startsWith(path))
-    assert.ok(hit, `no pending request ${path}`)
-    d.acks.prepare('INSERT INTO ack (id, status, result) VALUES (?, ?, ?)').run(hit[0].replace(/^request\//, ''), status, JSON.stringify(result))
-    app.vm.call('on_chat', {})
-  }
-  app.wait(0)
-  answer('/v1/chat/open', 200, { id: 'chat-1' })
-  app.act('chat.draft', 'left unsent')
-  app.vm.call('on_status', { state: 'failed' })
-  app.vm.call('on_status', { state: 'connected' })
-  answer('/v1/chat/messages', 404, null)
-  assert.equal(app.box().value, 'left unsent')
-  assert.equal(find(app.view(), 'chat.hold').text, 'Chat ended')
-  app.kill()
-})
-
 await check('only the pairing-success notice is hidden while the field cannot take input', async () => {
   const app = await start(device())
   assert.equal(JSON.stringify(app.view()).includes('Paired as'), false)
   app.act('pairing.unpair')
   assert.match(JSON.stringify(app.view()), /no longer paired/)
+  app.kill()
+})
+
+// 2026-12-24: a Send on the Fold did nothing: a check before the row refused,
+// so no message existed and nothing showed it (🎯T1540). The row is written at
+// the tap whatever the draft's state, shown at once, and delivered once.
+await check('a send writes its row at the tap, though the draft is not ready', async () => {
+  const d = device({ page: thread('a') })
+  const app = await start(d)
+  app.wait(0)
+  // The conversation changes while the draft's row cannot be read: the box is
+  // not yet the new conversation's draft.
+  app.trap = (name, args, act) => {
+    if ((name === 'device_query' || name === 'device_exec') && /thread_draft/.test(String(args[0]))) throw new Error('database is locked')
+    return act()
+  }
+  d.replica.set(thread('b'))
+  app.wait(0)
+  assert.equal(app.box().disabled, false, 'the box takes words before its draft is known')
+  app.act('chat.draft', 'words that must not vanish')
+  app.act('chat.send')
+  assert.deepEqual(d.messages().map((m) => [m.thread_id, m.text]), [['b', 'words that must not vanish']], 'the row is written at the tap')
+  assert.equal(app.shown('words that must not vanish'), 1, 'and shown at once')
+  assert.ok(!app.says('Not sent'))
+  assert.equal(app.box().value ?? '', '')
+  // The draft row comes back readable, holding the same words: they were sent.
+  d.db.exec("INSERT INTO thread_draft (thread_id, rev, text, updated_at) VALUES ('b', 1, 'words that must not vanish', 0)")
+  app.trap = null
+  app.wait(1)
+  assert.equal(app.box().value ?? '', '', 'a draft whose words were sent after it does not come back')
+  app.kill()
+})
+
+// The owner presses Send again on words already on their way (or retypes them):
+// the words stay, and they are shown the one on its way; a second Send is the
+// owner choosing another copy. Once it is in the thread, the same words are
+// simply a new message. An unknown outcome is never "Not sent" and never sent
+// again on the pad's say-so: Check status asks the rows again.
+await check('the same words sent again while the first is on its way ask first, and keep the words', async () => {
+  const d = device({ page: thread('a') })
+  const app = await start(d)
+  app.wait(0)
+  app.type('only once please')
+  app.act('chat.send')
+  app.type('only once please')
+  app.act('chat.send')
+  assert.deepEqual(d.messages().map((m) => m.text), ['only once please'], 'one row, not two')
+  assert.equal(app.box().value, 'only once please', 'the words are never discarded')
+  assert.ok(app.says('already on its way'), 'the owner is told it is the one on its way')
+  assert.equal(app.shown('only once please'), 1)
+  app.act('chat.send')
+  assert.equal(d.messages().length, 2, 'a second Send is a deliberate copy')
+  assert.equal(app.box().value ?? '', '')
+  // Unknown outcome: not "Not sent", no Send again, and a check sends nothing.
+  const [first] = d.messages()
+  d.replica.refuse(first.pk, first.id, "Couldn't confirm this message arrived. Check the conversation before sending again.")
+  app.wait(1)
+  assert.ok(app.says('Delivery unconfirmed'))
+  assert.ok(!app.says('Not sent'))
+  assert.ok(!find(app.view(), 'chat.retry.' + first.id), 'no Send again for an unknown outcome')
+  app.act('chat.check.' + first.id)
+  app.wait(1)
+  assert.ok(app.says('Checking…'), 'a tap on Check status is seen at once')
+  assert.equal(d.messages().length, 2)
+  app.wait(30)
+  assert.ok(app.says("The Mac hasn't answered yet"), 'and a Mac that does not answer is said')
+  // Landed: the same words are a new message.
+  d.replica.land(first.pk, first.id, d.clock * 1000)
+  const second = d.messages()[1]
+  d.replica.land(second.pk, second.id, d.clock * 1000)
+  app.vm.call('on_chat', {})
+  app.wait(1)
+  app.type('only once please')
+  app.act('chat.send')
+  assert.equal(d.messages().length, 3)
+  app.kill()
+})
+
+// The heading says when the pad is out of step with the Mac, quietly, and clears
+// itself; a link coming back moves no message's receipt (only a row does).
+await check('the heading says sync is delayed or paused, and a link back moves no receipt', async () => {
+  const d = device({ page: thread('a') })
+  const app = await start(d)
+  app.wait(0)
+  assert.equal(find(app.view(), 'active.sync'), null, 'a healthy heading is plain')
+  d.info = { state: 'syncing' }
+  app.wait(5)
+  assert.equal(find(app.view(), 'active.sync'), null, 'a short round is no fault')
+  app.wait(20)
+  assert.equal(find(app.view(), 'active.sync')?.text, 'Sync delayed')
+  app.vm.call('on_status', { state: 'retry' })
+  app.type('while away')
+  app.act('chat.send')
+  app.wait(5)
+  assert.equal(find(app.view(), 'active.sync')?.text, 'Sync delayed', 'a link down briefly is not yet paused')
+  app.wait(20)
+  assert.equal(find(app.view(), 'active.sync')?.text, 'Sync paused · 1 in Outbox')
+  assert.ok(app.says('Saved here · not on the Mac yet'))
+  d.info = { state: 'live' }
+  app.vm.call('on_status', { state: 'connected' })
+  app.wait(1)
+  assert.equal(find(app.view(), 'active.sync'), null, 'it clears itself')
+  assert.ok(app.says('Saved here · not on the Mac yet'), 'a link back alone moves no receipt')
   app.kill()
 })
 
@@ -357,16 +454,14 @@ function slide(app, from, to) {
   app.act('crop.canvas', { ...at(c, ...to), phase: 'ended' })
 }
 
-await check('the draft takes images from a keyboard or a paste, but never offers its GIF search', async () => {
+await check('the draft takes images from a keyboard or a paste, GIFs included, so the keyboard shows its GIF search', async () => {
   const app = await start(pictured([]))
   app.wait(0)
   const accepts = find(app.view(), 'chat.draft').accepts
   assert.ok(Array.isArray(accepts) && accepts.length > 0, 'the draft still takes pasted and offered images')
   assert.ok(accepts.includes('image/png') && accepts.includes('image/jpeg'))
-  for (const type of accepts) {
-    assert.ok(type.startsWith('image/') && !type.includes('*') && type !== 'image/gif',
-      `a keyboard that is told "${type}" would offer GIFs`)
-  }
+  assert.ok(accepts.includes('image/gif'), 'a keyboard that is not told image/gif hides its GIF search')
+  for (const type of accepts) assert.ok(type.startsWith('image/'), `${type} is not an image type`)
 })
 
 await check('a tap on an attached picture crops it, and the message names the crop', async () => {
@@ -691,9 +786,9 @@ await check('an ordinary send is one row, and no request, timer or preference', 
   app.act('chat.send')
   const made = app.calls.slice(before.calls)
   assert.deepEqual(made.filter(([n]) => n === 'set_pref' || n === 'pad_state' || n === 'request').map(([n, a]) => [n, a[0]]), [])
-  // (The one timer is the clock's, for the moment the bubble will say it has been a while: 45 s.
-  // Nothing waits for an answer or asks again.)
-  assert.deepEqual(made.filter(([n]) => n === 'after').map(([, a]) => Math.round(a[0])), [45], 'nothing waits for an answer')
+  // (The one timer is the clock's, for the moment its bubble would say it is not on the Mac yet:
+  // 5 s, above the measured p99. Nothing waits for an answer or asks again.)
+  assert.deepEqual(made.filter(([n]) => n === 'after').map(([, a]) => Math.round(a[0])), [5], 'nothing waits for an answer')
   assert.equal(JSON.stringify(d.prefs), before.prefs)
   assert.deepEqual(d.messages().map((m) => m.text), ['hello'])
   assert.equal(made.filter(([n, a]) => n === 'device_exec' && /owner_message|draft/.test(a[0])).length, 1, 'one statement sends and spends the draft')
@@ -773,10 +868,15 @@ await check('a row keeps its own rules', async () => {
   assert.equal(call('t_keep', 't', 3, 'three'), true)
   for (const rev of [2, 3]) assert.equal(call('t_keep', 't', rev, 'older'), false)
   assert.deepEqual(draft(), { rev: 3, text: 'three' }, 'a revision is written once, and never goes back')
-  assert.equal(call('t_send', 'm1', 't', 2, 'two'), false, 'only the revision that is there is sent')
-  assert.equal(call('t_send', 'm1', 'other', 3, 'three'), false)
+  // 🎯T1540: the words are written whatever the draft's state; only the revision
+  // that is there is named (and so spent), and only once.
+  const revs = () => d.rows('SELECT id, draft_rev FROM owner_message ORDER BY pk').map((m) => [m.id, m.draft_rev])
+  assert.equal(call('t_send', 'm0', 't', 2, 'two'), true, 'a stale revision still sends')
   assert.equal(call('t_send', 'm1', 't', 3, 'three'), true)
-  assert.equal(call('t_send', 'm2', 't', 3, 'three'), false, 'and once')
+  assert.equal(call('t_send', 'm1', 't', 3, 'three'), false, 'one row for one name')
+  assert.equal(call('t_send', 'm2', 't', 3, 'three'), true)
+  assert.deepEqual(revs(), [['m0', null], ['m1', 3], ['m2', null]], 'a revision is named by one message, and only the one there')
+  d.db.exec("DELETE FROM owner_message WHERE id IN ('m0', 'm2')")
   assert.equal(call('t_resend', 'm3', 'm1'), true)
   assert.equal(call('t_resend', 'm4', 'm1'), false, 'one message takes the place of a refused one')
   assert.deepEqual(d.messages().map((m) => m.id), ['m1', 'm3'])
@@ -849,18 +949,30 @@ await check('what became of a message is its row and its landing, at every start
   for (let i = 0; i < 2; i++) {
     assert.equal(app.shown('where is it'), 1)
     assert.ok(!app.says('Not sent'), 'a message that is written is never called unsent')
+    // (No row of the service's names it. Normal traffic settles well inside 5 s, so nothing is said
+    // until then; then that it is saved here and not on the Mac yet; past 30 s, Check status.)
+    if (i === 0) assert.ok(!app.says('not on the Mac yet'), 'a send that may still settle says nothing')
     app.wait(50)
-    assert.ok(app.says('Sending… it goes when the service answers.'))
+    assert.ok(app.says('Saved here · not on the Mac yet'))
+    assert.ok(find(app.view(), 'chat.check.' + d.messages()[0].id), 'long unsettled: Check status')
     if (i === 0) { app.kill(); app = await start(d); app.wait(0) }
   }
   const { id } = d.messages()[0]
   d.replica.trouble(1, id, 'T3 is restarting.')
   app.wait(2)
-  assert.ok(app.says('Sending… T3 is restarting.'))
+  assert.ok(app.says("On the Mac · T3 hasn't taken it yet"), 'the service holds it: the Mac has it')
+  assert.ok(!app.says('not on the Mac yet'))
+  // The Mac's own reason, once it has one, is said on the bubble.
+  const why = 'Not sent yet: T3 failed on it (HTTP 500). Later messages went ahead. The Mac keeps trying.'
+  d.replica.trouble(1, id, why)
+  app.wait(2)
+  assert.ok(app.says(why), 'the bubble says why it is not sent')
+  assert.ok(find(app.view(), 'chat.check.' + id), 'and still offers Check status')
   const mid = d.replica.land(1, id, d.clock * 1000)
   app.vm.call('on_chat', {})
   assert.equal(app.shown('where is it'), 1)
-  assert.ok(!app.says('Sending…'))
+  assert.ok(!app.says('On the Mac'), 'a settled message says nothing')
+  assert.equal(find(app.view(), 'chat.check.' + id), null)
   app.kill()
   app = await start(d)
   app.wait(0)
@@ -1430,8 +1542,277 @@ await check('an older preference is still a draft when no draft row was written'
   app.kill()
 })
 
+// --- Parked drafts (park.luau): a fast swipe sets the draft aside --------------
+
+const swipe = (dir) => ({ dir, dx: 260, dy: 10, ms: 150 })
+const parkedRows = (d) => d.rows('SELECT text, about, gone FROM parked_draft ORDER BY parked_at, id')
+// The parked drafts live in the plus button's menu, not on the sheet: this opens the menu when
+// it is shut and the plus is there (it is there only while something is parked), and lists
+// the buttons that bring a draft back.
+const restoreButtons = (app) => {
+  if (!find(app.view(), 'chat.attach')) return []
+  if (!find(app.view(), 'park.list')) app.act('chat.attach')
+  const list = find(app.view(), 'park.list')
+  return list ? list.children.flatMap((row) => row.children.filter((n) => typeof n.id === 'string' && n.id.startsWith('park.restore.'))) : []
+}
+// A swipe right, and the moments its slide takes.
+const parkBySwipe = (app) => { app.act('chatComposer.swipe', swipe('right')); app.wait(1) }
+
+await check('a fast swipe right parks the draft: it slides out, is kept as a fact, and nothing is sent', async () => {
+  const d = device({ page: thread('a') })
+  let app = await start(d)
+  app.wait(0)
+  const ask = find(app.view(), 'chatComposer').on_swipe
+  assert.equal(ask.dir, 'both')
+  assert.ok(ask.min_dx >= 200 && ask.max_ms === 300 && ask.ratio === 3, 'the host is told how far, how fast and how level: ' + JSON.stringify(ask))
+  app.type('half a thought')
+  app.act('chatComposer.swipe', swipe('right'))
+  const sliding = find(app.view(), 'chatComposer')
+  assert.ok(sliding.offset.x > 0 && sliding.opacity < 1, 'the draft slides out while it is parked')
+  assert.equal(app.box().value, 'half a thought', 'the words are in the box until the last step')
+  app.wait(1)
+  assert.equal(app.box().value, '', 'the box gave them up')
+  assert.equal(find(app.view(), 'chatComposer').offset, undefined, 'the composer is back at rest')
+  assert.deepEqual(parkedRows(d), [{ text: 'half a thought', about: '', gone: 0 }])
+  assert.equal(d.messages().length, 0, 'nothing was sent')
+  assert.equal(find(app.view(), 'park.row'), null, 'no permanent list on the sheet')
+  assert.equal(find(app.view(), 'park.list'), null, 'and none until the plus is tapped')
+  const plus = find(app.view(), 'chat.attach')
+  assert.ok(plus, 'the plus is there while something is parked')
+  assert.equal(find(app.view(), 'chat.attach.count').text, '1', 'with its number on the corner')
+  const chips = restoreButtons(app)
+  assert.equal(chips.length, 1)
+  assert.ok(chips[0].label.includes('half a thought'))
+  assert.ok(chips[0].min_height >= 48, 'a row is a thumb tall')
+  assert.ok(!('lines' in chips[0]) && !('title' in chips[0]), 'the button itself is never cut short')
+  const text = chips[0].content.children.at(-1)
+  assert.equal(text.text, 'half a thought')
+  // It is a fact: it survives the app being started again, and the box stays empty.
+  app = await app.reload()
+  app.wait(0)
+  assert.equal(app.box().value, '')
+  assert.equal(restoreButtons(app).length, 1)
+  app.kill()
+})
+
+await check('a swipe with nothing written, or with an earlier message open to edit, does nothing', async () => {
+  const d = device({ page: thread('a', [{ position: 1, id: 'i1', message_id: 'm1', from: 'owner', text: 'An earlier one', at: iso(START - 60) }]) })
+  const app = await start(d)
+  app.wait(0)
+  app.act('chatComposer.swipe', swipe('right'))
+  app.wait(1)
+  assert.deepEqual(parkedRows(d), [])
+  assert.equal(find(app.view(), 'chat.attach'), null, 'nothing parked, no plus (this host attaches nothing)')
+  app.act('chatComposer.swipe', swipe('left'))
+  assert.equal(find(app.view(), 'chatClear'), null, 'nothing to clear, so nothing is asked')
+  app.type('   ')
+  app.act('chatComposer.swipe', swipe('right'))
+  app.wait(1)
+  assert.deepEqual(parkedRows(d), [], 'blank words are not a draft')
+  app.kill()
+})
+
+await check('tapping a parked draft brings it back to the box, and it is gone from the row', async () => {
+  const d = device({ page: thread('a') })
+  const app = await start(d)
+  app.wait(0)
+  app.type('half a thought')
+  parkBySwipe(app)
+  const [chip] = restoreButtons(app)
+  app.act(chip.id)
+  assert.equal(app.box().value, 'half a thought')
+  assert.equal(restoreButtons(app).length, 0)
+  assert.equal(find(app.view(), 'park.list'), null, 'nothing parked, nothing shown')
+  assert.equal(find(app.view(), 'chat.attach.count'), null, 'and no number')
+  assert.deepEqual(parkedRows(d), [{ text: 'half a thought', about: '', gone: 1 }])
+  // The row of the fact says it is gone, so a device that heard it parked does not bring it back again.
+  app.act(chip.id)
+  assert.equal(app.box().value, 'half a thought')
+  app.kill()
+})
+
+await check('bringing a parked draft back over words in the box parks those: neither is lost', async () => {
+  const d = device({ page: thread('a') })
+  const app = await start(d)
+  app.wait(0)
+  app.type('first thought')
+  parkBySwipe(app)
+  app.type('second thought')
+  const [chip] = restoreButtons(app)
+  app.act(chip.id)
+  assert.equal(app.box().value, 'first thought')
+  const now = restoreButtons(app)
+  assert.equal(now.length, 1)
+  assert.ok(now[0].label.includes('second thought'))
+  assert.deepEqual(parkedRows(d).map((r) => [r.text, r.gone]), [['first thought', 1], ['second thought', 0]])
+  app.kill()
+})
+
+await check('a fast swipe left asks first, in two buttons far apart whose words are whole; either answer is final', async () => {
+  const d = device({ page: thread('a') })
+  const app = await start(d)
+  app.wait(0)
+  app.type('not this one')
+  app.act('chatComposer.swipe', swipe('left'))
+  assert.equal(app.box().value, 'not this one', 'asking clears nothing')
+  const ask = find(app.view(), 'chatClear')
+  assert.ok(ask, 'the question is asked')
+  const keep = find(ask, 'chat.clear.no'), clear = find(ask, 'chat.clear.yes')
+  assert.deepEqual([keep.title, clear.title], ['Keep it', 'Clear it'])
+  const row = find(ask, 'chat.clear.no') && ask.children.find((n) => n.type === 'hstack')
+  assert.ok(row.spacing >= 16, 'a clear gap between the two')
+  assert.equal(row.children.length, 2, 'side by side, not one under the other')
+  assert.ok(!('lines' in keep) && !('lines' in clear), 'neither label is cut short')
+  assert.equal(clear.role, 'destructive')
+  app.act('chat.clear.no')
+  assert.equal(find(app.view(), 'chatClear'), null)
+  assert.equal(app.box().value, 'not this one')
+  app.act('chatComposer.swipe', swipe('left'))
+  app.act('chat.clear.yes')
+  assert.equal(app.box().value, '')
+  assert.equal(find(app.view(), 'chatClear'), null)
+  assert.deepEqual(parkedRows(d), [], 'cleared is not parked')
+  assert.equal(d.messages().length, 0, 'and not sent')
+  // Typing over the question takes it back, and it does not come back with the next words.
+  app.type('again')
+  app.act('chatComposer.swipe', swipe('left'))
+  app.type('again, more')
+  assert.equal(find(app.view(), 'chatClear'), null)
+  app.kill()
+})
+
+await check('a draft parked on the other device is on this one, and a restore there takes it off here', async () => {
+  const d = device({ page: thread('a') })
+  const app = await start(d)
+  app.wait(0)
+  // The service's copy of what the other pad parked, as the replica holds it.
+  const put = (gone, updated) => d.replica.db.prepare(`INSERT INTO parked_draft (id, thread_id, text, about, about_name, parked_at, gone, updated, device_id)
+    VALUES ('other-1', 'a', 'from the other pad', 'lunch', 'Lunch', 1000, ?, ?, 'pippa')
+    ON CONFLICT(id) DO UPDATE SET gone = excluded.gone, updated = excluded.updated`).run(gone, updated)
+  put(0, 1000)
+  app.wait(1)
+  const [chip] = restoreButtons(app)
+  assert.ok(chip && chip.label.includes('from the other pad'))
+  // A draft of another conversation is not shown in this one.
+  d.replica.db.prepare("INSERT INTO parked_draft (id, thread_id, text, parked_at, updated) VALUES ('else', 'b', 'elsewhere', 1, 1)").run()
+  app.wait(1)
+  assert.equal(restoreButtons(app).length, 1)
+  app.act(chip.id)
+  assert.equal(app.box().value, 'from the other pad')
+  // The row the pad wrote is later than the service's copy, so what is shown is the pad's: gone.
+  assert.deepEqual(d.rows('SELECT gone FROM parked_draft WHERE id = ?', ['other-1']).map((r) => r.gone), [1])
+  app.wait(1)
+  assert.equal(restoreButtons(app).length, 0)
+  // And the other pad bringing one back is a later row from the service.
+  d.replica.db.prepare("INSERT INTO parked_draft (id, thread_id, text, parked_at, updated) VALUES ('then', 'a', 'to go', 5, 5)").run()
+  app.wait(1)
+  assert.equal(restoreButtons(app).length, 1)
+  d.replica.db.prepare("UPDATE parked_draft SET gone = 1, updated = 9 WHERE id = 'then'").run()
+  app.wait(1)
+  assert.equal(restoreButtons(app).length, 0)
+  app.kill()
+})
+
+await check('the plus counts what is parked, takes no room, and opens the list above the places to attach from', async () => {
+  const d = device({ page: thread('a'), capabilities: { photo_library: true, camera: true } })
+  const app = await start(d)
+  app.wait(0)
+  const plain = find(app.view(), 'chat.attach')
+  assert.ok(plain && find(app.view(), 'chat.attach.count') === null, 'no number while nothing is parked')
+  const sizeOf = (n) => [n.min_width, n.min_height]
+  const owner = (n) => {
+    if (!n || typeof n !== 'object') return null
+    if (Array.isArray(n.children) && n.children.some((k) => k && k.id === 'chat.attach')) return n
+    for (const v of Object.values(n)) {
+      const got = Array.isArray(v) ? v.map(owner).find(Boolean) : owner(v)
+      if (got) return got
+    }
+    return null
+  }
+  const { width, height } = owner(app.view())
+  const plainStack = { width, height }
+  app.type('first thought')
+  parkBySwipe(app)
+  app.type('second thought, a long one that goes on and on and on past what any row could hold in a line or two, to see that only its preview is trimmed')
+  parkBySwipe(app)
+  const count = owner(app.view())
+  assert.equal(find(app.view(), 'chat.attach.count').text, '2')
+  // The number sits on the box's top-right corner arc, partly outside it (owner, 2026-12-23), in room laid out
+  // round the 44 dp box so no host clips it. The room is there with or without a number: a number arriving moves nothing.
+  assert.equal(count.width, plainStack.width, 'the stack is the size it was before anything was parked, so the composer does not move')
+  assert.equal(count.height, plainStack.height)
+  assert.ok(plainStack.width > 44 && plainStack.width < 52, 'room for the number round the box: ' + plainStack.width)
+  assert.deepEqual(sizeOf(find(count, 'chat.attach')), sizeOf(plain), 'the button inside is the one it was')
+  app.act('chat.attach')
+  const area = find(app.view(), 'chatAttach')
+  const order = area.children.map((n) => n.id || (n.children && n.children[0] && n.children[0].id) || n.type)
+  const list = find(app.view(), 'park.list')
+  assert.equal(list.children.length, 2)
+  assert.ok(find(app.view(), 'chat.attach.photos'), 'the places to attach from are still there')
+  const at = (id) => area.children.findIndex((n) => find(n, id))
+  assert.ok(at('park.list') >= 0 && at('park.list') < at('chat.attach.photos'), 'the parked drafts come first: ' + JSON.stringify(order))
+  // The newest first; the words of a long one are trimmed in the text, and the button's own words are whole.
+  const [newest] = restoreButtons(app)
+  assert.ok(newest.label.includes('only its preview is trimmed'))
+  assert.ok(newest.content.children.at(-1).lines >= 1)
+  app.act(newest.id)
+  assert.equal(find(app.view(), 'park.list'), null, 'the menu closes once a draft is back')
+  assert.equal(find(app.view(), 'chat.attach.count').text, '1')
+  app.kill()
+})
+
+await check('a parked draft can be thrown away from the list, after a question whose two answers are far apart', async () => {
+  const d = device({ page: thread('a') })
+  const app = await start(d)
+  app.wait(0)
+  app.type('not wanted')
+  parkBySwipe(app)
+  const [chip] = restoreButtons(app)
+  const row = find(app.view(), 'park.list').children[0]
+  const ask = row.children.find((n) => n.id && n.id.startsWith('park.ask.'))
+  assert.ok(ask && row.spacing >= 16, 'the cross is set well apart from the row that brings it back')
+  assert.ok(ask.min_width >= 48 && ask.min_height >= 48)
+  app.act(ask.id)
+  assert.deepEqual(parkedRows(d).map((r) => r.gone), [0], 'asking throws nothing away')
+  const asked = find(app.view(), 'park.list').children[0]
+  assert.equal(find(asked, 'park.drop.no').title, 'Keep it')
+  const pair = asked.children.find((n) => n.type === 'hstack')
+  assert.equal(pair.children.length, 2, 'side by side')
+  assert.ok(pair.spacing >= 16, 'a clear gap between the two')
+  assert.ok(!('lines' in pair.children[0]) && !('lines' in pair.children[1]), 'neither label is cut short')
+  app.act('park.drop.no')
+  assert.equal(restoreButtons(app).length, 1, 'kept')
+  app.act(find(app.view(), 'park.list').children[0].children[1].id)
+  const yes = find(app.view(), 'park.list').children[0].children.find((n) => n.type === 'hstack').children[1]
+  assert.equal(yes.role, 'destructive')
+  assert.equal(yes.title, 'Throw away')
+  app.act(yes.id)
+  assert.deepEqual(parkedRows(d), [{ text: 'not wanted', about: '', gone: 1 }])
+  assert.equal(app.box().value, '', 'and it does not land in the box')
+  assert.equal(find(app.view(), 'park.list'), null)
+  assert.equal(find(app.view(), 'chat.attach'), null, 'nothing parked, nothing to open')
+  assert.equal(d.messages().length, 0)
+  app.kill()
+})
+
+await check('a dictation under way ends when the draft is parked, and its words go with it', async () => {
+  const d = device({ page: thread('a') })
+  const app = await start(d)
+  app.wait(0)
+  app.type('some typed words')
+  // (A dictation turn is the voice rules' own check; here the box holds what it had written.)
+  app.vm.call('on_action', 'chat.park')
+  app.wait(1)
+  assert.equal(app.box().value, '')
+  assert.deepEqual(parkedRows(d).map((r) => r.text), ['some typed words'])
+  app.kill()
+})
+
+// The guard is the last thing in the file: a check written below it would otherwise fail with the exit status 0
+// (the parked-drafts checks did, unseen, until the gate was held to this).
 if (failures) {
   console.error(`${failures} failed`)
   process.exit(1)
 }
-console.log('composer rules passed')
+
+console.log(`composer rules passed (${ran} of ${registered} checks)`)

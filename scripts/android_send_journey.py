@@ -11,7 +11,10 @@ On a private emulator, with a lab build and the lab backend:
   reply, it is never shown as "Not sent", and the chat replica holds a landing row naming the
   T3 message it became;
 - a second message, with the app killed the moment it is sent, still lands once, and the app
-  started again shows it, once.
+  started again shows it, once;
+- from the tap the bubble is there, and quiet: a message on its way carries no cue until it has
+  taken longer than normal traffic does (🎯T1540; chat.luau, cue_of), and a landed one never does.
+With --shots DIR it keeps a screenshot of each stage there.
 
 Needs an emulator (never the owner's device), the lab APK built with LAB_ORIGIN
 http://127.0.0.1:PORT, and the lab backend binary (bin/jevons). Run:
@@ -45,6 +48,23 @@ AGENT_REPLY = "I’ll keep that in the notes."
 # The lab's T3 answers "Try again." (503) to the first message carrying this, once.
 TURNED_AWAY_ONCE = "Please keep both routes"
 NOT_SENT = "Not sent"
+# The cues a bubble on its way may carry once it is slow (chat.luau, DELIVERY_LINE).
+ON_ITS_WAY = ("Saved here · not on the Mac yet", "On the Mac · T3 hasn't taken it yet", "Delivery unconfirmed")
+# Under the first cue threshold (chat.luau, CUE_HERE_AFTER_MS = 5 s), a bubble shows no cue.
+QUIET_FOR = 3
+SHOTS: Path | None = None
+
+
+def shot(name):
+    """A screenshot of the emulator, kept with --shots."""
+    if SHOTS is None:
+        return
+    SHOTS.mkdir(parents=True, exist_ok=True)
+    out = subprocess.run(["adb", "-s", base.adb_serial, "exec-out", "screencap", "-p"], capture_output=True, timeout=60)
+    # screencap may print a warning (several displays) before the image: keep from the PNG signature.
+    start = out.stdout.find(b"\x89PNG")
+    if out.returncode == 0 and start >= 0:
+        (SHOTS / f"{name}.png").write_bytes(out.stdout[start:])
 
 
 def find_text(found, wanted):
@@ -173,7 +193,10 @@ def main():
     parser.add_argument("--apk", required=True)
     parser.add_argument("--port", type=int, required=True, help="the port the APK was built to reach")
     parser.add_argument("--lab", default=str(ROOT / "bin" / "jevons"))
+    parser.add_argument("--shots", help="a directory to keep a screenshot of each stage in")
     args = parser.parse_args()
+    global SHOTS
+    SHOTS = Path(args.shots) if args.shots else None
     base.adb_serial = args.serial
     if not args.serial.startswith("emulator-"):
         raise SystemExit("Refusing to drive a device that is not an emulator")
@@ -198,6 +221,13 @@ def main():
         nonce = secrets.token_hex(3)
         first = f"{TURNED_AWAY_ONCE} {nonce}"
         send(first)
+        # From the tap: the bubble is there at once, with no cue while it is not yet slow.
+        tapped = time.monotonic()
+        bubble = base.wait_for("the bubble", lambda f: f if count_text(f, first) == 1 else None, timeout=QUIET_FOR)
+        assert not any(find_text(bubble, w) for w in ON_ITS_WAY), "a cue before the send was slow"
+        assert find_text(bubble, NOT_SENT) is None, "shown as not sent"
+        print(f"bubble quiet {time.monotonic() - tapped:.1f}s after the tap", flush=True)
+        shot("1-just-sent")
         name, landing = wait_landed(scratch, nonce)
         assert landing[0].endswith(name), f"landed as {landing[0]!r}, not under its own name {name!r}"
         assert not landing[1], f"refused: {landing[1]!r}"
@@ -209,6 +239,8 @@ def main():
         found = base.wait_for("the message and the agent's reply", lambda f: f if find_text(f, first) is not None and find_text(f, AGENT_REPLY) is not None else None)
         assert count_text(found, first) == 1, "the message shows once"
         assert find_text(found, NOT_SENT) is None, "never shown as not sent"
+        assert not any(find_text(found, w) for w in ON_ITS_WAY), "the label went once it landed"
+        shot("2-landed-and-answered")
         print("PASS turned away once, then landed by the service", flush=True)
 
         # 2. Killed the moment it is sent: it still lands, once, and shows once.

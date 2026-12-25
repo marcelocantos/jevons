@@ -23,6 +23,8 @@ final class PadSession implements AutoCloseable {
   private final ExecutorService downloads = Executors.newFixedThreadPool(2);
   /** How long stopping waits for credentials still being written to the Keystore. */
   static final long SECRETS_FLUSH_MS = 3000;
+  /** How long going to the background waits for the log to reach the device database. */
+  static final long LOG_FLUSH_MS = 500;
   static final String[] HOSTS = {"request", "refresh", "after", "cancel", "invalidate", "event",
       "keyboard", "pref", "set_pref", "legacy_composer", "open_connection", "now", "log",
       "connection", "retry", "screen", "clipboard", "clipboard_peek",
@@ -32,12 +34,12 @@ final class PadSession implements AutoCloseable {
       "set_clipboard", "take_photo", "pick_photo", "scan_document", "share", "save_file",
       // Screenshots to attach.
       "read_image", "capture_view", "latest_screenshot", "read_screenshot", "screenshot_access",
-      "open_file", "haptic", "play_audio", "stop_audio", "listen",
-      "stop_listening", "prepare_listen", "background_audio", "speak", "stop_speaking", "voices", "notify", "power", "allow_notifications",
+      "open_file", "haptic", "play_audio", "stop_audio", "audio_gain", "listen",
+      "stop_listening", "prepare_listen", "mic", "background_audio", "speak", "stop_speaking", "voices", "notify", "power", "allow_notifications",
       // The chat replica: the topics.
       "apk_update", "chat_info", "chat_query", "pad_state", "request_id",
       // This device's own facts (the device database), declared by the bundle.
-      "device_schema", "device_exec", "device_query",
+      "device_schema", "device_exec", "device_query", "device_watch", "device_unwatch",
       // Hardware keys.
       "capture_keys", "adjust_volume",
       // An inverter's own Wi-Fi and its module, and the search for modules at home (LocalWifi).
@@ -47,7 +49,12 @@ final class PadSession implements AutoCloseable {
       "live_location_stop", "live_location_offer", "live_location", "live_location_position", "live_location_readers", "live_location_notice",
       "contacts_match",
       // An agent's secret prompt, answered from fields only this host reads (SecretAnswer).
-      "secret_answer"};
+      "secret_answer",
+      // The owner's fingerprint on an especially unsafe action (StepUp): this device's
+      // step-up public key, and a signature made only after a biometric match.
+      "step_up_key", "step_up_sign",
+      // This device's own key's name, in the host's own window (StepUpConfirm.showKey).
+      "step_up_show_key"};
   /** The contract's error words for device capabilities. */
   static final String UNAVAILABLE = "unavailable", DENIED = "denied", TOO_LARGE = "too_large";
   static final String ACTIVE = "active", INACTIVE = "inactive", BACKGROUND = "background";
@@ -67,6 +74,8 @@ final class PadSession implements AutoCloseable {
   final ExecutorService media = Executors.newSingleThreadExecutor();
   /** Whether the app is recording or playing, for Spyder's unattended installs (spyder T315). */
   BusyState busyState;
+  /** How loud the listen under way has just been, for a level_meter node. */
+  final Loudness loudness = new Loudness();
   /**
    * The daemon's client. It carries the pad token, so it never follows a redirect: the
    * token must reach only the service it was issued for, and a redirect comes back as the
@@ -135,11 +144,14 @@ final class PadSession implements AutoCloseable {
   final AudioHost audio;
   final Speech speech;
   final HostedSpeech hosted;
+  final Mic mic;
   final Speaker speaker;
   final Notifications notifications;
   /** The topics' sqlpipe replica, null where it cannot open. */
   final ChatSync chatReplica;
   final DeviceSync device;
+  /** Whether the owner has been asked for each permission (a fact of the device). */
+  final AskedFlags asked = new AskedFlags(this);
   /** The platform by its own names: events, facts, permissions, intents, the window. */
   final HostSurface surface;
   /** Whether the host call now running asked for file handles in place of base64 media. */
@@ -148,31 +160,45 @@ final class PadSession implements AutoCloseable {
   static final Set<String> TAKES_MEDIA = Set.of("share", "save_file", "set_clipboard", "play_audio");
   /** How earlier processes ended, and which build this is. */
   final ExitReporter exits;
-  private long lastExitSend = 0;
   /**
    * The text field that had the focus when the activity was recreated for a change of
    * configuration (light/dark, fold, rotation, font size), for the next one to give it back:
-   * which field, where its cursor was, and whether the keyboard was up. Held in memory with the
+   * which field and whether the keyboard was up (not where its cursor was: that is the node's
+   * to say, never the platform's or the host's). Held in memory with the
    * session, which the change carries over; never kept past that.
    */
   static final class KeptFocus {
     final String id;
-    final int start, end;
     final boolean keyboard;
-    KeptFocus(String id, int start, int end, boolean keyboard) {
+    /** Whether the module was told of the field's focus (events = true), and so is owed its blur. */
+    final boolean events;
+    KeptFocus(String id, boolean keyboard, boolean events) {
       this.id = id;
-      this.start = start;
-      this.end = end;
       this.keyboard = keyboard;
+      this.events = events;
     }
   }
   KeptFocus keptFocus;
+  /**
+   * How far along the module has been told the window is (the "started", "resumed", "paused"
+   * and "stopped" of app.on_system). An activity rebuilt for a change of configuration says
+   * nothing on its way out, and the next one, finding this where it was, nothing on its way in.
+   */
+  static final int SHOWN_STOPPED = 0, SHOWN_STARTED = 1, SHOWN_RESUMED = 2;
+  int shown = SHOWN_STOPPED;
   /**
    * Where each vertical scroll view that is not at its end was scrolled to (by the node's id,
    * in pixels) when the activity was recreated, for the next one to scroll back to.
    */
   Map<String, Integer> keptScroll;
+  /**
+   * The token of the last place each scroll was put at on the module's ask (by the node's id):
+   * an ask is carried out once, whatever is rebuilt after it (PadViews.EndFollower.bindPlace).
+   */
+  final Map<String, Long> placed = new HashMap<>();
   String lifecycle = "", appearance, pendingNotification, lastPower = "";
+  /** The service said it can wake this device, so a new push address is handed to it (SyncWake). */
+  boolean wakeWanted;
   Map<String, Object> pendingNotificationEvent;
   private final ComponentCallbacks configuration = new ComponentCallbacks() {
     @Override
@@ -192,8 +218,6 @@ final class PadSession implements AutoCloseable {
     public void run() {
       if (!active || closed) return;
       if (vm == null) bootstrap();
-      shipLogs();
-      sendExits();
       main.postDelayed(this, vm == null ? 1000 : 30_000);
     }
   };
@@ -235,6 +259,7 @@ final class PadSession implements AutoCloseable {
     // Dictation audio is never kept on the device: the clips earlier builds saved go now.
     media.execute(() -> SavedClips.purge(this.context));
     hosted = new HostedSpeech(this);
+    mic = new Mic(this);
     speaker = new Speaker(this);
     notifications = new Notifications(this);
     surface = new HostSurface(this);
@@ -368,14 +393,32 @@ final class PadSession implements AutoCloseable {
     power.stop();
     speech.close();
     hosted.close();
+    mic.drop();
     speaker.stop();
-    shipLogs();
-    // The process may be taken away now: what the Keystore has still to write is written first.
+    // The process may be taken away now: what the log has still to write, and what the Keystore has, is written first.
+    HostLog.flush(LOG_FLUSH_MS);
     secrets.flush(SECRETS_FLUSH_MS);
   }
+  /**
+   * What the service asks this device's step-up key to be made for, from its own row in the
+   * chat replica, or null when it asks for none or the replica cannot say.
+   */
+  private String stepUpAsked() {
+    if (chatReplica == null)
+      return null;
+    try {
+      List<Map<String, Object>> rows = chatReplica.query("SELECT enrol_challenge FROM step_up_device WHERE pk = 1", new Object[0]);
+      Object asked = rows.isEmpty() ? null : rows.get(0).get("enrol_challenge");
+      return asked instanceof String && !((String) asked).isEmpty() ? (String) asked : null;
+    } catch (Exception unknown) {
+      return null;
+    }
+  }
+
   @Override
   public void close() {
     closed = true;
+    StepUp.dismiss();
     ConversationService.end(this);
     meter.close();
     stop();
@@ -529,6 +572,9 @@ final class PadSession implements AutoCloseable {
     System.arraycopy(HostSurface.NAMES, 0, names, HOSTS.length, HostSurface.NAMES.length);
     Luau previous = vm, fresh = new Luau(this::host, names);
     fresh.timing = timing;
+    // Start-up is cold work done once, not a frame: it ends at the clock ceiling (vm.cpp, run).
+    fresh.setUnhurried(true);
+    long began = SystemClock.elapsedRealtime();
     try {
       vm = fresh;
       stage = "load";
@@ -550,6 +596,18 @@ final class PadSession implements AutoCloseable {
       Map<String, Object> first = obj(fresh.call("view"));
       if (!obj(first.get("root")).containsKey("type"))
         throw new IllegalStateException("Module view has no root");
+      long cold = SystemClock.elapsedRealtime() - began;
+      // The test a frame's limit is for: the next frame, warm, as every later one will be, and
+      // under the limit this pad's calls have from here on.
+      stage = "frame";
+      fresh.setUnhurried(offScreen());
+      long warmBegan = SystemClock.elapsedRealtime();
+      if (!obj(obj(fresh.call("view")).get("root")).containsKey("type"))
+        throw new IllegalStateException("Module view has no root");
+      // In the service's log (a client. event is relayed there): how near the limits a start came.
+      event("client.bundle", "Bundle started in " + cold + " ms, next frame "
+          + (SystemClock.elapsedRealtime() - warmBegan) + " ms" + (offScreen() ? ", off screen" : ""),
+          map("bundle", hash.substring(0, Math.min(8, hash.length()))));
       // The old bundle's timers go; the ones the new bundle's restore just set (its next
       // chat read, a listen it resumes) stay. They used to be cancelled with the rest, which
       // stalled the conversation at a swap.
@@ -586,6 +644,7 @@ final class PadSession implements AutoCloseable {
       device.log("bundle", map("pad", padID, "bundle", hash, "ok", true));
       if (previous != null) {
         if (backgroundAudio() && !fresh.defines("on_audio_session")) ConversationService.end(this);
+        unwatchAll(previous);
         previous.close();
         // A listen the old module began ends, silently, hosted or the platform's: the
         // microphone is never left open for a module that did not ask for it, and the new
@@ -593,6 +652,8 @@ final class PadSession implements AutoCloseable {
         // (postAudio) and starts after this, as its own.
         hosted.close();
         speech.close();
+        // Nor is it kept open for a module that has not asked: the new one asks on its first beat.
+        mic.drop();
       }
       return true;
     } catch (RuntimeException problem) {
@@ -602,6 +663,7 @@ final class PadSession implements AutoCloseable {
         if (timer != null && timer.owner() == fresh)
           cancelTimer(token);
       }
+      unwatchAll(fresh);
       fresh.close();
       loadError = str(problem.getMessage());
       HostLog.e("PadSession", "bundle " + stage + ": " + loadError);
@@ -763,11 +825,18 @@ final class PadSession implements AutoCloseable {
         writeFact(d.fact());
       if (d.action() == BundleFollow.Action.FETCH) {
         fetchBundle(served);
-      } else if (d.action() == BundleFollow.Action.LOAD && !busyState.turnActive() && !load(candidate)) {
+      } else if (d.action() == BundleFollow.Action.LOAD && !busyState.turnActive()
+          && SystemClock.elapsedRealtime() >= retryAt && !load(candidate)) {
         BundleFollow.Fact failure = records.failure(candidate, at, stage, loadError);
         if (failure != null) {
           writeFact(failure);
-          if (!failure.kind().equals("refused")) main.postDelayed(checkBundle, 1000);
+          if (!failure.kind().equals("refused")) {
+            // Every sync and every change of state comes through here, so the wait is held
+            // here, not only by the timer (BundleFollow.retryDelay).
+            long wait = BundleFollow.retryDelay(failure.count());
+            retryAt = SystemClock.elapsedRealtime() + wait;
+            main.postDelayed(checkBundle, wait);
+          }
           if (failure.kind().equals("refused")) {
             error = "bundle: " + loadError;
             reportFailure("bundle", loadError, true, candidate.hash);
@@ -785,6 +854,8 @@ final class PadSession implements AutoCloseable {
     }
   }
   private String cleared = "";
+  /** No start of a bundle that ran out of time is tried before this (elapsedRealtime); 0: none is waiting. */
+  private long retryAt;
 
   private void cancelDownload() {
     if (download != null)
@@ -830,6 +901,8 @@ final class PadSession implements AutoCloseable {
         }
         bundleRetry = 1000;
         candidate = result;
+        // Another publish is another bundle: it does not wait out the last one's failures.
+        retryAt = 0;
         pruneCache(expected);
         followServedBundle();
       });
@@ -1062,45 +1135,16 @@ final class PadSession implements AutoCloseable {
         boolean first = !connected;
         connected = true;
         state("connected");
-        sendExits();
-        shipLogs();
         if (first) {
           if (pairedHash.isEmpty())
             pairedHash = s(obj(remote.value), "bundle_hash");
+          // Only a service that can wake this device gets its push address (SyncWake).
+          if (Boolean.TRUE.equals(obj(remote.value).get("remote_notifications")))
+            SyncWake.register(this);
           syncChat();
           followServedBundle();
         }
       });
-    });
-  }
-  /**
-   * Sends the exits the platform recorded since the last report. They stay queued until
-   * the daemon says it has them, and a failed send is tried again at most every 30 seconds.
-   */
-  void sendExits() {
-    long now = SystemClock.elapsedRealtime();
-    if (!exits.hasPending() || (lastExitSend != 0 && now - lastExitSend < 30_000))
-      return;
-    lastExitSend = now;
-    network.execute(() -> {
-      List<Object> batch = exits.queued();
-      if (batch.isEmpty())
-        return;
-      if (device.importBatch("exit", batch))
-        exits.sent(batch.size());
-    });
-  }
-  /**
-   * Import the journal into the bounded pad log. Only a committed local transaction advances
-   * the journal. DeviceSync retries the replication independently of this session's UI.
-   */
-  void shipLogs() {
-    if (!HostLog.pending() || !secrets.has("pad-token"))
-      return;
-    HostLog.ship("android", exits.app(), body -> {
-      List<Object> lines = list(body.get("lines"));
-      if (!device.importBatch("host", lines)) return -1;
-      return lines.isEmpty() ? 0 : (long)n(obj(lines.get(lines.size()-1)), "seq", 0);
     });
   }
   // MARK: The replicas
@@ -1111,6 +1155,7 @@ final class PadSession implements AutoCloseable {
     if (chatReplica != null)
       c.put("chat_replica", true);
     c.put("device_schema_async", true);
+    c.put("device_watch", true);
     c.put("local_wifi", true);
     return c;
   }
@@ -1158,6 +1203,43 @@ final class PadSession implements AutoCloseable {
       update();
     }
   }
+  /** A module's watches on the device database, by token: the function each one calls, and its bundle. */
+  private record Watching(Luau owner, Luau.Fn fn) {}
+  private final Map<Long, Watching> watching = new HashMap<>();
+  /** A watch's rows for its module. Unlike an answer, the function is kept: it is called at every change. */
+  private void watched(long[] token, List<Map<String, Object>> rows, String why) {
+    if (Looper.myLooper() != main.getLooper()) {
+      main.post(() -> watched(token, rows, why));
+      return;
+    }
+    // (Posted from the writer, so the token is set; a watch ended since is not told.)
+    Watching w = watching.get(token[0]);
+    if (closed || w == null || w.owner() != vm)
+      return;
+    typed.settle();
+    try {
+      w.owner().invoke(w.fn(), rows == null ? null : new ArrayList<Object>(rows), why);
+    } catch (RuntimeException problem) {
+      fail("callback", problem);
+    }
+    // One that could not be watched is over: the module was told why, once.
+    if (rows == null)
+      unwatch(token[0]);
+    update();
+  }
+  private void unwatch(long token) {
+    Watching w = watching.remove(token);
+    if (w == null) return;
+    device.unwatch(token);
+    w.owner().release(w.fn());
+  }
+  /** The watches of a bundle that is gone end with it. */
+  private void unwatchAll(Luau owner) {
+    for (long token : new ArrayList<>(watching.keySet())) {
+      Watching w = watching.get(token);
+      if (w != null && w.owner() == owner) unwatch(token);
+    }
+  }
   void cancelTimer(int token) {
     PendingTimer timer = timers.remove(token);
     if (timer != null) {
@@ -1195,6 +1277,12 @@ final class PadSession implements AutoCloseable {
   /** Whether the bundle decides what a tapped link does (app.on_link, links.luau). */
   boolean takesLinks() {
     return vm != null && !closed && vm.defines("on_link");
+  }
+
+  /** A sound the module named (playback = id) is now being heard: app.on_playback. */
+  void playbackStarted(String id) {
+    if (!id.isEmpty() && vm != null && vm.defines("on_playback"))
+      emit("on_playback", map("id", id, "state", "started"));
   }
 
   void emit(String handler, Object... args) {
@@ -1285,6 +1373,8 @@ final class PadSession implements AutoCloseable {
       c.put("haptics", true);
     c.put("background_audio", true);
     c.put("audio_play", true);
+    // host.audio_gain(level): the playing clip's own volume (AudioHost.gain).
+    c.put("audio_gain", true);
     if (Speech.available(context))
       c.put("speech", true);
     // host.listen({require_on_device = true}) is a rule here, not a preference: without the
@@ -1306,6 +1396,19 @@ final class PadSession implements AutoCloseable {
     // listening as soon as it was asked to.
     if (Speech.available(context) || HostedSpeech.available(context))
       c.put("speech_started", true);
+    // {type = "level_meter"}: bars for what the listen under way hears, drawn by the host with no
+    // call into the module (LevelMeterView).
+    if (Speech.available(context) || HostedSpeech.available(context))
+      c.put("level_meter", true);
+    // The level_meter node is a ring of spikes (bars round its middle).
+    if (Speech.available(context) || HostedSpeech.available(context))
+      c.put("level_ring", true);
+    // The level_meter node is bars going round its middle, once in period seconds.
+    if (Speech.available(context) || HostedSpeech.available(context))
+      c.put("level_orbit", true);
+    // host.play_audio and host.speak take playback = id, and on_playback({id, state = "started"})
+    // says when that sound is really heard: after any fetch, preparation and lead-in.
+    c.put("playback_started", true);
     // host.listen({hosted = true}): the microphone streamed to the daemon, which has it
     // transcribed by the service the owner chose.
     if (HostedSpeech.available(context)) {
@@ -1317,7 +1420,17 @@ final class PadSession implements AutoCloseable {
       // credential only this host holds (DirectVoice). Finals say engine = "direct", or carry
       // relayed = why when the relay through the Mac stood in.
       c.put("speech_direct", true);
+      // The credential request of a spoken reply carries the pad's name for the fetch
+      // ("grant", DirectVoice.speech), which the Mac keeps for the grant. A host without this
+      // flag drops the name, and the pad then gives the Mac none to settle the grant by.
+      c.put("speech_grant_id", true);
     }
+    // host.mic(on) and host.listen({preroll_ms = n}): one echo-cancelled microphone that may stay
+    // open while Jevons speaks, reports its level (on_mic), and gives a listen the words said
+    // just before the module knew (Mic). It takes the place of the barge-in watch (barge_in_v2),
+    // which a bundle from before this no longer finds.
+    if (Mic.available(context))
+      c.put("mic_stream", true);
     if (Speaker.available(context))
       c.put("speak", true);
     if (Speaker.available(context))
@@ -1332,6 +1445,11 @@ final class PadSession implements AutoCloseable {
     c.put("multi_touch", true);
     // The calls that hand over a picture take max_area, and host.read_image opens a shared one.
     c.put("image_area", true);
+    // A bottom-anchored scroll takes end_row (and end_row_pulls) in place.
+    c.put("end_row", true);
+    // A bottom-anchored scroll says where the reader stands (on_place) and puts a row at an
+    // offset when asked (place).
+    c.put("scroll_place", true);
     c.put("power", true);
     c.put("appearance", true);
     c.put("location", true);
@@ -1401,6 +1519,7 @@ final class PadSession implements AutoCloseable {
     audioEpoch++;
     hosted.close();
     speech.close();
+    mic.drop();
     speaker.stop();
     audio.stop();
     surface.takes.stop();
@@ -1443,6 +1562,14 @@ final class PadSession implements AutoCloseable {
       return true;
     }
     @Override
+    public boolean stay(Map<String, Object> ev) {
+      // Wherever the app is: a phrase marked stay is done behind it, the screen off and all.
+      if (vm == null || closed || !vm.defines("on_phrase"))
+        return false;
+      emit("on_phrase", ev);
+      return true;
+    }
+    @Override
     public void trouble(String why) {
       if (vm != null && !closed && vm.defines("on_phrase"))
         emit("on_phrase", map("trouble", why));
@@ -1460,6 +1587,11 @@ final class PadSession implements AutoCloseable {
       emit("on_phrase", ev);
       return true;
     }
+    @Override
+    public void stretch(Map<String, Object> account) {
+      if (vm != null && !closed && vm.defines("on_phrase"))
+        emit("on_phrase", map("stretch", account));
+    }
   };
   // A late-loading module gets the same notice as one already running.
   private void emitLifecycle() {
@@ -1472,11 +1604,19 @@ final class PadSession implements AutoCloseable {
     }
   }
 
+  /** Nobody is looking at this pad: its calls are not frames (Luau.setUnhurried). */
+  private boolean offScreen() {
+    return BACKGROUND.equals(lifecycle);
+  }
+
   /** app.on_lifecycle, once per change. */
   void lifecycle(String state) {
     if (state.equals(lifecycle))
       return;
     lifecycle = state;
+    if (vm != null) vm.setUnhurried(offScreen());
+    // The owner opened the pad: a start that ran out of time is tried now, not when its wait ends.
+    if (ACTIVE.equals(state)) retryAt = 0;
     if (ACTIVE.equals(state)) apk.opened();
     emitLifecycle();
     if (!ACTIVE.equals(state) && !backgroundAudio())
@@ -1534,11 +1674,13 @@ final class PadSession implements AutoCloseable {
           return null;
         }
       case "set_pref":
-        // set_pref(key, nil) forgets the key, as on iOS.
+        // set_pref(key, nil) forgets the key, as on iOS. Nothing is written: app state is a fact on
+        // sqlpipe (docs/sqlpipe-model.md, "Two kinds of state"), and a module that still tries
+        // (an old bundle) loses only the write, and is told so in the log.
         if (b == null)
           preferences.edit().remove(str(a)).apply();
         else
-          preferences.edit().putString(str(a), json(b)).apply();
+          HostLog.e("PadSession", "host.set_pref(" + str(a) + ") only deletes: not stored");
         return null;
       case "now":
         return now();
@@ -1751,12 +1893,17 @@ final class PadSession implements AutoCloseable {
       case "play_audio": {
         Answer answer = new Answer(b);
         Map<String, Object> source = obj(a);
+        // A lab build: a reply's clip begins (not a cue or an alert, which are WAVs).
+        if (BuildConfig.LAB && (source.get("speech") instanceof Map || "audio/mpeg".equals(source.get("mime"))))
+          mic.labCue();
         if (source.get("speech") instanceof Map) {
           // host.play_audio({speech = {thread, message} | {sample = true, voice}}): the reply's
           // first paragraph, fetched by this host from the speech provider with a credential the
           // service issues for it (DirectVoice). Luau never sees the credential or the request.
           Map<String, Object> what = obj(source.get("speech"));
-          postAudio(answer, () -> audio.playFetched(() -> DirectVoice.speech(this, what), answer));
+          double lead = n(source, "lead", 0);
+          String playback = s(source, "playback");
+          postAudio(answer, () -> audio.playFetched(() -> DirectVoice.speech(this, what), lead, playback, answer));
           return null;
         }
         postAudio(answer, () -> audio.play(source, answer));
@@ -1765,14 +1912,21 @@ final class PadSession implements AutoCloseable {
       case "stop_audio":
         main.post(audio::stop);
         return null;
+      case "audio_gain": {
+        // host.audio_gain(level): the clip playing now, turned down (the module thinks the owner
+        // may be speaking over a reply) or back up. The module decides when; see AudioHost.gain.
+        double level = a instanceof Number ? ((Number) a).doubleValue() : 1;
+        main.post(() -> audio.gain(level));
+        return null;
+      }
       case "listen": {
         if (apk.committing()) {
           main.post(() -> emit("on_speech", map("error", UNAVAILABLE)));
           return null;
         }
         // The always-open microphone (host.phrases) lets go before this listen opens its own.
-        WakeService.stepAside();
         Map<String, Object> options = obj(a);
+        WakeService.stepAside(yes(options.get("hosted")));
         if (yes(options.get("hosted"))) {
           // host.listen({hosted = true, topic?, thread?}): the daemon's hosted recognition, never the
           // platform's recogniser as a fallback.
@@ -1811,15 +1965,44 @@ final class PadSession implements AutoCloseable {
         main.post(() -> hosted.ahead.want(on));
         return null;
       }
-      case "stop_listening":
+      case "mic": {
+        // host.mic(on, {raw?}): the module wants the app's one microphone open (hands-free), or no
+        // longer does. It reports its loudness (on_mic) while no listen reads it; the module
+        // decides when that is the owner speaking, and the listen it then asks for
+        // ({preroll_ms = n}) starts with the audio kept here. Nothing is sent or kept otherwise
+        // (Mic). A module says it every beat: only a change does anything.
+        boolean on = yes(a);
+        boolean raw = b instanceof Map && yes(obj(b).get("raw"));
+        // The choice of source is kept whether or not the microphone is opened here: a module
+        // that wants the plain one (jevonsVoiceMicRaw) asks for no open microphone, and the
+        // listens that open it themselves must get the plain source too (Mic.Choice).
+        main.post(() -> mic.ask(on && audioAllowed(), raw));
+        return null;
+      }
+      case "stop_listening": {
+        // host.stop_listening(): the owner is done; the microphone sends its tail and the last
+        // words come. host.stop_listening({now = true}): nothing more is wanted, so the microphone
+        // is let go at once and nothing more is said of this listen. Either runs on the main
+        // thread ahead of any sound asked for after it.
+        // {hold = true}: the pause ended it, so the module may take it back (listen {carry}).
+        boolean now = yes(obj(a).get("now"));
+        boolean keep = yes(obj(a).get("hold"));
         main.post(() -> {
-          speech.stop();
-          hosted.stop();
+          if (now) {
+            speech.close();
+            hosted.close();
+          } else {
+            speech.stop();
+            hosted.stop(keep);
+          }
         });
         return null;
+      }
       case "speak": {
         Answer answer = new Answer(b);
         Map<String, Object> options = obj(a);
+        if (BuildConfig.LAB)
+          mic.labCue();
         postAudio(answer, () -> speaker.speak(options, answer));
         return null;
       }
@@ -1853,6 +2036,53 @@ final class PadSession implements AutoCloseable {
         main.post(() -> answerSecret(ask, answer));
         return null;
       }
+      case "step_up_key": {
+        // host.step_up_key(cb): the key made for what the service asked. Making one can
+        // take a moment in the secure hardware. The host writes the key and the hardware's
+        // proof of it as its own fact (pad_state, which a bundle cannot write): the bundle is
+        // told only the public key, and nothing it writes is taken as one.
+        //
+        // What the key is made for is read here, from the service's own row in the chat
+        // replica (step_up_device.enrol_challenge), never taken from the bundle: a key made
+        // for anything else replaces the enrolled one (StepUp.key), so a bundle that chose
+        // the words could destroy this device's key. An argument before the callback, as an
+        // older bundle passes, is ignored.
+        Answer answer = new Answer(args.length > 1 ? b : a);
+        String asked = stepUpAsked();
+        network.execute(() -> {
+          Map<String, Object> made = StepUp.key(context, asked);
+          if (!(made.get("public_key") instanceof String)) {
+            answer.send(made);
+            return;
+          }
+          device.state("step_up_key", made);
+          answer.send(map("public_key", made.get("public_key")));
+        });
+        return null;
+      }
+      case "step_up_sign": {
+        // host.step_up_sign(challenge, detail, cb): detail is the text of the lines the
+        // challenge holds the digest of. The host draws them itself before the fingerprint.
+        Answer answer = new Answer(args.length > 2 ? args[2] : null);
+        String challenge = a instanceof String ? (String) a : null;
+        String shown = b instanceof String ? (String) b : null;
+        // Now, inside the click that asked: the owner's tap is that click's and no later one's.
+        long tap = StepUp.claim();
+        main.post(() -> {
+          // Asked for while the app is not in front (the owner left between the tap and
+          // here): nothing is shown to nobody, and nothing waits behind for a return.
+          if (PadSession.this.shown != SHOWN_RESUMED) {
+            answer.send(map("cancelled", true));
+            return;
+          }
+          StepUp.sign(context, requests.activity, tap, challenge, shown, context.getMainExecutor(), answer::send);
+        });
+        return null;
+      }
+      case "step_up_show_key":
+        // host.step_up_show_key(): nothing is taken from the bundle and nothing is told it.
+        main.post(() -> StepUpConfirm.showKey(requests.activity));
+        return null;
       case "wifi_credential":
         localWifi.credential(new Answer(a));
         return null;
@@ -1914,6 +2144,7 @@ final class PadSession implements AutoCloseable {
         return KeyedHash.of(secrets, str(a));
       case "apk_update":
         if ("act".equals(a)) apk.act();
+        else if ("car".equals(a)) apk.car(Boolean.TRUE.equals(b));
         return apk.info();
       case "pad_state":
         if (!(a instanceof String key) || key.isBlank())
@@ -1939,6 +2170,21 @@ final class PadSession implements AutoCloseable {
         return device.exec(str(a), b == null ? new Object[0] : list(b).toArray());
       case "device_query":
         return new ArrayList<Object>(device.query(str(a), b == null ? new Object[0] : list(b).toArray()));
+      case "device_watch": {
+        // host.device_watch(sql, fn) -> token: fn(rows) soon, and at every change to them;
+        // fn(nil, why) once if the query cannot be watched.
+        if (!(b instanceof Luau.Fn fn))
+          throw new IllegalArgumentException("device_watch(sql, fn)");
+        long[] token = new long[1];
+        token[0] = device.watch(str(a), (rows, why) -> watched(token, rows, why));
+        watching.put(token[0], new Watching(vm, fn));
+        return (double) token[0];
+      }
+      case "device_unwatch": {
+        long token = a instanceof Number n ? n.longValue() : 0;
+        unwatch(token);
+        return true;
+      }
       case "chat_info":
         return chatReplica == null ? null : chatReplica.info();
       case "chat_query": {

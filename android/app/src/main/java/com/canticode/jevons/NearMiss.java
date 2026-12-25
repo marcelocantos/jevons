@@ -41,6 +41,11 @@ final class NearMiss {
     return true;
   }
 
+  /** Whether one is on its way to be heard again, so that no other is taken up. */
+  boolean beingHeard() {
+    return current != null && current.taken;
+  }
+
   /** The module was told. If it did not ask for the audio, the audio is let go. */
   void told(Miss miss) {
     if (current == miss && !miss.taken)

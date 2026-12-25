@@ -218,7 +218,7 @@ func TestOpenSettlesAStopTheWatcherWouldMiss(t *testing.T) {
 		if auth != "Bearer "+share.Write {
 			t.Fatal("authorization did not match")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(patience):
 		t.Fatal("opening the service did not stop a share the watcher does not watch")
 	}
 }

@@ -3,4 +3,4 @@
 
 // Objective-C(++) the Swift side calls: the Luau bridge.
 #import "LuauVM.h"
-#import "Pad/PadSQL.h"
+#import "Pad/PadSchema.h"

@@ -11,6 +11,7 @@ endforeach()
 add_library(jevons_pad SHARED vm.cpp ${LUAU_SOURCES})
 target_include_directories(jevons_pad PRIVATE ${LUAU_INCLUDES})
 target_compile_features(jevons_pad PRIVATE cxx_std_17)
+target_link_libraries(jevons_pad PRIVATE log)
 target_compile_options(jevons_pad PRIVATE -O2 -Wall -Wextra)
 target_link_options(jevons_pad PRIVATE "-Wl,-z,max-page-size=16384")
 

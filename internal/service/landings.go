@@ -4,11 +4,14 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/marcelocantos/jevons/internal/conversation"
 )
 
 // A read-only import of the last release's chat databases.
@@ -70,6 +73,8 @@ func (l *session) send(a action, now, since int64) (status int, result any, at i
 		return status, result, now, err
 	}
 	s, id := l.user.service, a.Body.Key
+	// Replies spoken after this are answers again (voicebudget.go).
+	s.ownerTurn()
 	// The conversation has a single writer. Leave each pad readable while
 	// another exchange is at T3.
 	l.mu.Unlock()
@@ -83,7 +88,7 @@ func (l *session) send(a action, now, since int64) (status int, result any, at i
 	if m.what.T3 != "" && m.text == "" && m.replaced {
 		return 200, record{"message_id": m.what.T3}, m.what.At, nil
 	}
-	if m.thread != a.Body.Thread || m.text != a.Body.Text || m.pictures != strings.Join(a.Body.Attachments, "\n") || m.revises != a.Body.Of || m.was != a.Body.Was || m.topic != a.Body.Topic.ID || m.askHash != a.Body.Topic.AskHash || (m.option != a.Body.Option && (a.Body.Option != "" || m.what.T3 == "")) {
+	if m.thread != a.Body.Thread || m.binding != a.binding || m.text != a.Body.Text || m.pictures != strings.Join(a.Body.Attachments, "\n") || m.revises != a.Body.Of || m.was != a.Body.Was || m.topic != a.Body.Topic.ID || m.askHash != a.Body.Topic.AskHash || (m.option != a.Body.Option && (a.Body.Option != "" || m.what.T3 == "")) {
 		// Decide it, or it holds every later message in the conversation.
 		if m.what.Refused == "" && !m.replaced {
 			err = s.words.settle(id, landing{Refused: changedMessage})
@@ -97,13 +102,20 @@ func (l *session) send(a action, now, since int64) (status int, result any, at i
 		return 422, "This submission was withdrawn or replaced.", 0, nil
 	}
 	if m.attempted > 0 && m.topic == "" && (m.what.Refused == "" || m.what.Refused == unconfirmedMessage || m.what.Refused == unconfirmedPicture) {
-		if t3, err := l.prove(m); t3 != "" {
+		t3, err := l.prove(m)
+		switch {
+		case t3 != "":
 			at, err := s.record(m, t3)
 			if err != nil {
 				return 500, nil, 0, err
 			}
 			return 200, record{"message_id": t3}, at, nil
-		} else if err != nil || m.what.Refused == "" {
+		case s.keyed(m) && m.what.Refused == "" && err != nil:
+			// It can't be looked for yet: it waits.
+			return statusNotYet, nil, 0, nil
+		case s.keyed(m) && m.what.Refused == "":
+			// Not there: sending it again by name makes one copy at most.
+		case err != nil || m.what.Refused == "":
 			reason := unconfirmedMessage
 			if m.pictures != "" {
 				reason = unconfirmedPicture
@@ -129,7 +141,9 @@ func (l *session) send(a action, now, since int64) (status int, result any, at i
 		if prior.what.T3 != "" {
 			return 200, record{"message_id": prior.what.T3}, prior.what.At, s.words.settle(id, prior.what)
 		}
-		if prior.attempted > 0 {
+		// A refused grant never sent the message. Proving it through the
+		// revoked grant would prevent an explicit resend after a rebind.
+		if prior.attempted > 0 && (prior.binding == "" || prior.what.Refused != specialistUnavailable) {
 			t3, err := l.prove(prior)
 			if t3 != "" {
 				at, err := s.record(prior, t3)
@@ -144,18 +158,33 @@ func (l *session) send(a action, now, since int64) (status int, result any, at i
 		}
 		previous = prior.resends
 	}
-	if time.Since(time.UnixMilli(m.accepted)) >= forwardLimit || time.Since(time.UnixMilli(m.writtenAt)).Abs() >= forwardLimit {
+	keyed := s.redeliverable(m, time.UnixMilli(now))
+	if !keyed && m.attempted > 0 && s.keyed(m) {
+		// Too old to go out by itself; it may be in the thread.
+		return 422, unconfirmedMessage, 0, s.words.settle(id, landing{Refused: unconfirmedMessage})
+	}
+	if !keyed && (time.Since(time.UnixMilli(m.accepted)) >= forwardLimit || time.Since(time.UnixMilli(m.writtenAt)).Abs() >= forwardLimit) {
 		reason := "This message is no longer recent. Check it before sending again."
 		return 422, reason, 0, s.words.settle(id, landing{Refused: reason})
 	}
-	if m.behind {
+	// An edit waits for the words it rewords, and for nothing else.
+	if m.awaited {
 		return statusNotYet, nil, 0, nil
+	}
+	// What was written before a new message is tried first, so that words
+	// held up together still arrive in order. Whatever T3 makes of them,
+	// this one goes next.
+	if m.attempted == 0 && m.thread == s.config.Thread {
+		l.withT3(func(client *conversation.Client) { s.sendEarlier(context.Background(), client, m, a.tried) })
+		if m, err = s.words.read(id); err != nil {
+			return 500, nil, 0, err
+		}
 	}
 	a.requestID = m.request
 
 	// A known result always wins. Otherwise expire even if another
 	// pairing is busy or a previous attempt never reached the network.
-	if since != 0 && (now < since || now-since >= forwardLimit.Milliseconds()) {
+	if !keyed && since != 0 && (now < since || now-since >= forwardLimit.Milliseconds()) {
 		reason := unconfirmedMessage
 		if len(a.Body.Attachments) > 0 {
 			reason = unconfirmedPicture
@@ -168,8 +197,17 @@ func (l *session) send(a action, now, since int64) (status int, result any, at i
 	switch {
 	case err != nil || status == statusNotYet || status >= 500:
 	case status/100 == 2:
-		at, err = s.record(m, fmt.Sprint(result.(record)["message_id"]))
+		if at, err = s.record(m, fmt.Sprint(result.(record)["message_id"])); err == nil {
+			err = s.words.passedOver(id)
+		}
 	default:
+		// A refusal of a second try says nothing of the first.
+		if m.attempted > 0 && m.topic == "" {
+			if t3, _ := l.prove(m); t3 != "" {
+				at, err = s.record(m, t3)
+				return 200, record{"message_id": t3}, at, err
+			}
+		}
 		err = s.words.settle(id, landing{Refused: refusal(status, result)})
 	}
 	return status, result, at, err

@@ -4,7 +4,6 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -142,17 +141,12 @@ type secretWorld struct {
 	home   string
 	token  string
 	l      *session
-	logged *bytes.Buffer
+	logged *syncBuffer
 }
 
 func newSecretWorld(t *testing.T, scopes []string) *secretWorld {
-	w := &secretWorld{t: t, t3: &fakeSecretT3{t: t, status: map[string]string{"card-1": "pending"}, answered: map[string]map[string]string{}}, logged: &bytes.Buffer{}}
-	var logMu sync.Mutex
-	log.SetOutput(writerFunc(func(p []byte) (int, error) {
-		logMu.Lock()
-		defer logMu.Unlock()
-		return w.logged.Write(p)
-	}))
+	w := &secretWorld{t: t, t3: &fakeSecretT3{t: t, status: map[string]string{"card-1": "pending"}, answered: map[string]map[string]string{}}, logged: &syncBuffer{}}
+	log.SetOutput(w.logged)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	backend := httptest.NewServer(http.HandlerFunc(w.t3.serve))
 	t.Cleanup(backend.Close)
@@ -395,7 +389,7 @@ func TestSecretCardTakesOneAnswerAtATime(t *testing.T) {
 		}
 	case <-w.t3.arrived:
 		t.Error("the second answer reached T3")
-	case <-time.After(2 * time.Second):
+	case <-time.After(patience):
 		// Without the book's lock it queues behind the first, in the client.
 		t.Error("the second answer was not turned away")
 	}

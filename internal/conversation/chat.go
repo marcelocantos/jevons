@@ -19,11 +19,19 @@ type Item struct {
 	UpdatedAt                                                               time.Time
 	// Attachments is what a thread read says was sent with the message.
 	// Empty when the read does not include them.
-	Attachments []struct{ Type, ID string }
+	Attachments []Attachment
+}
+
+// Attachment is one thing sent with a message.
+type Attachment struct {
+	Type, ID, Name, MimeType string
+	// ContextID is what the message's text calls it (t3-context://…).
+	ContextID string
 }
 type Page struct {
 	Thread struct {
 		ThreadID, Title, ActiveRunID string
+		UpdatedAt                    time.Time
 		PendingRequestCount          int
 	}
 	Items           []Item
@@ -189,6 +197,14 @@ func (c *Client) OwnerInputPending(ctx context.Context, thread string) (bool, er
 }
 
 func (c *Client) Send(ctx context.Context, thread, requestID, body string) (Receipt, error) {
+	return c.SendChecked(ctx, thread, requestID, body, nil)
+}
+
+// ErrThreadUnavailable is returned before a mutating call can be made.
+var ErrThreadUnavailable = errors.New("the conversation is no longer available")
+
+// SendChecked checks a revocable authorization after reading pending input.
+func (c *Client) SendChecked(ctx context.Context, thread, requestID, body string, allowed func() bool) (Receipt, error) {
 	var result Receipt
 	if thread == "" || requestID == "" || strings.TrimSpace(body) == "" {
 		return result, errors.New("incomplete message")
@@ -198,7 +214,7 @@ func (c *Client) Send(ctx context.Context, thread, requestID, body string) (Rece
 	if pending, err := c.OwnerInputPending(ctx, thread); err != nil || pending {
 		mode = "queue"
 	}
-	err := c.CallTool(ctx, "t3_thread_send", map[string]any{"threadId": thread, "message": body, "mode": mode, "clientRequestId": requestID}, &result)
+	err := c.CallToolChecked(ctx, "t3_thread_send", map[string]any{"threadId": thread, "message": body, "mode": mode, "clientRequestId": requestID}, &result, allowed)
 	if err != nil {
 		return Receipt{}, fmt.Errorf("message delivery unconfirmed: %w", err)
 	}

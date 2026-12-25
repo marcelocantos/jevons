@@ -39,8 +39,7 @@ def labels(snapshot):
             if used is None and window["remaining_percent"] is not None:
                 used = 100 - window["remaining_percent"]
             if used is not None:
-                name = {"weekly": "week", "monthly": "month"}.get(window["name"], window["name"])
-                yield f'{provider} {window["model"] or name} {math.floor(used + 0.5)}%'
+                yield f'{provider} {window["label"]} {math.floor(used + 0.5)}%'
 
 
 def labelled(prefix, words):

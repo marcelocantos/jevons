@@ -4,7 +4,6 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	_ "embed"
 	"encoding/base64"
@@ -16,11 +15,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/coder/websocket"
 	"github.com/marcelocantos/jevons/internal/padmod"
@@ -59,19 +58,22 @@ func (l *session) BundleJourney(home string, resume bool) error {
 }
 
 type action struct {
-	writtenAt    int64
 	requestID    string
+	binding      string
+	tried        map[string]bool // earlier messages this exchange has already tried
 	Method, Path string
 	Body         struct {
-		Text, Thread, Of, Was, Key, ID, Message, Setting, Voice, Option, Ask string
-		Data, Handle, Crop                                                   string
-		Spoken                                                               bool
-		Attachments                                                          []string
-		AskHash                                                              string `json:"ask_hash"`
-		Value                                                                any
-		At                                                                   int64
-		Adopt                                                                bool
-		Speaker                                                              *bool `json:"speaker"` // the speaker was on as the words were written; nil when not known
+		Text, Thread, Of, Was, Key, ID, Message, Setting, Voice, Option, Ask, Grant string
+		Data, Handle, Crop                                                          string
+		// Grant names the grant a relayed clip (POST /v1/speech) retries.
+		Sample      bool
+		Spoken      bool
+		Attachments []string
+		AskHash     string `json:"ask_hash"`
+		Value       any
+		At          int64
+		Adopt       bool
+		Speaker     *bool `json:"speaker"` // the speaker was on as the words were written; nil when not known
 		// About is the card selected when the words were written (a message
 		// that is not an answer), by id and by the name it had.
 		About struct {
@@ -123,7 +125,7 @@ func (l *session) seed() error {
 		l.messages = history
 	}
 	l.topics = []record{
-		{"id": "walk", "badge": "Sunday", "title": "Sunday walk", "state": "waiting_on_owner", "ask_hash": "walk-1", "ask": "Where shall we start?", "options": []record{
+		{"id": "walk", "badge": "Sunday", "title": "Sunday walk", "state": "waiting_on_owner", "ask_hash": "walk-1", "ask": "Where shall we start?", "symbol": "🥾", "options": []record{
 			{"label": "Start with the riverside loop and meet beside the boathouse before lunch", "send": "Meet by the river."},
 			{"label": "Start with the riverside loop and meet under the bridge after lunch", "send": "Meet under the bridge."},
 		}},
@@ -131,6 +133,28 @@ func (l *session) seed() error {
 	}
 	l.voice = record{"rev": 0}
 	l.feed.source.Topics = l.topics
+	// Whose account an outside app's links open in, for a journey on a device
+	// that has that account (JEVONS_LAB_APP_ACCOUNTS: app_accounts' JSON object).
+	var accounts map[string]string
+	if json.Unmarshal([]byte(os.Getenv("JEVONS_LAB_APP_ACCOUNTS")), &accounts) == nil {
+		l.feed.apps, _ = appAccounts(accounts)
+	}
+	// The apps a link may start, for a journey on a device that has one
+	// (JEVONS_LAB_LAUNCH_APPS: links.launch's JSON object): a card with a
+	// link to each, by the words a try card gives it.
+	var launch map[string]any
+	if json.Unmarshal([]byte(os.Getenv("JEVONS_LAB_LAUNCH_APPS")), &launch) == nil && len(launch) > 0 {
+		l.feed.source.Links = record{"launch": launch}
+		launchApps(l.feed.source.Links, nil)
+		listed, _ := l.feed.source.Links["launch"].(record)
+		var links []record
+		for _, name := range slices.Sorted(maps.Keys(listed)) {
+			title, _ := listed[name].(map[string]any)["name"].(string)
+			links = append(links, record{"label": "Open " + title, "url": launchLinkPrefix + name})
+		}
+		l.topics = append(l.topics, record{"id": "game", "title": "Try the game", "state": "in_progress", "ask_hash": "game-1", "summary": "A build to try.", "links": links})
+		l.feed.source.Topics = l.topics
+	}
 	l.feed.revision++
 	if err := l.projectTopics(); err != nil {
 		return err
@@ -148,7 +172,9 @@ func (l *session) seed() error {
 //
 //	answer <id>
 //	snooze <id>
+//	retire <id>
 //	ask <id> <title> | <body>
+//	options <id> <JSON array of choices>
 //	release
 //	hold
 //	thread <id>
@@ -156,11 +182,17 @@ func (l *session) seed() error {
 //	finish-reply
 //	say <file>
 //	detail <id> <file>
+//	drawing <id> [<document>...]
 //	badges <label>|<label>|... (a leading * marks a theme)
 //	warning [detail] (no detail clears it)
 //	secret <item> <label> | <reason> | [*]name:label,...
 //	secret-cancel <item>
 //	secret-answered <item>
+//	show <address> (a place in the app, as pad_open asks for one)
+//	expert <new id> <title> (a topic with an expert's thread behind it)
+//	needs-presence <id> <context> (the topic file's needs_presence; no context takes it off)
+//	heard [keep] (logs the drive's record as jevons pad heard reads it, as JSON)
+//	presence-reports (logs what the pad says of where the owner is)
 //
 // hold takes the conversation's row away, as before the service first read
 // it, until release. say puts a file's words in the agent's reply after the
@@ -176,6 +208,20 @@ func (l *session) Control(line string) error {
 	cmd, rest, _ := strings.Cut(strings.TrimSpace(line), " ")
 	rest = strings.TrimSpace(rest)
 	switch cmd {
+	case "outage":
+		// As a restart of the service: the dictation it relays dies with it,
+		// and nothing is answered until the duration has passed (LabOutages).
+		d, err := time.ParseDuration(rest)
+		if err != nil || d <= 0 || d > 5*time.Minute {
+			return errors.New("outage <duration up to 5m>")
+		}
+		l.labOutage = time.Now().Add(d)
+		if l.listen != nil {
+			l.listen.close()
+			l.listen = nil
+		}
+		log.Printf("lab: outage for %s", d)
+		return nil
 	case "refuse-chat":
 		l.labRefusals = 3
 		l.chat.watch.interrupt()
@@ -200,12 +246,89 @@ func (l *session) Control(line string) error {
 		if err := l.feed.replaceContext(id, false, items); err != nil {
 			return err
 		}
+	case "stepup-off", "stepup-on", "stepup-forget":
+		return l.labStepUpControl(cmd)
 	case "secret", "secret-cancel", "secret-answered":
 		return l.labSecretControl(cmd, rest)
 	case "practice":
 		return l.labPracticeCommand(rest)
 	case "applet":
 		return l.labAppletControl(rest)
+	case "open", "open-ask":
+		// The same request `jevons open` makes, or an agent's tool
+		// (open-ask), for the lab's own pad.
+		state := openRequested
+		if cmd == "open-ask" {
+			state = openAsked
+		}
+		r, err := l.newOpen(Device{ID: "lab", Name: "Lab"}, rest, state, time.Now())
+		if err == nil {
+			log.Printf("lab: open request %s for %s", r.ID, r.Host)
+		}
+		return err
+	case "show":
+		// The request pad_open makes (padshow.go), for the lab's own pad.
+		address, problem := padAddress(rest)
+		if problem != "" {
+			return errors.New(problem)
+		}
+		r, err := l.newOpen(Device{ID: "lab", Name: "Lab"}, padAddressScheme+address, openShow, time.Now())
+		if err == nil {
+			log.Printf("lab: show request %s for %s", r.ID, r.Host)
+		}
+		return err
+	case "expert":
+		// A topic with an expert's thread behind it, as the trusted topics
+		// file binds one: the pad marks such a card apart from the others.
+		id, title, ok := strings.Cut(rest, " ")
+		title = strings.TrimSpace(title)
+		if !ok || id == "" || title == "" || l.labTopic(id) != nil {
+			return errors.New("expert <new id> <title>")
+		}
+		l.feed.source.Topics = append(l.feed.source.Topics, record{
+			"id": id, "title": title, "badge": title, "state": "in_progress", "summary": "An expert’s thread is behind this card.",
+			"specialist": specialistBinding{ID: "lab-expert-" + id, Title: title, Model: "lab", Provider: "lab", Key: digest(id)},
+		})
+	case "needs-presence":
+		// The topic file's needs_presence, for the lab's own card: the car
+		// screen counts the cards that need the car (car.luau).
+		id, context, _ := strings.Cut(rest, " ")
+		t := l.labTopic(id)
+		if t == nil {
+			return fmt.Errorf("no topic %s", id)
+		}
+		if context = strings.TrimSpace(context); context == "" {
+			delete(t, needsPresence)
+		} else {
+			t[needsPresence] = context
+		}
+	case "heard":
+		// (A lab has no local socket for `jevons pad heard` to ask.)
+		d := HeardDrive{DeviceID: "lab", Name: "Lab", Connected: true}
+		if err := l.readHeard(&d, rest == "keep", time.Now()); err != nil {
+			return err
+		}
+		said, err := json.Marshal([]HeardDrive{d})
+		if err != nil {
+			return err
+		}
+		log.Printf("lab: heard %s", said)
+		return nil
+	case "presence-reports":
+		// What the lab's pad says of where the owner is, as its device
+		// database holds it now: a line each for a journey to read. (The lab
+		// has no presence store to copy them into.)
+		if !l.hasTable(l.device, "presence_report") {
+			log.Printf("lab: presence report: the pad has no such table yet")
+			return nil
+		}
+		for r := range l.device.db.Rows("SELECT context, source, state, signal FROM presence_report ORDER BY context, source") {
+			if err := r.Err(); err != nil {
+				return err
+			}
+			log.Printf("lab: presence report %s %s %s %s", logField(r.Text(0)), logField(r.Text(1)), logField(r.Text(2)), logField(r.Text(3)))
+		}
+		return nil
 	case "answer":
 		t := l.labTopic(rest)
 		if t == nil {
@@ -213,6 +336,11 @@ func (l *session) Control(line string) error {
 		}
 		delete(t, "snoozed_until")
 		t["answered"] = true
+	case "retire":
+		if l.labTopic(rest) == nil {
+			return fmt.Errorf("no topic %s", rest)
+		}
+		l.feed.source.Topics = slices.DeleteFunc(slices.Clone(l.feed.source.Topics), func(t record) bool { return t["id"] == rest })
 	case "snooze":
 		t := l.labTopic(rest)
 		if t == nil {
@@ -237,6 +365,18 @@ func (l *session) Control(line string) error {
 		} else {
 			l.feed.source.Topics = append(l.feed.source.Topics, topic)
 		}
+	case "options":
+		id, choices, _ := strings.Cut(rest, " ")
+		topic := l.labTopic(id)
+		if topic == nil {
+			return fmt.Errorf("no topic %s", id)
+		}
+		var options []record
+		if err := json.Unmarshal([]byte(choices), &options); err != nil {
+			return fmt.Errorf("options: %w", err)
+		}
+		topic["options"] = options
+		topic["ask_hash"] = questionHash(topic)
 	case "release":
 		if l.labPause != nil {
 			close(l.labPause)
@@ -316,7 +456,28 @@ func (l *session) Control(line string) error {
 		if err := l.chat.db.Exec("DELETE FROM thread"); err != nil {
 			return err
 		}
-		return l.chat.db.Exec("DELETE FROM conversation")
+		return nil
+	case "speech-file":
+		clip, err := os.ReadFile(rest)
+		if err != nil {
+			return err
+		}
+		l.labSpeech = clip
+		return nil
+	case "reply-text":
+		words, err := os.ReadFile(rest)
+		if err != nil {
+			return err
+		}
+		l.labReplyText = string(words)
+		return nil
+	case "mac-off":
+		l.labMacOff = true
+		return l.writeChat()
+	case "mac-dictation":
+		// The Mac taking dictation (macmic.go), as a journey says it.
+		l.labDictating = rest == "on"
+		return l.writeCapability()
 	case "hold-reply":
 		l.labHeldReply = l.conversation()
 		return nil
@@ -332,18 +493,24 @@ func (l *session) Control(line string) error {
 		}
 		l.labOthers[thread] = finishHeld(l.labOthers[thread])
 		return nil
-	case "say":
+	case "say", "say-new":
+		// say writes one reply, and writes it again as an amendment of it;
+		// say-new adds another, a reply of its own.
 		words, err := os.ReadFile(rest)
 		if err != nil {
 			return err
 		}
+		id := "said"
+		if cmd == "say-new" {
+			id = fmt.Sprintf("said%d", len(l.messages))
+		}
 		for _, m := range l.messages {
-			if m["message_id"] == "said" {
+			if m["message_id"] == id {
 				m["text"] = string(words)
 				return l.writeChat()
 			}
 		}
-		l.messages = append(l.messages, record{"from": "agent", "id": "isaid", "message_id": "said", "text": string(words), "position": len(l.messages), "at": labAt(0)})
+		l.messages = append(l.messages, record{"from": "agent", "id": "i" + id, "message_id": id, "text": string(words), "position": len(l.messages), "at": labAt(0)})
 		return l.writeChat()
 	case "detail":
 		id, file, _ := strings.Cut(rest, " ")
@@ -356,6 +523,26 @@ func (l *session) Control(line string) error {
 			return err
 		}
 		t["detail"] = string(words)
+	case "drawing":
+		// As the Overseer's record attaching an Otherapp document to a
+		// topic (docs/design/topic-drawings.md), or several; no document takes
+		// them off.
+		f := strings.Fields(rest)
+		if len(f) == 0 {
+			return errors.New("drawing <id> [<document>...]")
+		}
+		t := l.labTopic(f[0])
+		if t == nil {
+			return fmt.Errorf("no topic %s", f[0])
+		}
+		delete(t, "drawings")
+		if len(f) > 1 {
+			docs := make([]any, 0, len(f)-1)
+			for _, doc := range f[1:] {
+				docs = append(docs, map[string]any{"doc": doc})
+			}
+			t["drawings"] = docs
+		}
 	case "thread":
 		if rest == "" {
 			return errors.New("thread <id>")
@@ -395,14 +582,36 @@ func (l *session) writeChat() error {
 	if messages == nil {
 		messages = []record{}
 	}
-	page := record{"configured": true, "edits": true, "thread_id": l.conversation(), "title": "Jevons", "messages": messages, "next": len(messages) - 1, "running": l.labHeldReply == l.conversation(), "voice": l.voice}
-	if err := l.chat.db.Exec("INSERT INTO conversation(pk,value) VALUES(1,?) ON CONFLICT(pk) DO UPDATE SET value=excluded.value", encoded(page)); err != nil {
-		return err
-	}
 	if err := l.writeVoiceSettings(); err != nil {
 		return err
 	}
-	return l.writeFacts(threadFacts{ID: l.conversation(), Title: "Jevons", Running: l.labHeldReply == l.conversation(), Editable: true}, messages)
+	if err := l.writeCapability(); err != nil {
+		return err
+	}
+	if err := l.writeOpenOnMac(); err != nil {
+		return err
+	}
+	if err := l.writeFacts(threadFacts{ID: l.conversation(), Title: "Jevons", Running: l.labHeldReply == l.conversation(), Editable: true}, messages); err != nil {
+		return err
+	}
+	sent := map[string]sentTopic{}
+	for _, m := range messages {
+		if t, ok := m["lab_topic"].(record); ok {
+			id, _ := m["message_id"].(string)
+			topic, _ := t["topic"].(string)
+			name, _ := t["name"].(string)
+			ref, _ := t["ref"].(string)
+			if name == "" {
+				name = topic
+			}
+			sent[id] = sentTopic{Topic: topic, Name: name, Ref: ref}
+		}
+	}
+	l.sentTopics = sent
+	if err := l.writeMessageTopics(); err != nil {
+		return err
+	}
+	return l.noteReplyImages(messages)
 }
 
 func (l *session) consume() (problem error) {
@@ -433,6 +642,7 @@ func (l *session) consume() (problem error) {
 			return err
 		}
 		l.observeBundle()
+		l.observeWakeAddress()
 		if err := l.keepPower(); err != nil {
 			log.Printf("power sample: %v", err)
 		}
@@ -448,6 +658,10 @@ func (l *session) consume() (problem error) {
 		if err := l.writeLearnedTerms(); err != nil {
 			log.Printf("learned terms: %v", err)
 		}
+		// What the recogniser wrote, kept beside what was sent: optional too.
+		if err := l.takeDictationEvidence(); err != nil {
+			log.Print("could not keep dictation evidence")
+		}
 		if learned || removed {
 			// The other devices' databases, outside this session's lock.
 			go l.user.service.shareLearnedTerms()
@@ -455,6 +669,15 @@ func (l *session) consume() (problem error) {
 		if err := l.observeView(); err != nil {
 			return err
 		}
+		if err := l.observeUse(); err != nil {
+			log.Printf("pad use: %v", err)
+		}
+	}
+	// A device's facts came: a send waiting on it may go on (holdWhenAway).
+	l.lastDevice = time.Now()
+	// And what it says of a request to open a page settles that request.
+	if err := l.settleOpens(time.Now()); err != nil {
+		log.Printf("open requests: %v", err)
 	}
 	var ids []string
 	acks := map[string]bool{}
@@ -465,28 +688,13 @@ func (l *session) consume() (problem error) {
 		acks[r.Text(0)] = true
 	}
 	requests := map[string]string{}
-	written := map[string]int64{}
-	for r := range l.device.db.Rows("SELECT key,value,at FROM pad_state WHERE key LIKE 'request/%' ORDER BY pk") {
+	for r := range l.device.db.Rows("SELECT key,value FROM pad_state WHERE key LIKE 'request/%' ORDER BY pk") {
 		if err := r.Err(); err != nil {
 			return err
 		}
 		id := strings.TrimPrefix(r.Text(0), "request/")
 		requests[id] = r.Text(1)
-		written[id] = r.Int64(2)
 		ids = append(ids, id)
-	}
-	edits := map[string]action{}
-	var order []action
-	for _, id := range ids {
-		var a action
-		if !acks[id] && json.Unmarshal([]byte(requests[id]), &a) == nil && (a.Path == "/v1/thread/edit" || a.Path == "/v1/thread/send") && a.Body.Key != "" {
-			a.writtenAt = written[id]
-			edits[a.Body.Key] = a
-			order = append(order, a)
-		}
-	}
-	if err := l.keepEdits(order); err != nil {
-		return err
 	}
 	for id := range acks {
 		if _, present := requests[id]; !present {
@@ -503,10 +711,10 @@ func (l *session) consume() (problem error) {
 		status, result := 400, any("Invalid request.")
 		if json.Unmarshal([]byte(requests[id]), &a) == nil {
 			var err error
-			if _, edit := edits[a.Body.Key]; edit && l.user != nil && (a.Path == "/v1/thread/edit" || a.Path == "/v1/thread/send") {
-				status, result, _, err = l.send(a, time.Now().UnixMilli(), 0)
-			} else {
+			if requestable(a.Method, a.Path) {
 				status, result, err = l.execute(a)
+			} else {
+				status, result = 404, "This action is unavailable."
 			}
 			if err != nil {
 				path, _, _ := strings.Cut(a.Path, "?")
@@ -518,16 +726,6 @@ func (l *session) consume() (problem error) {
 				log.Printf("updating picture: %v", err)
 				status, result = 422, "Couldn't update this picture. Try again."
 			}
-		}
-		if status == statusNotYet {
-			// Older bundles send and edit through request rows. They
-			// have no landing to carry the forwarding deadline.
-			key := digest(l.deviceID() + "\x00" + a.Body.Key)
-			if wait := l.sendRetry[key]; !wait.since.IsZero() && time.Since(wait.since) < forwardLimit {
-				continue
-			}
-			delete(l.sendRetry, key)
-			status, result = 422, unconfirmedMessage
 		}
 		if err := l.chat.db.Exec("INSERT INTO ack(id,status,result) VALUES(?,?,?)", id, status, encoded(result)); err != nil {
 			return err
@@ -545,12 +743,46 @@ func (l *session) consume() (problem error) {
 	} else if changed && l.reactionsChanged != nil {
 		l.reactionsChanged()
 	}
+	if changed, err := l.takeCommandNotes(); err != nil {
+		return err
+	} else if changed && l.commandsChanged != nil {
+		l.commandsChanged()
+	}
+	if changed, err := l.takeParkedDrafts(); err != nil {
+		return err
+	} else if changed && l.parkedChanged != nil {
+		l.parkedChanged()
+	}
 	if changed, err := l.takeCarMarks(); err != nil {
 		return err
 	} else if changed && l.carsChanged != nil {
 		l.carsChanged()
 	}
+	// Where this pad says the owner is (a car's Bluetooth connected to it),
+	// into the service's store: the cards that wait for it follow by
+	// themselves (holds.go).
+	if err := l.takePresenceReports(); err != nil {
+		return err
+	}
 	if err := l.takePractice(); err != nil {
+		return err
+	}
+	if err := l.takeVoiceBudget(time.Now()); err != nil {
+		return err
+	}
+	// The voice's control plane (voicefacts.go): the owner's choices made
+	// here, what the pad wants said, how its own fetches came out, and what
+	// the service can do, as this pad's rows.
+	if err := l.takeVoiceSettings(); err != nil {
+		return err
+	}
+	if err := l.takeSpeechWishes(time.Now()); err != nil {
+		return err
+	}
+	if err := l.takeSpeechFetches(time.Now()); err != nil {
+		return err
+	}
+	if err := l.writeCapability(); err != nil {
 		return err
 	}
 	if changed, err := l.takeRemembered(); err != nil {
@@ -561,6 +793,13 @@ func (l *session) consume() (problem error) {
 		}
 		go l.user.service.shareRemembered()
 	}
+	// What this device's Settings holds, for the Mac to read at any time (padsettings.go).
+	if err := l.takePadSettings(time.Now()); err != nil {
+		return err
+	}
+	if l.user != nil {
+		l.user.service.keepGlobalSettings(time.Now())
+	}
 	if changed, err := l.takeLocation(time.Now()); err != nil {
 		return err
 	} else if changed && l.locationChanged != nil {
@@ -569,13 +808,46 @@ func (l *session) consume() (problem error) {
 	if err := l.takeTopicFacts(); err != nil {
 		return err
 	}
+	if err := l.takeSpecialistChoices(); err != nil {
+		return err
+	}
+	// Before the taps: a tap on Run on Mac is checked against the key this
+	// device enrolled, which may have arrived in the same sync.
+	if err := l.takeStepUp(); err != nil {
+		return err
+	}
+	// After step-up, for the same reason: a send is checked against the key
+	// this device enrolled.
+	if err := l.takeOutbound(); err != nil {
+		return err
+	}
+	if err := l.takeTerminalRequests(time.Now()); err != nil {
+		return err
+	}
+	if err := l.takeBrowseRequests(time.Now()); err != nil {
+		return err
+	}
+	if err := l.takePlayRequests(time.Now()); err != nil {
+		return err
+	}
+	if err := l.takeRevokeRequests(time.Now()); err != nil {
+		return err
+	}
 	if err := l.forwardOwnerMessages(time.Now()); err != nil {
 		return err
 	}
 	if err := l.logDictationTimes(); err != nil {
 		return err
 	}
-	return l.relayPadVoice(time.Now())
+	if changed, err := l.noteOwnerWords(); err != nil {
+		return err
+	} else if changed {
+		go l.user.service.shareReplies()
+	}
+	if err := l.relayPadVoice(time.Now()); err != nil {
+		return err
+	}
+	return l.relayPadExits()
 }
 
 func (l *session) execute(a action) (int, any, error) {
@@ -588,55 +860,15 @@ func (l *session) execute(a action) (int, any, error) {
 	b := a.Body
 	path, _, _ := strings.Cut(a.Path, "?")
 	switch a.Method + " " + path {
-	case "GET /v1/recognition/status":
-		if l.live != nil {
-			return 200, l.live.withRecognitionLists(l.live.recognitionStatus()), nil
-		}
-		return 200, builtinRecognition.withRecognitionLists(record{"available": true, "provider": "soniox", "name": "Soniox"}), nil
-	case "GET /v1/speech/status":
-		if l.live != nil && l.hearing == nil {
-			google := voice.Google{}
-			return 200, record{"available": true, "name": google.VoiceLabel(google.DefaultVoice()), "provider": google.Name(), "voice": google.DefaultVoice()}, nil
-		}
-		return 200, record{"available": true, "provider": "Lab", "voice": "silent"}, nil
-	case "GET /v1/speech/voices":
-		if l.live != nil && l.hearing == nil {
-			var voices []record
-			for _, v := range (voice.Google{}).Voices() {
-				voices = append(voices, record{"id": v, "name": voice.Google{}.VoiceLabel(v)})
-			}
-			return 200, record{"voices": voices}, nil
-		}
-		return 200, record{"voices": []record{{"id": "silent", "name": "Silent"}}}, nil
-	case "POST /v1/speech/words":
-		return 200, record{"text": "Both routes finish by the river."}, nil
 	case "POST /v1/speech", "POST /v1/speech/sample":
 		if l.live != nil && l.hearing == nil {
-			return l.liveSpeech(path == "/v1/speech/sample", b.Thread, b.Message, b.Voice)
+			return l.liveSpeech(path == "/v1/speech/sample", b.Thread, b.Message, b.Voice, b.Grant)
 		}
-		return 200, record{"data": base64.StdEncoding.EncodeToString(silence), "mime": "audio/mpeg"}, nil
-	case "POST /v1/voice/settings":
-		if b.Setting == "" || b.Setting == "rev" {
-			return 400, "Unknown setting.", nil
+		clip := silence
+		if l.labSpeech != nil {
+			clip = l.labSpeech
 		}
-		if _, ok := l.voice[b.Setting]; !ok || !b.Adopt {
-			l.voice[b.Setting] = b.Value
-			l.voice["rev"] = l.voice["rev"].(int) + 1
-		}
-		return 200, record{"voice": l.voice}, l.writeChat()
-	case "GET /v1/topics":
-		return 200, record{"configured": true, "version": fmt.Sprint(l.version), "topics": l.topics}, nil
-	case "POST /v1/topics/answer":
-		for _, t := range l.feed.source.Topics {
-			if t["id"] == b.ID {
-				t["answered"] = true
-				l.invalidateTopics()
-				return 200, record{}, l.projectTopics()
-			}
-		}
-		return 404, "Topic is no longer available.", nil
-	case "POST /v1/topics/select", "POST /v1/topics/deselect", "POST /v1/topics/snooze", "POST /v1/topics/wake":
-		return l.legacyTopic(a)
+		return 200, record{"data": base64.StdEncoding.EncodeToString(clip), "mime": "audio/mpeg"}, nil
 	case "POST /v1/thread/send", "POST /v1/thread/edit":
 		if len(b.Attachments) > 0 && (path != "/v1/thread/send" || b.Topic.ID != "") {
 			return 422, "An image cannot be sent with this.", nil
@@ -691,6 +923,15 @@ func (l *session) execute(a action) (int, any, error) {
 		}
 		n := len(l.messages)
 		m := record{"from": "owner", "text": b.Text, "id": fmt.Sprint("i", n), "position": n, "message_id": id, "at": labAt(0)}
+		if path == "/v1/thread/send" {
+			// What the service reads back from T3's copy (padTopic): the card
+			// it was written about, if any.
+			about := ""
+			if validID(b.About.ID) {
+				about = b.About.ID
+			}
+			m["lab_topic"] = record{"topic": about, "name": cardName(b.About.Name), "ref": messageRef("lab", b.Key)}
+		}
 		if len(b.Attachments) > 0 {
 			var pictures []any
 			for _, name := range b.Attachments {
@@ -716,8 +957,14 @@ func (l *session) execute(a action) (int, any, error) {
 				after = labLaterBy
 			}
 			l.answerInBurst(n+1, after)
+		} else if path == "/v1/thread/send" && strings.Contains(b.Text, labReplyLong) {
+			l.answerAtLength(n + 1)
 		} else if path == "/v1/thread/send" && l.labHeldReply != l.conversation() {
-			l.messages = append(l.messages, labReply(n+1))
+			reply := labReply(n + 1)
+			if l.labReplyText != "" {
+				reply["text"] = l.labReplyText
+			}
+			l.messages = append(l.messages, reply)
 		}
 		if err := l.writeChat(); err != nil {
 			return 500, nil, err
@@ -732,6 +979,28 @@ func (l *session) execute(a action) (int, any, error) {
 		return l.dropImage(b.Handle)
 	}
 	return 404, "Unavailable in the lab.", nil
+}
+
+// LabOutages answers nothing while a lab outage lasts (lab control
+// "outage <duration>"): each request's connection is dropped unanswered, as
+// a service that is restarting would. Only synthetic lab sessions use it.
+func LabOutages(lab *session, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lab.mu.Lock()
+		out := time.Now().Before(lab.labOutage)
+		lab.mu.Unlock()
+		if out {
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			http.Error(w, "restarting", http.StatusServiceUnavailable)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // InterruptFirstSync tests transport recovery without altering either
@@ -813,7 +1082,7 @@ func (l *session) UseLiveVoice(root string) error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.live = &Server{registry: Registry{Root: root}, config: Config{Thread: labThread, Soniox: soniox, Speech: speech, DailySeconds: 600, MonthlyCharacters: 20000}}
+	l.live = &Server{registry: Registry{Root: root}, config: Config{Thread: labThread, Soniox: soniox, Speech: speech}}
 	l.storeBrief()
 	return nil
 }
@@ -871,6 +1140,44 @@ func (l *session) answerInBurst(from int, after time.Duration) {
 	}()
 }
 
+// A message holding labReplyLong has the lab answer it with one reply that
+// is written a part at a time, as a reply arrives in a real conversation, to
+// labLongParts headings: taller than any pad's view
+// (scripts/android_scroll_end_journey.py).
+const (
+	labReplyLong = "Answer at length"
+	labLongParts = 30
+	labLongGap   = 250 * time.Millisecond
+)
+
+// answerAtLength adds the long reply at position at and grows it. The caller
+// holds l.mu. Messages that come while it is written follow it.
+func (l *session) answerAtLength(at int) {
+	text := "The long answer starts here."
+	reply := func(live bool) record {
+		m := record{"from": "agent", "id": fmt.Sprint("i", at), "message_id": fmt.Sprint("a", at), "position": at,
+			"run": fmt.Sprint("lab-run-", at), "at": labAt(0), "text": text}
+		if live {
+			m["live"] = true
+		}
+		return m
+	}
+	l.messages = append(l.messages, reply(true))
+	go func() {
+		for part := 1; part <= labLongParts; part++ {
+			time.Sleep(labLongGap)
+			text += fmt.Sprintf("\n\n## Part %d of the long answer\nWhat part %d says.", part, part)
+			l.mu.Lock()
+			l.messages[at] = reply(part < labLongParts)
+			err := l.writeChat()
+			l.mu.Unlock()
+			if err != nil {
+				return // closed
+			}
+		}
+	}()
+}
+
 // During hold-reply each send starts a separate synthetic run. Finish
 // them together so a pad returning to this thread sees every answer.
 func finishHeld(messages []record) []record {
@@ -895,20 +1202,15 @@ func labReply(position int) record {
 const labThread = "mac-lab"
 
 // liveSpeech is the relayed hosted voice, in the lab with live providers.
-func (l *session) liveSpeech(sample bool, thread, message, chosen string) (int, any, error) {
+func (l *session) liveSpeech(sample bool, thread, message, chosen, grant string) (int, any, error) {
 	req := &credentialRequest{Kind: "speech", Thread: thread, Message: message, Sample: sample, Voice: chosen}
 	words, voiceID := l.speechRequest(req, labThread)
-	if words == "" || !(voice.Google{}).VoiceValid(voiceID) ||
-		!(l.live.grants.counted("lab", voiceID, words) || l.live.reserve(0, utf8.RuneCountInString(words))) {
+	if words == "" || !(voice.Google{}).VoiceValid(voiceID) {
 		return 422, "No spoken paragraph.", nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
-	var clip bytes.Buffer
-	if err := (voice.Google{}).Synthesize(ctx, &voice.Request{Key: l.live.config.Speech, Voice: voiceID, Text: words}, &clip); err != nil {
-		return 503, "Hosted speech is unavailable.", nil
-	}
-	return 200, record{"data": base64.StdEncoding.EncodeToString(clip.Bytes()), "mime": "audio/mpeg"}, nil
+	return l.live.relaySpeech(ctx, "lab", voiceID, words, grant, !sample)
 }
 
 // dictation is a host's report on a recognition grant (credential.go), in
@@ -1132,7 +1434,7 @@ local function denied(name, fn, ...)
     local ok, result = pcall(fn, ...)
     if ok and result ~= false then table.insert(allowed,name) end
 end
-for _, key in {"running_bundle","bundle_gap","bundle_gap/test","app","push","fault","bundle","served_bundle"} do
+for _, key in {"running_bundle","bundle_gap","bundle_gap/test","app","push","fault","bundle","served_bundle","step_up_key"} do
     if primitive=="chat_query" then denied("pad_state/"..key,host.pad_state,key,{}) end
     denied(primitive.."/"..key,host[primitive],"UPDATE pad_state SET value=value WHERE key=? AND 0",{key})
 end

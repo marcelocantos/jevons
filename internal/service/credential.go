@@ -4,6 +4,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -13,9 +14,9 @@ import (
 	"math"
 	"net/http"
 	"regexp"
+	"slices"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/marcelocantos/jevons/internal/voice"
 )
@@ -62,13 +63,17 @@ import (
 // allowance is the seconds sent.
 //
 // What a stolen pad token can take does not rest on any report from its
-// host (the Overseer, 2026-12-14): a key handed to a device counts against
-// it for its whole life, the window to open its stream and the longest
-// stream and a margin (keyLife, 335 s), whatever the host reports, and a device holds at
-// most maxLiveKeys at a time. Past that it is refused quietly and dictates
-// through the relay, which the service meters itself. So a stolen token
-// streams at most three uncharged dictations at once; sustained use is
-// bounded by those three streams and by Soniox's own spend cap.
+// host (the Overseer, 2026-12-14): a key is single-use, can open its stream
+// only within its open window, and that stream ends at the seconds it was
+// granted (at most maxDictationSeconds; keyLife, 335 s, in all). Every key
+// is paced per device (paces) and charged in full to the day's allowance
+// and the month's Soniox budget the moment it is issued (hold), whatever
+// its host later reports. There is no cap on how many keys a device holds
+// at once (the owner, 2026-12-22: hands-free always takes the direct
+// route; an earlier cap of three sent the fourth dictation in five and a
+// half minutes through the relay). So what a stolen token can spend is
+// bounded by the pace, the day's allowance and the month's budget
+// (voicebudget.go), and beyond them by Soniox's own spend limit.
 //
 // The day's allowance is a hold the service makes itself, and a host's
 // report can only give part of it back: a grant holds the most its key
@@ -111,14 +116,6 @@ const keyLife = voice.GrantOpenWindow + maxDictationSeconds*time.Second + keyLif
 
 const keyLifeMargin = 5 * time.Second
 
-// maxLiveKeys is the most recognition keys a device may hold within their
-// life, whatever its host reports about them.
-const maxLiveKeys = 3
-
-// capReason is why a device past maxLiveKeys dictates through the relay:
-// logged, and shown to nobody, since it is expected and not a failure.
-const capReason = "this device has three direct dictations in the last five and a half minutes"
-
 // wakeSeconds bounds a near-miss's stream: the host sends the three seconds
 // it holds at once and gives up after eight.
 const wakeSeconds = 10
@@ -126,7 +123,10 @@ const wakeSeconds = 10
 // wakeKeyLife is keyLife for a near-miss's key.
 const wakeKeyLife = voice.GrantOpenWindow + wakeSeconds*time.Second + keyLifeMargin
 
-// maxLiveWakeKeys is maxLiveKeys for near-misses, counted apart from it.
+// maxLiveWakeKeys is the most near-miss keys a device may hold within their
+// life. It bounds what talk in a room can open, and turns nothing away from
+// the direct route: a near-miss past it is not heard again, and the wake
+// word heard outright still starts a dictation with a key of its own.
 const maxLiveWakeKeys = 3
 
 // wakeCapReason is why a near-miss past maxLiveWakeKeys is not heard again.
@@ -143,9 +143,12 @@ const legacyReportGrace = 90 * time.Second
 // and the same grace: its key can no longer be used.
 const reportGrace = 10 * time.Minute
 
-// spokenFor is how long a speech grant's characters stand for the same
-// words relayed in the same voice: the host falls back at once.
-const spokenFor = 2 * time.Minute
+// spokenFor is how long a direct speech grant's charge waits for the pad's
+// account of its own fetch (reportSpeech), or for the relayed retry of that
+// grant to take it over (claim), before it is kept: the host falls
+// back at once, so a retry is seconds behind, and a report queued while the
+// pad had no link is minutes behind at most.
+const spokenFor = 10 * time.Minute
 
 // A dictation session id is the pad's own name for the dictation, which its
 // sqlpipe row will carry: short, printable, no spaces.
@@ -158,6 +161,15 @@ type credentialRequest struct {
 	Message string `json:"message"`
 	Sample  bool   `json:"sample"`
 	Voice   string `json:"voice"`
+	// Grant is the pad's own name for a speech fetch (a request id). The
+	// grant carries it back as its id, and the pad's report of the fetch and
+	// its relayed retry name it: a speech grant is settled by this name and
+	// never by the voice and words it was for. A host that does not send it
+	// (one built before the name, which the pad then does not give to
+	// report or relay either: voice.luau, speech_grant_id) is granted with
+	// no name, and the grant is kept in the device's unnamed slot
+	// (grantBook.unnamed) for the device's next nameless report or relay.
+	Grant string `json:"grant,omitempty"`
 	// Wake asks for a few seconds of a near-miss to be heard again. The
 	// start message then names nothing. A term for the wake word makes
 	// Soniox write a near name as that word, and the host would take the
@@ -167,13 +179,35 @@ type credentialRequest struct {
 	Wake bool `json:"wake,omitempty"`
 }
 
-// grantBook paces credentials and remembers the speech grants whose
-// characters were counted. Recognition grants and their holds live in the
-// usage file (heldGrant), so a restart keeps them.
+// grantBook paces credentials and keeps the charges of speech grants
+// pending (voicebudget.go, speechCharge). Recognition grants and their
+// holds live in the usage file (heldGrant), so a restart keeps them.
 type grantBook struct {
 	mu      sync.Mutex
 	buckets map[string]*bucket
-	spoken  map[string]time.Time
+	spoken  map[speechKey]pendingSpeech
+	// unnamed is each device's latest direct speech grant that came with no
+	// name (a host built before the name was sent: its pad sends no name in
+	// the report or the relay either). It is settled by the device's
+	// report or relay that names none, and by nothing that names a grant:
+	// that would settle a grant by a guess, which is what names are for.
+	unnamed map[string]pendingSpeech
+	// clock is the pacing clock; nil is time.Now. A test moves it by hand: a pacing window of a
+	// few hundred milliseconds is shorter than a stall on a busy machine, and the gate got a grant
+	// where it wanted a refusal (cv 7728, load 80).
+	clock func() time.Time
+}
+
+// A speechKey names a direct speech grant: the device it was made for and
+// the grant's id. Grants of the same voice and words are distinct grants,
+// each with its own pending charge.
+type speechKey struct{ device, grant string }
+
+// A pendingSpeech is a direct speech grant's charge, kept unless the pad's
+// report of the grant or its relayed retry settles it within spokenFor.
+type pendingSpeech struct {
+	at     time.Time
+	charge *speechCharge
 }
 
 type bucket struct {
@@ -198,6 +232,9 @@ func (g *grantBook) take(device, kind string) bool {
 		g.buckets = map[string]*bucket{}
 	}
 	now := time.Now()
+	if g.clock != nil {
+		now = g.clock()
+	}
 	for k, b := range g.buckets {
 		if b.full(now) >= b.burst {
 			delete(g.buckets, k)
@@ -218,32 +255,221 @@ func (g *grantBook) take(device, kind string) bool {
 	return true
 }
 
-// spoke records that words were counted for a device's direct speech in
-// voice, so the same words relayed straight after, when the direct fetch
-// failed, are not counted again.
-func (g *grantBook) spoke(device, voiceID, words string) {
+// pend keeps the charge of direct speech grant id, made for device,
+// pending while the pad asks Google itself. It ends in the pad's report of
+// how its fetch came out (reportSpeech), in the relayed retry of the same
+// grant taking it over (claim), or, when neither comes within spokenFor,
+// kept. Grants of the same words coexist, each by its id.
+func (g *grantBook) pend(device, id string, c *speechCharge) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.spoken == nil {
-		g.spoken = map[string]time.Time{}
+	g.keepOld()
+	k := speechKey{device, id}
+	if was, ok := g.spoken[k]; ok {
+		// The same id granted twice (a pad that reuses one): the first
+		// grant's speech is taken to have been made.
+		was.charge.settle(nil)
 	}
-	for k, at := range g.spoken {
-		if time.Since(at) > spokenFor {
+	if g.spoken == nil {
+		g.spoken = map[speechKey]pendingSpeech{}
+	}
+	g.spoken[k] = pendingSpeech{at: time.Now(), charge: c}
+}
+
+// pendingNamed is the names of device's direct speech grants whose charge is
+// still pending, the oldest first, at most limit of them: what a pad's account
+// of a fetch can still settle (session.takeSpeechFetches reads the accounts
+// that name these, and only these, whatever time the pad wrote on them).
+func (g *grantBook) pendingNamed(device string, limit int) []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.keepOld()
+	type named struct {
+		id string
+		at time.Time
+	}
+	var pending []named
+	for k, p := range g.spoken {
+		if k.device == device {
+			pending = append(pending, named{k.grant, p.at})
+		}
+	}
+	slices.SortFunc(pending, func(a, b named) int {
+		if c := a.at.Compare(b.at); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.id, b.id)
+	})
+	if len(pending) > limit {
+		pending = pending[:limit]
+	}
+	ids := make([]string, len(pending))
+	for i, p := range pending {
+		ids[i] = p.id
+	}
+	return ids
+}
+
+// keepOld keeps the charges nobody has settled for spokenFor. The caller
+// holds g.mu.
+func (g *grantBook) keepOld() {
+	for k, p := range g.spoken {
+		if time.Since(p.at) > spokenFor {
+			p.charge.settle(nil)
 			delete(g.spoken, k)
 		}
 	}
-	g.spoken[digest(device+"\x00"+voiceID+"\x00"+words)] = time.Now()
+	for d, p := range g.unnamed {
+		if time.Since(p.at) > spokenFor {
+			p.charge.settle(nil)
+			delete(g.unnamed, d)
+		}
+	}
 }
 
-// counted is whether a relayed request's words were counted by a direct
-// grant just made; it answers yes once.
-func (g *grantBook) counted(device, voiceID, words string) bool {
+// claim takes over the pending charge of direct grant id, for its relayed
+// retry to settle by its own outcome; nil when there is none (no id, a
+// grant of another device, one settled or kept already). However late it
+// comes, it takes the charge over while it is still pending: charging the
+// retry anew would charge the speech twice. It answers a charge once.
+func (g *grantBook) claim(device, id string) *speechCharge {
+	if id == "" {
+		return nil
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	k := digest(device + "\x00" + voiceID + "\x00" + words)
-	at, ok := g.spoken[k]
+	k := speechKey{device, id}
+	p, ok := g.spoken[k]
 	delete(g.spoken, k)
-	return ok && time.Since(at) <= spokenFor
+	g.keepOld()
+	if !ok {
+		return nil
+	}
+	return p.charge
+}
+
+// reportSpeech settles the pending charge of direct grant id by what the
+// pad's own fetch came to: the speech was made (also when the clip was then
+// stopped or not played, for Google had made it), or it failed, with the
+// status Google answered, if there was one. It reads nothing but the id: the
+// voice and the reply may have changed since the grant. A report for a
+// charge a relayed retry took over, or that was settled already, changes
+// nothing. A report that names no grant is reportUnnamed's.
+//
+// A named account is judged by its name alone, never by its time: the pad
+// names each grant by an id of its own that no other grant has, so an account
+// the pad kept across a restart of the service, read again, names a grant this
+// run never made and finds nothing to settle. Its time would only be a second
+// test, and a pad whose clock runs more than speechReportSkew slow would fail
+// it on every true report and lose every refund. An account that names no
+// grant has only its time to go by (reportUnnamed).
+func (g *grantBook) reportSpeech(device, id string, made bool, code int) reportResult {
+	if id == "" {
+		return reportNone
+	}
+	g.mu.Lock()
+	k := speechKey{device, id}
+	p, ok := g.spoken[k]
+	delete(g.spoken, k)
+	g.mu.Unlock()
+	if !ok {
+		return reportNone
+	}
+	p.charge.settleReport(made, code)
+	return reportSettled
+}
+
+// A reportResult is what a pad's account of a fetch did to the grant book.
+type reportResult int
+
+const (
+	reportNone    reportResult = iota // no pending grant to settle
+	reportSettled                     // the grant's charge was settled
+	reportStale                       // no grant named, and written before the one in the slot: not about it
+)
+
+// speechReportSkew is how far behind the service's clock a pad's may run
+// before an account of a fetch that names no grant looks written before the
+// grant in the device's unnamed slot. The pad writes the account after the
+// grant came back and Google answered; the time between is short, so a clock
+// a few seconds slow must not make a true report look stale, and a replayed
+// row, written before a restart of the service, is older than the grant by
+// more than that. (An account that names its grant is not held to it.)
+const speechReportSkew = 5 * time.Second
+
+// before is whether an account the pad wrote at wrote (milliseconds) was
+// written before this grant was made, beyond the pad's allowed clock error.
+func (p pendingSpeech) before(wrote int64) bool {
+	return time.UnixMilli(wrote).Add(speechReportSkew).Before(p.at)
+}
+
+// settleReport settles a charge by a pad's report of its fetch.
+func (c *speechCharge) settleReport(made bool, code int) {
+	switch {
+	case made:
+		c.settle(nil)
+	case code != 0:
+		c.settle(&voice.DeclinedError{Provider: "Google", Code: code})
+	default:
+		c.settle(errDirectFailed)
+	}
+}
+
+// pendUnnamed keeps the charge of a direct speech grant made for device
+// with no name, in the device's unnamed slot. A grant already there was
+// never reported: it is taken to have been made, as a grant named twice is.
+func (g *grantBook) pendUnnamed(device string, c *speechCharge) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.keepOld()
+	if was, ok := g.unnamed[device]; ok {
+		was.charge.settle(nil)
+	}
+	if g.unnamed == nil {
+		g.unnamed = map[string]pendingSpeech{}
+	}
+	g.unnamed[device] = pendingSpeech{at: time.Now(), charge: c}
+}
+
+// claimUnnamed is claim for a relay that names no grant: it takes over the
+// charge in device's unnamed slot if the speech is as long as the slot's
+// charge. A relay of other words is not that grant's retry (the pad made no
+// direct try for it, or the grant has been superseded), and the charge stays
+// for its own report.
+func (g *grantBook) claimUnnamed(device string, characters int) *speechCharge {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.keepOld()
+	p, ok := g.unnamed[device]
+	if !ok || p.charge.characters != characters {
+		return nil
+	}
+	delete(g.unnamed, device)
+	return p.charge
+}
+
+// reportUnnamed is reportSpeech for a report that names no grant (a host
+// built before the name): it settles the charge in device's unnamed slot if
+// the words it reports are as long as the slot's charge, as a nameless report
+// of a superseded fetch is not about the grant that replaced it, and the
+// account was not written before that grant. A nameless account matches by
+// length alone, so the time is all that keeps one the pad kept across a
+// restart of the service from settling a grant made since.
+func (g *grantBook) reportUnnamed(device string, characters int, made bool, code int, wrote int64) reportResult {
+	g.mu.Lock()
+	p, ok := g.unnamed[device]
+	if !ok || p.charge.characters != characters {
+		g.mu.Unlock()
+		return reportNone
+	}
+	if p.before(wrote) {
+		g.mu.Unlock()
+		return reportStale
+	}
+	delete(g.unnamed, device)
+	g.mu.Unlock()
+	p.charge.settleReport(made, code)
+	return reportSettled
 }
 
 // A heldGrant is a recognition grant the service issued, kept in the usage
@@ -273,15 +499,15 @@ func (h *heldGrant) expired(now time.Time) bool {
 
 // hold records a recognition key the service is about to hand to device
 // for a dictation, for the most seconds today's allowance and the dictation
-// limit allow, charged at once, and answers its id and seconds, or the
-// status and words for why not. The checks and the hold are made together,
-// so keys asked for at once cannot hold more than the day has, nor more
-// than maxLiveKeys live at once. A near-miss (wake) is held the same way,
-// for wakeSeconds at most, against its own cap.
-func (s *Server) hold(device, session string, wake bool) (id string, seconds, relayFor, status int, problem any) {
+// limit and the month's Soniox budget allow, charged at once, and answers
+// its id and seconds, or the status and words for why not. The checks and
+// the hold are made together, so keys asked for at once cannot hold more
+// than the day or the month has. A near-miss (wake) is held the same way,
+// for wakeSeconds at most, against a cap of its own (maxLiveWakeKeys).
+func (s *Server) hold(device, session string, wake bool) (id string, seconds, status int, problem any) {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
-		return "", 0, 0, 503, "Cannot record the dictation allowance."
+		return "", 0, 503, "Cannot record the dictation allowance."
 	}
 	id = hex.EncodeToString(raw[:])
 	s.meter.Lock()
@@ -290,50 +516,35 @@ func (s *Server) hold(device, session string, wake bool) (id string, seconds, re
 	u, err := s.usageAt(now)
 	if err != nil {
 		log.Printf("voice credential for device %s not recorded: %v", device, err)
-		return "", 0, 0, 503, "Cannot record the dictation allowance."
+		return "", 0, 503, "Cannot record the dictation allowance."
 	}
-	live := u.live(device, wake)
 	longest := maxDictationSeconds
 	if wake {
 		longest = wakeSeconds
-		if live >= maxLiveWakeKeys {
-			return "", 0, 0, 429, quiet(wakeCapReason)
+		if u.live(device, true) >= maxLiveWakeKeys {
+			return "", 0, 429, quiet(wakeCapReason)
 		}
-	} else if live >= maxLiveKeys {
-		// Refused without a key request, so it costs nothing; logged once
-		// per key life, so a loop cannot fill the log.
-		if s.told.once("cap "+device, now, keyLife) {
-			log.Printf("voice: device %s holds %d live direct keys; it dictates through the relay (%s)", device, live, capReason)
-		}
-		return "", 0, 0, 429, quiet(capReason)
 	}
-	seconds = min(longest, s.config.DailySeconds-u.Samples/voice.SampleRate)
+	seconds = min(longest, s.budgetSeconds(&u))
 	if seconds < 1 {
-		return "", 0, 0, 503, "today's dictation allowance is used up"
+		return "", 0, 503, s.budgetReason(sonioxBudget.key, &u)
 	}
 	u.Grants[id] = &heldGrant{Device: device, Session: session, Seconds: seconds, Minted: now, Held: now, Day: u.Day}
-	u.Samples += seconds * voice.SampleRate
-	u.Keys[id] = issuedKey{Device: device, At: now, Wake: wake}
+	u.charge(seconds*voice.SampleRate, u.Day)
+	if wake {
+		// Only near-miss keys are counted per device (maxLiveWakeKeys).
+		u.Keys[id] = issuedKey{Device: device, At: now, Wake: true}
+	}
 	if err := s.saveUsage(u, now); err != nil {
 		log.Printf("voice credential for device %s not recorded: %v", device, err)
-		return "", 0, 0, 503, "Cannot record the dictation allowance."
+		return "", 0, 503, "Cannot record the dictation allowance."
 	}
-	// Tell the host before its next tap. This is only a routing hint:
-	// no device report can prove a single-use stream has closed.
-	if !wake && live+1 == maxLiveKeys {
-		soonest := now.Add(keyLife)
-		for _, k := range u.Keys {
-			if k.Device == device && !k.Wake && k.At.Add(k.life()).Before(soonest) {
-				soonest = k.At.Add(k.life())
-			}
-		}
-		relayFor = int((soonest.Sub(now) + time.Second - 1) / time.Second)
-	}
-	return id, seconds, relayFor, 200, ""
+	return id, seconds, 200, ""
 }
 
-// An issuedKey is a recognition key handed to a device, counted against it
-// for its life whatever its host reports.
+// An issuedKey is a near-miss's recognition key handed to a device, counted
+// against it for its life whatever its host reports (maxLiveWakeKeys).
+// Earlier services recorded dictation keys here too; they age out.
 type issuedKey struct {
 	Device string
 	At     time.Time
@@ -378,8 +589,8 @@ func (s *Server) release(id string) {
 	if h == nil {
 		return
 	}
-	if !h.Held.IsZero() && h.Day == u.Day {
-		u.Samples = max(0, u.Samples-h.Seconds*voice.SampleRate)
+	if !h.Held.IsZero() {
+		u.charge(-h.Seconds*voice.SampleRate, h.Day)
 	}
 	delete(u.Grants, id)
 	// No key left the Mac.
@@ -418,10 +629,8 @@ func (s *Server) reportDictation(device string, r *dictationReport) error {
 	}
 	changed := false
 	if r.Ended {
-		if h.Day == u.Day {
-			used := max(0, min(int(math.Ceil(r.Seconds)), h.Seconds))
-			u.Samples = max(0, u.Samples-(h.Seconds-used)*voice.SampleRate)
-		}
+		used := max(0, min(int(math.Ceil(r.Seconds)), h.Seconds))
+		u.charge(-(h.Seconds-used)*voice.SampleRate, h.Day)
 		delete(u.Grants, r.Grant)
 		changed = true
 	}
@@ -458,8 +667,19 @@ func (s *Server) paired(r *http.Request) (Device, int) {
 	if waiting {
 		s.registry.closeWindows(dev.ID)
 	}
-	return dev, 0
+	s.vouched.Store(dev.ID, true)
+	if pairedGap != nil {
+		pairedGap()
+	}
+	// Chat is the registry's word and an approval of this pairing
+	// (stepup_pairing.go): every route that asks dev.Chat asks both.
+	return s.gateChat(dev, digest(token), true), 0
 }
+
+// pairedGap runs once a request is let in as a paired device, before anything
+// else of it: a test changes the registry here, as a revoke or a fault would
+// while the request is in flight.
+var pairedGap func()
 
 func (s *Server) credential(w http.ResponseWriter, r *http.Request) {
 	dev, status := s.paired(r)
@@ -477,17 +697,26 @@ func (s *Server) credential(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var words, chosen string
-	s.mu.Lock()
-	l := s.sessions[dev.ID]
-	s.mu.Unlock()
+	l := s.sessionOf(dev.ID)
 	if req.Kind == "speech" {
 		// A reply is spoken only from the conversation this device has
 		// been served, in the voice it chose.
-		if l == nil {
+		// A device revoked since the request was let in has no conversation
+		// to speak from, and is told it is gone, not that it should wait.
+		if l == nil || !l.lockOpen(&l.mu) {
+			revoked, err := s.deviceRevoked(dev.ID)
+			if err != nil {
+				log.Printf("credential request: %v", err)
+				sendProblem(w, http.StatusServiceUnavailable, "The Mac could not check this device. Try again.")
+				return
+			}
+			if revoked {
+				sendProblem(w, http.StatusGone, "This device has been revoked.")
+				return
+			}
 			sendProblem(w, 409, "This device has not loaded the conversation yet.")
 			return
 		}
-		l.mu.Lock()
 		words, chosen = l.speechRequest(&req, s.config.Thread)
 		l.mu.Unlock()
 	}
@@ -504,7 +733,7 @@ func sendGrant(w http.ResponseWriter, device, kind string, status int, result an
 	case status == 204:
 		w.WriteHeader(204)
 	default:
-		log.Printf("voice credential for device %s (%q) refused: %d %q", device, kind, status, result)
+		log.Printf("voice credential for device %s (%s) refused: %d %q", device, logText(kind), status, result)
 		if why, ok := result.(quiet); ok {
 			// The host relays without a notice; the reason travels as
 			// metadata for its log.
@@ -536,10 +765,7 @@ func (s *Server) dictationContext(w http.ResponseWriter, r *http.Request) {
 		sendProblem(w, 429, "The dictation context was asked for too quickly.")
 		return
 	}
-	s.mu.Lock()
-	l := s.sessions[dev.ID]
-	s.mu.Unlock()
-	sendStart(w, s.briefFor(l))
+	sendStart(w, s.briefFor(s.sessionOf(dev.ID)))
 }
 
 func sendStart(w http.ResponseWriter, brief voice.Brief) {
@@ -589,47 +815,61 @@ func sendProblem(w http.ResponseWriter, status int, problem string) {
 // speechRequest is the words a speech credential is for and the voice to
 // say them in. The caller holds l.mu.
 func (l *session) speechRequest(req *credentialRequest, thread string) (words, chosen string) {
-	chosen, _ = l.voice["voice"].(string)
 	if req.Sample {
 		return voice.SampleText, req.Voice
 	}
-	if chosen == "" {
-		chosen = voice.Google{}.DefaultVoice()
+	words = l.spokenWords(req.Thread, req.Message, thread)
+	if words == "" {
+		return "", ""
 	}
-	return l.spokenWords(req.Thread, req.Message, thread), chosen
+	return words, l.replyVoice(req.Thread, thread)
 }
 
 // spokenWords is what is said of an agent reply the device has been
-// served, finished and whole; empty for anything else. voice.Speech, the
-// only net on this path, says only the sentences of its first paragraph
-// that are ordinary words through and through, and nothing of a paragraph
-// that names a secret, so a private value is never sent to the speech
-// provider, nor spoken aloud. Every way a
-// reply is spoken takes its words from here: a direct grant, the relay and
-// the lab, and the device's own voice, which asks for them by name
-// (/v1/speech/words) and says nothing when it cannot have them, never the
-// reply's own words (voice.luau, device()).
-//
-// A reply that voice.Speech refuses is said as voice.OnScreen, a fixed
-// sentence, by the same ways and in its turn: whether a reply is owed aloud
-// at all is the pad's to decide, and it asks for no other.
+// served, finished and whole; empty for anything else. It is the whole
+// reply as voice.Speech reads it: nothing is held back (the owner,
+// 2026-12-22). Every way a reply is spoken takes its words from here: a
+// direct grant, the relay and the lab, and the device's own voice, which
+// asks for them by name (a speech_wish row, answered in speech_outcome) and
+// says nothing when it cannot
+// have them (voice.luau, device()).
 func (l *session) spokenWords(thread, message, want string) string {
 	words, why := l.spokenWordsWhy(thread, message, want)
-	if why != "" && l.user != nil {
-		// Why a reply has no spoken form is the service's to say: the
-		// pad only sees a 422 (2026-12-18, "its spoken form was not had").
-		log.Printf("speech: device %s reply %s has no spoken form: %s", l.user.dev.ID, message, why)
+	if why != "" {
+		l.logUnspoken(message, why)
 	}
 	return words
+}
+
+func (l *session) logUnspoken(message, why string) {
+	if l.user != nil {
+		log.Printf("speech: device %s reply %s has no spoken form: %s", l.user.dev.ID, logText(message), why)
+	}
 }
 
 // spokenWordsWhy is spokenWords, and why the reply's own words are not said
 // when they are not.
 func (l *session) spokenWordsWhy(thread, message, want string) (string, string) {
-	if thread != want {
-		return "", "another conversation"
+	message, part := voice.SplitPart(message)
+	if part < 0 {
+		return "", "a malformed part"
 	}
-	for _, m := range l.messages {
+	rows := l.messages
+	if thread != want {
+		rows = nil
+		if l.user == nil || l.chat == nil || !l.user.service.specialistThreadActive(thread) {
+			return "", "another conversation"
+		}
+		for r := range l.chat.db.Rows(`SELECT m.item_id, m.live, m.truncated, m.text
+			FROM message AS m
+			WHERE m.thread_id = ? AND m.sender = 'agent' AND m.item_id = ?`, thread, message) {
+			if r.Err() != nil {
+				return "", "specialist reply unavailable"
+			}
+			rows = append(rows, record{"from": "agent", "id": r.Text(0), "live": r.Int64(1) != 0, "truncated": r.Int64(2) != 0, "text": r.Text(3)})
+		}
+	}
+	for _, m := range rows {
 		if m["from"] != "agent" || m["id"] != message {
 			continue
 		}
@@ -645,26 +885,20 @@ func (l *session) spokenWordsWhy(thread, message, want string) (string, string) 
 			// the screen is not said.
 			return "", "a reply the pad does not show"
 		}
-		words := voice.Speech(text)
-		if words == "" {
-			// Once for a reply: an amendment that is refused too is not
-			// announced again. The same text may ask again, as it does when
-			// the voice failed or the relay stands in.
-			if was, told := l.onScreen[message]; told && was != text {
-				return "", "amended, and already said to be on the screen"
-			}
-			if l.onScreen == nil {
-				l.onScreen = map[string]string{}
-			}
-			l.onScreen[message] = text
-			return voice.OnScreen, "nothing in its first paragraph may be said"
-		}
 		// An amended reply is said in its new words, with nothing before
 		// them (the owner, 2026-12: no spoken "Amended:"); voice.luau owes
 		// it again when the words heard changed.
-		return words, ""
+		words := voice.Speech(text)
+		if part == 0 {
+			return words, ""
+		}
+		parts := voice.Parts(words)
+		if part > len(parts) {
+			return "", fmt.Sprintf("part %d of %d", part, len(parts))
+		}
+		return parts[part-1], ""
 	}
-	return "", fmt.Sprintf("not among the %d messages served", len(l.messages))
+	return "", fmt.Sprintf("not among the %d messages served", len(rows))
 }
 
 // grant is a credential for one session of kind, or why not in words. A
@@ -692,7 +926,7 @@ func (s *Server) grant(ctx context.Context, device string, req *credentialReques
 		}
 		// No key leaves without its hold on record: the hold comes first,
 		// and is given back if the pacing or the provider says no.
-		id, seconds, relayFor, status, problem := s.hold(device, req.Session, req.Wake)
+		id, seconds, status, problem := s.hold(device, req.Session, req.Wake)
 		if status != 200 {
 			return status, problem
 		}
@@ -716,7 +950,7 @@ func (s *Server) grant(ctx context.Context, device string, req *credentialReques
 				if err == nil {
 					// The start message is made now, at the tap.
 					g.ID, g.Body, g.Warm = id, start, true
-					g.RelayForSeconds = relayFor
+					s.chargeContext(len(start))
 					log.Printf("voice: key %s handed to device %s (warm, %d s)", id, device, seconds)
 					return 200, *g
 				}
@@ -731,6 +965,7 @@ func (s *Server) grant(ctx context.Context, device string, req *credentialReques
 		g, err := provider.Grant(ctx, s.config.Soniox, &voice.GrantArgs{MaxSeconds: seconds, Brief: brief})
 		if err != nil {
 			s.release(id)
+			s.noteSonioxRefusal(err)
 			// The provider's errors name it and its status, never a key.
 			// Soniox unreachable, rate-limiting or failing on its side is
 			// not the owner's to fix: the relay carries the dictation,
@@ -743,7 +978,8 @@ func (s *Server) grant(ctx context.Context, device string, req *credentialReques
 			return 502, err.Error()
 		}
 		g.ID = id
-		g.RelayForSeconds = relayFor
+		s.noteSonioxRefusal(nil)
+		s.chargeContext(len(g.Body))
 		sort := "fresh"
 		if req.Wake {
 			sort = "for a near-miss"
@@ -752,34 +988,52 @@ func (s *Server) grant(ctx context.Context, device string, req *credentialReques
 		return 200, g
 	case "speech":
 		google := voice.Google{}
-		if s.config.Speech == "" || s.config.MonthlyCharacters <= 0 {
+		key := s.speechKey()
+		if key == "" {
 			return 503, "Hosted speech is not configured"
-		}
-		if !google.VoiceValid(chosen) {
-			return 400, "Choose a voice from the list."
 		}
 		if words == "" {
 			return 422, "No spoken paragraph."
 		}
-		if !s.grants.take(device, "speech") {
-			return 429, "That reply was asked for too quickly. Try again."
+		if !google.VoiceValid(chosen) {
+			if !req.Sample {
+				return 503, "The expert’s voice is unavailable."
+			}
+			return 400, "Choose a voice from the list."
 		}
-		g, err := google.Grant(&voice.Request{Key: s.config.Speech, Voice: chosen, Text: words})
+		// A grant is named by the pad's own id, which its report and its
+		// relayed retry carry back. Without one (a host built before the
+		// name) it is kept in the device's unnamed slot. An id that cannot
+		// be one is refused, before anything is charged: the pad would
+		// report on a name the Mac never kept.
+		if req.Grant != "" && !sessionID.MatchString(req.Grant) {
+			return 400, "Unusable grant name."
+		}
+		// Charged before the pad asks Google; pending until the pad's
+		// report or a relayed retry settles it (voicebudget.go, speechCharge).
+		charge, status, why := s.chargeSpeech(&speechAsk{Device: device, Voice: chosen, Words: words, Reply: !req.Sample, Pace: true})
+		if charge == nil {
+			log.Printf("speech: device %s refused: %s", device, why)
+			return status, why
+		}
+		g, err := google.Grant(&voice.Request{Key: key, Voice: chosen, Text: words})
 		if err != nil {
+			charge.settle(err)
 			log.Printf("speech: device %s direct grant failed: %s", device, voice.ErrorKind(err))
 			return 500, "Hosted speech is unavailable."
 		}
-		if !s.reserve(0, utf8.RuneCountInString(words)) {
-			log.Printf("speech: device %s refused: the allowance is used up", device)
-			return 503, "The hosted speech allowance is used up."
+		if req.Grant == "" {
+			s.grants.pendUnnamed(device, charge)
+			return 200, g
 		}
-		s.grants.spoke(device, chosen, words)
+		g.ID = req.Grant
+		s.grants.pend(device, req.Grant, charge)
 		return 200, g
 	}
 	return 400, "Unknown kind of voice credential."
 }
 
-// secondsLeft is what remains of today's dictation allowance, in seconds:
+// secondsLeft is what remains of the month's Soniox budget, in seconds:
 // never below none.
 func (s *Server) secondsLeft() int {
 	s.meter.Lock()
@@ -788,18 +1042,7 @@ func (s *Server) secondsLeft() int {
 	if err != nil {
 		return 0
 	}
-	return max(0, s.config.DailySeconds-u.Samples/voice.SampleRate)
-}
-
-// liveKeys is how many dictation keys device holds within their life.
-func (s *Server) liveKeys(device string) int {
-	s.meter.Lock()
-	defer s.meter.Unlock()
-	u, err := s.usageAt(time.Now())
-	if err != nil {
-		return maxLiveKeys
-	}
-	return u.live(device, false)
+	return s.budgetSeconds(&u)
 }
 
 // A meterLog is when each event about the usage book was last logged, so

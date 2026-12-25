@@ -10,6 +10,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { createVM } from '../app/vm.js'
+import { follower, trueNow } from './wallclock.mjs'
+const follow = follower()
 
 const dir = new URL('../../padmod/bundle/', import.meta.url)
 const source = (name) => readFileSync(new URL(name + '.luau', dir), 'utf8')
@@ -18,6 +20,8 @@ const modules = {
   json: source('json'), facts: source('facts'),
   clock: source('clock'),
   phrase: source('phrase'),
+  owner: source('owner'),
+  acknowledge: source('acknowledge'),
   state: source('state'),
   system: source('system'),
   decide: source('decide'),
@@ -87,7 +91,7 @@ let chatState = { state: 'live' }
 const timers = new Map(), reads = []
 const host = (name, args) => {
   switch (name) {
-    case 'now': return up
+    case 'now': return follow(up)
     case 'after':
       timers.set(++nextTimer, args)
       return nextTimer
@@ -300,7 +304,7 @@ assert.equal(listed()[0].attention, true, 'an error is not a position')
 vm.call('fix', { lat: 0, lon: 0 })
 assert.equal(listed()[0].attention, false)
 // Uploads. The wall clock the module reads runs with its uptime, which this file has moved on.
-const luauNow = () => Date.now() + (up - 1) * 1000
+const luauNow = () => trueNow() + (up - 1) * 1000
 const ago = (seconds) => luauNow() - seconds * 1000
 const said = () => listed()[0]
 uploads = { uploaded_at: ago(6 * 60), failing: false }
@@ -336,6 +340,32 @@ assert.equal(start[0].signal_self, false)
 vm.invoke(start[1], { id: 'sam', until: start[0].until_ms })
 assert.equal(sheets, 1)
 assert.equal(db.prepare("SELECT count(*) AS n FROM location_signal WHERE share_id = 'sam'").get().n, 0)
+
+// What the owner calls someone in messages names them here too, by the name
+// it means; a name that could be several does not. One that a program entered,
+// and the owner never approved a message by, is offered and not taken.
+chat.exec('CREATE TABLE remembered (source TEXT, key TEXT, value TEXT, at INTEGER)')
+chat.prepare("INSERT INTO remembered VALUES ('nickname', 'kit', ?, 1), ('nickname', 'lee', ?, 1), ('nickname', 'bo', ?, 1)")
+  .run(JSON.stringify({ alias: 'Kit', names: ['Lee Example'], name: 'Lee Example', approved: true }), JSON.stringify({ alias: 'Lee', names: ['Lee Example', 'Lee Another'] }),
+    JSON.stringify({ alias: 'Bo', names: ['Lee Another'], name: 'Lee Another' }))
+start = undefined
+vm.call('take', 'send Lee my live location')
+vm.call('action', 'liveloc.share')
+assert.equal(start, undefined, 'which Lee is not known')
+vm.call('take', 'send Kit my live location')
+assert.match(JSON.stringify(vm.call('card')), /with Lee Example \(“Kit”\) for/, 'the card says who the name stands for')
+vm.call('action', 'liveloc.share')
+assert.equal(start[0].recipient, 'Lee Example')
+start = undefined
+vm.call('take', 'send Bo my live location')
+vm.call('action', 'liveloc.share')
+assert.equal(start, undefined, 'a name nobody approved shares nothing')
+assert.match(JSON.stringify(vm.call('card')), /Who is Bo\?.*Lee Another/)
+assert.equal(db.prepare("SELECT count(*) AS n FROM location_person WHERE spoken = 'bo'").get().n, 0, 'and is not kept as the owner\'s choice')
+vm.call('action', 'liveloc.person.1')
+vm.call('action', 'liveloc.share')
+assert.equal(start[0].recipient, 'Lee Another')
+start = undefined
 
 // A pad-started share stops when the Mac has recorded it stopped, even
 // with no location_request row. stopped_at = 0 is not a stop. A failed

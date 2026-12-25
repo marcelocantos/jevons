@@ -20,13 +20,20 @@ import java.util.regex.Pattern;
  * phrase itself. near: a spelling close enough that the module may ask to hear the stretch again;
  * it is not itself a wake, and counts only near the start of what was said. more: words may follow the phrase (they come back as rest).
  * within: other words may come before it. anywhere: it is heard while the app is not in front;
- * every other phrase is heard only while it is.
+ * every other phrase is heard only while it is. busy: it is heard while the app's own listen or
+ * voice has the microphone too (every other phrase is not), and as soon as the recogniser's
+ * partial words carry it, not only at the end of the stretch. stay: it reaches the module where
+ * the app is, and never brings the app to the front. sound: the host's sound model for it
+ * ({@link PhraseEar}), which spares the recogniser while nothing else can be heard.
  */
 final class PhraseMatch {
   static final class Phrase {
     final String id;
     final List<String[]> forms = new ArrayList<>();
     final boolean more, within, anywhere;
+    boolean busy, stay;
+    /** The sound model that can tell when it may have been said, or "". */
+    String sound = "";
     /** A pattern for each word, or none. */
     final List<Pattern> like = new ArrayList<>();
     /** A first-reading spelling that another reading must confirm, or none. */
@@ -42,6 +49,8 @@ final class PhraseMatch {
     /** This phrase as its confirm spelling: how the recogniser often writes it first. */
     Phrase firstSpelling() {
       Phrase p = new Phrase(id, more, within, anywhere);
+      p.busy = busy;
+      p.stay = stay;
       p.like.addAll(confirm);
       return p;
     }
@@ -71,6 +80,9 @@ final class PhraseMatch {
       if (id.isEmpty() || out.size() >= MAX_PHRASES)
         continue;
       Phrase p = new Phrase(id, yes(spec.get("more")), yes(spec.get("within")), yes(spec.get("anywhere")));
+      p.busy = yes(spec.get("busy"));
+      p.stay = yes(spec.get("stay"));
+      p.sound = str(spec.get("sound"));
       for (Object form : list(spec.get("say"))) {
         String[] w = words(str(form));
         if (w.length > 0 && p.forms.size() < MAX_FORMS)
@@ -108,6 +120,38 @@ final class PhraseMatch {
     }
     String flat = b.toString().trim();
     return flat.isEmpty() ? new String[0] : flat.split("\\s+");
+  }
+
+  /**
+   * Whether every phrase heard behind the app has a sound model that this host knows. A busy
+   * phrase does not count: it is for while the app listens or speaks, when no ear stands in the way.
+   */
+  static boolean sounded(List<Phrase> phrases) {
+    boolean any = false;
+    for (Phrase p : phrases)
+      if (p.anywhere && !p.busy) {
+        if (!PhraseEar.knows(p.sound))
+          return false;
+        any = true;
+      }
+    return any;
+  }
+
+  /** The phrases heard while the app's own listen or voice has the microphone. */
+  static List<Phrase> busy(List<Phrase> phrases) {
+    List<Phrase> out = new ArrayList<>();
+    for (Phrase p : phrases)
+      if (p.busy)
+        out.add(p);
+    return out;
+  }
+
+  /** The phrase named id, or null. */
+  static Phrase named(List<Phrase> phrases, String id) {
+    for (Phrase p : phrases)
+      if (p.id.equals(id))
+        return p;
+    return null;
   }
 
   /** Every form of the phrases heard now, for the recogniser's biasing. */

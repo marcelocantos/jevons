@@ -4,7 +4,6 @@
 package service
 
 import (
-	"bytes"
 	"log"
 	"path/filepath"
 	"strings"
@@ -15,9 +14,9 @@ func TestDeviceSchemaObservationFollowsAnUpgradeWithoutReadingDrafts(t *testing.
 	l := openServer(t).openFor(t, "scratch")
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	var out bytes.Buffer
+	out := &syncBuffer{}
 	defer log.SetOutput(log.Writer())
-	log.SetOutput(&out)
+	log.SetOutput(out)
 
 	path := filepath.Join(t.TempDir(), "device.db")
 	pad, err := openLink(path, deviceDDL+"\nCREATE TABLE owner_message (pk INTEGER PRIMARY KEY, text TEXT);", true)

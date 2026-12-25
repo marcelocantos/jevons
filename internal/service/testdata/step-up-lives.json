@@ -1,0 +1,13 @@
+{
+ "maxAheadMs": {
+  "publish": 930000,
+  "run-on-mac": 150000,
+  "enrol-key": 930000,
+  "pair-device": 930000,
+  "forget-key": 930000,
+  "dismiss-warning": 150000,
+  "send-message": 150000,
+  "verify-contact": 150000,
+  "signal-approvers": 150000
+ }
+}

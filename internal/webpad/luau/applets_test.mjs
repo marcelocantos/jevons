@@ -9,6 +9,8 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { createVM } from '../app/vm.js'
 import { deviceFacts } from './replica.mjs'
+import { follower } from './wallclock.mjs'
+const follow = follower()
 
 const dir = new URL('../../padmod/bundle/', import.meta.url)
 const modules = {}
@@ -47,7 +49,7 @@ const api = {
   cancel: (t) => { timers.delete(t) },
   invalidate: () => null,
   log: (m) => { logs.push(m) },
-  now: () => now / 1000,
+  now: () => follow(now / 1000),
   // A sound ends when its samples do, and the host says so.
   play_audio: (src, cb) => { played.push(src); const ms = Buffer.from(src.data, 'base64').readUInt32LE(40) / 96; timers.set(nextTimer++, { at: now + ms, fn: cb, host: true }); return null },
   stop_audio: () => { stops++ },

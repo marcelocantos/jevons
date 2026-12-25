@@ -36,6 +36,9 @@ function app.step() usage.step() end
 function app.meter() return usage.meter() end
 function app.overlay() return usage.overlay(900) end
 function app.action(id) return usage.action(id) end
+function app.show(tab, measure, provider) return usage.show(tab, measure, provider) end
+function app.providers() return usage.providers() end
+function app.begin() require("intoview").begin() end
 return app`
 
 const db = new DatabaseSync(':memory:')
@@ -94,7 +97,7 @@ async function pad() {
   assert.ok(tabs.children.every((b) => b.min_height >= 48 && b.max_width === 'infinity'), 'comfortable taps')
   assert.equal(tabs.children[1].style, 'prominent', 'with no limits to show, it opens on the trend')
   assert.ok(find(panel, byId('usagetrend')), 'the trend is in the pop-up')
-  assert.ok(!find(panel, byId('usage.charts')), 'and the limits are not drawn under it')
+  assert.ok(!find(panel, byId('usage.charts.claude')), 'and the limits are not drawn under it')
 
   // Limits: why there are none, where the owner looks for them.
   assert.equal(vm.call('action', 'usage.tab.limits'), true)
@@ -129,7 +132,7 @@ db.exec("INSERT INTO usage_limit_source VALUES (1, 'first', 0, '', 0)")
   let panel = vm.call('overlay')
   assert.deepEqual(find(panel, byId('usageTabs')).children.map((b) => b.title), ['Limits', 'Trend'])
   assert.equal(find(panel, byId('usageTabs')).children[0].style, 'prominent', 'it opens on the limits')
-  const charts = find(panel, byId('usage.charts'))
+  const charts = find(panel, byId('usage.charts.claude'))
   assert.match(charts.label, /Claude Week 40%, on pace.*resets/)
   assert.match(charts.label, /pace 35%, gap -5 pts/, 'pace and gap come from the pace line and the pad clock')
   assert.ok(charts.ops.some((op) => op.op === 'path'), 'the burn history is drawn')
@@ -140,8 +143,35 @@ db.exec("INSERT INTO usage_limit_source VALUES (1, 'first', 0, '', 0)")
   assert.equal(find(panel, byId('usageTabs')).children[1].style, 'prominent')
   assert.ok(find(panel, byId('usagetrend')), 'the trend is a tab away')
   assert.ok(find(panel, byId('usagetrend.chart')), 'with its chart')
-  assert.ok(!find(panel, byId('usage.charts')))
+  assert.ok(!find(panel, byId('usage.charts.claude')))
   assert.ok(find(panel, byId('usagetrend.measure.dollars')), 'and its measures still switch it')
+
+  // A link to a provider of the limits (usage/limits/claude), from the trend: the limits come up,
+  // that provider's charts are a row of the scroll, asked for and its name tinted. The pop-up was
+  // on screen, so it is asked at once.
+  assert.deepEqual(vm.call('providers'), [{ key: 'claude', title: 'Claude' }])
+  const scroll = () => find(vm.call('overlay'), byId('usageCharts'))
+  const token = scroll().reveal_token
+  assert.equal(vm.call('show', 'limits', null, 'nobody'), false, 'a provider that is not shown is nowhere')
+  assert.equal(vm.call('show', 'trend', null, 'claude'), false)
+  assert.equal(vm.call('show', 'limits', null, 'claude'), true)
+  let asked = scroll()
+  assert.equal(asked.reveal, 'usage.charts.claude')
+  assert.equal(asked.reveal_token, token + 1)
+  assert.equal(asked.children[0].id, 'usage.charts.claude', 'a row of the scroll itself, which is what the hosts can scroll to')
+  assert.equal(asked.children[0].ops[0].op, 'rect', 'its name is tinted')
+  // A mode of the trend: that measure, from the top, and nothing marked.
+  assert.equal(vm.call('show', 'trend', 'tokens', null), true)
+  asked = scroll()
+  assert.equal(find(asked, byId('usagetrend.measure.tokens')).style, 'prominent')
+  assert.equal(asked.reveal, asked.children[0].id)
+  assert.equal(asked.reveal_token, token + 2)
+  // The pop-up shut, then opened by a link: drawn as it stood, and asked after (a timer).
+  vm.call('action', 'usage.close')
+  vm.call('begin')
+  assert.equal(vm.call('show', 'limits', null, 'claude'), true)
+  assert.equal(scroll().reveal_token, token + 2, 'the hosts take a first token as shown')
+  vm.call('action', 'usage.tab.trend')
 
   // The choice is kept in memory while the pop-up closes and opens again.
   vm.call('action', 'usage.close')
@@ -157,7 +187,7 @@ db.exec("INSERT INTO usage_limit_source VALUES (1, 'first', 0, '', 0)")
   db.exec("UPDATE usage_limit SET used_percent = 85, remaining_percent = 15, band = 'hot'; UPDATE usage_limit_source SET revision = 'next'")
   fresh.call('step')
   assert.match(fresh.call('meter').label, /Claude Week 85%/)
-  assert.match(find(fresh.call('overlay'), byId('usage.charts')).label, /Claude Week 85%, hot/)
+  assert.match(find(fresh.call('overlay'), byId('usage.charts.claude')).label, /Claude Week 85%, hot/)
   db.exec("UPDATE usage_limit_source SET problem = 'Usage feed unavailable.'")
   fresh.call('step')
   assert.match(fresh.call('meter').label, /85% \(last known/)

@@ -17,12 +17,18 @@ const chat = readFileSync(new URL('../../padmod/bundle/chat.luau', import.meta.u
 const reactions = readFileSync(new URL('../../padmod/bundle/reactions.luau', import.meta.url), 'utf8')
 const voice = readFileSync(new URL('../../padmod/bundle/voice.luau', import.meta.url), 'utf8')
 const modules = {
-  exchange: "return { request = host.request }",
+  // An edit is a row of the pad's own, as in exchange.luau; the test answers it.
+  exchange: `return { request = host.request, edit = function(e, done)
+    require("facts").exec("INSERT INTO owner_message (id, thread_id, text, written_at, revises, was) VALUES (?, ?, ?, ?, ?, ?)", { e.key, e.thread, e.text, 0, e.of, e.was })
+    host.request('EDIT', e, done)
+  end }`,
   chat,
   clock: readFileSync(new URL('../../padmod/bundle/clock.luau', import.meta.url), 'utf8'),
   turn: readFileSync(new URL('../../padmod/bundle/turn.luau', import.meta.url), 'utf8'),
   liveloc: readFileSync(new URL('../../padmod/bundle/liveloc.luau', import.meta.url), 'utf8'),
   phrase: readFileSync(new URL('../../padmod/bundle/phrase.luau', import.meta.url), 'utf8'),
+  owner: readFileSync(new URL('../../padmod/bundle/owner.luau', import.meta.url), 'utf8'),
+  acknowledge: readFileSync(new URL('../../padmod/bundle/acknowledge.luau', import.meta.url), 'utf8'),
   nearhome: readFileSync(new URL('../../padmod/bundle/nearhome.luau', import.meta.url), 'utf8'),
   nearing: readFileSync(new URL('../../padmod/bundle/nearing.luau', import.meta.url), 'utf8'),
   crop: readFileSync(new URL('../../padmod/bundle/crop.luau', import.meta.url), 'utf8'),
@@ -33,8 +39,11 @@ const modules = {
   transcript: readFileSync(new URL('../../padmod/bundle/transcript.luau', import.meta.url), 'utf8'),
   compose: readFileSync(new URL('../../padmod/bundle/compose.luau', import.meta.url), 'utf8'),
   facts: readFileSync(new URL('../../padmod/bundle/facts.luau', import.meta.url), 'utf8'),
+  park: readFileSync(new URL('../../padmod/bundle/park.luau', import.meta.url), 'utf8'),
   markdown: readFileSync(new URL('../../padmod/bundle/markdown.luau', import.meta.url), 'utf8'),
-  links: readFileSync(new URL('../../padmod/bundle/links.luau', import.meta.url), 'utf8'),
+  replyimages: readFileSync(new URL('../../padmod/bundle/replyimages.luau', import.meta.url), 'utf8'),
+  topicart: readFileSync(new URL('../../padmod/bundle/topicart.luau', import.meta.url), 'utf8'),
+  links: readFileSync(new URL('../../padmod/bundle/links.luau', import.meta.url), 'utf8'), linkmenu: readFileSync(new URL('../../padmod/bundle/linkmenu.luau', import.meta.url), 'utf8'),
   // The pinned topics have their own test (topics_test.mjs).
   topics: 'local T = {} function T.refresh() end function T.strip() return {} end function T.attach() end function T.step() end function T.export() return {} end function T.import() end function T.selected() return nil end function T.sent() end function T.caption() return { type = "text", text = "" } end function T.action() return false end return T',
   voice,
@@ -228,7 +237,8 @@ vm.call('act', 'chat.close')
 assert.equal(vm.call('state'), null)
 assert.equal(requests.length, before)
 
-// A message the service has not taken yet is on its way, and says so; closing the chat changes nothing.
+// A message the service has not taken yet is on its way, and says nothing until it has taken longer than
+// normal traffic does (chat.luau, cue_of); closing the chat changes nothing.
 // Nothing asks again: the row is there, and its landing says when it went.
 vm.call('open')
 vm.call('act', 'chat.draft', 'Did this arrive?')
@@ -239,7 +249,7 @@ answer(requests.length - 1, false, 'T3 is not answering.', 0)
 const waiting = vm.call('state').messages.at(-1)
 assert.deepEqual([waiting.text, waiting.pending, waiting.failed], ['Did this arrive?', true, undefined])
 assert.doesNotMatch(JSON.stringify(vm.call('sheet')), /Not sent/)
-assert.match(JSON.stringify(vm.call('sheet')), /Sending… T3 is not answering/)
+assert.doesNotMatch(JSON.stringify(vm.call('sheet')), /On the Mac|not on the Mac/)
 assert.ok(timers.filter(Boolean).length <= timersBefore, 'no timer sends it again')
 const asked0 = requests.length
 vm.call('act', 'chat.close')
@@ -248,15 +258,21 @@ vm.call('open')
 assert.ok(requests.slice(asked0).every((r) => r[0] !== 'ROW'))
 assert.doesNotMatch(JSON.stringify(vm.call('sheet')), /Sending…/)
 
-// Two deliberate sends of the same words are two messages.
+// The same words sent twice while the first is on its way are that one
+// message (🎯T1540): one row, one delivery.
 for (let i = 0; i < 2; i++) {
   vm.call('act', 'chat.draft', 'Same words.')
   vm.call('act', 'chat.send')
 }
-const [first, second] = requests.slice(-2)
-assert.notEqual(first[2].key, second[2].key)
-assert.equal(vm.call('state').messages.filter((m) => m.text === 'Same words.').length, 2)
+const first = requests.at(-1)
+assert.equal(requests.filter((r) => r[0] === 'ROW' && r[2]?.text === 'Same words.').length, 1)
+assert.equal(vm.call('state').messages.filter((m) => m.text === 'Same words.').length, 1)
 settle(first, false, 'T3 refused this message: try again', 422)
+// Refused: the same words typed again are a new message of their own.
+vm.call('act', 'chat.draft', 'Same words.')
+vm.call('act', 'chat.send')
+const second = requests.at(-1)
+assert.notEqual(first[2].key, second[2].key)
 settle(second, true, { message_id: 'm20', delivery: 'started' }, 200)
 assert.deepEqual(vm.call('state').messages.filter((m) => m.text === 'Same words.').map((m) => m.failed !== undefined), [true, false])
 vm.call('act', 'chat.close')
@@ -288,8 +304,6 @@ rows({ configured: true, thread_id: 'thread-a', title: 'A', running: false, mess
 const abandoned0 = vm.call('abandoned')
 rows({ configured: true, thread_id: 'thread-b', title: 'B', running: false, messages: [] })
 assert.equal(vm.call('abandoned'), abandoned0 + 1, 'a rebind ends the dictation')
-rows({ configured: false })
-assert.equal(vm.call('abandoned'), abandoned0 + 2, 'an unbind ends it too')
 vm.call('act', 'chat.close')
 
 // The speaker sits in the header just inside the close X, which stays outermost; mirrored when left-handed.
@@ -416,20 +430,6 @@ for (let i = 1; i <= 9; i++) {
 assert.deepEqual(Object.values(vm.call('state').messages).map((m) => m.text), Array.from({ length: 9 }, (_, i) => 'unsure ' + (i + 1)))
 vm.call('act', 'chat.close')
 
-// The cap on messages holds wherever a bubble is added: a long run of sends in the maintainer chat
-// (nothing is read back to trim it) keeps the newest 64.
-vm.call('open')
-rows({ configured: false })
-answer(requests.length - 1, true, { id: 'chat-1' }, 200)
-for (let i = 0; i < 70; i++) {
-  vm.call('act', 'chat.draft', 'note ' + i)
-  vm.call('act', 'chat.send')
-  answer(requests.length - 1, true, { seq: i }, 200)
-}
-assert.equal(vm.call('state').messages.length, 64)
-assert.equal(vm.call('state').messages[0].text, 'note 6')
-vm.call('act', 'chat.close')
-
 // The chat is the owner's conversation with the Overseer. What other agents, tasks and daemons send to
 // the thread is not shown, nor an Overseer reply that is only ·, whatever whitespace is around it; hidden
 // items are not counted, not kept, and an Overseer reply to one of them is shown.
@@ -480,19 +480,18 @@ vm.call('act', 'chat.close')
   let nodes = collect()
   assert.equal(nodes.filter((node) => node.spans).length, 0, 'an edit shows the latest text until its marker is tapped')
   const marks = nodes.filter((node) => node.text === 'edited' && String(node.id || '').startsWith('chat.edited.'))
-  assert.equal(marks.length, 2)
+  assert.equal(marks.length, 1, 'only the amended reply is marked: the owner\'s edit leaves no mark')
   for (const mark of marks) vm.call('act', mark.id)
   nodes = collect()
   const revisions = nodes.filter((node) => node.spans)
-  assert.equal(revisions.length, 2)
+  assert.equal(revisions.length, 1)
   const words = (node, old, current) => {
     assert(node.spans.some((span) => span.text === old && span.strike === true && span.color))
     assert(node.spans.some((span) => span.text === current && !span.strike && span.color))
     assert.equal(node.color, undefined)
     assert(node.spans.every((span) => span.color))
   }
-  words(revisions[0], 'red', 'blue')
-  words(revisions[1], 'left.', 'right.')
+  words(revisions[0], 'left.', 'right.')
   assert(nodes.some((node) => node.text === 'edited'))
   assert.deepEqual(texts(), ['owner:Move the blue square to the left.', 'agent:I will move it right.'])
   if (process.env.JEVONS_RENDER_FIXTURE) {
@@ -515,8 +514,38 @@ vm.call('act', 'chat.close')
 }
 vm.call('act', 'chat.close')
 
-// No thread named: the old chat opens.
-vm.call('open')
-rows({ configured: false })
-assert.deepEqual(requests.at(-1).slice(0, 2), ['POST', '/v1/chat/open'])
+// A message the thread has and no page lists (queued behind a turn) is held to edit like any other. The
+// edit changes the queued message itself, so it lands as that message, and the bubble has the new words.
+{
+  vm.call('open')
+  rows({ configured: true, edits: true, thread_id: 'queued-demo', running: true, messages: [
+    { id: 'r1', position: 1, from: 'agent', text: 'Working.', live: true } ] })
+  vm.call('act', 'chat.draft', 'Paint the gate red.')
+  vm.call('act', 'chat.send')
+  const sent = requests.at(-1)
+  const landedAs = `x:thread-send:jevons-pad-d-${sent[2].key}`
+  answer(requests.length - 1, true, { message_id: landedAs, delivery: 'queued' }, 200)
+  const bubble = () => vm.call('state').messages.find((m) => m.from === 'owner')
+  assert.equal(bubble().text, 'Paint the gate red.')
+  vm.call('act', `chat.bubble.${bubble().key}.long_press`)
+  assert.equal(vm.call('state').editing?.ref, landedAs, 'a queued message opens to be edited')
+  vm.call('act', 'chat.draft', 'Paint the gate blue.')
+  vm.call('act', 'chat.send')
+  const edit = requests.at(-1)
+  assert.equal(edit[0], 'EDIT')
+  assert.deepEqual([edit[1].of, edit[1].was], [landedAs, 'Paint the gate red.'])
+  assert.equal(edit[1].text, 'Paint the gate blue.')
+  // The service's landing of the edit's row names the very message it changed.
+  answer(requests.length - 2, true, { message_id: landedAs, delivery: 'edited' }, 200)
+  settle([0, 0, 0, edit[2]], true, { message_id: landedAs, delivery: 'edited' }, 200)
+  vm.call('landed')
+  assert.equal(bubble().text, 'Paint the gate blue.', 'the queued bubble has the new words before the thread lists it')
+  assert.equal(texts().filter((t) => t.startsWith('owner:')).length, 1)
+  assert.doesNotMatch(JSON.stringify(vm.call('sheet')), /Edit not sent|"edited"/)
+  rows({ configured: true, edits: true, thread_id: 'queued-demo', running: true, messages: [
+    { id: 'r2', position: 2, from: 'owner', text: 'Paint the gate blue.', message_id: landedAs } ] })
+  assert.deepEqual(texts().slice(-1), ['owner:Paint the gate blue.'])
+  vm.call('act', 'chat.close')
+}
+
 console.log('chat thread view: ok,', requests.length, 'requests')

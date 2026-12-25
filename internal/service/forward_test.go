@@ -5,6 +5,7 @@ package service
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -25,8 +26,8 @@ const ownerMessageDDL = `CREATE TABLE owner_message (
 );`
 
 // The owner's message is a fact the pad writes; where it landed is a fact
-// the service writes. While T3 does not answer, the landing says so and
-// carries no refusal, and a later message waits behind it. When T3
+// the service writes. While T3 does not answer, each landing says so and
+// carries no refusal. When T3
 // answers, both land, once each, in the order written. A refusal is
 // written with T3's reason. Nothing is acknowledged, retried or timed out
 // between pad and service: the pad reads landing from its replica.
@@ -46,18 +47,21 @@ func TestOwnerMessagesLandInOrderOnceEach(t *testing.T) {
 	dev.write(t, "INSERT INTO owner_message(id,thread_id,text,spoken,written_at) VALUES('m2','scratch','And the tunnel port?',1,CAST(unixepoch('subsec')*1000 AS INTEGER))")
 	sync()
 	sync()
-	if got := landing(); got != "m1:0:1:0,m2:0:1:0" {
-		t.Fatalf("unconfirmed messages: %s", got)
+	if got := landing(); got != "m1:0:0:1,m2:0:0:1" {
+		t.Fatalf("waiting messages: %s", got)
 	}
 	f.mode.Store("up")
-	sync()
-	if f.landed.Load() != 0 {
-		t.Fatal("unconfirmed words sent without a tap")
+	waitUntil(t, "both waiting messages land without a tap", func() bool {
+		sync()
+		return f.landed.Load() == 2
+	})
+	if !strings.Contains(<-f.messages, "Spyder") || !strings.Contains(<-f.messages, "tunnel port") {
+		t.Fatal("out of order or repeated")
 	}
 	dev.write(t, "INSERT INTO owner_message(id,thread_id,text,written_at) VALUES('a','scratch','First',?),('b','scratch','Second',?)", time.Now().UnixMilli(), time.Now().UnixMilli())
 	sync()
 	sync()
-	if f.landed.Load() != 2 || !strings.Contains(<-f.messages, "First") || !strings.Contains(<-f.messages, "Second") {
+	if f.landed.Load() != 4 || !strings.Contains(<-f.messages, "First") || !strings.Contains(<-f.messages, "Second") {
 		t.Fatal("out of order or repeated")
 	}
 	f.mode.Store("refuse")
@@ -108,12 +112,18 @@ func TestPairingAgainSendsNothingAgain(t *testing.T) {
 	// chat is dropped with the pairing.)
 	again := f.pair()
 	dev = reopened(t, dev)
-	after := sync(again, clientLink(t, chatDDL, false))
-	if len(after) != 4 || !slices.Equal(after[:3], before) {
+	chat := clientLink(t, chatDDL, false)
+	var after []string
+	waitUntil(t, "the message the first pairing had not landed goes", func() bool {
+		after = sync(again, chat)
+		return len(after) == 4 && strings.Contains(after[3], "thread-send")
+	})
+	if !slices.Equal(after[:3], before) || !strings.Contains(after[3], ":m4:") {
 		t.Fatalf("after pairing again: %q, want %q and m4", after, before)
 	}
-	if n := f.landed.Load() - sent; n != 0 || !strings.Contains(after[3], ":m4:") || !strings.Contains(after[3], "confirm") {
-		t.Fatalf("%d sends reached T3 after pairing again, want none", n)
+	sync(again, chat)
+	if n := f.landed.Load() - sent; n != 1 {
+		t.Fatalf("%d sends reached T3 after pairing again, want m4 once", n)
 	}
 }
 
@@ -131,24 +141,9 @@ func reopened(t *testing.T, old *link) *link {
 	return dev
 }
 
-func TestForwardWaitHasAnEnd(t *testing.T) {
-	f := newFakeT3(t)
-	chat := clientLink(t, chatDDL, false)
-	dev := clientLink(t, deviceDDL+"\n"+ownerMessageDDL, true)
-	f.c.sync("chat", chat)
-
-	dev.write(t, writeWords, "busy", "busy", time.Now().UnixMilli())
-	f.c.sync("device", dev)
-	f.mode.Store("up")
-	dev.write(t, writeWords, "next", "next", time.Now().UnixMilli())
-	f.c.sync("device", dev)
-	f.c.sync("chat", chat)
-	if chat.scalar(t, "SELECT refused FROM landing WHERE owner_message='busy'") == "" || f.landed.Load() != 1 {
-		t.Fatal("another pairing blocked forwarding indefinitely")
-	}
-}
-
-func TestExpiredSendIsNotRestartedWhenT3Returns(t *testing.T) {
+// What T3 did not answer goes as soon as it does, ahead of what was written
+// after it, once each.
+func TestAnUnansweredSendGoesWhenT3Returns(t *testing.T) {
 	f := newFakeT3(t)
 	chat := clientLink(t, chatDDL, false)
 	dev := clientLink(t, deviceDDL+"\n"+ownerMessageDDL, true)
@@ -157,11 +152,86 @@ func TestExpiredSendIsNotRestartedWhenT3Returns(t *testing.T) {
 	f.c.sync("device", dev)
 	f.mode.Store("up")
 	dev.write(t, writeWords, "fresh", "fresh", time.Now().UnixMilli())
+	waitUntil(t, "both land", func() bool {
+		f.c.sync("device", dev)
+		f.c.sync("chat", chat)
+		return f.landed.Load() == 2
+	})
+	if !strings.Contains(<-f.messages, "old") || !strings.Contains(<-f.messages, "fresh") {
+		t.Fatal("out of order or repeated")
+	}
+}
+
+// The owner's stuck message (2026-12-24): T3 did not answer the one send,
+// the app went, and the service restarted. No pad asks for anything: the
+// service sends it by name once T3 answers, and a try whose answer was lost
+// never makes a second copy.
+func TestAWaitingMessageGoesWithNoPadAndNoTap(t *testing.T) {
+	for _, mode := range []string{"down", "lost"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFakeT3(t)
+			f.mode.Store(mode)
+			pad := pairPad(t, &f, "Fold")
+			pad.dev.write(t, writeWords, "m1", "Have you freed up space?", time.Now().UnixMilli())
+			pad.sync("device", pad.dev)
+			serveAgain(t, &f)
+			if got := f.server.words.db; got == nil {
+				t.Fatal("no store")
+			}
+			f.mode.Store("down")
+			f.server.deliverPending(t.Context(), time.Now().Add(liveFirst))
+			f.mode.Store("up")
+			f.server.deliverPending(t.Context(), time.Now().Add(liveFirst))
+			f.server.deliverPending(t.Context(), time.Now().Add(liveFirst))
+			if n := f.landed.Load(); n != 1 {
+				t.Fatalf("T3 has %d copies", n)
+			}
+			again := pairPad(t, &f, "Fold")
+			again.check("SELECT (t3_message_id != '') || ':' || refused FROM owner_words WHERE id='m1'", "1:")
+		})
+	}
+}
+
+// Past the age a message goes out by itself, only the owner's Check status
+// sends it, once; and the check says why while T3 does not answer.
+func TestCheckStatusAlwaysAnswers(t *testing.T) {
+	f := newFakeT3(t)
+	chat := clientLink(t, chatDDL, false)
+	dev := clientLink(t, deviceDDL+"\n"+ownerMessageDDL+"\nCREATE TABLE message_check (pk INTEGER PRIMARY KEY, owner_message TEXT NOT NULL UNIQUE, asked_at INTEGER NOT NULL);", true)
+	dev.write(t, writeWords, "m1", "An old question.", time.Now().UnixMilli())
 	f.c.sync("device", dev)
-	f.c.sync("chat", chat)
-	if chat.scalar(t, "SELECT refused FROM landing WHERE owner_message='old'") != unconfirmedMessage ||
-		!strings.HasSuffix(chat.scalar(t, "SELECT t3_message_id FROM landing WHERE owner_message='fresh'"), "-fresh") || f.landed.Load() != 1 {
-		t.Fatal("the expired send was started again or blocked the later one")
+	if err := f.server.words.db.Exec("UPDATE owner_words SET accepted_at=accepted_at-?, refused=?, trying_since=0", (deliverWithin + time.Hour).Milliseconds(), unconfirmedMessage); err != nil {
+		t.Fatal(err)
+	}
+	f.mode.Store("up")
+	f.server.deliverPending(t.Context(), time.Now().Add(liveFirst))
+	if f.landed.Load() != 0 {
+		t.Fatal("an old message went out unasked")
+	}
+	f.mode.Store("down")
+	ask := func(at int) (reason string) {
+		dev.write(t, "INSERT INTO message_check (owner_message, asked_at) VALUES ('m1', ?1) ON CONFLICT(owner_message) DO UPDATE SET asked_at=?1", at)
+		waitUntil(t, "the check is answered", func() bool {
+			f.c.sync("device", dev)
+			f.c.sync("chat", chat)
+			rows := chat.column(t, "SELECT reason FROM message_checked WHERE asked_at="+fmt.Sprint(at))
+			if len(rows) == 1 {
+				reason = rows[0]
+			}
+			return len(rows) == 1
+		})
+		return reason
+	}
+	if got := ask(1); got != stillTrying {
+		t.Fatalf("checked with T3 down: %q", got)
+	}
+	f.mode.Store("up")
+	if got := ask(2); got != "" {
+		t.Fatalf("checked with T3 up: %q", got)
+	}
+	ask(3)
+	if n := f.landed.Load(); n != 1 {
+		t.Fatalf("T3 has %d copies", n)
 	}
 }
 
@@ -185,4 +255,51 @@ func TestATableThatCannotBeLookedForIsSaid(t *testing.T) {
 	if l.hasTable(p, "pad_log") || !strings.Contains(said.String(), "could not look for the table pad_log") {
 		t.Fatalf("an unreadable database: %q", said)
 	}
+}
+
+// One message T3 keeps failing on holds back none of the ones after it
+// (2026-12-24, the residue of the six-hour retry): they land at once, in
+// order, on the same pad or another; the failing one keeps being tried, its
+// bubble says why, and it lands once when T3 takes it.
+func TestAMessageT3KeepsFailingOnHoldsNothingBack(t *testing.T) {
+	f := newFakeT3(t)
+	f.mode.Store("up")
+	f.poison.Store("POISON")
+	pad := pairPad(t, &f, "Fold")
+	pad.dev.write(t, writeWords, "bad", "POISON", time.Now().UnixMilli())
+	pad.sync("device", pad.dev)
+	pad.dev.write(t, writeWords, "g1", "First good one.", time.Now().UnixMilli())
+	pad.dev.write(t, writeWords, "g2", "Second good one.", time.Now().UnixMilli())
+	pad.sync("device", pad.dev)
+	if n := f.landed.Load(); n != 2 {
+		t.Fatalf("T3 took %d of the two good messages behind the failing one", n)
+	}
+	if !strings.Contains(<-f.messages, "First good") || !strings.Contains(<-f.messages, "Second good") {
+		t.Fatal("out of order")
+	}
+	// Another pad is not held either.
+	ipad := pairPad(t, &f, "Pippa")
+	ipad.dev.write(t, writeWords, "g3", "From the other pad.", time.Now().UnixMilli())
+	ipad.sync("device", ipad.dev)
+	if n := f.landed.Load(); n != 3 {
+		t.Fatalf("T3 took %d, the other pad's message was held", n)
+	}
+	const said = "SELECT problem FROM owner_words WHERE id='bad'"
+	pad.sync("device", pad.dev)
+	pad.check(said, "Not sent yet: T3 failed on it (HTTP 500). Later messages went ahead. The Mac keeps trying.")
+	pad.check("SELECT problem FROM landing WHERE owner_message='bad'", "Not sent yet: T3 failed on it (HTTP 500). Later messages went ahead. The Mac keeps trying.")
+	// It is still being tried, and goes once T3 takes it.
+	tried := f.attempts.Load()
+	f.server.deliverPending(t.Context(), time.Now().Add(liveFirst))
+	if f.attempts.Load() == tried {
+		t.Fatal("the failing message is no longer tried")
+	}
+	f.poison.Store("")
+	f.server.deliverPending(t.Context(), time.Now().Add(liveFirst))
+	f.server.deliverPending(t.Context(), time.Now().Add(liveFirst))
+	if n := f.landed.Load(); n != 4 {
+		t.Fatalf("T3 has %d messages, want 4 once each", n)
+	}
+	pad.sync("device", pad.dev)
+	pad.check(said, "")
 }

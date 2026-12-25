@@ -26,12 +26,58 @@ function M.uptime(): number
 	return if host.now then host.now() else 0
 end
 
--- os.time gives whole seconds; the fraction comes from uptime since load.
-local wall_at_load = os.time()
-local up_at_load = M.uptime()
+-- os.time is the wall clock in whole seconds; the fraction comes from uptime
+-- since the two were last read together (the anchor). The anchor is not kept
+-- for the life of the app: iOS's uptime stops while the device sleeps, so a
+-- wall clock counted from one anchor ran slow by every sleep since the app
+-- started, and nothing reloaded it (the review of 2026-12-23); and an owner or
+-- the network putting the device's clock right was not seen until the app
+-- started again. So every read checks the count against os.time, and anchors
+-- again when the count has fallen behind it (a sleep, or the first tick of a
+-- second, which also takes the anchor's own error out) or run more than
+-- AHEAD_S past it (the clock was put back).
+local AHEAD_S = 2
+local wall_anchor = os.time()
+local up_anchor = M.uptime()
+
+-- How far ahead of the clock that vouches for it a time may be: the same as
+-- the service allows a device (deviceClockSlack in service/deviceclock.go;
+-- TestPadAndServiceShareOneClockSlack holds the two equal). See "Whose time
+-- it is" below.
+M.SLACK_MS = 60000
+
+-- The latest the wall clock has read, and how many times it has since been
+-- seen put back by more than the slack.
+local wall_high = 0
+local turned_back = 0
+-- How many times the latest time the service holds has gone down (M.heard).
+-- A row this device wrote that the older time vouched for may be a stray under
+-- the new one.
+local lowered = 0
 
 function M.wall(): number
-	return wall_at_load + math.max(0, M.uptime() - up_at_load)
+	local up, now = M.uptime(), os.time()
+	local at = wall_anchor + math.max(0, up - up_anchor)
+	if at < now or at > now + AHEAD_S then
+		wall_anchor, up_anchor, at = now, up, now
+	end
+	if at > wall_high then
+		wall_high = at
+	elseif at < wall_high - M.SLACK_MS / 1000 then
+		wall_high = at
+		turned_back += 1
+	end
+	return at
+end
+
+-- How many times the times a row is judged by have been seen to go back since
+-- the app started: this clock put back by more than the slack, or the latest
+-- time the service holds gone down (M.heard). Rows this device wrote before
+-- then can be strays now (see "Whose time it is"): a module that deals with
+-- its strays once looks again when this has changed.
+function M.turned_back(): number
+	M.wall()
+	return turned_back + lowered
 end
 
 -- Luau's os.time(table) interprets the civil fields as UTC. Use that
@@ -106,10 +152,142 @@ function M.next_due(): number?
 	return soonest
 end
 
+-- Each later than the last, also when the clock steps back a little. A last
+-- stamp further ahead of the clock than the slack was made while the clock
+-- ran fast, before it was put back: it is no floor for this one, or every
+-- stamp would stay as far ahead as the clock had been.
 local last_ms = 0
 function M.wall_ms(): number
-	last_ms = math.max(math.floor(M.wall() * 1000), last_ms + 1)
+	local now = math.floor(M.wall() * 1000)
+	if last_ms > now + M.SLACK_MS then
+		last_ms = 0
+	end
+	last_ms = math.max(now, last_ms + 1)
 	return last_ms
+end
+
+-- MARK: Whose time it is
+-- A fact's time orders it against the same fact written elsewhere: the later
+-- choice stands. A time has one of two origins, and every reader of one says
+-- which by the function it passes it through. There is no function here that
+-- takes a time without saying whose it is.
+--
+-- The service's (M.heard, or M.replicated for its replica): read from what
+-- it holds now, source by source, so a time it lowers comes down here too, and
+-- from a replica only once that is live. The service takes no time
+-- from a device that is more than its slack ahead of its own clock, and holds
+-- its own stored times to that clock when it starts (service/deviceclock.go),
+-- so a time it holds is one it vouches for whatever this device's clock says.
+-- This device's clock may be slow (a clock set wrong; an iOS uptime that
+-- stopped in a sleep, before M.wall watched for it): the service's time is
+-- then ahead of this clock, and is still the one a new choice must be later
+-- than. It is never tested against this device's clock.
+--
+-- This device's own (M.kept, M.stray): read back from a row it wrote. It is
+-- vouched for when it is no further than SLACK_MS ahead of this device's
+-- clock, or of the latest time the service has told it: a row written to beat
+-- a service time on a slow clock is ahead of the clock and not of that. One
+-- further ahead than either is a stray: this device wrote it while its clock
+-- ran fast, the service did not take it, and carried on to later facts it
+-- would date each of them as far ahead and leave this device unheard long
+-- after its clock was put right. A stray is never carried. What becomes of
+-- its row is the fact's own (docs/sqlpipe-model.md, "Device clocks").
+--
+-- A new choice is stamped M.choice_ms(): the wall clock, or one past the latest
+-- time heard, kept or stamped if that is later. So a choice made here is
+-- later than everything this device had seen when it was made, on a slow
+-- clock as on a right one, and two in one millisecond keep their order.
+--
+-- A module that reads its own rows hears the service's rows of the same fact
+-- first: the own rows are judged against what was heard.
+
+local heard_ms = 0 -- the latest time the service holds now, over every source (heard_by)
+local order_ms = 0 -- the latest time heard, kept or stamped (M.choice_ms)
+-- The latest time each source of the service's holds, as of the last time it was
+-- read. A source is one table or one message the service tells this device
+-- (a module names its own). It is replaced when read again, not raised: the
+-- service lowers a time it holds (it holds its own to its clock when it
+-- starts, service/deviceclock.go), and one this device went on to stamp past
+-- would be refused until the app restarted.
+local heard_by: { [string]: number } = {}
+-- Notes the latest time a source of the service's holds now, and returns it
+-- (0 when it is not a time). It replaces what the source held before.
+function M.heard(source: string, at: any): number
+	local t = tonumber(at) or 0
+	if heard_by[source] == t then
+		return t
+	end
+	heard_by[source] = t
+	local top = 0
+	for _, v in heard_by do
+		if v > top then
+			top = v
+		end
+	end
+	if top < heard_ms then
+		lowered += 1
+	end
+	heard_ms = top
+	order_ms = math.max(order_ms, t)
+	return t
+end
+
+-- Whether the chat replica is live: its rows are the service's as of its last
+-- sync. Before then it holds the copy the device kept, whatever the service
+-- has done since. A host with no such answer is taken to be live (a host
+-- built without a replica holds no rows to read).
+function M.replica_live(): boolean
+	local h: any = host
+	if not h.chat_info then
+		return true
+	end
+	local ok, info = pcall(h.chat_info)
+	return ok and type(info) == "table" and info.state == "live"
+end
+
+-- As M.heard, for the latest time of a source read from the chat replica. A
+-- replica that is not live holds a copy that may be old, which the service
+-- has since lowered or dropped, and tells nothing yet: the source keeps what
+-- it last held. A read that found no rows says so with 0, which is a time.
+function M.replicated(source: string, at: any): number
+	if not M.replica_live() then
+		return tonumber(at) or 0
+	end
+	return M.heard(source, at)
+end
+
+-- The latest time a row of this device's own may carry and be vouched for.
+-- For a statement that finds the strays of a table (`WHERE at > ?`).
+function M.vouched(): number
+	return math.max(math.floor(M.wall() * 1000), heard_ms) + M.SLACK_MS
+end
+
+-- Whether a time this device wrote is a stray.
+function M.stray(at: any): boolean
+	return (tonumber(at) or 0) > M.vouched()
+end
+
+-- A time read back from a row this device wrote: the time, noted so that the
+-- next stamp is later than it, or nil when it is a stray.
+function M.kept(at: any): number?
+	local t = tonumber(at) or 0
+	if t > M.vouched() then
+		return nil
+	end
+	order_ms = math.max(order_ms, t)
+	return t
+end
+
+-- The time of a choice made here, now. The latest time kept or stamped is
+-- held to the same test as a row's (M.stray): one stamped while the clock ran
+-- fast is not carried once the clock is put back.
+function M.choice_ms(): number
+	local now = math.floor(M.wall() * 1000)
+	if order_ms > math.max(now, heard_ms) + M.SLACK_MS then
+		order_ms = heard_ms
+	end
+	order_ms = math.max(now, order_ms + 1)
+	return order_ms
 end
 
 -- The service encodes Go times as RFC 3339 with a variable fraction.

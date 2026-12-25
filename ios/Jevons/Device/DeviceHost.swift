@@ -33,7 +33,13 @@ extension SceneModel {
         devices.motion.onSample = { [weak self] in self?.runtime.deliver("on_motion", [$0], pull: false) }
         devices.speech.onEvent = { [weak self] in self?.runtime.deliver("on_speech", [$0]) }
         devices.hosted.onEvent = { [weak self] in self?.runtime.deliver("on_speech", [$0]) }
-        devices.hosted.onLevel = { [weak self] in self?.runtime.deliver("on_level", [["level": $0]], pull: false) }
+        devices.hosted.onLevel = { [weak self] in
+            Loudness.shared.heard($0)
+            self?.runtime.deliver("on_level", [["level": $0]], pull: false)
+        }
+        let started: (String) -> Void = { [weak self] in self?.runtime.deliver("on_playback", [["id": $0, "state": "started"]]) }
+        devices.audio.onStarted = started
+        devices.voice.onStarted = started
         devices.hosted.makePipe = { [weak self] in
             guard let client = self?.client, client.padToken != nil else { return nil }
             return try? SpeechPipe(client: client)
@@ -177,7 +183,7 @@ extension SceneModel {
         // Luau never sees the credential or the request.
         let mine = devices.fetchEpoch
         devices.audio.stop()
-        let clip: [String: Any]
+        var clip: [String: Any]
         do {
             clip = try await DirectVoice.speech(client, what)
         } catch let p as VoiceProblem {
@@ -186,6 +192,7 @@ extension SceneModel {
             return ["error": "direct: the reply could not be fetched"]
         }
         guard mine == devices.fetchEpoch else { return ["stopped": true] }
+        clip["playback"] = source["playback"]
         return await devices.audio.play(clip)
     }
 
@@ -203,13 +210,13 @@ extension SceneModel {
         #endif
     }
 
-    func speak(_ text: String, voice: String?, locale: String?, rate: Double?) async -> [String: Any] {
+    func speak(_ text: String, voice: String?, locale: String?, rate: Double?, playback: String?) async -> [String: Any] {
         #if JEVONS_MAC_LAB
         // The lab runs on the owner's Mac: nothing it does may reach the
         // speakers. Clips and listening are fenced the same way.
         fatalError("Unexpected platform speech in lab")
         #else
-        await devices.voice.speak(text, voice: voice, locale: locale, rate: rate)
+        await devices.voice.speak(text, voice: voice, locale: locale, rate: rate, playback: playback)
         #endif
     }
 

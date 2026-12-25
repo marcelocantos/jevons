@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 	"slices"
 	"strings"
 	"testing"
@@ -65,7 +66,7 @@ func (f *fakeSoniox) first(t *testing.T) string {
 	select {
 	case s := <-f.frames:
 		return s
-	case <-time.After(5 * time.Second):
+	case <-time.After(patience):
 		t.Fatal("no stream was opened")
 		return ""
 	}
@@ -169,7 +170,6 @@ func starts(t *testing.T, c *client, f *fakeSoniox, replica string) map[string]s
 func TestOnlyAuthoredOrBoringTextLeavesForAProvider(t *testing.T) {
 	s := recognitionServer(t)
 	// Each grant holds the longest dictation until its host reports.
-	s.config.DailySeconds = 10_000
 	f := newFakeSoniox(t)
 	s.granter, s.recognizer = f, f
 	writeTopics(t, s, fixtureTopics())
@@ -276,7 +276,7 @@ func TestVoicePathsDoNotWaitOnTheSessionLock(t *testing.T) {
 		req.Header.Set(clientHeader, "test")
 		res, err := http.DefaultClient.Do(req)
 		if err != nil {
-			return 0, ""
+			return 0, err.Error()
 		}
 		defer res.Body.Close()
 		var b bytes.Buffer
@@ -296,14 +296,18 @@ func TestVoicePathsDoNotWaitOnTheSessionLock(t *testing.T) {
 		}()
 	}
 	var got []answer
-	timeout := time.After(30 * time.Second)
+	timeout := time.After(patience)
 	for len(got) < 2 {
 		select {
 		case a := <-answers:
 			got = append(got, a)
 		case <-timeout:
 			l.mu.Unlock()
-			t.Fatalf("a voice path waited on the session lock: %d of 2 answered", len(got))
+			// Who it waited on is in the goroutines: a lock someone else holds
+			// (cv 8455: neither answered in two minutes) names its holder.
+			var stacks bytes.Buffer
+			_ = pprof.Lookup("goroutine").WriteTo(&stacks, 1)
+			t.Fatalf("a voice path waited on the session lock: %d of 2 answered\n%s", len(got), stacks.String())
 		}
 	}
 	l.mu.Unlock()
@@ -393,7 +397,6 @@ var hostile = []hostileRow{
 // echo. The four recognition starts agree on the remaining context.
 func TestHostileTextNeverReachesAProvider(t *testing.T) {
 	s := recognitionServer(t)
-	s.config.DailySeconds = 10_000_000
 	f := newFakeSoniox(t)
 	s.granter, s.recognizer = f, f
 	writeTopics(t, s, fixtureTopics())
@@ -464,7 +467,6 @@ func TestHostileTextNeverReachesAProvider(t *testing.T) {
 
 func TestCorrectionEvidenceAndRepliesRejectSecretShapes(t *testing.T) {
 	s := recognitionServer(t)
-	s.config.DailySeconds = 10_000
 	f := newFakeSoniox(t)
 	s.granter, s.recognizer = f, f
 	c, l, device := pairedClient(t, s)
@@ -535,7 +537,6 @@ func TestCorrectionEvidenceAndRepliesRejectSecretShapes(t *testing.T) {
 // term, and a refused correction must not even be kept the first time.
 func TestLearnedSpellingsOnTheWire(t *testing.T) {
 	s := recognitionServer(t)
-	s.config.DailySeconds = 10_000
 	f := newFakeSoniox(t)
 	s.granter, s.recognizer = f, f
 	c, l, device := pairedClient(t, s)
@@ -549,6 +550,8 @@ func TestLearnedSpellingsOnTheWire(t *testing.T) {
 		{"раsswоrdz", "раsswоrd"}, // Cyrillic р, а and о
 	}
 	refused = append(refused, passwordCorrections...)
+	// Candidates from the first correction, but not told after two.
+	refused = append(refused, listedCorrections...)
 	kept := nameCorrections
 	now := time.Now().UnixMilli()
 	for i, p := range append(refused, kept...) {
@@ -558,8 +561,8 @@ func TestLearnedSpellingsOnTheWire(t *testing.T) {
 		}
 	}
 	c.sync("device", device)
-	if rows := learnedRows(t, s.learning); rows != 2*len(kept) {
-		t.Errorf("kept %d evidence rows, want %d", rows, 2*len(kept))
+	if rows := learnedRows(t, s.learning); rows != 2*(len(kept)+len(listedCorrections)) {
+		t.Errorf("kept %d evidence rows, want %d", rows, 2*(len(kept)+len(listedCorrections)))
 	}
 	learned := s.briefFor(l).LearnedTerms
 	wire := starts(t, c, f, "review")
@@ -572,6 +575,38 @@ func TestLearnedSpellingsOnTheWire(t *testing.T) {
 			for path, raw := range wire {
 				if slices.Contains(startOf(t, raw).Terms, p.written) != want {
 					t.Errorf("%s context.terms: want presence %t", path, want)
+				}
+			}
+		})
+	}
+}
+
+// The owner's own model name, through the device replica and all four
+// Soniox starts. Astra is in the built-in glossary, with the two phrases the
+// owner says it in, and the correction that taught nothing on 22 December
+// teaches it now. Mythos is not built in: it is on the common-passwords
+// list, so it is told after three messages and not before.
+func TestAstraAndListedNamesReachSoniox(t *testing.T) {
+	for _, messages := range []int{2, 3} {
+		t.Run(fmt.Sprint(messages, " messages"), func(t *testing.T) {
+			s := recognitionServer(t)
+			f := newFakeSoniox(t)
+			s.granter, s.recognizer = f, f
+			c, _, device := pairedClient(t, s)
+			now := time.Now().UnixMilli()
+			for n := range messages {
+				writeCorrection(t, device, fmt.Sprint("mythos-", n), "Please ask Mithos about it today.", "Please ask Mythos about it today.", now+int64(n))
+			}
+			c.sync("device", device)
+			for path, raw := range starts(t, c, f, "astra") {
+				terms := startOf(t, raw).Terms
+				for _, want := range []string{"Astra", "GPT-6.3 Astra", "Codex Astra"} {
+					if !slices.Contains(terms, want) {
+						t.Errorf("%s: %q is not in the context terms %v", path, want, terms)
+					}
+				}
+				if told := slices.Contains(terms, "Mythos"); told != (messages == 3) {
+					t.Errorf("%s: Mythos told %t after %d messages", path, told, messages)
 				}
 			}
 		})
@@ -597,7 +632,7 @@ func TestRelayReplayPacedOnce(t *testing.T) {
 	if !ls.fallBack() || ls.fallBack() {
 		t.Fatal("expected exactly one retry")
 	}
-	for deadline := time.Now().Add(3 * time.Second); !ls.done && time.Now().Before(deadline); {
+	for deadline := time.Now().Add(patience); !ls.done && time.Now().Before(deadline); {
 		if err := ls.drain(); err != nil {
 			t.Fatal(err)
 		}
@@ -642,7 +677,7 @@ func TestDelayedRelayBatch(t *testing.T) {
 	}
 	mic.write(t, "INSERT INTO mic(pk,value) VALUES(?,?)", frames+2, `{"type":"stop"}`)
 	c.sync("mic", mic)
-	for deadline := time.Now().Add(7 * time.Second); time.Now().Before(deadline); {
+	for deadline := time.Now().Add(patience); time.Now().Before(deadline); {
 		c.sync("words", words)
 		got := words.scalar(t, "SELECT COALESCE(group_concat(value),'') FROM words")
 		if strings.Contains(got, `"type":"end"`) {

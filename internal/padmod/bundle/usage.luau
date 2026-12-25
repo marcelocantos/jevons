@@ -11,7 +11,8 @@ local json = require("json")
 -- per allowance window, grouped by provider; a tap opens the burn charts.
 --
 -- The readings, pace and bands are service-owned facts read from the chat
--- replica. Last-known readings are drawn grey, with their age in Limits.
+-- replica. Last-known readings are drawn grey; Limits says since when there
+-- has been no reading, and why.
 -- Both pictures are display lists: no host draws any of this itself.
 
 local S = require("state")
@@ -19,6 +20,12 @@ local providers = require("providers")
 local theme = require("theme")
 local overlay = require("overlay")
 local decide = require("decide")
+local intoview = require("intoview")
+-- The month's voice spend is a line on the Limits tab, on demand only.
+local has_budget, voicebudget = pcall(require, "voicebudget")
+if not has_budget then
+	voicebudget = nil
+end
 -- The year-long trend (🎯T1469) is the pop-up's second tab, beside the
 -- limits' charts. The bar shows only the meter's bars (owner, 2026-12-15).
 -- A fault in the trend never takes the meter.
@@ -36,8 +43,9 @@ local REDRAW_EVERY = 30
 local METER_HEIGHT = 48
 local BAR_TOP = 6
 local BAR_HEIGHT = 28
--- A reading always draws at least this much fill, in points.
-local MIN_FILL = 3
+-- A reading always draws at least this much fill, in points: the stub that
+-- shows a 0% window's band colour (halved from 3, owner, 2026-12-22).
+local MIN_FILL = 1.5
 -- A bar's outline is 1 point wide. The pace tick across a bar starts and
 -- ends this far inside the bar's edges (the outline and a half-point gap),
 -- so it never runs over or past the outline (owner, 2026-12-13).
@@ -47,10 +55,17 @@ local TICK_INSET = OUTLINE + 0.5
 -- 2026-12-13): LOGO points square, centred under the group, in the room
 -- between the bars and the bar's foot. A mark wider than its bars reaches
 -- into the gap between providers, so the meter keeps its width; providers
--- move apart only as far as keeps LOGO_GAP between two marks.
+-- move apart only as far as keeps LOGO_GAP between two marks. A grey mark
+-- is a reading that is not current, the only sign the bar gives (owner,
+-- 2026-12-24: no label, "I don't want to noise up the UI").
 local LOGO_TOP = 36
 local LOGO = 11
 local LOGO_GAP = 2
+-- The provider's mark before its name in Limits.
+local NAME_LOGO = 14
+local NAME_SIZE = 15
+local NAME_GAP = 6
+local NOTE_SIZE = 11
 -- A stale backend's reason, in the pop-up: its size and line height.
 local REASON_SIZE = 12
 local REASON_LINE = 16
@@ -252,6 +267,17 @@ local function age_word(seconds: number): string
 	return tostring(math.floor(s / 86400)) .. "d"
 end
 
+-- A moment in this device's time: "18:40", with its day when that was not
+-- today.
+local function since(at: number, now: number): string
+	local ok, stamp = pcall(function(): string
+		local today = os.date("%x", math.floor(now)) == os.date("%x", math.floor(at))
+		local form = if today then "%H:%M" elseif now - at < 518400 then "%a %H:%M" else "%d %b %H:%M"
+		return os.date(form, math.floor(at)) :: string
+	end)
+	return if ok and type(stamp) == "string" then stamp else age_word(now - at) .. " ago"
+end
+
 local function ago(seconds: number): string
 	local word = age_word(seconds)
 	return if word == "now" then "just now" else word .. " ago"
@@ -330,21 +356,22 @@ end
 -- longer than a line has a line of its own): a text op is one line, so
 -- words that must never be cut off are wrapped here. Measured when the host
 -- can, else estimated generously.
-local function wrap_lines(text: string, width: number, size: number): { string }
-	local function wide(t: string): number
-		if host.measure_text then
-			local m = host.measure_text(t, { size = size, font = theme.text_font })
-			if type(m) == "table" and type(m.width) == "number" then
-				return m.width
-			end
+local function text_width(t: string, size: number): number
+	if host.measure_text then
+		local m = host.measure_text(t, { size = size, font = theme.text_font })
+		if type(m) == "table" and type(m.width) == "number" then
+			return m.width
 		end
-		return (utf8.len(t) or #t) * size * 0.6
 	end
+	return (utf8.len(t) or #t) * size * 0.6
+end
+
+local function wrap_lines(text: string, width: number, size: number): { string }
 	local lines: { string } = {}
 	local line = ""
 	for word in string.gmatch(text, "%S+") do
 		local trial = if line == "" then word else line .. " " .. word
-		if line ~= "" and wide(trial) > width then
+		if line ~= "" and text_width(trial, size) > width then
 			table.insert(lines, line)
 			line = word
 		else
@@ -429,13 +456,15 @@ local function draw_meter(): any?
 				local fill_colour = if old and p.colour then dim(p.colour) elseif old then GREY else p.colour
 				local h = if p.spent then 0 else math.max(MIN_FILL, BAR_HEIGHT * p.used / 100)
 				if fill_colour and h > 0 then
-					table.insert(ops, { op = "rect", x = x, y = BAR_TOP + BAR_HEIGHT - h, w = m.bar, h = h, r = 1.5, fill = fill_colour })
+					table.insert(ops, { op = "rect", x = x, y = BAR_TOP + BAR_HEIGHT - h, w = m.bar, h = h, r = math.min(1.5, h / 2), fill = fill_colour })
 				end
 				if not old and p.spent then
 					table.insert(ops, { op = "rect", x = x + 0.5, y = BAR_TOP + 0.5, w = m.bar - 1, h = BAR_HEIGHT - 1, r = 1.5, stroke = EXHAUSTED, width = 1 })
 				end
 				local pace = pace_at(w, now)
-				if pace and not old then
+				-- The marker is the meter's pace, which follows the clock, not the
+				-- reading: it stays on a stale bar, where only the fill is dimmed.
+				if pace then
 					local y = BAR_TOP + BAR_HEIGHT * (1 - clamp(pace, 0, 100) / 100)
 					table.insert(ops, { op = "line", x1 = x + TICK_INSET, y1 = y, x2 = x + m.bar - TICK_INSET, y2 = y, stroke = INK, width = 1.2 })
 				end
@@ -451,7 +480,7 @@ local function draw_meter(): any?
 			table.insert(ops, { op = "rect", x = x + 0.5, y = BAR_TOP + 0.5, w = m.bar - 1, h = BAR_HEIGHT - 1, r = 1.5, stroke = GREY, width = 1, dash = { 2, 2 } })
 			x += m.bar
 		end
-		-- Its mark, grey when its reading is not current (how old it is, and
+		-- Its mark, grey when its reading is not current (since when, and
 		-- why, are in the pop-up and the label).
 		local mark_x = (from + x - LOGO) / 2
 		last_mark = mark_x + LOGO
@@ -546,32 +575,70 @@ local function chart_ops(ops: { any }, w: any, p: any, old: boolean, x: number, 
 	end
 end
 
-local function draw_charts(width: number): any
-	local summary: { string } = {}
+-- The pop-up's scroll, to intoview.luau; its top; the tint of a provider a
+-- link named.
+local SCROLL = "usage"
+local TOP = "usage.top"
+local MARK = "#2563EB26"
+local CHARTS = "usage.charts."
+
+-- A provider as a link names it (`usage/limits/claude`): its name on the
+-- screen, in lower case with hyphens.
+local function provider_key(b: any): string
+	local key = string.gsub(string.gsub(string.lower(provider_label(b)), "[^%w]+", "-"), "^%-+", "")
+	return (string.gsub(key, "%-+$", ""))
+end
+
+-- The limits' charts: a drawing for each provider, so that one a link named
+-- can be scrolled to (and its name tinted for a moment).
+local function draw_charts(width: number): { any }
+	local drawings: { any } = {}
 	local list = backends()
 	local now = clock.wall()
-	local ops: { any } = {}
 	local columns = if width >= TWO_COLUMNS_FROM then 2 else 1
 	local cell_w = (width - COLUMN_GAP * (columns - 1)) / columns
 	local cell_h = CELL_LINE + CELL_NOTE + CHART_HEIGHT + CELL_GAP
-	local y = 0
 	for _, b in list do
+		local summary: { string } = {}
+		local ops: { any } = {}
+		local y = 0
+		local id = CHARTS .. provider_key(b)
+		if intoview.lit(SCROLL, id) then
+			table.insert(ops, { op = "rect", x = 0, y = 0, w = width, h = PROVIDER_ROW, r = 6, fill = MARK })
+		end
 		local old = stale(b, now)
 		local seen = timestamp(b.as_of)
 		local label = provider_label(b)
-		table.insert(ops, text_op(label, 0, y, width * 0.5, PROVIDER_ROW, 15, INK, "left", "semibold"))
+		-- The mark the bar draws for it, then its name, whole.
+		for _, op in providers.ops(mark_of(b), NAME_LOGO, 0, y + (PROVIDER_ROW - NAME_LOGO) / 2, old) do
+			table.insert(ops, op)
+		end
+		local name_x = NAME_LOGO + NAME_GAP
+		-- Semibold runs wider than the measured regular.
+		local name_w = math.min(width - name_x, math.ceil(text_width(label, NAME_SIZE) * 1.1))
+		table.insert(ops, text_op(label, name_x, y, name_w, PROVIDER_ROW, NAME_SIZE, INK, "left", "semibold"))
 		local notes: { string } = {}
 		if old then
-			table.insert(notes, if #b.windows > 0 then "last known" else "no reading")
-		end
-		if seen then
+			table.insert(notes, if seen then "no reading since " .. since(seen, now) else "no reading")
+		elseif seen then
 			table.insert(notes, "observed " .. ago(now - seen))
 		end
 		if type(b.reason) == "string" and b.reason ~= "" then
 			table.insert(notes, b.reason)
 		end
-		table.insert(ops, text_op(table.concat(notes, " · "), width * 0.5, y, width * 0.5, PROVIDER_ROW, 11, MUTED, "right"))
-		y += PROVIDER_ROW
+		-- Beside the name where they fit, else on lines of their own.
+		local note = table.concat(notes, " · ")
+		local note_x = name_x + name_w + NAME_GAP
+		if text_width(note, NOTE_SIZE) <= width - note_x then
+			table.insert(ops, text_op(note, note_x, y, width - note_x, PROVIDER_ROW, NOTE_SIZE, MUTED, "right"))
+			y += PROVIDER_ROW
+		else
+			y += PROVIDER_ROW
+			for _, line in wrap_lines(note, width, NOTE_SIZE) do
+				table.insert(ops, text_op(line, 0, y, width, CELL_NOTE, NOTE_SIZE, MUTED, "left"))
+				y += CELL_NOTE
+			end
+		end
 		-- Why it is not fresh, in full under its name, wrapped: never cut off.
 		local why = if old then stale_reason(b) else nil
 		if why then
@@ -617,8 +684,11 @@ local function draw_charts(width: number): any
 		if #b.windows == 0 then
 			y += CELL_GAP
 		end
+		table.insert(drawings, { type = "drawing", id = id,
+			label = "Usage limits: " .. (if #summary > 0 then table.concat(summary, "; ") else label),
+			width = width, height = math.max(1, y), ops = ops })
 	end
-	return { type = "drawing", id = "usage.charts", label = "Usage limits: " .. table.concat(summary, "; "), width = width, height = math.max(1, y), ops = ops }
+	return drawings
 end
 
 -- The line under the pop-up's title: nothing while the readings are
@@ -710,9 +780,26 @@ function M.overlay(sheet_width: number): any?
 			host.log("usage trend: " .. tostring(made))
 		end
 	elseif U.snap ~= nil and #backends() > 0 then
-		table.insert(rows, cached("charts", tostring(inner), function(): any
+		-- (The tint of a provider a link named is drawn in: it is part of the key.)
+		local lit = ""
+		for _, b in backends() do
+			if intoview.lit(SCROLL, CHARTS .. provider_key(b)) then lit = provider_key(b) end
+		end
+		for _, drawing in cached("charts", tostring(inner) .. "|" .. lit, function(): any
 			return draw_charts(inner)
-		end))
+		end) do
+			table.insert(rows, drawing)
+		end
+	end
+	local spend = if tab == TAB_LIMITS and voicebudget then voicebudget.line() else nil
+	if spend then
+		table.insert(rows, { type = "text", id = "usageVoice", text = spend, font = "caption", color = "secondary",
+			lines = 3, max_width = "infinity", align = "leading" })
+	end
+	-- The rows are the scroll's own, so that one can be scrolled to (M.show).
+	local reveal, token = intoview.reveal(SCROLL)
+	if reveal == TOP then
+		reveal = if rows[1] then rows[1].id else nil
 	end
 	return {
 		type = "zstack",
@@ -753,7 +840,11 @@ function M.overlay(sheet_width: number): any?
 						id = "usageCharts",
 						max_width = "infinity",
 						max_height = "infinity",
-						children = { { type = "vstack", spacing = 0, max_width = "infinity", padding = { 0, 0, CARD_PADDING, 0 }, children = rows } },
+						spacing = 0,
+						padding = { 0, 0, CARD_PADDING, 0 },
+						reveal = reveal,
+						reveal_token = token,
+						children = rows,
 					},
 				},
 			},
@@ -777,6 +868,63 @@ function M.action(id: string): boolean
 	end
 	redraw()
 	return true
+end
+
+-- The providers the limits show, as a link names them: {key, title}.
+function M.providers(): { any }
+	local out: { any } = {}
+	for _, b in backends() do
+		table.insert(out, { key = provider_key(b), title = provider_label(b) })
+	end
+	return out
+end
+
+-- A link named the charts (targets.luau): they come up on that tab, and the
+-- trend on that measure, whatever was up, from the top; or the limits at
+-- one provider (a key of M.providers), which is scrolled to and its name
+-- tinted for a moment. False when there is no such tab, measure or
+-- provider here now.
+function M.show(tab: string?, measure: string?, provider: string?): boolean
+	if tab ~= nil and tab ~= TAB_LIMITS and tab ~= TAB_TREND then
+		return false
+	end
+	local row = TOP
+	if provider ~= nil then
+		row = ""
+		for _, p in M.providers() do
+			if p.key == provider then row = CHARTS .. p.key end
+		end
+		if tab ~= TAB_LIMITS or measure ~= nil or row == "" then
+			return false
+		end
+	end
+	if (tab == TAB_TREND or measure ~= nil) and not trend_available() then
+		return false
+	end
+	if measure ~= nil then
+		local ok, mine = pcall(trend.action, "usagetrend.measure." .. measure)
+		if not (ok and mine == true) then
+			return false
+		end
+	end
+	if tab then
+		U.tab = tab
+	end
+	U.open = true
+	intoview.ask(SCROLL, row, provider == nil)
+	redraw()
+	return true
+end
+
+-- A measure of the trend as its button says it ("Tokens"), for a link's words.
+function M.measure_title(measure: string): string
+	local ok, title = pcall(function(): any return trend.measure_title(measure) end)
+	return if ok and type(title) == "string" then title else measure
+end
+
+-- Whether the trend can be shown (for a link's words).
+function M.has_trend(): boolean
+	return trend_available()
 end
 
 -- The charts lie over the whole chat: back closes them before anything

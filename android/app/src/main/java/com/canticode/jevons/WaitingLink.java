@@ -190,6 +190,10 @@ final class WaitingLink implements VoiceLink {
       receive.accept(json(map("type", "end", "reason", "stopped", "complete", true)));
   }
 
+  @Override public synchronized boolean mending() {
+    return link != null && link.mending();
+  }
+
   @Override public synchronized void ended() {
     if (link != null)
       link.ended();

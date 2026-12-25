@@ -14,11 +14,13 @@ import (
 // "Pad message forms"):
 //
 //	📐 <device> › <card badge>: <words>
-//	[topic <card id>]
+//	[topic <card id>] [id <ref>]
 //
 // The first line is for reading and is as short as the owner wants it. The
-// last line is for matching: `[<kind> <id>]` on a line of its own, where kind
-// is `topic` (a card's id) or `message` (an earlier message's T3 id).
+// last line is for matching: one or more `[<kind> <id>]` on a line of its
+// own, where kind is `topic` (a card's id), `message` (an earlier message's
+// T3 id) or `id` (this message's own short name, messageRef, which the agent
+// gives back to correct the message's topic).
 const (
 	padMarker       = "📐 "
 	padSpokenMarker = "📐🎙 "
@@ -64,7 +66,7 @@ func markEdit(note string, speaker *bool) string {
 // line of anyone's own words can look like one. Such a line is written with
 // a backslash before it, wherever it falls, with or without a card (words
 // that end in `[topic x]` would otherwise be last).
-var machineKinds = []string{"[topic ", "[message "}
+var machineKinds = []string{"[topic ", "[message ", "[id ", "[drawing "}
 
 // escapeMachine returns text with every line that would match as a machine
 // line escaped. Every kind of line break is one line break, so a break the
@@ -98,20 +100,105 @@ func machineLine(kind, id string) string { return "[" + kind + " " + id + "]" }
 // cardName makes a card's name fit on the one visible line.
 func cardName(s string) string { return strings.Join(strings.Fields(s), " ") }
 
+// messageRef is a pad message's own short name, which its machine line
+// carries as `[id <ref>]`: the first ten hex digits of the receipt key of
+// the device and the pad's name for the message (the owner_message id, or an
+// answer's). The same message always has the same ref, a retry included, and
+// it is short enough for the agent to give back (record.cjs message_topic).
+func messageRef(device, key string) string {
+	if device == "" || key == "" {
+		return ""
+	}
+	return digest(device + "\x00" + key)[:10]
+}
+
 // padMessage is words from a device. With a valid topic id it is about that
 // card, named by name (its id when it has none), and carries the card's id on
-// its last line; otherwise it is not about a card. The caller that must not
+// its last line; otherwise it is not about a card. A valid ref (messageRef)
+// is the message's own name, on the same last line. The caller that must not
 // send a card's words without the card checks validID first.
-func padMessage(marker, device, topic, name, words string) string {
+func padMessage(marker, device, topic, name, words, ref string) string {
+	return padMessageWith(marker, device, topic, name, words, ref, "")
+}
+
+// padMessageWith is padMessage for words that may also say the owner drew
+// on the card's drawings: drawings is drawingTags' answer, "<doc>@<seq>"
+// separated by spaces, each a `[drawing …]` after the others on the last
+// line. Only a message about a card carries any.
+func padMessageWith(marker, device, topic, name, words, ref, drawings string) string {
 	device = cardName(device)
 	words = escapeMachine(words)
-	if !validID(topic) {
-		return marker + device + ": " + words
+	var tags []string
+	head := marker + device + ": "
+	if validID(topic) {
+		if name = cardName(name); name == "" {
+			name = topic
+		}
+		head = marker + device + " › " + name + ": "
+		tags = append(tags, machineLine("topic", topic))
 	}
-	if name = cardName(name); name == "" {
+	if validID(ref) {
+		tags = append(tags, machineLine("id", ref))
+	}
+	if validID(topic) {
+		for _, d := range strings.Fields(drawings) {
+			if validID(d) {
+				tags = append(tags, machineLine("drawing", d))
+			}
+		}
+	}
+	if len(tags) == 0 {
+		return head + words
+	}
+	return head + words + "\n" + strings.Join(tags, " ")
+}
+
+// padTopic is what a pad message the service sent says of its own topic,
+// read back from its text as T3 holds it (text) and the owner's words in it
+// (body): the card's id and name ("" when it was about no card) and its ref
+// (messageRef, "" for a message from before refs). ok is false when the text
+// cannot say (an edit note, or words T3 cut short).
+func padTopic(text, body string) (topic, name, ref string, ok bool) {
+	text = strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(text)
+	lines := strings.Split(text, "\n")
+	last := strings.TrimSpace(lines[len(lines)-1])
+	if len(lines) > 1 && strings.HasPrefix(last, "[") && strings.HasSuffix(last, "]") {
+		for _, tag := range strings.Split(strings.TrimSuffix(strings.TrimPrefix(last, "["), "]"), "] [") {
+			kind, id, found := strings.Cut(tag, " ")
+			switch {
+			case !found || !validID(id):
+				return "", "", "", false
+			case kind == "topic":
+				topic = id
+			case kind == "id":
+				ref = id
+			case kind == "drawing":
+				// The owner drew on the card's drawing: nothing of the topic.
+			default:
+				// `[message …]`: an edit note, which has no topic of its own.
+				return "", "", "", false
+			}
+		}
+	}
+	if !strings.HasPrefix(text, padMarker[:len(padMarker)-1]) {
+		return "", "", "", false
+	}
+	if topic == "" {
+		return "", "", ref, true
+	}
+	header := lines[0]
+	_, label, found := strings.Cut(header, " › ")
+	first, _, _ := strings.Cut(escapeMachine(body), "\n")
+	if found {
+		name = strings.TrimSuffix(label, ": "+first)
+		if name == label {
+			name = ""
+		}
+	}
+	if name == "" {
 		name = topic
 	}
-	return marker + device + " › " + name + ": " + words + "\n" + machineLine("topic", topic)
+	return topic, name, ref, true
 }
 
 // withMachineLine is a note whose own words may come from the owner (an edit

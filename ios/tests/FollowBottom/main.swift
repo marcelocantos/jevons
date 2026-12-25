@@ -22,7 +22,7 @@ struct Screen {
             if scroll.left == 0 { top = scroll.top }
         }
         top = max(0, min(top, content - room))
-        if follow.update(contentHeight: content, distanceToEnd: distance, viewport: room), owed == nil { owed = (late, content - room) }
+        if let to = follow.update(contentHeight: content, scrollY: top, viewport: room), owed == nil { owed = (late, to) }
     }
     mutating func settle() { for _ in 0..<(2 * late + 4) { measure() } }
     mutating func change(_ edit: (inout Screen) -> Void) { edit(&self); settle() }
@@ -94,7 +94,10 @@ struct Reading {
     var room: CGFloat = 600
     var top: CGFloat = 0
     var late = 0
+    var pulls = false
     static let gap: CGFloat = 10
+    var newestTop: CGFloat { rows.last!.top - top }
+    var bottom: CGFloat { max(0, content - room) }
     private var owed: (left: Int, move: ReaderAnchor.Move)?
 
     init(_ hs: [CGFloat]) {
@@ -121,9 +124,12 @@ struct Reading {
             }
         }
         top = max(0, min(top, content - room))
-        let toEnd = follow.update(contentHeight: content, distanceToEnd: content - top - room, viewport: room)
-        if toEnd { top = content - room }
-        if let move = anchor.update(rows: rows, contentHeight: content, scrollY: top, viewport: room, atEnd: follow.following || toEnd), owed == nil {
+        // (Asked before the scroll lands, which it does at the next measurement.)
+        let goal = follow.update(contentHeight: content, scrollY: top, viewport: room,
+            newest: rows.last.map { .init(id: $0.id, top: $0.top, pulls: pulls) }, gap: Self.gap)
+        let move = anchor.update(rows: rows, contentHeight: content, scrollY: top, viewport: room, atEnd: follow.following)
+        if let goal { top = goal }
+        if let move, owed == nil {
             owed = (late, move)
         }
     }
@@ -186,6 +192,85 @@ for late in 0...2 {
     screen.settle()
     screen.change { $0.ids.append("end"); $0.heights.append(220) }
     check("back at the end, the next message is followed (\(late) late)", abs(screen.content - screen.top - screen.room) < 1)
+}
+
+// A message taller than the view (the owner, 2026-12-23): its top stops at the top of the view,
+// which still counts as the end, for the next message; its bottom is out of view, and said to be.
+for late in 0...2 {
+    func at(_ s: Reading, _ what: String, _ want: CGFloat) {
+        check("\(what) (\(late) late): at \(s.top), not \(want)", abs(s.top - want) <= 1)
+    }
+    var s = Reading([300, 900, 120])
+    s.late = late
+    s.change { $0.ids.append("tall"); $0.heights.append(2000) }
+    check("a tall message stops with its top in view (\(late) late): \(s.newestTop)", abs(s.newestTop - Reading.gap) <= 1)
+    check("which is following", s.follow.following)
+    check("with the bottom out of view", !s.follow.bottomShown)
+    s.change { $0.ids.append("mine"); $0.heights.append(90) }
+    at(s, "the next message goes to the bottom", s.bottom)
+    check("with the bottom in view", s.follow.bottomShown)
+    s.change { $0.ids.append("live"); $0.heights.append(60) }
+    for _ in 0..<40 {
+        s.change { $0.heights[$0.heights.count - 1] += 45 }
+        at(s, "a reply being written keeps its top in view", min(s.bottom, s.rows.last!.top - Reading.gap))
+    }
+    s.change { $0.room -= 250 }
+    check("so does the keyboard", abs(s.newestTop - Reading.gap) <= 1)
+    s.change { $0.room += 250 }
+    // Part way down it, a reader keeps their place, until they speak.
+    for _ in 0..<30 { s.top += 20; s.measure() }
+    s.settle()
+    check("part way down it is not followed (\(late) late)", !s.follow.following)
+    var reading = s.top
+    s.change { $0.heights[$0.heights.count - 1] += 200 }
+    at(s, "it growing leaves the reader", reading)
+    var other = s
+    other.change { $0.ids.append("reply"); $0.heights.append(100) }
+    at(other, "a reply leaves the reader", reading)
+    s.pulls = true
+    s.change { $0.ids.append("own"); $0.heights.append(100) }
+    at(s, "their own message is followed", s.bottom)
+    s.pulls = false
+    // To the bottom of a tall one: kept there until the next.
+    s.change { $0.ids.append("tall2"); $0.heights.append(2000) }
+    s.follow.easeToBottom()
+    let from = s.top
+    for k in 1...10 { s.top = from + (s.bottom - from) * CGFloat(k) / 10; s.measure() }
+    check("the tap reaches the bottom (\(late) late)", s.follow.stand == .bottom && s.follow.bottomShown)
+    s.change { $0.heights[$0.heights.count - 1] += 100 }
+    at(s, "and stays there as it grows", s.bottom)
+    s.change { $0.ids.append("tall3"); $0.heights.append(3000) }
+    check("until the next message (\(late) late)", abs(s.newestTop - Reading.gap) <= 1)
+    s.scrollUp(400)
+    reading = s.top
+    check("scrolled up, away (\(late) late)", !s.follow.following)
+}
+
+// A place the module asked for (`place`, the owner's place kept through an
+// update or a restart): the row's top goes where it was, the reader is away
+// from the end, and it is held there as any row being read is. Each reading
+// says the row and its offset, as `<id>.place` tells the module.
+for late in 0...2 {
+    var s = Reading([300, 900, 120, 400, 1400, 200, 350, 500])
+    s.late = late
+    check("a transcript opens at the end (\(late) late)", s.follow.following && s.anchor.reading == nil)
+    s.follow.leave()
+    s.anchor.place(id: "m3", offset: -40)
+    s.settle()
+    check("the row asked for is where it was asked to be (\(late) late): \(String(describing: s.onScreen("m3")))",
+        abs((s.onScreen("m3") ?? 0) + 40) <= 1)
+    check("and the reader is away from the end (\(late) late)", !s.follow.following)
+    check("it is the row said to be read (\(late) late): \(String(describing: s.anchor.reading))",
+        s.anchor.reading?.id == "m3" && abs((s.anchor.reading?.offset ?? 0) + 40) <= 1)
+    s.change { $0.ids.append("new"); $0.heights.append(260) }
+    check("a message arriving leaves it there (\(late) late)", abs((s.onScreen("m3") ?? 0) + 40) <= 1)
+    // A row near the end goes as near as the content allows, which is the end.
+    var e = Reading([300, 900, 120, 400, 1400, 200, 350, 500])
+    e.late = late
+    e.follow.leave()
+    e.anchor.place(id: "m7", offset: 0)
+    e.settle()
+    check("a place past what the content allows stops at its end (\(late) late)", abs(e.top - e.bottom) <= 1)
 }
 
 for what in failures { print("FAIL", what) }

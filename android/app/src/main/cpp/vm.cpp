@@ -1,6 +1,9 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 #include <jni.h>
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -16,7 +19,20 @@
 #include "lualib.h"
 
 namespace {
-constexpr int MaxDepth = 32;
+// Tables nested deeper than this cross as nothing: a cycle or a mistake. A
+// view's tree costs two or three tables a level before its drawings' own, so
+// it must be far past what a real view reaches: at 32 the fingerprint mark
+// under a code block lost its paths and was drawn as a blank disc.
+constexpr int MaxDepth = 128;
+// Never silent: what is missing on screen has to say why. (The JVM tests
+// build this file for the Mac, which has no Android log.)
+void dropped() {
+#ifdef __ANDROID__
+  __android_log_print(ANDROID_LOG_ERROR, "jevons_pad", "a value nested past %d tables was dropped", MaxDepth);
+#else
+  std::fprintf(stderr, "jevons_pad: a value nested past %d tables was dropped\n", MaxDepth);
+#endif
+}
 constexpr double CallSeconds = 0.25;
 constexpr size_t MaxHeap = 128 * 1024 * 1024;
 // An applet's call (appletcall) has a shorter limit of its own inside the
@@ -75,6 +91,10 @@ struct VM {
   /** The thread's CPU time when deadline was set, and the clock ceiling (ClockCeiling) of the same call. */
   double cpuStart = 0;
   double ceiling = 0;
+  /** How long a call may run by the clock alone (ClockCeiling, unless a test set another: Luau.setClockCeiling). */
+  double clockCeiling = ClockCeiling;
+  /** Calls are limited by clockCeiling alone, not also by CallSeconds of CPU (Luau.setUnhurried): see run. */
+  bool unhurried = false;
   /** While an applet's function runs: its own deadline, the thread CPU time at which its limit also ends, its clock ceiling, and its heap ceiling (0: none). */
   double appletDeadline = 0;
   double appletCpuUntil = 0;
@@ -230,6 +250,8 @@ jstring text(JNIEnv* e, const char* s, size_t n) {
 void push(JNIEnv*, lua_State*, jobject, int);
 jobject value(JNIEnv*, lua_State*, int, int);
 void push(JNIEnv* e, lua_State* L, jobject o, int depth) {
+  if (o && depth > MaxDepth)
+    dropped();
   if (!o || depth > MaxDepth || !lua_checkstack(L, 4)) {
     lua_pushnil(L);
     return;
@@ -271,7 +293,11 @@ void push(JNIEnv* e, lua_State* L, jobject o, int depth) {
   e->PopLocalFrame(nullptr);
 }
 jobject value(JNIEnv* e, lua_State* L, int index, int depth) {
-  if (depth > MaxDepth || !lua_checkstack(L, 4)) return nullptr;
+  if (depth > MaxDepth || !lua_checkstack(L, 4)) {
+    // Never silent: what is missing on screen has to say why.
+    dropped();
+    return nullptr;
+  }
   index = lua_absindex(L, index);
   const Java& j = java(e);
   e->PushLocalFrame(16);
@@ -452,7 +478,7 @@ bool appletWindow(const VM* v, AppletWindow& w) {
   double start = now(), cpu = cpuNow();
   w.until = start + AppletSeconds;
   w.cpuUntil = cpu + AppletSeconds;
-  w.ceiling = start + ClockCeiling;
+  w.ceiling = start + v->clockCeiling;
   if (v->deadline > 0) {
     w.until = std::min(w.until, v->deadline - AppletReserve);
     w.cpuUntil = std::min(w.cpuUntil, v->cpuStart + CallSeconds - AppletReserve);
@@ -573,9 +599,22 @@ int host(lua_State* L) {
   return 1;
 }
 void failure(JNIEnv* e, lua_State* L) {
-  const char* s = lua_tostring(L, -1);
+  size_t n = 0;
+  const char* s = lua_tolstring(L, -1, &n);
+  if (!s) {
+    s = "Luau call failed";
+    n = strlen(s);
+  }
+  // A module's error text can hold what ThrowNew's modified UTF-8 cannot (see text()).
   jclass cls = e->FindClass("java/lang/IllegalStateException");
-  e->ThrowNew(cls, s ? s : "Luau call failed");
+  jmethodID ctor = e->GetMethodID(cls, "<init>", "(Ljava/lang/String;)V");
+  jstring message = text(e, s, n);
+  if (message) {
+    auto error = static_cast<jthrowable>(e->NewObject(cls, ctor, message));
+    if (error) e->Throw(error);
+    e->DeleteLocalRef(error);
+    e->DeleteLocalRef(message);
+  }
   e->DeleteLocalRef(cls);
   lua_pop(L, 1);
 }
@@ -591,8 +630,16 @@ bool run(VM* v, int nargs) {
   v->heapCeiling = 0;
   if (v->depth++ == 0) {
     double t = now();
-    v->deadline = t + CallSeconds;
-    v->ceiling = t + ClockCeiling;
+    // CallSeconds is what one frame may cost while someone is looking at the
+    // pad. A new bundle's start-up calls and a pad that is not on screen are
+    // not frames: the first view of a fresh VM reads the whole replica (six
+    // times a warm one's work on the owner's data), and Android runs a
+    // process in the background on its slow cores, where the same work costs
+    // several times the CPU. Held to a frame's limit there, the Fold declined
+    // every bundle published for an hour (2026-12-25, 🎯T1550). Those calls
+    // end at the clock ceiling alone, which still stops one that ran away.
+    v->deadline = t + (v->unhurried ? v->clockCeiling : CallSeconds);
+    v->ceiling = t + v->clockCeiling;
     v->cpuStart = cpuNow();
   }
   int code = lua_pcall(v->thread, nargs, 1, 0);
@@ -752,6 +799,16 @@ extern "C" JNIEXPORT void JNICALL Java_com_canticode_jevons_Luau_release(JNIEnv*
                                                                              jint ref) {
   auto* v = reinterpret_cast<VM*>(handle);
   lua_unref(v->thread, ref);
+}
+extern "C" JNIEXPORT void JNICALL Java_com_canticode_jevons_Luau_setClockCeiling(JNIEnv*, jobject,
+                                                                                   jlong handle,
+                                                                                   jdouble seconds) {
+  reinterpret_cast<VM*>(handle)->clockCeiling = seconds;
+}
+extern "C" JNIEXPORT void JNICALL Java_com_canticode_jevons_Luau_setUnhurried(JNIEnv*, jobject,
+                                                                                jlong handle,
+                                                                                jboolean on) {
+  reinterpret_cast<VM*>(handle)->unhurried = on == JNI_TRUE;
 }
 extern "C" JNIEXPORT void JNICALL Java_com_canticode_jevons_Luau_destroy(JNIEnv* e, jobject,
                                                                              jlong handle) {

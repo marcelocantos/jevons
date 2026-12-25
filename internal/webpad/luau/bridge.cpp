@@ -54,7 +54,8 @@ EM_JS(double, jv_cpu_ms, (), {
 });
 
 namespace {
-constexpr int MaxDepth = 32;
+// The pads' limit (android vm.cpp, LuauVM.mm): far past what a view reaches.
+constexpr int MaxDepth = 128;
 // JSON nested deeper than this is refused rather than parsed, so a hostile
 // argument cannot exhaust the C stack. Levels past MaxDepth become nil.
 constexpr int MaxParseDepth = 512;
@@ -99,6 +100,9 @@ struct VM {
   double deadline = 0;
   double cpuStart = 0;
   double ceiling = 0;
+  // How long a call may run by the clock alone (ClockCeilingMilliseconds, unless
+  // the host set another: jv_set_clock_ceiling).
+  double clockCeiling = ClockCeilingMilliseconds;
   // While an applet's function runs (appletcall): when its limit ends by the
   // clock and by the CPU, its clock ceiling, and its heap ceiling (0: none).
   double appletDeadline = 0;
@@ -247,6 +251,7 @@ void number(std::string& out, double d) {
 
 void encode(lua_State* L, int index, int depth, std::string& out) {
   if (depth > MaxDepth || !lua_checkstack(L, 4)) {
+    fprintf(stderr, "jevons: a value nested past %d tables was dropped\n", MaxDepth);
     out += "null";
     return;
   }
@@ -709,7 +714,7 @@ bool appletWindow(const VM* v, AppletWindow& w) {
   double start = now(), cpu = jv_cpu_ms();
   w.until = start + AppletMilliseconds;
   w.cpuUntil = cpu + AppletMilliseconds;
-  w.ceiling = start + ClockCeilingMilliseconds;
+  w.ceiling = start + v->clockCeiling;
   if (v->deadline > 0) {
     w.until = std::min(w.until, v->deadline - AppletReserveMilliseconds);
     w.cpuUntil = std::min(w.cpuUntil, v->cpuStart + CallMilliseconds - AppletReserveMilliseconds);
@@ -1064,7 +1069,7 @@ int dispatch(lua_State* L) {
     // module a few lines longer stopped loading there.
     double t = now();
     v->deadline = t + CallMilliseconds;
-    v->ceiling = t + ClockCeilingMilliseconds;
+    v->ceiling = t + v->clockCeiling;
     v->callExpired = false;
     v->cpuStart = jv_cpu_ms();
     v->ticks = 0;
@@ -1119,7 +1124,7 @@ const char* run(Job& j) {
     if (v->measuring) settleHeap(v);
     double t = now();
     v->deadline = t + CallMilliseconds;
-    v->ceiling = t + ClockCeilingMilliseconds;
+    v->ceiling = t + v->clockCeiling;
     v->callExpired = false;
     v->cpuStart = jv_cpu_ms();
     v->ticks = 0;
@@ -1231,6 +1236,12 @@ EMSCRIPTEN_KEEPALIVE const char* jv_invoke(int handle, int ref, const char* args
 }
 
 // Work since jv_create (VM::steps, VM::allocated).
+// The clock ceiling a call is stopped at whatever its CPU says, in milliseconds.
+// Tests that run on a machine busy enough to stretch a healthy call past
+// ClockCeilingMilliseconds set a longer one; the pad's VM never calls this.
+EMSCRIPTEN_KEEPALIVE void jv_set_clock_ceiling(int handle, double milliseconds) {
+  reinterpret_cast<VM*>(uintptr_t(handle))->clockCeiling = milliseconds;
+}
 EMSCRIPTEN_KEEPALIVE double jv_steps(int handle) { return reinterpret_cast<VM*>(uintptr_t(handle))->steps; }
 EMSCRIPTEN_KEEPALIVE double jv_allocated(int handle) { return reinterpret_cast<VM*>(uintptr_t(handle))->allocated; }
 

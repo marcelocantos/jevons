@@ -32,7 +32,7 @@ local function toned(op: any, tone: string): any
 end
 -- Raised when an icon's drawing changes under the same name, so hosts
 -- that keep a button's picture until its node changes take the new one.
-local ARTWORK_VERSION = 4
+local ARTWORK_VERSION = 6
 -- A part that is plainly not active: the muted ink at half strength.
 local DIM = theme.chrome.muted .. "80"
 
@@ -66,17 +66,18 @@ local artwork: { [string]: { any } } = {
 	close = { line(5,5,19,19), line(5,19,19,5) },
 	trash = { path({"M",5,6,"L",6,21,"L",18,21,"L",19,6,"M",3,6,"L",21,6,"M",9,6,"L",9,3,"L",15,3,"L",15,6}), line(10,10,10,17), line(14,10,14,17) },
 	-- The microphone's states (voice.luau) differ in shape, not only in
-	-- colour. Idle: an outline. Listening: its body is filled. Hands-free
-	-- adds a ring, and has three looks: the filled microphone while it
-	-- listens; three dots while it is busy (the turn is with the agent, or
+	-- colour. Idle: an outline. Listening, tapped or hands-free: a smaller
+	-- filled microphone, inside the ring of level dots that voice.luau lays
+	-- over the button. Hands-free that is not listening has a plain ring:
+	-- three dots while it is busy (the turn is with the agent, or
 	-- the reply is being spoken) and the microphone comes back by itself;
 	-- and, dim with a stroke through it, paused: nothing listens and
 	-- nothing will until the owner acts (the line above the draft says why).
 	mic = { rect(9,3,6,11,3), path({"M",5,11,"Q",5,18,12,18,"Q",19,18,19,11}), line(12,18,12,21), line(8,21,16,21) },
-	mic_on = { solid(rect(9,3,6,11,3)), path({"M",5,11,"Q",5,18,12,18,"Q",19,18,19,11}), line(12,18,12,21), line(8,21,16,21) },
+	mic_on = { solid(rect(10,5.5,4,7.5,2)), path({"M",7.5,11,"Q",7.5,15.5,12,15.5,"Q",16.5,15.5,16.5,11}), line(12,15.5,12,18), line(9.5,18,14.5,18) },
 	mic_sticky_busy = { toned(circle(12,12,11), "accent"), toned(solid(circle(7.5,12,1.4)), "accent"), toned(solid(circle(12,12,1.4)), "accent"), toned(solid(circle(16.5,12,1.4)), "accent") },
 	mic_sticky_paused = { toned(circle(12,12,11), "dim"), toned(rect(10,5.5,4,7.5,2), "dim"), toned(path({"M",7.5,11,"Q",7.5,15.5,12,15.5,"Q",16.5,15.5,16.5,11}), "dim"), toned(line(12,15.5,12,18), "dim"), toned(line(9.5,18,14.5,18), "dim"), line(6.5,5.5,17.5,18.5) },
-	mic_sticky_on = { circle(12,12,11), solid(rect(10,5.5,4,7.5,2)), path({"M",7.5,11,"Q",7.5,15.5,12,15.5,"Q",16.5,15.5,16.5,11}), line(12,15.5,12,18), line(9.5,18,14.5,18) },
+	mic_sticky_on = { solid(rect(10,5.5,4,7.5,2)), path({"M",7.5,11,"Q",7.5,15.5,12,15.5,"Q",16.5,15.5,16.5,11}), line(12,15.5,12,18), line(9.5,18,14.5,18) },
 	-- The speaker (voice.luau): bare when the pad will not speak; with
 	-- sound waves in the accent colour while it is lit for one reply;
 	-- filled, with waves, when the owner has turned it on.
@@ -84,6 +85,9 @@ local artwork: { [string]: { any } } = {
 	speaker_muted = { path({"M",4,9.5,"L",8,9.5,"L",13,5,"L",13,19,"L",8,14.5,"L",4,14.5,"Z"}), path({"M",16,9,"L",22,15,"M",22,9,"L",16,15}) },
 	speaker_live = { path({"M",4,9.5,"L",8,9.5,"L",13,5,"L",13,19,"L",8,14.5,"L",4,14.5,"Z"}), toned(path({"M",16,9,"Q",18,12,16,15}), "accent"), toned(path({"M",18.5,6.5,"Q",22.5,12,18.5,17.5}), "accent") },
 	speaker_on = { solid(path({"M",4,9.5,"L",8,9.5,"L",13,5,"L",13,19,"L",8,14.5,"L",4,14.5,"Z"})), path({"M",16,9,"Q",18,12,16,15}), path({"M",18.5,6.5,"Q",22.5,12,18.5,17.5}) },
+	game = { path({"M",7,7,"L",17,7,"Q",22,7,22,13,"L",22,15,"Q",22,19,19,19,"Q",17,19,15,16,"L",9,16,"Q",7,19,5,19,"Q",2,19,2,15,"L",2,13,"Q",2,7,7,7,"Z"}), line(5.5,11.5,10.5,11.5), line(8,9,8,14), solid(circle(15.5,10.5,1)), solid(circle(18,13,1)) },
+	-- A car from the side: body, roof line, two wheels (car.luau).
+	car = { path({"M",3,16,"L",3,12,"Q",3,10.5,4.5,10,"L",6.5,6,"Q",7,5,8.5,5,"L",15.5,5,"Q",17,5,17.5,6,"L",19.5,10,"Q",21,10.5,21,12,"L",21,16,"Z"}), line(5,10,19,10), solid(circle(7.5,17,2)), solid(circle(16.5,17,2)) },
 	gear = { circle(12,12,3), circle(12,12,6.5), line(18.5,12,21.5,12), line(16.6,16.6,18.7,18.7), line(12,18.5,12,21.5), line(7.4,16.6,5.3,18.7), line(5.5,12,2.5,12), line(7.4,7.4,5.3,5.3), line(12,5.5,12,2.5), line(16.6,7.4,18.7,5.3) },
 	send = { circle(12,12,10), path({"M",7,11,"L",12,6,"L",17,11,"M",12,6,"L",12,18}) },
 	plus = { line(4,12,20,12), line(12,4,12,20) },
@@ -101,6 +105,10 @@ local artwork: { [string]: { any } } = {
 	zoom_in = { circle(10,10,6.5), line(15,15,21,21), line(7,10,13,10), line(10,7,10,13) },
 	zoom_out = { circle(10,10,6.5), line(15,15,21,21), line(7,10,13,10) },
 	fit = { path({"M",3,8,"L",3,3,"L",8,3,"M",16,3,"L",21,3,"L",21,8,"M",21,16,"L",21,21,"L",16,21,"M",8,21,"L",3,21,"L",3,16}), circle(12,12,3.5) },
+	-- Ridges of a fingerprint: the mark on a control that may ask for one.
+	-- Concentric arches, far enough apart to stay separate ridges at the
+	-- 17 points the mark is drawn at.
+	fingerprint = { path({"M",4,6.5,"C",8,1.5,16,1.5,20,6.5}), path({"M",3,17,"C",3.6,14,3,12,3.6,10.5,"C",6,4.8,18,4.8,20.4,10.5,"C",21,12,21,14,21,15}), path({"M",7,20.5,"C",8,17,7.5,15,7.5,13,"C",7.5,7.5,16.5,7.5,16.5,13,"C",16.5,17,17.5,18,19,18.5}), path({"M",12,12.5,"C",12,17,11.5,19,10.8,21.5}) },
 	docs = { rect(3,5,14,16,2), path({"M",7,5,"L",7,3,"Q",7,2,9,2,"L",19,2,"Q",21,2,21,4,"L",21,16,"Q",21,18,19,18,"L",17,18}), line(6,10,14,10), line(6,14,12,14) },
 }
 
@@ -142,6 +150,67 @@ function M.keep(node: any)
 	end
 end
 
+-- A button whose tap may end in the fingerprint prompt (stepup.button)
+-- carries a small mark inside its top-right corner, clear of its words (which
+-- keep their side padding). It takes no room, so it lines up with its
+-- unmarked neighbour, and it hands every touch to the button. Its own white
+-- disc reads on a filled and an outlined button, light or dark.
+-- Sized to read as a fingerprint on a phone held at arm's length: at 15
+-- points with an 11-point glyph it was seen as a blank white disc.
+local MARK = 20
+local MARK_GLYPH = 17
+-- The glyph's pen, in the artwork's 24-point square.
+local MARK_PEN = 1.9
+local MARK_DISC, MARK_RING, MARK_INK = "#FFFFFF", "#8FAED8", "#142238"
+
+local function marked(button: any): any
+	local art = M.drawing("fingerprint", MARK_GLYPH, MARK_INK)
+	local ridges = art.ops[1]
+	ridges.ops = table.clone(ridges.ops)
+	for _, op in ridges.ops do op.width = MARK_PEN end
+	local sizing = { max_width = button.max_width, frame_align = button.frame_align }
+	button.frame_align = nil
+	button.fingerprint_marked = true
+	return {
+		type = "zstack",
+		id = button.id .. ".marked",
+		align = "topTrailing",
+		max_width = sizing.max_width,
+		frame_align = sizing.frame_align,
+		children = {
+			button,
+			{
+				type = "zstack", id = button.id .. ".fingerprint", width = MARK, height = MARK, corner = MARK / 2,
+				background = MARK_DISC, border = { color = MARK_RING, width = 1 }, align = "center", frame_align = "topTrailing",
+				passthrough = true,
+				opacity = if button.disabled then 0.38 else nil,
+				children = { art },
+			},
+		},
+	}
+end
+
+-- How many such buttons are resolved and not yet wrapped. Nothing is
+-- searched while it is zero, so a view with none pays nothing (budget_test).
+local unmarked = 0
+
+-- Wraps every such button among a node's fields and lists, and in the rows
+-- buttons.settle made of them.
+local function mark_children(node: any, depth: number)
+	for key, child in node do
+		if type(child) == "table" then
+			if child.fingerprint == true and child.type == "button" then
+				if not child.fingerprint_marked then
+					node[key] = marked(child)
+					unmarked -= 1
+				end
+			elseif depth > 0 then
+				mark_children(child, depth - 1)
+			end
+		end
+	end
+end
+
 function M.resolve(node: any): any
 	if type(node) ~= "table" then return node end
 	local k = kept[node]
@@ -161,18 +230,32 @@ function M.resolve(node: any): any
 		-- on_dark: the button sits on a surface that is dark now.
 		local night = node.on_dark == true and not selected
 		node.on_dark = nil
-		local color = if node.role == "destructive" then theme.error elseif selected then theme.chrome.accent elseif night then theme.night.ink else theme.chrome.ink
+		-- A button that states its own `background` is drawn on that surface
+		-- (its own size, corner, shadow): the tile below is for buttons that
+		-- state none. Giving one the tile as well laid a second surface over
+		-- the first, and the first showed round the edge of the second (the
+		-- scroll-to-bottom circle read as four blue arcs). Its ink is its
+		-- `tint` when that is a colour, so a button on an accent fill can be
+		-- white.
+		local own = (node.type == "button" or node.type == "menu") and node.background ~= nil
+		local color = if node.role == "destructive" then theme.error
+			elseif own and type(node.tint) == "string" and string.sub(node.tint, 1, 1) == "#" then node.tint
+			elseif selected then theme.chrome.accent elseif night then theme.night.ink else theme.chrome.ink
 		node.icon = M.drawing(node.icon, 24, color)
 		if node.type == "button" or node.type == "menu" then
 			if not node.content then node.content = node.icon end
 			node.selected = selected
 			node.style = "plain"
-			node.corner = 13
-			node.background = if selected then theme.chrome.selected elseif night then theme.night.control else theme.chrome.surface
 			node.color = color
-			node.padding = 10
 			node.font = { size = 14, weight = "medium" }
-			if not node.title then node.width, node.height = 44, 44 end
+			if own then
+				if node.padding == nil then node.padding = 10 end
+			else
+				node.corner = 13
+				node.background = if selected then theme.chrome.selected elseif night then theme.night.control else theme.chrome.surface
+				node.padding = 10
+				if not node.title then node.width, node.height = 44, 44 end
+			end
 			if node.disabled then node.opacity = 0.38 end
 		end
 	end
@@ -180,6 +263,13 @@ function M.resolve(node: any): any
 	-- Every button and every row of buttons in every view passes here, so the
 	-- rules for them (buttons.luau) have no way round.
 	buttons.settle(node)
+	if node.fingerprint == true and node.type == "button" then
+		unmarked += 1
+	elseif unmarked > 0 and type(node.type) == "string" then
+		-- Only a real node, after its own rules: a bare children list is
+		-- resolved first, and wrapping there would hide buttons from them.
+		mark_children(node, 3)
+	end
 	return node
 end
 

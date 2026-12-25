@@ -40,6 +40,44 @@
       ],
       "written": "worktrees",
       "vocabulary": false
+    },
+    {
+      "heard": [
+        "Astro"
+      ],
+      "written": "Astra",
+      "vocabulary": false,
+      "when": [
+        {
+          "after": [
+            "GPT",
+            "GPT-#.#",
+            "Codex"
+          ]
+        },
+        {
+          "before": [
+            "#.#"
+          ]
+        },
+        {
+          "after": [
+            "get",
+            "getting",
+            "ask",
+            "asking",
+            "tell",
+            "telling",
+            "want",
+            "wants",
+            "need",
+            "needs"
+          ],
+          "before": [
+            "to"
+          ]
+        }
+      ]
     }
   ]
 }

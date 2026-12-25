@@ -156,7 +156,7 @@ func TestAnExpiredHomeWifiIsRemovedWhenShownAndSwept(t *testing.T) {
 	for range 2 { // at once, and again on the tick
 		select {
 		case <-removed:
-		case <-time.After(5 * time.Second):
+		case <-time.After(patience):
 			t.Fatal("not swept")
 		}
 	}
@@ -225,6 +225,19 @@ func TestHomeWifiGoesOnlyToAHostThatCanSetItUpAndSaysForHowLong(t *testing.T) {
 		return w.Code, got
 	}
 	host := `{"local_wifi":` + strconv.Itoa(wifiHostVersion) + `}`
+	// A pad token is not enough: the device must be named in wifi_devices.
+	// This one is paired with chat and says everything a host would, and
+	// gets nothing until the owner names it.
+	for _, path := range []string{"/v1/wifi/credential", "/v1/wifi/network"} {
+		if code, got := ask(path, "android", host); code != 403 || got["key"] != nil || got["ssid"] != nil || got["problem"] != wifiDeviceProblem {
+			t.Errorf("an unnamed device to %s: %d %v", path, code, got)
+		}
+	}
+	s.config.WifiDevices = []string{"someone-else"}
+	if code, got := ask("/v1/wifi/credential", "android", host); code != 403 || got["key"] != nil {
+		t.Errorf("another device named: %d", code)
+	}
+	s.config.WifiDevices = []string{d.ID}
 	for _, path := range []string{"/v1/wifi/credential", "/v1/wifi/network"} {
 		for name, c := range map[string]struct{ client, body, origin string }{
 			"an iPad":             {"ios", host, ""},

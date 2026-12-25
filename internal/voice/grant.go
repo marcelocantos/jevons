@@ -24,8 +24,9 @@ import (
 // key (a short-lived OAuth token needs a service account, which Jevons
 // does not hold), so a speech grant carries the service's own key.
 type Grant struct {
-	// ID names a recognition grant in its host's reports on it; it is not
-	// a credential.
+	// ID names a grant in its host's reports on it (a recognition grant) or
+	// in the pad's (a speech grant: the pad's own name for the fetch, kept
+	// by the Mac as the charge's name); it is not a credential.
 	ID       string            `json:"id,omitempty"`
 	Provider string            `json:"provider"`
 	URL      string            `json:"url"`
@@ -38,8 +39,9 @@ type Grant struct {
 	Expires time.Time `json:"expires,omitzero"`
 	// MaxSeconds bounds one recognition stream; the provider ends it there.
 	MaxSeconds int `json:"max_seconds,omitempty"`
-	// RelayForSeconds routes subsequent dictations while all direct slots
-	// are occupied. This grant itself is still used directly.
+	// RelayForSeconds once routed subsequent dictations through the relay
+	// while a device's direct slots were occupied. The service no longer
+	// caps direct keys (credential.go) and never sets it; hosts still read it.
 	RelayForSeconds int `json:"relay_for_seconds,omitempty"`
 	// Warm says the key was made ahead of the tap and kept on the Mac:
 	// metadata for the host's timing log.

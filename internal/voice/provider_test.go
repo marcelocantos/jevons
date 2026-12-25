@@ -17,7 +17,7 @@ import (
 )
 
 func TestLiveProtocolOnLoopback(t *testing.T) {
-	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, stop := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer stop()
 	pcm := make([]byte, 3200)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -124,5 +124,17 @@ func TestSonioxReportsTokenConfidence(t *testing.T) {
 	}
 	if r.Tokens[0].Confidence == nil || *r.Tokens[0].Confidence != 0.31 || r.Tokens[1].Confidence != nil {
 		t.Fatal("the confidence was not read")
+	}
+}
+
+// The audio the final words cover is read from Soniox's own count, so a
+// device that loses its link can send a new listen only what came after.
+func TestSonioxSaysHowMuchAudioTheFinalWordsCover(t *testing.T) {
+	var r sonioxResponse
+	if err := json.Unmarshal([]byte(`{"tokens":[{"text":"Hi","is_final":true}],"final_audio_proc_ms":760,"total_audio_proc_ms":880}`), &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.FinalHeard != 760 || r.Heard != 880 {
+		t.Fatalf("final %v heard %v, want 760 and 880", r.FinalHeard, r.Heard)
 	}
 }

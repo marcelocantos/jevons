@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -17,6 +18,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/marcelocantos/sqlpipe/go/sqlpipe"
 )
 
 // A stand-in for Loadmon's loopback API, with the fields the collector reads.
@@ -30,8 +33,14 @@ type fakeLoadmon struct {
 	// by age in seconds (negative: the Mac was asleep).
 	// external is the external volume Loadmon names, "" when none is mounted.
 	external string
-	graphAt  time.Time
-	graphCPU func(age float64) float64
+	// externalIO is the JSON of external_disk_io: "" leaves the field out, as
+	// a Loadmon from before the split does, and "null" is no external disk.
+	externalIO string
+	graphAt    time.Time
+	graphCPU   func(age float64) float64
+	// graphStorage adds the external disk I/O and the two drives' fill to the
+	// graph, as a Loadmon that keeps them does.
+	graphStorage bool
 }
 
 func (f *fakeLoadmon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -42,6 +51,9 @@ func (f *fakeLoadmon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		volume := `"external_volume_used":null,"external_volume_name":null`
 		if f.external != "" {
 			volume = fmt.Sprintf(`"external_volume_used":91.6,"external_volume_name":%q`, f.external)
+		}
+		if f.externalIO != "" {
+			volume += `,"external_disk_io":` + f.externalIO
 		}
 		// external_disk_used averages in the backup volume: not to be shown.
 		fmt.Fprintf(w, `{"cpu":%v,"gpu":0,"net":0.06,"disk_io":19,"mem":67.5,"mem_pressure":1,"level":%q,"incidents_open":%d,"internal_disk_used":84.2,"external_disk_used":88.1,%s}`, f.cpu, f.level, f.open, volume)
@@ -73,6 +85,11 @@ func (f *fakeLoadmon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					v = &cpu
 				}
 				series[name] = append(series[name], v)
+			}
+		}
+		if f.graphStorage {
+			for name, v := range map[string]float64{"external_disk_io": 3, "internal_disk_used": 84, "external_disk_used": 91} {
+				series[name] = slices.Repeat([]*float64{&v}, n)
 			}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"columns": n, "newest_age": 5, "oldest_age": 604800, "ts": float64(at.UnixNano()) / 1e9, "series": series})
@@ -127,8 +144,43 @@ func TestMachinePublisherWritesOnlyWhatShows(t *testing.T) {
 	}
 }
 
+// The disk I/O bar splits in two when Loadmon reports the external disks, and
+// stays one bar when it does not (a Loadmon from before the split).
+func TestMachineExternalDiskIOIsPublishedOrSaidUnknown(t *testing.T) {
+	for _, c := range []struct {
+		json string
+		want float64
+	}{
+		{"", externalIOUnknown}, // field absent: an older Loadmon
+		{"null", -1},            // no external disk mounted
+		{"42.3", 40},            // busy
+		{"0.2", 0},              // mounted and idle: a bar at nothing, not "none"
+	} {
+		fake := &fakeLoadmon{cpu: 50, level: "ok", externalIO: c.json}
+		srv := httptest.NewServer(fake)
+		r, err := newMachineSource(srv.URL).reading(context.Background())
+		srv.Close()
+		if err != nil {
+			t.Fatalf("%q: %v", c.json, err)
+		}
+		if got := r.metrics()["disk_io_external"]; got != c.want {
+			t.Errorf("external_disk_io %q published as %v, want %v", c.json, got, c.want)
+		}
+		if got := r.metrics()["disk_io"]; got != 20 {
+			t.Errorf("internal disk I/O published as %v, want 20", got)
+		}
+	}
+	// An external disk appearing or going shows at once; a level, by a step.
+	if !moved("disk_io_external", externalIOUnknown, -1) || !moved("disk_io_external", -1, 0) || !moved("disk_io_external", 0, -1) {
+		t.Error("an external disk coming or going was not a move")
+	}
+	if moved("disk_io_external", externalIOUnknown, externalIOUnknown) || moved("disk_io_external", 40, 45) || !moved("disk_io_external", 40, 55) {
+		t.Error("an external level moved by the wrong amount")
+	}
+}
+
 func TestMachineStatusReachesThePadReplica(t *testing.T) {
-	fake := &fakeLoadmon{cpu: 80, level: "ok", open: 1, finding: "It grew 43.6 GiB.", idleTitle: "Tarnby: build server", external: "Storage"}
+	fake := &fakeLoadmon{cpu: 80, level: "ok", open: 1, finding: "It grew 43.6 GiB.", idleTitle: "Tarnby: build server", external: "Storage", externalIO: "42.3"}
 	srv := httptest.NewServer(fake)
 	defer srv.Close()
 	s := openServer(t)
@@ -164,7 +216,7 @@ func TestMachineStatusReachesThePadReplica(t *testing.T) {
 	}
 	now := time.Now()
 	step(now)
-	if got := pad.column(t, "SELECT metric || '=' || CAST(value AS INTEGER) FROM machine_metric WHERE metric IN ('cpu','disk_io','net','disk_free_gib','disk_hours_to_full') ORDER BY metric"); !reflect.DeepEqual(got, []string{"cpu=80", "disk_free_gib=223", "disk_hours_to_full=59", "disk_io=20", "net=0"}) {
+	if got := pad.column(t, "SELECT metric || '=' || CAST(value AS INTEGER) FROM machine_metric WHERE metric IN ('cpu','disk_io','disk_io_external','net','disk_free_gib','disk_hours_to_full') ORDER BY metric"); !reflect.DeepEqual(got, []string{"cpu=80", "disk_free_gib=223", "disk_hours_to_full=59", "disk_io=20", "disk_io_external=40", "net=0"}) {
 		t.Fatalf("metrics = %v", got)
 	}
 	if got := pad.column(t, "SELECT name FROM machine_workload ORDER BY workload"); !reflect.DeepEqual(got, []string{"bullseye", "Tarnby: build server"}) {
@@ -246,7 +298,7 @@ func TestCollectMachineSaysWhenLoadmonIsAway(t *testing.T) {
 		if !strings.Contains(f.Problem, "Loadmon") || f.Metrics["cpu"] != 50 {
 			t.Fatalf("away = %+v", f)
 		}
-	case <-time.After(2 * machinePoll):
+	case <-time.After(patience):
 		t.Fatal("nothing said when Loadmon stopped answering")
 	}
 }
@@ -306,6 +358,82 @@ func TestMachineHistoryIsFinishedIntervals(t *testing.T) {
 	aged, changed := mergeHistory(held, nil, at.Add(30*time.Minute))
 	if !changed || len(aged) >= len(held) || len(held) != len(read) {
 		t.Fatalf("aged out: %d of %d", len(aged), len(held))
+	}
+}
+
+// Storage and external disk I/O are part of the history. A Loadmon without
+// them says -1, never 0, and a chat that held intervals from before they were
+// kept is given their figures without the others changing.
+func TestMachineHistoryCarriesStorage(t *testing.T) {
+	at := time.Unix(1_797_600_030, 0)
+	fake := &fakeLoadmon{graphAt: at, cpu: 40}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	read := func() []machineSample {
+		t.Helper()
+		got, err := newMachineSource(srv.URL).history(context.Background(), machineBackfillColumns)
+		if err != nil || len(got) == 0 {
+			t.Fatal(len(got), err)
+		}
+		return got
+	}
+	without := read()
+	fake.mu.Lock()
+	fake.graphStorage = true
+	fake.mu.Unlock()
+	with := read()
+	if s := without[0]; s.DiskIOExt != -1 || s.StorageInt != -1 || s.StorageExt != -1 {
+		t.Fatalf("no series read as %+v", s)
+	}
+	if s := with[0]; s.DiskIOExt != 3 || s.StorageInt != 84 || s.StorageExt != 91 {
+		t.Fatalf("series read as %+v", s)
+	}
+
+	// The chat database as the previous build left it, with rows.
+	old := chatDDL
+	for _, column := range []string{"disk_io_external", "storage_internal", "storage_external"} {
+		line := "  " + column + " REAL NOT NULL DEFAULT -1,\n"
+		if !strings.Contains(old, line) {
+			t.Fatalf("schema lacks %q", line)
+		}
+		old = strings.Replace(old, line, "", 1)
+	}
+	path := filepath.Join(t.TempDir(), "chat.db")
+	db, err := openServiceDB(path, old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO machine_sample (machine, start, seconds, cpu, gpu, net, disk_io, mem) VALUES ('mac', ?, ?, 7, 0, 0, 0, 0)",
+		with[0].Start, with[0].Seconds); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	chat, err := openLink(path, chatDDL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chat.close()
+	write := func(samples []machineSample) {
+		t.Helper()
+		if err := chat.dashboard(func(tx *sqlpipe.Tx) error { return writeMachineSamples(tx, "mac", samples) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	held := func() string {
+		t.Helper()
+		return chat.column(t, fmt.Sprintf("SELECT printf('%%d %%d %%d %%d', cpu, disk_io_external, storage_internal, storage_external) FROM machine_sample WHERE start = %d AND seconds = %d", with[0].Start, with[0].Seconds))[0]
+	}
+	write(with)
+	if got := held(); got != "7 3 84 91" {
+		t.Fatalf("a held row reads %q", got)
+	}
+	seq := chat.source.CurrentSeq()
+	write(with)
+	write(without)
+	if got := held(); got != "7 3 84 91" || chat.source.CurrentSeq() != seq {
+		t.Fatalf("figures already held were rewritten: %q", got)
 	}
 }
 

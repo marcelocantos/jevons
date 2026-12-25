@@ -6,6 +6,7 @@ import static com.canticode.jevons.Values.*;
 
 import java.util.*;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import okhttp3.*;
 import okio.ByteString;
@@ -33,8 +34,11 @@ import okio.ByteString;
  * has its three live keys the service says to use the relay, quietly: the owner is shown nothing.
  */
 final class DirectRecognition implements VoiceLink {
-  /** Audio held while the link opens: ten seconds of 100 ms frames. */
-  static final int MAX_WAITING = 100;
+  /**
+   * Audio held while the link opens or catches up: all a listen's keeper may give it
+   * (MendedLink). A link that has gone quiet is found by {@link #STALLED_MS}, not by this.
+   */
+  static final int MAX_WAITING = MendedLink.MAX_KEPT_BYTES / HostedSpeech.FRAME_BYTES;
   /** Audio kept for the relay for one retry: fifteen seconds. */
   static final int MAX_REPLAY = 150;
   /** The longest the relay waits for the service to answer the grant's ending report. */
@@ -61,6 +65,12 @@ final class DirectRecognition implements VoiceLink {
   private boolean reported;
   /** The relay is about to stand in: nothing more goes to the provider. */
   private boolean relaying;
+  /**
+   * The listen keeps the audio itself and makes another link (MendedLink): a stream that ends
+   * after it opened is told to it, and it sends again only what the final words do not cover. The
+   * relay here would be sent everything again, at the speed it was spoken.
+   */
+  boolean kept;
   /** Complete audio sent so far, or null past MAX_REPLAY. */
   private List<byte[]> sent = new ArrayList<>();
   private long bytes;
@@ -189,14 +199,14 @@ final class DirectRecognition implements VoiceLink {
     synchronized (this) {
       if (ws != socket)
         return;
-      relay = !open || sent != null;
+      relay = !open || sent != null && !kept;
       if (!open)
         socket = null;
     }
     if (relay)
       toRelay(why);
     else
-      lost(why + ". Check the draft and repeat missing words.");
+      lost(why);
   }
 
   synchronized void opened(WebSocket ws, String startMessage) {
@@ -209,45 +219,88 @@ final class DirectRecognition implements VoiceLink {
       writeFailed();
       return;
     }
+    answered = clock.getAsLong();
+    schedule.accept(() -> watch(ws), WATCH_MS);
     pump();
+  }
+
+  /**
+   * How long the provider may say nothing while it is owed an answer (it reports its progress
+   * through silence too) before its link is taken for dead: a phone that changes networks may
+   * be told nothing of the connection it had.
+   */
+  static final long STALLED_MS = 6000;
+  private static final long WATCH_MS = 1000;
+  LongSupplier clock = System::nanoTime;
+  /** When the provider last said anything, and how much it had been sent by then. */
+  private long answered, answeredBytes;
+
+  private void watch(WebSocket ws) {
+    synchronized (this) {
+      if (closed || done || relaying || ws != socket)
+        return;
+      boolean owed = sentStop || bytes - answeredBytes >= STALLED_MS / 2 * 2 * HostedSpeech.SAMPLE_RATE / 1000;
+      if (!owed || clock.getAsLong() - answered < STALLED_MS * 1_000_000) {
+        schedule.accept(() -> watch(ws), WATCH_MS);
+        return;
+      }
+    }
+    try {
+      session.network.execute(() -> ended(ws, "Soniox stopped answering"));
+    } catch (java.util.concurrent.RejectedExecutionException closing) {
+      failed.accept(CLOSING);
+    }
   }
 
   // Match the relay: 100 ms PCM frames, with a small margin to catch up.
   static final long FRAME_DELAY_MS = 90;
+  /**
+   * How late a frame may go and the next still keep its time. The time between frames is counted
+   * from when each was due, not from when it went: counted from when it went, every delay of
+   * the main thread was added to all the audio after it, and a Fold sent 100 ms of sound every
+   * 132 ms, so the words of a 23 s dictation ended 9 s after the voice (2026-12-25).
+   */
+  static final long LATE_MS = 500;
   private boolean pacing;
+  /** When the next frame is due; 0 before the first. */
+  private long due;
 
   private synchronized void pump() {
     if (!open || closed || done || relaying || pacing)
       return;
-    if (waiting.isEmpty()) {
-      if (stopped)
-        sendStop();
-      return;
-    }
-    pacing = true;
-    long delay = frameDelay(waited(), paced++);
-    send(waiting.remove(0));
-    schedule.accept(() -> {
-      synchronized (this) {
-        pacing = false;
-        pump();
+    while (!waiting.isEmpty()) {
+      long now = clock.getAsLong();
+      if (due == 0)
+        due = now;
+      if (due > now) {
+        pacing = true;
+        schedule.accept(() -> {
+          synchronized (this) {
+            pacing = false;
+            pump();
+          }
+        }, (due - now + 999_999) / 1_000_000);
+        return;
       }
-    }, delay);
+      send(waiting.remove(0));
+      due = Math.max(due, now - LATE_MS * 1_000_000) + frameDelay(!waiting.isEmpty(), paced++) * 1_000_000;
+    }
+    if (stopped)
+      sendStop();
   }
 
   /**
-   * The start of a hands-free listen that waited for a voice is already past when its link
-   * opens: the second before the voice, and the time the link took. It goes at five times the
-   * speed it was spoken, at most QUICK_FRAMES of it, so the first words are not late (Soniox
-   * takes brief bursts and catches up: docs.soniox.com/stt/rt/error-handling). The relay does
-   * the same (voice.go).
+   * What a listen heard while its link opened is already past: the time the link took, and in
+   * hands-free the second before the voice. It goes at five times the speed it was spoken, at
+   * most QUICK_FRAMES of it, so the first words are not late (Soniox takes brief bursts and
+   * catches up: docs.soniox.com/stt/rt/error-handling). The relay does the same (voice.go).
    */
   static final int QUICK_FRAMES = 30;
   static final long QUICK_DELAY_MS = 20;
   private int paced;
 
-  static long frameDelay(boolean waited, int frame) {
-    return waited && frame < QUICK_FRAMES ? QUICK_DELAY_MS : FRAME_DELAY_MS;
+  static long frameDelay(boolean behind, int frame) {
+    return behind && frame < QUICK_FRAMES ? QUICK_DELAY_MS : FRAME_DELAY_MS;
   }
 
   private boolean waited() {
@@ -400,7 +453,7 @@ final class DirectRecognition implements VoiceLink {
       relay.audio(frame);
       return;
     }
-    if (waiting.size() >= (relaying ? MAX_WAITING + MAX_REPLAY : MAX_WAITING) + (waited() ? FirstSpeech.KEPT : 0))
+    if (waiting.size() >= MAX_WAITING + MAX_REPLAY)
       throw new IllegalStateException("voice connection fell behind");
     waiting.add(frame.clone());
     pump();
@@ -414,6 +467,10 @@ final class DirectRecognition implements VoiceLink {
       relay.stop();
     else
       pump();
+  }
+
+  @Override public synchronized boolean mending() {
+    return relay != null && relay.mending();
   }
 
   @Override public synchronized void ended() {
@@ -455,18 +512,20 @@ final class DirectRecognition implements VoiceLink {
     }
   }
 
-  private void message(String text) {
+  void message(String text) {
     List<Map<String, Object>> out;
     String refused = null;
     synchronized (this) {
       if (closed || done || relay != null || relaying)
         return;
+      answered = clock.getAsLong();
+      answeredBytes = bytes;
       reader.waited = waited();
       out = reader.read(text, sentStop, bytes);
       for (Map<String, Object> record : out) {
         if ("end".equals(s(record, "type"))) {
           if (sent != null && ("error".equals(s(record, "reason")) ||
-              (bytes > 0 && reader.finalText.length() == 0)))
+              (bytes > 0 && reader.finalText.length() == 0 && !silence())))
             refused = "Soniox did not finish the dictation";
           else
             done = true;
@@ -491,6 +550,18 @@ final class DirectRecognition implements VoiceLink {
     }
   }
 
+  /**
+   * Whether a listen that takes up where the last one stopped (HostedSpeech.CARRIED) heard only
+   * silence: the provider says it listened to all of it, and never gave a word. That is the
+   * owner having finished, and an answer. Asking the relay to hear the same silence again took
+   * longer than the turn waits, and the owner was told words were missing when none were
+   * (2026-12-25, in the car).
+   */
+  private boolean silence() {
+    return start != null && yes(start.get(HostedSpeech.CARRIED)) && !reader.spoke
+        && reader.heardSeconds >= seconds() - 1;
+  }
+
   private void lost(String why) {
     synchronized (this) {
       if (closed || done || relay != null || relaying)
@@ -506,7 +577,14 @@ final class DirectRecognition implements VoiceLink {
   static final class Soniox {
     private final StringBuilder finalText = new StringBuilder();
     private final List<Words.Token> finalTokens = new ArrayList<>();
+    /** The final tokens with their times and speakers (VoicePitch), and how many a record carried. */
+    private final List<Object> finalTimed = new ArrayList<>();
+    private int told;
+    private boolean timed;
     int maxSeconds;
+    /** Whether any word was ever heard, final or not, and how much of the audio was listened to. */
+    boolean spoke;
+    double heardSeconds;
     /** The listen waited for a voice: it is told how much has been heard while there are no words. */
     boolean waited;
 
@@ -533,31 +611,56 @@ final class DirectRecognition implements VoiceLink {
         out.add(end("error", false, refusal(code, s(r, "error_type")), bytesSent));
         return out;
       }
+      if (r.get("total_audio_proc_ms") instanceof Number heard)
+        heardSeconds = Math.max(heardSeconds, heard.doubleValue() / 1000);
       List<Object> tokens = list(r.get("tokens"));
       StringBuilder partial = new StringBuilder();
       List<Words.Token> partialTokens = new ArrayList<>();
+      List<Object> partialTimed = new ArrayList<>();
       for (Object o : tokens) {
         Map<String, Object> t = obj(o);
         String piece = s(t, "text");
         if (piece.equals("<fin>") || piece.equals("<end>"))
           continue;
+        spoke = spoke || !piece.isBlank();
         Object c = t.get("confidence");
         Words.Token token = new Words.Token(piece, c instanceof Number ? ((Number) c).doubleValue() : 0, c instanceof Number);
+        // Where it was said and by which voice, as the relay's records carry it (voice.TimedTokens).
+        Map<String, Object> at = map("t", piece);
+        if (t.get("start_ms") instanceof Number && t.get("end_ms") instanceof Number) {
+          at.put("s", t.get("start_ms"));
+          at.put("e", t.get("end_ms"));
+          timed = true;
+        }
+        if (!s(t, "speaker").isEmpty())
+          at.put("k", s(t, "speaker"));
         if (yes(t.get("is_final"))) {
           finalText.append(piece);
           finalTokens.add(token);
+          finalTimed.add(at);
         } else {
           partial.append(piece);
           partialTokens.add(token);
+          partialTimed.add(at);
         }
       }
       if (!tokens.isEmpty()) {
         List<Words.Token> all = new ArrayList<>(finalTokens);
         all.addAll(partialTokens);
         Map<String, Object> words = map("type", "text", "final", finalText.toString(), "partial", partial.toString());
+        // How much of the audio the final words cover (the relay says the same): a link that
+        // takes over is sent only what follows (MendedLink).
+        if (r.get("final_audio_proc_ms") instanceof Number covered && covered.doubleValue() > 0)
+          words.put("final_ms", Math.round(covered.doubleValue()));
         List<Object> doubts = new ArrayList<>(Words.doubts(all));
         if (!doubts.isEmpty())
           words.put("doubts", doubts);
+        if (timed) {
+          words.put("tokens_from", told);
+          words.put("tokens_final", new ArrayList<>(finalTimed.subList(told, finalTimed.size())));
+          words.put("tokens_partial", partialTimed);
+          told = finalTimed.size();
+        }
         out.add(words);
       } else if (waited && finalText.length() == 0 && r.get("total_audio_proc_ms") instanceof Number heard) {
         // Listened to, and no words so far: a hands-free wait goes on after a noise (WaitingLink).

@@ -345,7 +345,9 @@ func (s *Server) pairTailnet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("paired device %s from tailnet node %s (%s); earlier pairings of that node revoked", dev.ID, peer.Node, peer.Name)
-	sendJSON(w, record{"device": dev, "token": token, "bundle_hash": s.bundle.Hash})
+	// The device is told what every later request will tell it: chat only
+	// once this pairing has its approval (stepup_pairing.go).
+	sendJSON(w, record{"device": s.gateChat(dev, digest(token), false), "token": token, "bundle_hash": s.bundle.Hash})
 }
 
 // A pairing window for one node. When Device is set, the window is waiting
@@ -509,7 +511,11 @@ func Revoke(root, target string) error {
 	}
 	path := filepath.Join(root, "jevons.json")
 	var allowErr error
+	var before map[string]bool
+	var after map[string]bool
 	err := Registry{Root: root}.access(true, func(d *devices) error {
+		before = pairedIDs(d)
+		defer func() { after = pairedIDs(d) }()
 		prune(d) // a lapsed window must not take a node off the list
 		cfg := map[string]json.RawMessage{}
 		cfgErr := readPrivate(path, &cfg)
@@ -586,5 +592,17 @@ func Revoke(root, target string) error {
 		}
 		return nil
 	})
+	// A device cut off by revoke keeps none of its conversation. (Not one
+	// that was merely replaced by a newer pairing from its node.)
+	var gone []string
+	for id := range before {
+		if !after[id] {
+			gone = append(gone, id)
+		}
+	}
+	slices.Sort(gone)
+	if err == nil { // only what was written down is gone
+		removeDeviceFiles(root, gone...)
+	}
 	return errors.Join(err, allowErr)
 }

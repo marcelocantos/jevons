@@ -36,9 +36,18 @@ func (l *session) logDictationTimes() error {
 		device = l.user.dev.ID
 		timeAt, endAt = l.user.state.DictationTimeAt, l.user.state.DictationEndAt
 	}
+	// A line dated ahead of the clock is left until the clock reaches it
+	// (aheadOfClock): it is not voiced as a timing or an outcome, it is
+	// named in the log by aheadOfClock (once a row a session, and at most four
+	// lines of a kind, then one saying more are not logged), and it does not
+	// move the cursors, or it would hide every later line. A cursor an earlier service left past the clock is
+	// brought back (settledCursor).
+	now := time.Now()
+	storedTime, storedEnd := timeAt, endAt
+	timeAt, endAt = settledCursor(timeAt, now), settledCursor(endAt, now)
 	newTime, newEnd := timeAt, endAt
 	defer func() {
-		if l.user == nil || (newTime == timeAt && newEnd == endAt) {
+		if l.user == nil || (newTime == storedTime && newEnd == storedEnd) {
 			return
 		}
 		l.user.state.DictationTimeAt, l.user.state.DictationEndAt = newTime, newEnd
@@ -56,6 +65,9 @@ func (l *session) logDictationTimes() error {
 		if r.Int64(2) <= timeAt {
 			continue
 		}
+		if l.aheadOfClock("dictation timing", r.Text(1), r.Int64(2), now) {
+			continue
+		}
 		newTime = max(newTime, r.Int64(2))
 		warm := "unknown"
 		if !r.IsNull(4) {
@@ -71,7 +83,7 @@ func (l *session) logDictationTimes() error {
 	if !l.hasDeviceColumns("dictation", "ended_at", "outcome", "problem") {
 		return nil
 	}
-	ends := l.device.db.Rows(`SELECT pk, id, ended_at, outcome, problem FROM dictation
+	ends := l.device.db.Rows(`SELECT pk, id, ended_at, outcome, problem, route, started_at FROM dictation
 		WHERE pk > ? AND ended_at IS NOT NULL AND outcome IS NOT NULL ORDER BY pk`, l.dictationEnded)
 	for r := range ends {
 		if err := r.Err(); err != nil {
@@ -81,11 +93,23 @@ func (l *session) logDictationTimes() error {
 		if r.Int64(2) <= endAt {
 			continue
 		}
+		if l.aheadOfClock("dictation end", r.Text(1), r.Int64(2), now) {
+			continue
+		}
 		newEnd = max(newEnd, r.Int64(2))
+		// The way the words went and how long the listen lasted say where a
+		// failure belongs: the pad's link to the Mac, or the provider's
+		// stream (the route is the first words' when there were any, else
+		// the failure's). Codes and times only.
+		route := "unknown"
+		if !r.IsNull(5) {
+			route = r.Text(5)
+		}
+		listened := r.Int64(2) - r.Int64(6)
 		if r.IsNull(4) {
-			log.Printf("voice outcome: device %s dictation %s outcome=%s", device, r.Text(1), r.Text(3))
+			log.Printf("voice outcome: device %s dictation %s outcome=%s route=%s listened_ms=%d", device, logField(r.Text(1)), logField(r.Text(3)), logField(route), listened)
 		} else {
-			log.Printf("voice outcome: device %s dictation %s outcome=%s problem=%q", device, r.Text(1), r.Text(3), r.Text(4))
+			log.Printf("voice outcome: device %s dictation %s outcome=%s route=%s listened_ms=%d problem=%q", device, logField(r.Text(1)), logField(r.Text(3)), logField(route), listened, logCut(r.Text(4)))
 		}
 	}
 	return nil
@@ -142,7 +166,7 @@ func (s *Server) deploymentDictation(w http.ResponseWriter, r *http.Request) {
 func (l *session) dictating() (bool, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.device == nil {
+	if l.closed || l.device == nil {
 		return false, nil
 	}
 	for row := range l.device.db.Rows("SELECT 1 FROM pad_state WHERE key = 'dictating' LIMIT 1") {

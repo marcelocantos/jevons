@@ -297,9 +297,7 @@ func (s *Server) attachment(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
-	s.mu.Lock()
-	p := s.sessions[dev.ID]
-	s.mu.Unlock()
+	p := s.sessionOf(dev.ID)
 	if p == nil {
 		http.Error(w, "No such image.", http.StatusNotFound)
 		return

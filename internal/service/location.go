@@ -488,10 +488,8 @@ func (l *session) writeLocation() error {
 // shareLocation writes the shared facts to the database of every open
 // session that holds an older version.
 func (s *Server) shareLocation() {
-	for _, l := range s.openSessions() {
-		l.mu.Lock()
+	for l := range s.eachOpenSession() { // l.mu held, session open
 		err := l.writeLocation()
-		l.mu.Unlock()
 		if err != nil {
 			log.Printf("location: %v", err)
 		}

@@ -1,0 +1,110 @@
+# The owner's car, from Tesla's own API
+
+The owner chose Tesla's Fleet API over third-party services (2026-12-23):
+the car's trip and battery reach Jevons with nothing in between but the
+owner's own Fly app. Research: `~/work/research/2026-12-23-tesla-api/report.md`.
+
+## What Jevons gets
+
+While the owner drives: the nav destination, minutes and distance to
+arrival, the traffic delay, and the battery expected at arrival. Any
+time: state of charge, range, the detailed charge state, time to full and
+the charge limit. A notice when charging finishes. Sending places to the
+car's nav comes later (below).
+
+## The path
+
+```
+car ─mTLS─▶ issuepipe on Fly (car.db, sqlpipe master)
+                 │ POST /v1/pipe/car, bearer token, long poll
+                 ▼
+         Jevons service on the Mac (car-replica.db, the one replica)
+                 │ chat database rows (car_vehicle, car_fact, car_source)
+                 ▼
+               pads (tesla.luau)
+```
+
+- **issuepipe** (the owner's GitHub-webhook app on Fly; its `docs/tesla.md`)
+  terminates the car's mutual TLS itself, on a raw TCP port, and keeps each
+  field's latest value as a row keyed by VIN and field.
+- **The Mac** follows that master over HTTPS as a sqlpipe replica
+  (`teslacar.go`, `followCar`). A request with nothing to say waits up to
+  25 s on the server, so a change arrives within a second without polling
+  every second. The token is in the login keychain (service
+  `com.canticode.jevons.tesla`, account `car-pipe`); `jevons.json` names the
+  origin (`tesla_pipe`). No tailnet path is involved: the Mac dials out.
+- **The pads** get only what they use, as chat-database facts keyed by the
+  car's id and Tesla's field name. The car's id is an HMAC-SHA256 of the VIN
+  under a random 32-byte key made on first use and kept on the Mac
+  (`car-id.key`, 0600, in the service's private directory), so the id
+  cannot be computed from a VIN, or checked against a guessed one, by
+  anyone who holds a pad's database. A field the car reports as having no
+  value (no destination set) is a row of kind `invalid`, so "no
+  destination" is a fact, not a gap.
+- **Exactly what reaches the pads.** The car's name, its gear, the
+  destination's *name*, the minutes and miles to arrival, the traffic delay,
+  the battery expected at arrival, state of charge, battery level, range,
+  the detailed charge state, time to full and the charge limit. The pads are
+  the owner's own devices, and the spoken answer needs the destination's
+  name ("Home in 12 minutes"). **No coordinates reach a pad, and neither
+  does the VIN.** The rule is structural: every row of kind `location` (the
+  car's position, the destination's coordinates) is dropped when the
+  Mac reads its replica, whatever its field name, and a field not on the
+  allow-list in `teslacar.go` (`carPadFields`) is never copied. The rows
+  are also input from outside the Mac: a row with an unknown kind, a value
+  over 256 bytes or with control characters, a number that is not a finite
+  number, or a car beyond the first eight is left out. The pads' tables
+  mirror the feed: a car or field the feed no longer holds is deleted from
+  them.
+- **When the feed fails**, the last facts stay and `car_source.problem`
+  says so; the spoken answer adds how long ago the car was last heard.
+- **One follower at a time.** `car.db` has one queue of changes, so the
+  feed serves one follower (the Mac's process, which names itself in an
+  `X-Follower` header) at a time; a second one holding the token is refused
+  with HTTP 409 and the refusal is logged, not served half of the changes.
+  Every way the Mac's round can fail (transport, a message the replica
+  refuses, an error state) waits a doubling backoff, 2 s to 2 min, before
+  starting again.
+- **Charging finished** raises a notice (`notice:car/<id>/charging`, info)
+  when the replica sees a car go from charging to complete. A restart that
+  finds a car already charged raises nothing. The notice clears when the
+  car charges again or is unplugged.
+
+## On the pad
+
+`tesla.luau` reads the rows; `voicecmd.luau` has one template: "trip
+status", "car status", "how long to go", "how far to go", "will I make
+it". The answer comes first: "Home in 12 minutes, 8 km, 3 minutes of it
+traffic. You'll arrive with 41% battery." With no trip it gives charge and
+range. Distances are in kilometres (Tesla sends miles). The command is
+offered only once a car has reported. Car mode's screen is unchanged:
+nothing to read while driving.
+
+## Keys and secrets
+
+| Secret | Kept in | Used by |
+|---|---|---|
+| Fleet API private key (prime256v1) | login keychain, service `com.tesla.auth`, account `vehicleCommandKey.jevons-fleet` (made by Tesla's `tesla-keygen`, never on disk) | `tesla-http-proxy` on the Mac, to sign commands and the telemetry config |
+| Its public key | issuepipe, `/.well-known/appspecific/com.tesla.3p.public-key.pem` | Tesla, at registration and pairing |
+| Telemetry server key and certificate | login keychain, `com.marcelocantos.issuepipe.tesla` / `telemetry-key`, `telemetry-cert`; Fly secrets | issuepipe's listener |
+| Car pipe token | login keychain, `com.canticode.jevons.tesla` / `car-pipe`; Fly secret `JEVONS_CAR_TOKEN` | this service, issuepipe |
+| Allowed VINs | login keychain, `com.marcelocantos.issuepipe.tesla` / `vins`; Fly secret `TESLA_VINS` | issuepipe |
+| OAuth refresh token (later) | login keychain | the Mac's Fleet API calls |
+
+The private key is not a Fly secret: nothing on Fly signs anything.
+
+## Polling, and a sleeping car
+
+Telemetry carries the destination and ETA, so the trip needs no polling.
+A sleeping car sends nothing; `car.db` keeps what it last said (charge at
+sleep), and the answer says when that was. A later step can ask the Fleet
+API from the Mac (`vehicle_data_cached`, which never wakes the car) when
+the owner asks and the facts are old. Never a wake on its own initiative:
+wakes are the expensive meter (US$0.02 each).
+
+## Later
+
+- Sending a place to the car's nav: `navigation_request` through
+  `tesla-http-proxy` on the Mac, confirmed by voice first.
+- Geofence and near-home rules can read the car's own ETA (Location and
+  DestinationLocation are already in the Mac's replica).

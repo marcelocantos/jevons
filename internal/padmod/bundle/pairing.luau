@@ -8,8 +8,11 @@ local decide = require("decide")
 
 local M = {}
 
--- What the pad remembers about its pairing, for display: the device's id
--- and name. Not a secret; the token is the kernel's, in the Keychain.
+-- The pad keeps nothing about its pairing on the device but the token (the
+-- host's keystore). The device's id and the name the owner gave it, for
+-- display, are a row the service writes in this device's chat database
+-- (pad_device), so a rename on the Mac reaches it and no host stores it.
+-- DEVICE_PREF is where an earlier bundle kept a copy: deleted when seen.
 local DEVICE_PREF = "jevonsPadDevice"
 
 local prefix = "jevons://pair?"
@@ -32,8 +35,20 @@ end
 
 -- {id, name} of the device this pad paired as, when it remembers one.
 function M.device(): any?
-	local d = host.pref(DEVICE_PREF)
-	return if type(d) == "table" then d else nil
+	if not host.chat_query then
+		return nil
+	end
+	local ok, rows = pcall(host.chat_query, "SELECT id, name FROM pad_device WHERE pk = 1", {})
+	local d: any = if ok and type(rows) == "table" then rows[1] else nil
+	return if type(d) == "table" and type(d.name) == "string" and d.name ~= "" then d else nil
+end
+
+-- An earlier bundle's copy of the device on this device is not needed: the
+-- service's row says it. Called once at the start.
+function M.retire_device_pref()
+	if host.pref and host.set_pref and host.pref(DEVICE_PREF) ~= nil then
+		host.set_pref(DEVICE_PREF, nil)
+	end
 end
 
 local function trim(s: string): string
@@ -82,7 +97,6 @@ local function accepted(res: any)
 			S.show_toast("Paired as " .. name .. " until the app quits: the Keychain would not keep the token", true)
 		end
 	end)
-	host.set_pref(DEVICE_PREF, { id = res.device.id, name = name })
 	S.pairing = nil
 	tailnet_tried = false
 	S.show_toast("Paired as " .. name)
@@ -181,7 +195,6 @@ end
 function M.unpair()
 	tailnet_tried = false
 	host.set_pad_token(nil)
-	host.set_pref(DEVICE_PREF, nil)
 	S.show_toast("This device is no longer paired")
 end
 

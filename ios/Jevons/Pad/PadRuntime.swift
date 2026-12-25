@@ -80,7 +80,8 @@ protocol PadHostServices: AnyObject {
     /// Says text with the system voice: {finished = true} or {stopped = true}.
     /// voice: an id from voices(); nil for the usual voice. The answer
     /// also carries {voice, quality, language, volume} (volume 0..1).
-    func speak(_ text: String, voice: String?, locale: String?, rate: Double?) async -> [String: Any]
+    /// playback: the module's name for it, told when it is really heard (on_playback).
+    func speak(_ text: String, voice: String?, locale: String?, rate: Double?, playback: String?) async -> [String: Any]
     /// {language, voices = {{id, name, language, quality, usual?}}}.
     func voices() async -> [String: Any]
     func stopSpeaking()
@@ -143,6 +144,15 @@ final class PadRuntime {
     private var env: [String: Any]
     private var lastStatus: [String: Any]?
     var deviceSync: DeviceSync?
+    /// A module's watches on the device database (host.device_watch), by token: the bundle each belongs to.
+    private var watching: [Int: LuauVM] = [:]
+    /// The watches of a bundle that is gone end with it.
+    private func unwatchAll(ownedBy owner: LuauVM) {
+        for (token, vm) in watching where vm === owner {
+            watching[token] = nil
+            deviceSync?.unwatch(token)
+        }
+    }
     var chatReplica: PadReplica?
     var chatReplicaRefused = false
     private let locationReader = LocationReader()
@@ -172,9 +182,14 @@ final class PadRuntime {
         "location_reader", "location_read", "location_read_cancel",
         "chat_info", "chat_query", "pad_state", "request_id", "next_frame",
         // This device's own facts (the device database), declared by the bundle.
-        "device_schema", "device_exec", "device_query",
+        "device_schema", "device_exec", "device_query", "device_watch", "device_unwatch",
         // An agent's secret prompt, answered from fields this host keeps (SecretAnswer).
         "secret_answer",
+        // The owner's Touch ID or Face ID on an especially unsafe action (StepUp): this
+        // device's step-up public key, and a signature made only after a biometric match.
+        "step_up_key", "step_up_sign",
+        // This device's own key's name, in the host's own alert (StepUp.showKey).
+        "step_up_show_key",
     ]
     /// The platform by its own names: events, facts, permissions, URLs,
     /// the window.
@@ -231,6 +246,7 @@ final class PadRuntime {
                 surface.holds.makeCurrent(previous)
                 surface.holds.gone(fresh)
                 cancelTimers(ownedBy: fresh)
+                unwatchAll(ownedBy: fresh)
                 reject(module: Self.module(in: e), message: e, handler: name)
                 return false
             }
@@ -241,6 +257,7 @@ final class PadRuntime {
             // new state began in init is its own and stays.
             surface.holds.gone(previous)
             cancelTimers(ownedBy: previous)
+            unwatchAll(ownedBy: previous)
             readingLocation?.cancel()
             readingLocation = nil
         }
@@ -708,11 +725,14 @@ final class PadRuntime {
             guard let key = arg(0) as? String else { return nil }
             return UserDefaults.standard.object(forKey: key)
         case "set_pref":
+            // Only a delete: app state is a fact on sqlpipe (docs/sqlpipe-model.md,
+            // "Two kinds of state"), and a module that still writes one (an old
+            // bundle) loses only the write, and is told so in the log.
             guard let key = arg(0) as? String else { return nil }
-            if let v = arg(1) {
-                UserDefaults.standard.set(v, forKey: key)
-            } else {
+            if arg(1) == nil {
                 UserDefaults.standard.removeObject(forKey: key)
+            } else {
+                HostLog.e("pref", "host.set_pref(\(key)) only deletes: not stored")
             }
             return nil
         case "open_connection":
@@ -822,6 +842,47 @@ final class PadRuntime {
                 let result = await SecretFields.shared.answer(ask)
                 self?.callback(cb, on: owner, [result])
             }
+            return nil
+        case "step_up_key":
+            // host.step_up_key(cb): cb({public_key} | {problem, code}). The key is made in
+            // the Secure Enclave on first use (StepUp). The host writes it as its own fact
+            // (pad_state, which a bundle cannot write): the bundle is told only the public key,
+            // and nothing it writes is taken as one.
+            //
+            // What the key is offered for is read here, from the service's own row in the chat
+            // replica (step_up_device.enrol_challenge), never taken from the bundle. An argument
+            // before the callback, as an older bundle passes, is ignored.
+            guard let cb = (arg(1) ?? arg(0)) as? LuauFunction, let owner = vm else { throw HostError(message: "step_up_key(cb)") }
+            let row = try? chatReplica?.query("SELECT enrol_challenge FROM step_up_device WHERE pk = 1", [], readOnly: true).first
+            let asked = row?["enrol_challenge"] as? String ?? ""
+            Task { @MainActor [weak self] in
+                var result = await Task.detached { StepUp.key(asked: asked) }.value
+                if let key = result["public_key"] as? String {
+                    if self?.deviceSync?.state("step_up_key", result) == true {
+                        result = ["public_key": key]
+                    } else {
+                        result = ["problem": "This device could not tell the Mac of its key.", "code": "unavailable"]
+                    }
+                }
+                self?.callback(cb, on: owner, [result])
+            }
+            return nil
+        case "step_up_sign":
+            // host.step_up_sign(challenge, detail, cb): cb({signature} | {cancelled = true} | {problem, code}).
+            // The words are the challenge's own; detail is the text of the lines the challenge
+            // holds the digest of, which the host draws itself; the key signs only after a match.
+            guard let cb = arg(2) as? LuauFunction, let owner = vm else { throw HostError(message: "step_up_sign(challenge, detail, cb)") }
+            let challenge = arg(0) as? String ?? "", shown = arg(1) as? String ?? ""
+            // Now, inside the activation that asked: the owner's tap is that one and no later.
+            let tap = StepUp.claim()
+            Task { @MainActor [weak self] in
+                let result = await StepUp.sign(challenge, shown: shown, notBefore: tap)
+                self?.callback(cb, on: owner, [result])
+            }
+            return nil
+        case "step_up_show_key":
+            // host.step_up_show_key(): nothing is taken from the bundle and nothing is told it.
+            Task { @MainActor in StepUp.showKey() }
             return nil
         case "latest_screenshot":
             // host.latest_screenshot({thumb_pixels}, cb): cb({access, screenshot?})
@@ -944,7 +1005,8 @@ final class PadRuntime {
             let locale = opts?["locale"] as? String
             let rate = PadValue.num(opts?["rate"])
             let voice = opts?["voice"] as? String
-            interactive("speak", arg(1) as? LuauFunction) { await $0.speak(text, voice: voice, locale: locale, rate: rate) }
+            let playback = opts?["playback"] as? String
+            interactive("speak", arg(1) as? LuauFunction) { await $0.speak(text, voice: voice, locale: locale, rate: rate, playback: playback) }
             return nil
         case "voices":
             // host.voices(cb): cb({language, voices = {{id, name, language, quality, usual?}}})
@@ -1001,6 +1063,25 @@ final class PadRuntime {
             }
             do { return try deviceSync.query(sql, PadValue.list(arg(1))) }
             catch { throw HostError(message: "device_query: \(error)") }
+        case "device_watch":
+            // host.device_watch(sql, fn) -> token: fn(rows) soon, and at every change to them;
+            // fn(nil, why) once if the query cannot be watched.
+            guard let deviceSync, let sql = arg(0) as? String, let cb = arg(1) as? LuauFunction, let owner = vm else {
+                throw HostError(message: "device_watch(sql, fn): no query, function or device database")
+            }
+            var token = 0
+            token = deviceSync.watch(sql) { [weak self] rows, why in
+                guard let self, self.watching[token] === owner else { return }
+                if rows == nil { self.watching[token] = nil }
+                self.callback(cb, on: owner, [rows ?? NSNull(), why ?? NSNull()])
+            }
+            watching[token] = owner
+            return token
+        case "device_unwatch":
+            guard let n = PadValue.num(arg(0)), let token = Int(exactly: n) else { return false }
+            watching[token] = nil
+            deviceSync?.unwatch(token)
+            return true
         case "location_reader":
             #if targetEnvironment(macCatalyst)
             return nil

@@ -194,7 +194,7 @@ final class PadReplica {
 
     static func scoped(_ db: OpaquePointer, _ sql: String, _ args: [Any], _ scope: String) throws -> [[String: Any]] {
         try scope.withCString { name in
-            var access = pad_access(names: name, prepared: 0)
+            var access = pad_access(names: name, prepared: 0, triggers: 0)
             return try withUnsafeMutablePointer(to: &access) { ptr in
                 guard pad_scope(db, ptr) == SQLITE_OK else { throw Failure(description: "cannot set SQL scope") }
                 defer { _ = pad_scope(db, nil) }
@@ -206,8 +206,7 @@ final class PadReplica {
     /// Runs one statement on any open database (a replica, or the device
     /// master) and returns its rows as column → value.
     static func rows(_ db: OpaquePointer, _ sql: String, _ args: [Any], readOnly: Bool = false, access: UnsafeMutablePointer<pad_access>? = nil) throws -> [[String: Any]] {
-        let stmt = try prepare(db, sql, args)
-        access?.pointee.prepared = 1
+        let stmt = try prepare(db, sql, args, access: access)
         defer { sqlite3_finalize(stmt) }
         if readOnly && sqlite3_stmt_readonly(stmt) == 0 {
             throw Failure(description: "chat replica queries must be read-only")
@@ -239,10 +238,14 @@ final class PadReplica {
 
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    private static func prepare(_ db: OpaquePointer, _ sql: String, _ args: [Any]) throws -> OpaquePointer {
+    private static func prepare(_ db: OpaquePointer, _ sql: String, _ args: [Any],
+                                access: UnsafeMutablePointer<pad_access>?) throws -> OpaquePointer {
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            throw failure(db, "prepare")
+        let rc = if let access { pad_prepare(db, access, sql, &stmt, nil) } else { sqlite3_prepare_v2(db, sql, -1, &stmt, nil) }
+        guard rc == SQLITE_OK, let stmt else {
+            var failed = failure(db, "prepare")
+            if let access { failed.description += String(cString: pad_why(access, rc)) }
+            throw failed
         }
         for (i, a) in args.enumerated() {
             let at = Int32(i + 1)

@@ -4,7 +4,6 @@
 package service
 
 import (
-	"bytes"
 	"log"
 	"net/http/httptest"
 	"os"
@@ -89,7 +88,7 @@ CREATE TABLE dictation (
 	f.c.sync("device", current)
 	got := f.logged.String()
 	if strings.Count(got, "dictation prior route=relay") != 1 || strings.Contains(got, "dictation prior outcome=") ||
-		strings.Count(got, "dictation next outcome=stopped") != 1 {
+		strings.Count(got, "dictation next outcome=stopped route=unknown listened_ms=1") != 1 {
 		t.Fatalf("unexpected dictation events across upgrade: %s", got)
 	}
 }
@@ -100,9 +99,9 @@ func TestLabLogsDictationEndWithoutProviders(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer l.Close()
-	var out bytes.Buffer
+	out := &syncBuffer{}
 	defer log.SetOutput(log.Writer())
-	log.SetOutput(&out)
+	log.SetOutput(out)
 	dev := clientLink(t, deviceDDL+"\n"+dictationDDL(t), true)
 	now := time.Now().UnixMilli()
 	dev.write(t, "INSERT INTO dictation(id,started_at,ended_at,outcome) VALUES('test',?,?,'stopped')", now, now+1)
@@ -112,7 +111,7 @@ func TestLabLogsDictationEndWithoutProviders(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if strings.Count(out.String(), "voice outcome: device lab dictation test outcome=stopped") != 1 {
+	if strings.Count(out.String(), "voice outcome: device lab dictation test outcome=stopped route=unknown listened_ms=1") != 1 {
 		t.Fatalf("expected a single lab outcome, got %q", out.String())
 	}
 }
@@ -135,21 +134,21 @@ func TestDictationOutcomesReachTheServiceLogOnce(t *testing.T) {
 	if strings.Contains(f.logged.String(), "dictation d1") {
 		t.Fatalf("logged a dictation still open:\n%s", f.logged)
 	}
-	dev.write(t, "UPDATE dictation SET ended_at=?, outcome='failed', problem='Soniox did not answer within 4 s' WHERE id='d1'", now+1)
+	dev.write(t, "UPDATE dictation SET ended_at=?, outcome='failed', route='direct', problem='Soniox did not answer within 4 s' WHERE id='d1'", now+1)
 	dev.write(t, "INSERT INTO dictation(id,thread_id,started_at,ended_at,outcome) VALUES('d2','scratch',?,?,'stopped')", now+2, now+3)
 	for range 3 {
 		sync()
 	}
 	logged := f.logged.String()
 	for _, want := range []string{
-		`dictation d1 outcome=failed problem="Soniox did not answer within 4 s"`,
-		"dictation d2 outcome=stopped",
+		`dictation d1 outcome=failed route=direct listened_ms=1 problem="Soniox did not answer within 4 s"`,
+		"dictation d2 outcome=stopped route=unknown listened_ms=1",
 	} {
 		if strings.Count(logged, want) != 1 {
 			t.Fatalf("want %q once in the log:\n%s", want, logged)
 		}
 	}
-	if n := strings.Count(logged, "dictation old outcome=stopped"); n != 1 {
+	if n := strings.Count(logged, "dictation old outcome=stopped route=unknown listened_ms=1"); n != 1 {
 		t.Fatalf("a dictation that ended while the service was down was logged %d times:\n%s", n, logged)
 	}
 }

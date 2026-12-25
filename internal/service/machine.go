@@ -52,22 +52,27 @@ const (
 
 const machineAway = "Loadmon isn't answering."
 
-// The activity bars of Loadmon's menu-bar item. Display order lives in
-// machine.luau (CPU, GPU, memory, network, disk I/O, then storage).
-var machineBars = []string{"cpu", "gpu", "net", "disk_io"}
+// externalIOUnknown is the published disk_io_external of a Loadmon that does
+// not report external disk I/O. The pad then draws one bar, as before.
+const externalIOUnknown float64 = -2
 
 // machineReading is one poll of Loadmon.
 type machineReading struct {
 	cpu, gpu, net, diskIO float64
-	mem                   float64
-	pressure              int
-	freeBytes             float64
-	hoursToFull           *float64
-	level                 string
-	cpuState, memState    string
-	diskState             string
-	advice                string
-	incidentsOpen         int
+	// externalIO is the external disks' busy share, in percent. It is nil
+	// when none is mounted, and externalIOKnown is false when Loadmon is too
+	// old to say (it carries no such field).
+	externalIO         *float64
+	externalIOKnown    bool
+	mem                float64
+	pressure           int
+	freeBytes          float64
+	hoursToFull        *float64
+	level              string
+	cpuState, memState string
+	diskState          string
+	advice             string
+	incidentsOpen      int
 	// How full the drives are, in percent; nil when not known, and for the
 	// external one when none is mounted.
 	internalUsed, externalUsed *float64
@@ -160,6 +165,15 @@ func (r machineReading) metrics() map[string]float64 {
 	if r.hoursToFull != nil && *r.hoursToFull >= 0 && *r.hoursToFull < 24*30 {
 		hours = twoFigures(*r.hoursToFull)
 	}
+	// externalIOUnknown marks an external disk I/O that Loadmon does not
+	// report at all, as opposed to -1: nothing external is mounted.
+	externalIO := externalIOUnknown
+	if r.externalIOKnown {
+		externalIO = -1
+		if r.externalIO != nil {
+			externalIO = barValue(*r.externalIO)
+		}
+	}
 	// -1: no reading (and no external volume mounted).
 	whole := func(v *float64) float64 {
 		if v == nil {
@@ -179,6 +193,7 @@ func (r machineReading) metrics() map[string]float64 {
 		"gpu":                       barValue(r.gpu),
 		"net":                       barValue(r.net),
 		"disk_io":                   barValue(r.diskIO),
+		"disk_io_external":          externalIO,
 		"mem":                       barValue(r.mem),
 		"mem_pressure":              float64(r.pressure),
 		"disk_free_gib":             math.Round(r.freeBytes / (1 << 30)),
@@ -196,6 +211,12 @@ func moved(name string, old, next float64) bool {
 		return (old < 0) != (next < 0) || math.Abs(next-old) >= 2
 	case "storage_external_free_gib":
 		return (old < 0) != (next < 0) || math.Abs(next-old) >= 2
+	case "disk_io_external":
+		// Coming, going or being unknown shows at once; a level, as any bar.
+		if old < 0 || next < 0 {
+			return old != next
+		}
+		return math.Abs(next-old) >= 10
 	case "disk_free_gib":
 		return math.Abs(next-old) >= 2
 	case "disk_hours_to_full":
@@ -347,15 +368,18 @@ func (s machineSource) get(ctx context.Context, path string, into any) error {
 
 func (s machineSource) reading(ctx context.Context) (machineReading, error) {
 	var status struct {
-		CPU      *float64 `json:"cpu"`
-		GPU      float64  `json:"gpu"`
-		Net      float64  `json:"net"`
-		DiskIO   float64  `json:"disk_io"`
-		Mem      float64  `json:"mem"`
-		Pressure int      `json:"mem_pressure"`
-		Level    string   `json:"level"`
-		Open     int      `json:"incidents_open"`
-		Internal *float64 `json:"internal_disk_used"`
+		CPU    *float64 `json:"cpu"`
+		GPU    float64  `json:"gpu"`
+		Net    float64  `json:"net"`
+		DiskIO float64  `json:"disk_io"`
+		// The external disks together; null when none is mounted, and the
+		// field itself absent from a Loadmon from before the split.
+		ExternalIO json.RawMessage `json:"external_disk_io"`
+		Mem        float64         `json:"mem"`
+		Pressure   int             `json:"mem_pressure"`
+		Level      string          `json:"level"`
+		Open       int             `json:"incidents_open"`
+		Internal   *float64        `json:"internal_disk_used"`
 		// The fullest external volume other than a backup one, as
 		// Loadmon's menu bar shows it; null when none is mounted.
 		External     *float64 `json:"external_volume_used"`
@@ -395,7 +419,17 @@ func (s machineSource) reading(ctx context.Context) (machineReading, error) {
 			externalFree = &free
 		}
 	}
+	var externalIO *float64
+	externalIOKnown := len(status.ExternalIO) > 0
+	if externalIOKnown && string(status.ExternalIO) != "null" {
+		var v float64
+		if err := json.Unmarshal(status.ExternalIO, &v); err != nil {
+			return machineReading{}, fmt.Errorf("loadmon external_disk_io: %w", err)
+		}
+		externalIO = &v
+	}
 	return machineReading{
+		externalIO: externalIO, externalIOKnown: externalIOKnown,
 		internalUsed: status.Internal, externalUsed: status.External, externalFree: externalFree,
 		cpu: *status.CPU, gpu: status.GPU, net: status.Net, diskIO: status.DiskIO,
 		mem: status.Mem, pressure: status.Pressure,
@@ -647,10 +681,8 @@ func (s *Server) shareMachine(f machineFacts) {
 	s.mu.Lock()
 	s.machine = f
 	s.mu.Unlock()
-	for _, l := range s.openSessions() {
-		l.mu.Lock()
+	for l := range s.eachOpenSession() { // l.mu held, session open
 		err := l.writeMachine(f)
-		l.mu.Unlock()
 		if err != nil {
 			log.Printf("share machine status: %v", err)
 		}
@@ -748,22 +780,30 @@ func writeMachineSamples(tx *sqlpipe.Tx, machine string, samples []machineSample
 	if len(samples) == 0 {
 		return nil
 	}
-	rows := make([][7]float64, len(samples))
+	rows := make([][10]float64, len(samples))
 	oldest := map[int64]int64{}
 	for i, s := range samples {
-		rows[i] = [7]float64{float64(s.Start), float64(s.Seconds), s.CPU, s.GPU, s.Net, s.DiskIO, s.Mem}
+		rows[i] = [10]float64{float64(s.Start), float64(s.Seconds), s.CPU, s.GPU, s.Net, s.DiskIO, s.Mem, s.DiskIOExt, s.StorageInt, s.StorageExt}
 		if at, ok := oldest[s.Seconds]; !ok || s.Start < at {
 			oldest[s.Seconds] = s.Start
 		}
 	}
 	// Finite numbers only, so encoding cannot fail.
 	list, _ := json.Marshal(rows)
-	if err := tx.Exec(`INSERT INTO machine_sample (machine, start, seconds, cpu, gpu, net, disk_io, mem)
+	// A row held from before a series was kept is given its figure.
+	if err := tx.Exec(`INSERT INTO machine_sample (machine, start, seconds, cpu, gpu, net, disk_io, mem, disk_io_external, storage_internal, storage_external)
 		SELECT ?, CAST(json_extract(value, '$[0]') AS INTEGER), CAST(json_extract(value, '$[1]') AS INTEGER),
 			json_extract(value, '$[2]'), json_extract(value, '$[3]'), json_extract(value, '$[4]'),
-			json_extract(value, '$[5]'), json_extract(value, '$[6]')
+			json_extract(value, '$[5]'), json_extract(value, '$[6]'), json_extract(value, '$[7]'),
+			json_extract(value, '$[8]'), json_extract(value, '$[9]')
 		FROM json_each(?) WHERE true
-		ON CONFLICT(machine, start, seconds) DO NOTHING`, machine, string(list)); err != nil {
+		ON CONFLICT(machine, start, seconds) DO UPDATE SET
+			disk_io_external = CASE WHEN disk_io_external < 0 THEN excluded.disk_io_external ELSE disk_io_external END,
+			storage_internal = CASE WHEN storage_internal < 0 THEN excluded.storage_internal ELSE storage_internal END,
+			storage_external = CASE WHEN storage_external < 0 THEN excluded.storage_external ELSE storage_external END
+		WHERE (disk_io_external < 0 AND excluded.disk_io_external >= 0)
+			OR (storage_internal < 0 AND excluded.storage_internal >= 0)
+			OR (storage_external < 0 AND excluded.storage_external >= 0)`, machine, string(list)); err != nil {
 		return err
 	}
 	for seconds, start := range oldest {

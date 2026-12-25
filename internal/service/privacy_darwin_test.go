@@ -10,12 +10,23 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/marcelocantos/jevons/internal/testsandbox"
 )
 
 // A denied read must fail the test even if the caller ignores the error.
 // Run from an internal temporary directory, never the source checkout.
 func TestRuntimePrivacy(t *testing.T) {
 	if os.Getenv("JEVONS_PRIVACY_CHILD") == "" {
+		if testsandbox.Active() {
+			// macOS refuses a second sandbox with other rules inside a first. The gate runs this
+			// test on its own, outside the test sandbox (scripts/gate.py, "runtime privacy"), and
+			// there it says so: that run may not pass by skipping.
+			if os.Getenv("JEVONS_PRIVACY_REQUIRED") != "" {
+				t.Fatal("the gate's own run of this test is in the test sandbox, where it checks nothing: run the gate outside one")
+			}
+			t.Skip("in the test sandbox, where this test's own sandbox cannot be applied")
+		}
 		exe, err := os.Executable()
 		if err != nil {
 			t.Fatal(err)

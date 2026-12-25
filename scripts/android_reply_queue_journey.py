@@ -175,9 +175,16 @@ def dictated_switch(lab, scratch):
         lab.stdin.flush()
 
     def conversation():
+        # The thread as the chat replica has it: the thread row and its
+        # message rows (the one-row conversation blob is no longer written).
         chat = send_journey.pull_bytes(send_journey.CHAT_DB, scratch / "chat")
-        rows = send_journey.query(chat, "SELECT value FROM conversation")
-        return json.loads(rows[0][0]) if rows else {}
+        thread = send_journey.query(chat, "SELECT id, running FROM thread")
+        if not thread:
+            return {}
+        rows = send_journey.query(chat, "SELECT item_id, sender, text, run_id FROM message WHERE thread_id=? ORDER BY position",
+                                  (thread[0][0],))
+        return {"thread_id": thread[0][0], "running": bool(thread[0][1]),
+                "messages": [{"id": item, "from": sender, "text": text, "run": run} for item, sender, text, run in rows]}
 
     control("hold-reply")
     for count in (1, 2):

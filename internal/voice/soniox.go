@@ -34,6 +34,9 @@ type Soniox struct {
 const (
 	sonioxURL   = "wss://stt-rt.soniox.com/transcribe-websocket"
 	sonioxModel = "stt-rt-v6"
+	// SonioxModel is the model every dictation asks for, as a pad writes it
+	// on the dictation's row (the recognition capability, "model").
+	SonioxModel = sonioxModel
 	// sonioxMaxResponse bounds one response read back from the provider.
 	sonioxMaxResponse = 256 << 10
 	// sonioxLanguage is the one language hinted: English, which the
@@ -78,8 +81,14 @@ type sonioxStart struct {
 	// (docs.soniox.com/stt/concepts/language-restrictions, read
 	// 2026-12-13). Soniox takes no regional code: "en" is all of English,
 	// en-AU included; there is no accent setting.
-	LanguageHintsStrict bool           `json:"language_hints_strict,omitempty"`
-	Context             *sonioxContext `json:"context,omitempty"`
+	LanguageHintsStrict bool `json:"language_hints_strict,omitempty"`
+	// EnableSpeakerDiarization labels each token with who said it ("1",
+	// "2", ...). Soniox includes it in the real-time rate at no extra cost
+	// (soniox.com/speech-to-text/features/diarization, read 2026-12-23).
+	// The labels only tell voices apart; the bundle decides which is the
+	// owner's from the pitch the device measured (owner.luau).
+	EnableSpeakerDiarization bool           `json:"enable_speaker_diarization,omitempty"`
+	Context                  *sonioxContext `json:"context,omitempty"`
 }
 
 // Outbound. sonioxContextOf is the brief as Soniox's context object. Whatever the
@@ -165,7 +174,8 @@ func sonioxStartFor(brief Brief) sonioxStart {
 	}
 	return sonioxStart{
 		Model: sonioxModel, AudioFormat: "pcm_s16le", SampleRate: SampleRate, NumChannels: 1,
-		LanguageHints: []string{sonioxLanguage}, LanguageHintsStrict: true, Context: prepared,
+		LanguageHints: []string{sonioxLanguage}, LanguageHintsStrict: true, EnableSpeakerDiarization: true,
+		Context: prepared,
 	}
 }
 
@@ -252,12 +262,19 @@ type sonioxResponse struct {
 		// Confidence is Soniox's own for the token, 0 to 1; absent on
 		// markers.
 		Confidence *float64 `json:"confidence"`
+		// StartMs and EndMs are where the token was said, from the start
+		// of the stream's audio; Speaker is its diarization label.
+		StartMs *float64 `json:"start_ms"`
+		EndMs   *float64 `json:"end_ms"`
+		Speaker string   `json:"speaker"`
 	} `json:"tokens"`
 	Finished bool `json:"finished"`
 	// Heard is how much of the audio has been listened to so far.
-	Heard     float64 `json:"total_audio_proc_ms"`
-	ErrorCode int     `json:"error_code"`
-	ErrorType string  `json:"error_type"`
+	Heard float64 `json:"total_audio_proc_ms"`
+	// FinalHeard is how much of it the final tokens cover.
+	FinalHeard float64 `json:"final_audio_proc_ms"`
+	ErrorCode  int     `json:"error_code"`
+	ErrorType  string  `json:"error_type"`
 }
 
 func (s *sonioxStream) Next(ctx context.Context) (Result, error) {
@@ -296,9 +313,12 @@ func (s *sonioxStream) Next(ctx context.Context) (Result, error) {
 			case sonioxEnd:
 				continue
 			}
-			token := Token{Text: t.Text}
+			token := Token{Text: t.Text, Speaker: t.Speaker}
 			if t.Confidence != nil {
 				token.Confidence, token.Known = *t.Confidence, true
+			}
+			if t.StartMs != nil && t.EndMs != nil {
+				token.From, token.To, token.Timed = *t.StartMs, *t.EndMs, true
 			}
 			if t.IsFinal {
 				final.WriteString(t.Text)
@@ -313,6 +333,7 @@ func (s *sonioxStream) Next(ctx context.Context) (Result, error) {
 		out.Spoke = strings.TrimSpace(out.Final) != "" || strings.TrimSpace(out.Partial) != ""
 		out.Finished = r.Finished
 		out.Heard = r.Heard / 1000
+		out.FinalHeard = r.FinalHeard / 1000
 		return out, nil
 	}
 }

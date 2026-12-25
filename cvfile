@@ -3,8 +3,11 @@
 # suite for a Luau change. The copies use a private build cache under the
 # scratch task directory and run together. That cache is cleared when the
 # run ends. cvfile.baseline.json holds the floor: one baseline run, then
-# the 90s deadlock wait, which the other copies overlap.
+# the deadlock wait, which the other copies overlap.
 
+# A mutant is code broken on purpose: the script runs itself in the test sandbox
+# (scripts/sandbox.py --scratch --strict: nothing under the home folder can be written)
+# and refuses to run a mutant outside it.
 !context-mutations:
     python3 scripts/context_mutations.py
 
@@ -14,12 +17,29 @@
     git rev-parse HEAD 'HEAD^{tree}'
     make gate
 
+# The tests that have failed only on a busy machine (cv 8303 to 8388), run on one made busy:
+# 128 CPU burners beside the service package under the race detector, the UI tests and the
+# iOS VM test. Slow by design; the gate does not run it.
+!load-gate [needs: cpu=4]:
+    make load-gate
+
+# Closed-app alerts (docs/design/wake.md): a killed app is woken by FCM and alerts,
+# on a lab Android with Play services that WAKE_SERIAL names, reserved in spyder
+# by WAKE_OWNER. The journey refuses the owner's devices.
+!wake-android-lab [pool: lab]:
+    make -C android lab LAB_ORIGIN=http://127.0.0.1:17491 GRADLE="./gradlew --no-watch-fs -PlabWake"
+    uv run --no-project scripts/android_closed_app_journey.py --serial "$WAKE_SERIAL" --spyder-owner "$WAKE_OWNER" --apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port 17491
+
 # 🎯T1495: cold native builds and the disposable Fold boot once per journey.
 !apk-build:
     make android-update-build
 
 !apk-lab [pool: lab]: apk-build
     uv run --no-project scripts/lab_emulator.py -- uv run --no-project python -B scripts/android_update_journey.py
+
+# A dismissed Android confirmation is offered again when Jevons is next in front.
+!apk-confirm-lab [pool: lab]: apk-build
+    uv run --no-project scripts/lab_emulator.py -- uv run --no-project python -B scripts/android_update_confirm_journey.py
 
 # 🎯T1477: the owner's words through every interruption, on a private
 # emulator and a private simulator.
@@ -33,6 +53,36 @@
     git rev-parse HEAD 'HEAD^{tree}'
     make android-composer-upgrade-lab
 
+# An owner's settings through the upgrade to watched rows (docs/design/local-config.md), on a
+# private emulator, against the older checkout OLD names.
+!settings-upgrade-lab [pool: lab] [needs: cpu=6]:
+    make android-settings-upgrade-lab
+
+# An agent's request opens a web page on the pad, once, and the conversation says so
+# (docs/design/open-links.md), on a private emulator.
+!open-android-lab [pool: lab] [needs: cpu=6]:
+    make android-open-lab
+
+# A reply's links to places in the app, and an agent's request to show one
+# (docs/design/deep-links.md), on a private emulator, open and folded.
+!deeplink-android-lab [pool: lab] [needs: cpu=6]:
+    make android-deeplink-lab
+
+# A held link, topic chip or card heading puts the place's link in the message box, and the sent
+# link opens it (docs/design/deep-links.md, "A link held"), on a private emulator.
+!insert-link-android-lab [pool: lab] [needs: cpu=6]:
+    make android-insert-link-lab
+
+# The car mode screen says what Jevons is doing, and what just happened is an aside that fades
+# (car.luau), on a private emulator, through the preview (`car/preview`).
+!car-screen-android-lab [pool: lab] [needs: cpu=6]:
+    make android-car-screen-lab
+
+# A card's link starts an installed app, and says so of one that is not on the device
+# (docs/design/app-links.md), on a private emulator.
+!launch-android-lab [pool: lab] [needs: cpu=6]:
+    make android-launch-lab
+
 # 🎯T1483: platform facts and events by name, on a private Fold emulator.
 !host-events-lab [pool: lab] [needs: cpu=6]:
     make android-host-events-lab
@@ -42,10 +92,31 @@
 !reactions-android-lab [pool: lab] [needs: cpu=6]:
     make android-reactions-lab
 
+# A long press on a reply keeps its selection through the emoji rail, and the quote button
+# quotes it into the draft (2026-12-24), on a private Fold emulator.
+!selection-android-lab [pool: lab] [needs: cpu=6]:
+    make android-selection-lab
+
+# The microphone's bars and the voice's line say what they are doing, on a
+# private Fold emulator: a quiet room, a cough, words, a reply that sounds late.
+!mic-speaker-android-lab [pool: lab] [needs: cpu=6]:
+    make android-mic-speaker-lab JOURNEY_FLAGS="--shots $HOME/.local/share/jevons-shots/mic-speaker"
+
 # An idle pad does nothing, in front and behind (2026-12-19), on a private
 # Fold emulator: the host's own count of updates a minute.
 !idle-android-lab [pool: lab] [needs: cpu=6]:
     make android-idle-lab
+
+# A fast swipe across the message box parks the draft, and a fast swipe left
+# clears it after a question, on a private Fold emulator.
+!park-android-lab [pool: lab] [needs: cpu=6]:
+    make android-park-lab
+
+# A reply taller than the view stops with its top in view, the next message
+# scrolls on, and the scroll-to-bottom button goes by where the view is
+# (2026-12-23), on a private Fold emulator.
+!scroll-end-android-lab [pool: lab] [needs: cpu=6]:
+    make android-scroll-end-lab
 
 !reaction-scroll-android-lab [pool: lab] [needs: cpu=6]:
     make android-reaction-scroll-lab
@@ -69,6 +140,13 @@
 !composer-ios-lab [pool: lab] [needs: cpu=6]:
     JEVONS_ORIGIN=https://verify.jevons.invalid make ios-composer-lab
 
+# An alert wake carries only the fixed line and a ref, and opening it reads the
+# ref's words and opens its topic (docs/design/wake.md). A private iPad simulator
+# made and deleted by the run, no sound: it drives no lab device, so it takes the
+# default pool.
+!alert-wake-ios-lab [pool: default] [needs: cpu=3]:
+    make ios-alert-wake-lab
+
 # Real keys at a secret card (Tab, Shift+Tab, Return, the arrows, a move of the
 # first responder, touches) on the signed Catalyst lab: the keyboard stays in
 # the card. Opened behind everything else; no sound, no pasteboard.
@@ -82,6 +160,9 @@
 
 # Replies that land together are each said aloud, oldest first, with a
 # topic card up (reply_voice), on a private emulator with no audio.
+!hold-replies-android-lab [pool: lab] [needs: cpu=6]:
+    make android-hold-replies-lab
+
 !reply-queue-android-lab [pool: lab] [needs: cpu=6]:
     make android-reply-queue-lab
 
@@ -101,13 +182,28 @@
 !upload-android-lab [pool: lab] [needs: cpu=6]:
     make android-upload-lab
 
+# The home-screen usage widget draws the pad's usage replica and says why a reading is kept,
+# on a private Fold emulator.
+!usage-widget-android-lab [pool: lab] [needs: cpu=6]:
+    make android-usage-widget-lab
+
 # One controlled Loadmon incident through the service and the silent Fold emulator.
 !notices-android-lab [pool: lab] [needs: cpu=6]:
     make android-notices-lab
 
+# A topic alert tracks the replica behind Home, after a swipe and a process death, and a
+# dismissed one stays dismissed in a fresh process. Private emulator.
+!topic-alert-android-lab [pool: lab] [needs: cpu=6]:
+    make android-topic-alert-lab
+
 # An agent's secret prompt answered from the pad, on a private emulator.
 !secret-card-android-lab [pool: lab] [needs: cpu=6]:
     make android-secret-card-lab
+
+# An especially unsafe action waits for the owner's fingerprint, on a private
+# emulator with a PIN and one enrolled finger (docs/design/step-up.md).
+!step-up-android-lab [pool: lab] [needs: cpu=6]:
+    STEP_UP_SHOTS="$HOME/.local/share/jevons-step-up-shots" make android-step-up-lab
 
 # An agent's live-location request asks the owner for location access, with
 # nothing granted from outside, on a private emulator.
@@ -174,6 +270,29 @@
     JEVONS_ORIGIN=https://verify.jevons.invalid make -C ios sim-lab
     uv run --no-project python -B scripts/topic_layout_journey.py --app build/apple/simlab/Build/Products/Debug-iphonesimulator/Jevons.app --shots "$HOME/.local/share/jevons-shots/topic-layout"
 
+# 🎯T1560. A long shell block and its choices share one scroll on the cover and inner displays.
+# Fold boot and fingerprint enrolment run once, before checking both displays.
+!topic-run-row-android [pool: lab]: topic-layout-service
+    make -C android lab LAB_ORIGIN=http://127.0.0.1:17509
+    shots="$(mktemp -d "$HOME/.local/share/jevons-shots/run-row.XXXXXX")" && uv run --no-project scripts/lab_emulator.py --no-sweep -- uv run --no-project python -B scripts/topic_layout_journey.py --run-row --apk android/app/build-lab/outputs/apk/debug/app-debug.apk --shots "$$shots"
+
+# The "N snoozed" list scrolls the topic strip to itself when opened (folded and unfolded Fold; iPad).
+!snoozed-reveal-service:
+    make build
+
+!snoozed-reveal-android [pool: lab]: snoozed-reveal-service
+    make -C android lab LAB_ORIGIN=http://127.0.0.1:17509
+    uv run --no-project scripts/lab_emulator.py -- uv run --no-project python -B scripts/snoozed_reveal_journey.py --apk android/app/build-lab/outputs/apk/debug/app-debug.apk --shots "$HOME/.local/share/jevons-shots/snoozed-reveal"
+    uv run --no-project scripts/lab_emulator.py -- uv run --no-project python -B scripts/snoozed_reveal_journey.py --snoozed 1 --apk android/app/build-lab/outputs/apk/debug/app-debug.apk --shots "$HOME/.local/share/jevons-shots/snoozed-reveal"
+
+!snoozed-reveal-ios [pool: lab]: snoozed-reveal-service
+    JEVONS_ORIGIN=https://verify.jevons.invalid make -C ios sim-lab
+    uv run --no-project python -B scripts/snoozed_reveal_journey.py --app build/apple/simlab/Build/Products/Debug-iphonesimulator/Jevons.app --shots "$HOME/.local/share/jevons-shots/snoozed-reveal"
+    uv run --no-project python -B scripts/snoozed_reveal_journey.py --snoozed 1 --app build/apple/simlab/Build/Products/Debug-iphonesimulator/Jevons.app --shots "$HOME/.local/share/jevons-shots/snoozed-reveal"
+
+# Not in the gate. It reads the review from a "Practice" topic, which the pad no
+# longer raises (a module's own state is not a topic; see contextSources). It
+# needs a new surface for the review before it can pass again.
 !practice-build:
     make build
     make -C android lab LAB_ORIGIN=http://127.0.0.1:17514
@@ -188,6 +307,14 @@
 
 !handsfree-quiet-ios-lab [pool: lab] [needs: cpu=6]:
     JEVONS_ORIGIN=https://verify.jevons.invalid make ios-handsfree-quiet-lab
+
+# A service restart in the middle of a hands-free dictation: not seen, nothing lost.
+!handsfree-restart-android-lab [pool: lab] [needs: cpu=6]:
+    make android-handsfree-restart-lab
+
+# Turning or folding the phone with the microphone open: the dictation does not see it.
+!handsfree-rotate-android-lab [pool: lab] [needs: cpu=6]:
+    make android-handsfree-rotate-lab
 
 # 🎯T1522. Separate lab apps and servers for the two Doze conditions and
 # the call, reconnect and lock screen journey. Gradle shares its build tree.
@@ -210,3 +337,19 @@
 
 !locked-controls [pool: lab]: locked-apks locked-service
     uv run --no-project python -Bu scripts/android_locked_journey.py --matrix short duty
+
+# A car's screen (nowplaying.luau): car mode's media session read back with dumpsys, its art in
+# the shade, the wheel's keys, on a lab Android CAR_DEVICE reserved in spyder by CAR_OWNER,
+# muted. Screenshots go to CAR_SHOTS. The journey refuses the owner's devices.
+!car-display-lab [pool: lab]:
+    make -C android lab LAB_ORIGIN=http://127.0.0.1:17491
+    make build
+    uv run --no-project python -B scripts/android_car_display_journey.py --device "$CAR_DEVICE" --as "$CAR_OWNER" --apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port 17491 --shots "$CAR_SHOTS"
+
+# The car's mic in voice-recognition mode (CarMic.java, voice.luau car_mic) and its fallback to the
+# call route, forced by a lab file, on a lab Android CAR_DEVICE reserved in spyder by CAR_OWNER,
+# muted. The journey refuses the owner's devices.
+!car-mic-lab [pool: lab]:
+    make -C android lab LAB_ORIGIN=http://127.0.0.1:17491
+    make build
+    uv run --no-project python -B scripts/android_car_mic_journey.py --device "$CAR_DEVICE" --as "$CAR_OWNER" --apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port 17491

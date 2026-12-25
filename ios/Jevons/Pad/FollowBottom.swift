@@ -3,43 +3,130 @@
 
 import Foundation
 
-/// When a transcript goes to its end: whenever the end has moved away (a
-/// message, the keyboard, a line above the composer) and the owner was at
-/// it. Being at the end is kept, not worked out from the last distance or a
-/// time since the last scroll: only the owner's own scrolling leaves it, so
-/// a slow frame or two changes at once cannot. One they have scrolled up in
-/// to read is never moved. The same rule as Android's EndFollower. Pure, so
-/// it is tested without a screen.
+/// Where a transcript goes when anything changes, and where its reader
+/// stands: the same rule as Android's EndFollower (PadViews.settleTarget).
+///
+/// The end, for following, is where the newest message is at the bottom of
+/// the view, or where that message's top is at the top of the view when it is
+/// taller than the view: its top never goes off the top. Whoever is at the
+/// end stays there, whatever changes. Being there is kept, not worked out
+/// from the last distance or a time since the last scroll: only the owner's
+/// own scrolling leaves it, so a slow frame or two changes at once cannot.
+/// Movement is the owner's when nothing changed size and it does not go
+/// towards a scroll that was asked for and has yet to land. One they have
+/// scrolled away in to read is never moved. Pure, so it is tested without a
+/// screen.
 struct FollowBottom {
     /// How near the end counts as being at it, in points.
     static let within: CGFloat = 24
+    /// How much of the content may be below the view with its bottom still
+    /// counted as in view: no more than the blank room after the last row.
+    static let shownWithin: CGFloat = 10
 
-    private var atEnd = true
-    /// Whether the owner is at the end, by the last measurement.
-    var following: Bool { atEnd }
+    enum Stand {
+        /// At the end: what comes next is followed.
+        case end
+        /// At the bottom of a newest message taller than the view, read past
+        /// its top: followed too.
+        case bottom
+        /// Part way down that message, reading it.
+        case within
+        /// Scrolled up, above the end.
+        case away
+    }
+    /// The newest message: its row's id and its top in the content, and
+    /// whether it is followed even from part way down the one before it (the
+    /// owner's own is).
+    struct Newest: Equatable {
+        var id: String
+        var top: CGFloat
+        var pulls = false
+    }
+
+    private(set) var stand = Stand.end
+    /// Whether what comes next is followed, by the last measurement.
+    var following: Bool { stand == .end || stand == .bottom }
+    /// Whether the content's bottom is in view, or will be once the scroll
+    /// that was asked for lands.
+    var bottomShown: Bool { bottom - (asked ?? top) < Self.shownWithin }
     private var height: CGFloat = 0
     private var room: CGFloat = 0
     private var top: CGFloat = 0
+    private var bottom: CGFloat = 0
+    private var newest: String?
+    /// Where the scroll that was asked for goes, until it lands; and whether
+    /// it is one that eases there by itself.
+    private var asked: CGFloat?
+    private var easing = false
 
-    /// The content's height, how far its end is below the viewport's bottom
-    /// and the viewport's height were measured. Returns whether the view is
-    /// to scroll to the end now.
-    mutating func update(contentHeight: CGFloat, distanceToEnd: CGFloat, viewport: CGFloat) -> Bool {
-        let away = contentHeight > height + 0.5 || viewport < room - 0.5
-        // Content arriving and a shorter viewport leave the viewport's top
-        // where it is in the content; shorter content and a taller viewport
-        // can push it up. Anything else that takes it up is the owner.
-        let pushed = contentHeight < height - 0.5 || viewport > room + 0.5
-        let now = contentHeight - distanceToEnd - viewport
-        if distanceToEnd < Self.within {
-            atEnd = true
-        } else if now < top - 0.5 && !pushed {
-            atEnd = false
-        }
+    /// The end, as an offset. gap is the blank room kept above the newest message.
+    static func end(contentHeight: CGFloat, viewport: CGFloat, newestTop: CGFloat?, gap: CGFloat) -> CGFloat {
+        let bottom = max(0, contentHeight - viewport)
+        guard let newestTop else { return bottom }
+        return max(0, min(bottom, newestTop - gap))
+    }
+
+    static func stand(at y: CGFloat, end: CGFloat, bottom: CGFloat) -> Stand {
+        let toEnd = abs(y - end), toBottom = max(0, bottom - y)
+        if min(toEnd, toBottom) < within { return end == bottom || toEnd <= toBottom ? .end : .bottom }
+        return y > end ? .within : .away
+    }
+
+    /// The module put the reader at a place of its choosing (`place`): they
+    /// are away from the end, as if they had scrolled there, until their own
+    /// scrolling or a measurement says otherwise.
+    mutating func leave() {
+        stand = .away
+        asked = nil
+        easing = false
+    }
+
+    /// The owner asked for the bottom of the content, and the host eases there.
+    mutating func easeToBottom() {
+        stand = .bottom
+        asked = bottom
+        easing = true
+    }
+
+    /// The content's height, how far it is scrolled, the viewport's height
+    /// and the newest message were measured. Returns the offset to scroll to
+    /// now, or nil to leave it.
+    mutating func update(contentHeight: CGFloat, scrollY now: CGFloat, viewport: CGFloat, newest row: Newest? = nil, gap: CGFloat = 0) -> CGFloat? {
+        let arrived = row?.id != newest
+        let changed = abs(contentHeight - height) > 0.5 || abs(viewport - room) > 0.5 || arrived
+        let end = Self.end(contentHeight: contentHeight, viewport: viewport, newestTop: row?.top, gap: gap)
+        let was = top
+        bottom = max(0, contentHeight - viewport)
         height = contentHeight
         room = viewport
         top = now
-        return atEnd && (away || distanceToEnd >= Self.within)
+        newest = row?.id
+        if changed {
+            if arrived, stand == .bottom || (stand == .within && row?.pulls == true) { stand = .end }
+            // (A message that has come to fit has one end.)
+            if stand == .bottom, end == bottom { stand = .end }
+            easing = false
+            asked = nil
+        } else if let target = asked {
+            if abs(now - target) <= 1 {
+                asked = nil
+                easing = false
+            } else if abs(now - was) > 0.5, abs(now - target) > abs(was - target) + 0.5 {
+                asked = nil
+                easing = false
+                stand = Self.stand(at: now, end: end, bottom: bottom)
+            }
+        } else if abs(now - was) > 0.5 {
+            stand = Self.stand(at: now, end: end, bottom: bottom)
+        }
+        guard following, changed || asked != nil, !easing else { return nil }
+        let target = stand == .bottom ? bottom : end
+        guard abs(now - target) > 1 else {
+            asked = nil
+            return nil
+        }
+        asked = target
+        return target
     }
 }
 
@@ -73,6 +160,21 @@ struct ReaderAnchor {
     /// Measurements a scroll asked for may still take to land.
     private var owed = 0
     static let landsWithin = 4
+
+    /// The row being read and how far its top is below the viewport's top,
+    /// or nil at the end (or before anything was measured).
+    var reading: (id: String, offset: CGFloat)? { id.map { ($0, offset) } }
+
+    /// Puts the reader at a row of the module's choosing (`place`): its top
+    /// `offset` below the viewport's top (negative: part way down it). The
+    /// next update returns the scroll that puts it there, and holds it as it
+    /// holds any row being read. Only for a reader away from the end
+    /// (FollowBottom.leave).
+    mutating func place(id row: String, offset below: CGFloat) {
+        id = row
+        offset = below
+        owed = 1
+    }
 
     /// The rows, the content's height, how far the content is scrolled and
     /// the viewport's height were measured; atEnd is whether the reader is at

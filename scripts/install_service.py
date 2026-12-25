@@ -72,6 +72,57 @@ def head():
     return run("git", "rev-parse", "HEAD")
 
 
+# Git with nothing from outside the repository: a GIT_* variable could name another index, tree or
+# configuration, and the account's own configuration could hide a file from status.
+GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_NO_REPLACE_OBJECTS": "1"}
+# Untracked files .gitignore does not name but that no build reads: Finder's, Python's own, and the
+# workspace file every build turns off (GOWORK=off).
+UNREAD = {".DS_Store", "__pycache__", "go.work", "go.work.sum"}
+
+
+def live_checkout(root="."):
+    """The full revision of the clean checkout of jevons/live's head at root, or InstallRefused.
+
+    It may be the jevons/live checkout or a detached one of the same commit (jevons mcp's publish
+    builds in one). What counts is that every file a build reads is that commit's, so this also
+    refuses what `git status` alone is told not to show: an entry marked assume-unchanged or
+    skip-worktree, and an untracked file hidden by an exclude outside .gitignore.
+    """
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")} | GIT_ENV
+
+    def git(*args):
+        return subprocess.check_output(["git", "-c", "core.fsmonitor=false", *args], cwd=root, env=env, text=True)
+
+    rev = git("rev-parse", "HEAD").strip()
+    live = git("rev-parse", "--verify", "refs/heads/jevons/live").strip()
+    if rev != live:
+        raise InstallRefused(f"this checkout is at {rev[:9]} and jevons/live is at {live[:9]}")
+    hidden = [line[2:] for line in git("ls-files", "-v").splitlines() if line[0].islower() or line[0] == "S"]
+    others = [path for path in git("ls-files", "-z", "--others", "--exclude-per-directory=.gitignore").split("\0")
+              if path and not UNREAD.intersection(path.split("/"))]
+    # An untracked file inside a pinned library marks the library changed; one of this repository's own is in others.
+    changed = [line for line in git("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none").splitlines()
+               if not line.startswith("??")]
+    odd = [f"{path} (marked so git does not look at it)" for path in hidden] + changed + \
+          [f"{path} (untracked)" for path in others]
+    if odd:
+        raise InstallRefused("the checkout is not clean: " + "; ".join(odd[:5]))
+    return rev
+
+
+def require_live_checkout():
+    """Refuse an install from anything but a clean checkout of jevons/live's head.
+
+    Several workers install: one from a side branch undoes the others' landed work
+    (AGENTS.md, "Pad and owner-facing work"). A deliberate exception is --override,
+    which is logged; a rollback reinstalls a retained build and is not a checkout's.
+    """
+    try:
+        live_checkout()
+    except InstallRefused as refused:
+        raise InstallRefused(f"install only from a clean jevons/live checkout (or say why with --override): {refused}") from None
+
+
 @contextlib.contextmanager
 def hold(path):
     """Own the install lock until the block ends, waiting up to LOCK_WAIT for the holder."""
@@ -375,7 +426,9 @@ def install(candidate, *, override=None, expect_head=True, skip_schema_check=Non
         backup = PROGRAM.with_suffix("." + old[:8])
         if not backup.exists():
             os.link(PROGRAM, backup)
-        if not os.path.samefile(PROGRAM, backup) and (revision(backup) != old or backup.read_bytes() != PROGRAM.read_bytes()):
+        # One commit published twice, from two checkouts, builds two sets of bytes. Any clean,
+        # signed build of the running commit is a rollback build.
+        if not os.path.samefile(PROGRAM, backup) and revision(backup) != old:
             raise ValueError("Existing rollback build differs from the installed build")
         with tempfile.TemporaryDirectory(dir=PROGRAM.parent) as directory:
             staged = Path(directory) / PROGRAM.name
@@ -383,6 +436,14 @@ def install(candidate, *, override=None, expect_head=True, skip_schema_check=Non
             new = revision(staged)
             if expect_head and new != head():
                 raise ValueError("Candidate differs from HEAD")
+            # The same build again restarts the service for nothing: every pad's
+            # link drops and comes back. Installs that queued on the lock behind
+            # one that installed their commit end here (2026-12-22 21:41: three
+            # restarts in 10 s, the last of 3cc610b0d over itself).
+            if new == old and staged.read_bytes() == PROGRAM.read_bytes():
+                record(outcome="unchanged", previous=old, revision=new, candidate=str(candidate))
+                print(f"revision={new} is already running: nothing to install.", flush=True)
+                return
             outcome, missing = guard(old, new, override)
             record(outcome=outcome, previous=old, revision=new, missing=missing,
                    reason=override, candidate=str(candidate))
@@ -447,6 +508,8 @@ def main():
             install(rollback_candidate(args.rollback), override=args.override, expect_head=False,
                     skip_schema_check=args.skip_schema_check)
         else:
+            if not args.override:
+                require_live_checkout()
             install(args.candidate, override=args.override, skip_schema_check=args.skip_schema_check)
     except (InstallRefused, schema_rollback.CannotTakeOut) as refused:
         raise SystemExit(f"install_service: {refused}")

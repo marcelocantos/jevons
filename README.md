@@ -111,9 +111,14 @@ the paired pads show each pending prompt of the conversation as a private card a
 is typed straight to T3 Code (docs/design/secret-cards.md). Without it, everything else works as
 before and the cards are off. Restart the service after signing in again.
 
-Hosted recognition and output require their own provider configuration
-and positive `daily_seconds` and `monthly_characters` limits respectively.
-Absent limits leave those providers off. Keep configuration and device files
+Hosted recognition and output each require their provider's key (`soniox`,
+`speech`, or the keychain). Each has a monthly budget, US$30 for Soniox and
+US$10 for Google speech, with one in-app raise a month
+(internal/service/voicebudget.go). The budget bounds what the Mac hands out
+or relays. A direct speech grant gives the pad the Google key itself, which
+does not expire, so a pad that keeps it can speak past the Google budget
+until the key is rotated; only Google's own quotas bound that. `daily_seconds`,
+`monthly_characters` and `daily_characters` are ignored. Keep configuration and device files
 out of the checkout. The optional private `topics.json` contains a `topics`
 array. Each topic needs a unique string ID. A topic may carry `links`, an
 array of `{"label", "url"}` objects whose `url` is http or https. The first
@@ -129,12 +134,51 @@ otherwise it reads it from standard input. It is never printed. `bin/jevons wifi
 network and when it lapses, and removes one that already has; the service also removes it when it
 starts and hourly. `bin/jevons wifi clear` forgets it.
 
+Only a device named in `wifi_devices` in `jevons.json` (by pairing ID, as `terminal_devices`
+is) is told the network or its passphrase; to anyone else the service answers 403 whatever the
+request says of its host.
+
 The device's native host fetches the passphrase at `POST /v1/wifi/credential` only when a setup
 starts, holds it in memory for at most ten minutes, and alone decides where it goes: into the
 one command that gives it to a module, on a joined "Solar-WiFi" network, to a private address on
 that network's subnet, port 48899. The pad's Luau names a purpose and gets a typed answer; it,
 its logs and sqlpipe never hold the passphrase.
 `scripts/fake_wifi_module.py` stands in for a module in tests.
+
+### Revoking a device from another
+
+`bin/jevons revoke` (no argument) lists the paired devices and `bin/jevons revoke DEVICE`
+ends one at once (docs/security/tailnet-pairing.md, "A lost or stolen device"). Set
+`revoke_devices` in the private `jevons.json` to the pairing IDs of the pads that may do the
+same from their own Settings ("Devices", then "Paired devices…", Revoke and a second tap to
+confirm); a pad cannot revoke itself. List as few pads as you can: a stolen one that is
+listed can revoke the others and keep itself, and only `bin/jevons revoke` on the Mac recovers.
+
+### Open on Mac
+
+Holding any web address on a pad (a link, a link button, or a message of
+yours that has one) offers **Copy** and, for the pads in `terminal_devices`
+below, **Open on Mac**: the Mac's default browser opens it. Only `http` and
+`https` without a user name.
+
+Set `terminal_devices` in the private `jevons.json` to the pairing IDs
+(from `bin/jevons pad list --json`) of the pads that may open a topic's
+command in a new cmux workspace on this Mac, in the topic's repo when the
+topic names one. A tap on the pad's "Run on Mac" button, under a block fenced
+as a shell (`sh`, `bash`, `zsh`, `shell`), runs the command there, focused,
+and the pad is told how it ended; a block the Overseer marked `type-only` (a
+word after the fence's language), a bare fence, or any other language is only
+typed in at the prompt for the owner to read and run. A topic whose repo is
+not on the Mac refuses the tap. Unset leaves the feature off.
+cmux need not be running: if it is installed but not running, the service
+starts it in the background and waits up to 8 s for its socket. Its socket must
+be open to other programs of the owner's
+account (`automation.socketControlMode` set to `automation` in
+`~/.config/cmux/cmux.json`, or Settings › Automation); otherwise (not installed,
+not up in time, or the socket refuses the service) the command
+goes to Terminal, the first use of which asks on the Mac whether Jevons may
+control Terminal, and the pad says why it was not cmux. The design and its
+threat analysis are in [docs/design/open-on-mac.md](docs/design/open-on-mac.md).
 
 ### Live location
 
@@ -206,8 +250,8 @@ that origin without a path, then use `make -C android build`, `make -C ios devic
 or `make -C ios build`. These builds leave running services and installed clients alone.
 
 Builds need full Git history. Android's `versionCode` and Apple's `CFBundleVersion`
-derive from the first-parent commit count, which advances on `jevons/live`
-even when a topic branch is merged. A rebuild of the same commit keeps its
+are the total commit count of HEAD (`scripts/build_number.py`), which rises
+whenever `jevons/live` moves forward, by merge or fast-forward. A rebuild of the same commit keeps its
 version. Publish only clean builds from `jevons/live` to a Spyder standing
 order's build directory. The Android pad also follows the same publication
 on its paired service connection.
@@ -252,6 +296,15 @@ corrupted transfers to trigger the failure UI, and a resumed transfer. It
 checks an original viewer can open a newer location before tapping back in.
 The only installer after bootstrap is Android's PackageInstaller.
 
+**A dismissed confirmation is not a refusal.** Android sometimes asks the owner to confirm the
+self-update (for instance a second self-update soon after the first). Jevons opens that
+confirmation only while it is in front, never from behind another app and not in car mode. An
+app switch or Back reports it as an abort. That is offered again: when Jevons comes back to the
+front after an app switch, after 2, then 10, then 30 minutes if it was dismissed from inside
+Jevons. Nothing says "cancelled"; real failures still show a Retry card. `cv -d -wait
+apk-confirm-lab` runs it on the emulator, with the first build installed with update ownership,
+which makes Android ask.
+
 **Always-on recovery rule.** After an update or reboot, resume what the
 system allows. For anything requiring a foreground window, show one silent
 notice with the action that restores it. Jevons resumes chat sync while
@@ -277,10 +330,27 @@ asking launchd to restart it can leave a launch requirement bound to the old bui
 This is when that device loaded its interface. A later connection or a new
 version offered by the service does not change it. Older clients may have no report.
 
+A pad starts a new interface before it swaps to it, and stays on the one it has
+when the start fails. The start-up calls (load, init, restore, first view) are
+cold work done once and end at the 2.5 s clock ceiling. The next view is the
+test of a frame: it has the 0.25 s of CPU every later call has while the pad is
+on screen. Off screen a call ends at the clock ceiling alone, because Android
+runs a background process on its slow cores (Android; iOS is 🎯T1551). A start
+that ran out of time is tried again after 1 s, doubling to 5 minutes, and at
+once when the pad is opened. The service log says `bundle is timeout` or
+`refused` with the stage, and the pad's own line `Bundle started in N ms, next
+frame M ms` says how near the limits a good start came. A pad that goes on
+declining for three minutes raises the notice `<device> is on an old pad
+interface` (`internal/service/bundlewatch.go`), cleared when it takes the bundle.
+
+`jevons open URL [--device ID|NAME] [--no-wait]` asks the pad the owner used most
+recently to open an https page in its browser, and says in the conversation that it
+did (docs/design/open-links.md has the exit codes and the facts behind it).
+
 `bin/jevons pad pair` displays one code in the local terminal. The code expires
 in five minutes and gives no chat access. Inspect paired devices with
 `bin/jevons pad list`. Grant chat to a named ID using `bin/jevons pad chat ID on`,
-withdraw it with `off`, or revoke the device with `bin/jevons pad revoke ID`.
+withdraw it with `off`, or revoke the device with `bin/jevons revoke` (no argument lists them; a lost device is urgent, see docs/security/tailnet-pairing.md).
 The clients synchronize device actions, acknowledgements, chat and voice through
 sqlpipe. Capture and transcript streams are temporary. A stopped stream does not
 resume automatically. The isolated tests do not exercise live accounts, provider

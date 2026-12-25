@@ -188,6 +188,18 @@ final class BundleFollow {
     }
   }
 
+  /**
+   * How long after try number {@code count} of a start that ran out of time the next one is due:
+   * a second, doubling, to five minutes. Every try compiles the whole interface on the main
+   * thread, so one a second (as it was) froze a pad in use and drained one that was not, and never
+   * stopped. The wait is skipped when the owner opens the pad: that try is the likeliest to pass.
+   */
+  static final long RETRY_FIRST_MS = 1000, RETRY_MAX_MS = 300_000;
+  static long retryDelay(int count) {
+    int doublings = Math.max(0, Math.min(count - 1, 30));
+    return Math.min(RETRY_MAX_MS, RETRY_FIRST_MS << doublings);
+  }
+
   static boolean timedOut(String message) {
     return message.contains("execution time limit");
   }

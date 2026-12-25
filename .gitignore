@@ -4,6 +4,7 @@
 /internal/webpad/app/luau.js
 /internal/webpad/app/luau.wasm
 .DS_Store
+__pycache__/
 .cv/
 
 # The relay run on this machine (relay/wrangler.toml).

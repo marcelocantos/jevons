@@ -28,7 +28,7 @@ func TestTopicKindIsNotTheQuestion(t *testing.T) {
 		{"id": "focus", "title": "Focus", "state": "result_ready", "summary": "Monday", "kind": "discussion",
 			"links": []any{record{"label": "The review", "url": "https://example.com/focus"}}},
 	}
-	if err := save(path, record{"topics": topics, "focus": "jevons"}); err != nil {
+	if err := save(path, record{"topics": topics}); err != nil {
 		t.Fatal(err)
 	}
 	chat, err := openLink(filepath.Join(home, "chat.db"), chatDDL, true)
@@ -49,17 +49,18 @@ func TestTopicKindIsNotTheQuestion(t *testing.T) {
 	}
 	parse := func(id string) map[string]any {
 		t.Helper()
-		raw := chat.scalar(t, "SELECT topic_json FROM topics WHERE id='"+id+"'")
+		raw := chat.scalar(t, `SELECT CASE WHEN kind='' THEN json_object('id',id,'ask',ask,'ask_hash',ask_hash,'state',state)
+			ELSE json_object('id',id,'ask',ask,'ask_hash',ask_hash,'state',state,'kind',kind) END FROM topic WHERE id='`+id+"'")
 		var parsed map[string]any
 		if json.Unmarshal([]byte(raw), &parsed) != nil {
 			t.Fatal(raw)
 		}
 		return parsed
 	}
-	if got := strings.Join(chat.column(t, "SELECT id FROM topics ORDER BY ord"), ","); got != "game-revenue,jevons,tarnby,focus" {
+	if got := strings.Join(chat.column(t, "SELECT id FROM topic ORDER BY ord"), ","); got != "game-revenue,jevons,tarnby,focus" {
 		t.Fatalf("order: %s", got)
 	}
-	if got := chat.scalar(t, "SELECT topic_id FROM topic_selections WHERE device_id='pad'"); got != "jevons" {
+	if got := chat.scalar(t, "SELECT topic_id FROM topic_selected WHERE pk=1"); got != "jevons" {
 		t.Fatalf("selection: %s", got)
 	}
 	tarnby := parse("tarnby")
@@ -85,16 +86,16 @@ func TestTopicKindIsNotTheQuestion(t *testing.T) {
 	// Promote Jevons, demote Game revenue, leave the open question alone.
 	topics[0]["kind"] = "discussion"
 	topics[1]["kind"] = "theme"
-	if err := save(path, record{"topics": topics, "focus": "jevons"}); err != nil {
+	if err := save(path, record{"topics": topics}); err != nil {
 		t.Fatal(err)
 	}
 	if err := l.loadTopics(); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(chat.column(t, "SELECT id FROM topics ORDER BY ord"), ","); got != "game-revenue,jevons,tarnby,focus" {
+	if got := strings.Join(chat.column(t, "SELECT id FROM topic ORDER BY ord"), ","); got != "game-revenue,jevons,tarnby,focus" {
 		t.Fatalf("order after promotion: %s", got)
 	}
-	if got := chat.scalar(t, "SELECT topic_id FROM topic_selections WHERE device_id='pad'"); got != "jevons" {
+	if got := chat.scalar(t, "SELECT topic_id FROM topic_selected WHERE pk=1"); got != "jevons" {
 		t.Fatalf("selection after promotion: %s", got)
 	}
 	tarnby = parse("tarnby")

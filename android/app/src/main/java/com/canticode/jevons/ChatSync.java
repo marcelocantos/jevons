@@ -35,6 +35,13 @@ final class ChatSync {
   private final Runnable next;
   private int refusals;
   private long quietUntil, quiet = QUIET_MIN_MS;
+  /** Called once when the sync under way (or the next one) ends, after the bundle has been
+   * told what changed: a closed-app wake waits on this before letting the process go. */
+  private final List<Runnable> settled = new ArrayList<>();
+
+  void whenSettled(Runnable then) {
+    settled.add(then);
+  }
 
   private ChatSync(PadSession session, File file, SqlReplica replica) {
     this.session = session;
@@ -108,6 +115,9 @@ final class ChatSync {
   }
 
   void close() {
+    List<Runnable> waiting = new ArrayList<>(settled);
+    settled.clear();
+    for (Runnable then : waiting) then.run();
     if (current != null) current.pipe.cancel();
     session.main.removeCallbacks(next);
     replica.close();
@@ -252,6 +262,11 @@ final class ChatSync {
       // has seen no change, and must still be told once (slice 3).
       if (changed || (replica.live() && !refused && session.chatUntold()))
         session.chatChanged();
+      // The usage widget draws from this replica; it learns here that the replica moved.
+      if (changed) UsageWidget.chatChanged(session.context);
+      List<Runnable> waiting = new ArrayList<>(settled);
+      settled.clear();
+      for (Runnable then : waiting) then.run();
       session.followServedBundle();
       session.meter.sample();
       session.main.removeCallbacks(next);

@@ -101,6 +101,11 @@ end,
 // pad's own 250 ms limit. Each answers "ok". A module's own pcall loop must
 // fail with its limit: with the deadline cleared as it raised, it held the
 // main thread for good, so an alarm fails the test instead of hanging it.
+// These cases are about the CPU limits, not the 2.5 s ceiling by the clock: on a machine at load 170
+// or more a healthy call, and each runaway in turn, is stretched past it (cv 8314, 8346). The one case
+// of the ceiling (waitingCases, the naps) keeps the pad's own.
+static const double kLoadedCeilingSeconds = 60;
+
 static bool appletCases() {
     NSString *source = [NSString stringWithContentsOfFile:@APPLET_CASES encoding:NSUTF8StringEncoding error:nil];
     if (!source) {
@@ -108,17 +113,23 @@ static bool appletCases() {
         return false;
     }
     LuauVM *vm = [[LuauVM alloc] initWithHostFunctions:@[] handler:^id(NSString *, NSArray *, NSString **) { return nil; }];
+    vm.clockCeilingSeconds = kLoadedCeilingSeconds;
     NSString *err = nil, *module = nil;
     if (![vm loadSources:@{@"cases": source} entry:@"cases" error:&err module:&module]) {
         fprintf(stderr, "applet cases load: %s\n", err.UTF8String);
         return false;
     }
+    // Only so that a limit that does not stop a call fails the test instead of
+    // hanging it. Each of the cases runs a loop to its limit, 250 ms of its own
+    // CPU (and a clock ceiling of 2.5 s), and a thread on a machine at load 100
+    // to 250 gets a fiftieth of a core: ten seconds was the whole set's on a
+    // busy machine (cv 7759), and no hang is shorter than five minutes.
     signal(SIGALRM, [](int) {
-        const char m[] = "applet cases: a call held the thread past 10 s (the time limit did not stop it)\n";
+        const char m[] = "applet cases: a call held the thread past 5 minutes (the time limit did not stop it)\n";
         write(2, m, sizeof m - 1);
         _exit(3);
     });
-    alarm(10);
+    alarm(300);
     bool ok = true;
     NSArray *names = [vm callApp:@"list" args:@[] error:&err];
     if (![names isKindOfClass:[NSArray class]] || names.count < 9) {
@@ -153,6 +164,7 @@ static bool starvedCases() {
         usleep(600 * 1000);  // past the applet's 100 ms and the call's 250 ms
         return nil;
     }];
+    vm.clockCeilingSeconds = kLoadedCeilingSeconds;
     NSString *err = nil, *module = nil;
     NSString *source = [NSString stringWithUTF8String:R"lua(
 local function work() local n = 0 for i = 1, 1000 do n += i end return n end
@@ -235,8 +247,10 @@ static const double kCeilingMs = 2500;  // kClockCeiling in LuauVM.mm
 // A stop by CPU is 250 ms of it; one left to the ceiling spends most of 2 s more.
 static const double kSpinStopMs = 1000;
 
-static LuauVM *waiters(LuauHostHandler handler) {
+// ceiling is the clock ceiling in seconds; 0 is the pad's own.
+static LuauVM *waiters(LuauHostHandler handler, double ceiling = 0) {
     LuauVM *vm = [[LuauVM alloc] initWithHostFunctions:@[@"stall", @"nap"] handler:handler];
+    if (ceiling > 0) vm.clockCeilingSeconds = ceiling;
     NSString *err = nil, *module = nil;
     if (![vm loadSources:@{@"cases": kWaiters} entry:@"cases" error:&err module:&module]) {
         fprintf(stderr, "waiting cases load: %s\n", err.UTF8String);
@@ -247,11 +261,11 @@ static LuauVM *waiters(LuauHostHandler handler) {
 
 static bool waitingCases() {
     signal(SIGALRM, [](int) {
-        const char m[] = "waiting cases: a call held the thread past 40 s (the time limit and the ceiling did not stop it)\n";
+        const char m[] = "waiting cases: a call held the thread past 5 minutes (the time limit and the ceiling did not stop it)\n";
         write(2, m, sizeof m - 1);
         _exit(3);
     });
-    alarm(40);
+    alarm(300);  // a hang detector, not a budget: see appletCases
     bool ok = true;
     auto fail = [&](const char *what, NSString *detail) {
         fprintf(stderr, "waiting case %s: %s\n", what, detail.UTF8String);
@@ -276,7 +290,7 @@ static bool waitingCases() {
             while ((burnerCpuRef->load() - from < 400 || wallMs() - began < 400) && wallMs() - began < 30000) usleep(10 * 1000);
             burnt = burnerCpuRef->load() - from;
             return nil;
-        });
+        }, kLoadedCeilingSeconds);
         if (vm) {
             for (NSString *name in @[@"module_waits", @"applet_waits"]) {
                 burnt = 0;
@@ -291,7 +305,7 @@ static bool waitingCases() {
     }
 
     // A wait does not excuse a spin.
-    if (LuauVM *vm = waiters(^id(NSString *, NSArray *, NSString **) { usleep(400 * 1000); return nil; })) {
+    if (LuauVM *vm = waiters(^id(NSString *, NSArray *, NSString **) { usleep(400 * 1000); return nil; }, kLoadedCeilingSeconds)) {
         NSString *err = nil;
         double from = threadCpuMs();
         [vm callApp:@"module_waits_then_spins" args:@[] error:&err];

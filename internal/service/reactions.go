@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"sync"
+	"time"
 )
 
 // A reaction is a fact about a message, and the emoji the owner uses are
@@ -66,6 +67,23 @@ func openReactions(path string) (*sharedReactions, error) {
 	}
 	if disk.Emoji != nil {
 		r.emoji = disk.Emoji
+	}
+	// Held to the clock (heldTime): a pad carries these on.
+	held, now := false, time.Now()
+	for id, f := range r.reactions {
+		if heldTime(&f.At, now) {
+			r.reactions[id] = f
+			held = true
+		}
+	}
+	for e, f := range r.emoji {
+		if heldTime(&f.At, now) {
+			r.emoji[e] = f
+			held = true
+		}
+	}
+	if held {
+		return r, save(path, reactionsDisk{Reactions: r.reactions, Emoji: r.emoji})
 	}
 	return r, nil
 }
@@ -130,10 +148,14 @@ func (l *session) takeReactions() (bool, error) {
 		return false, nil
 	}
 	reactions := map[string]reactionRow{}
+	now := time.Now()
 	if l.hasTable(l.device, "reaction") {
 		for row := range l.device.db.Rows("SELECT message_id, emoji, at FROM reaction") {
 			if err := row.Err(); err != nil {
 				return false, err
+			}
+			if l.aheadOfClock("reaction", row.Text(0), row.Int64(2), now) {
+				continue
 			}
 			reactions[row.Text(0)] = reactionRow{Emoji: row.Text(1), At: row.Int64(2)}
 		}
@@ -143,6 +165,9 @@ func (l *session) takeReactions() (bool, error) {
 		for row := range l.device.db.Rows("SELECT emoji, used_at FROM emoji_use") {
 			if err := row.Err(); err != nil {
 				return false, err
+			}
+			if l.aheadOfClock("emoji use", row.Text(0), row.Int64(1), now) {
+				continue
 			}
 			emoji[row.Text(0)] = row.Int64(1)
 		}
@@ -199,10 +224,8 @@ func (l *session) writeReactions() error {
 // shareReactions writes the shared facts to the database of every open
 // session that holds an older version.
 func (s *Server) shareReactions() {
-	for _, l := range s.openSessions() {
-		l.mu.Lock()
+	for l := range s.eachOpenSession() { // l.mu held, session open
 		err := l.writeReactions()
-		l.mu.Unlock()
 		if err != nil {
 			log.Printf("reactions: %v", err)
 		}

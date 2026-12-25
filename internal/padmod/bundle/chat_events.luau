@@ -6,6 +6,7 @@
 local S = require("state")
 local exchange = require("exchange")
 local chat = require("chat")
+local linkmenu = require("linkmenu")
 local links = require("links")
 local overlay = require("overlay")
 local pairing = require("pairing")
@@ -47,6 +48,16 @@ end
 
 -- Both hosts report text link taps and holds to the same Luau policy.
 function app.on_link(ev: any)
+	if type(ev) == "table" and ev.hold == true then
+		-- A place in the app: the menu's too (its link, into the message box).
+		if require("deeplink").is(ev.url) then
+			linkmenu.open({ ev.url })
+			return
+		end
+		-- A thing in another app is offered as the same thing on the web.
+		linkmenu.open({ links.held(ev.url) or "" })
+		return
+	end
 	links.on_link(ev, S.show_toast)
 end
 
@@ -67,8 +78,9 @@ function app.hands_free_selected(): boolean
 	return require("turn").state.hands_free == true
 end
 
+-- (The update's installer still says so. Hands-free is a device fact now,
+-- taken up again by the module that starts after the update: turn.luau.)
 function app.on_hands_free_update()
-	require("turn").dispatch({ type = "updated" })
 	chat.changed()
 end
 
@@ -85,6 +97,7 @@ end
 function app.on_chat(info: any)
 	exchange.flush()
 	chat.on_chat()
+	if voice.on_chat then voice.on_chat() end
 	topics.on_chat(info)
 	ears.sync()
 	car.start()
@@ -101,11 +114,21 @@ function app.on_audio_session(event: string)
 	voice.on_audio_session(event)
 end
 
+function app.on_car_mic(info: any)
+	voice.on_car_mic(info)
+end
+
 function app.on_speech(ev: any)
 	-- A command said at the end of a dictation is taken off its words.
 	local command = ears.on_speech(ev)
+	-- ("Jevons, mic off" in the words: ears.on_speech left only what came
+	-- before it.)
 	voice.on_speech(ev)
 	ears.after_speech(command)
+	-- (A relay lost or back changes whether the dictation hears "mic off".)
+	if type(ev) == "table" and ev.mending ~= nil then
+		ears.sync()
+	end
 end
 
 -- A phrase this bundle registered was heard (host.phrases, ears.luau).
@@ -127,6 +150,15 @@ end
 
 function app.on_level(ev: any)
 	voice.on_level(ev)
+end
+
+-- A sound the voice named is really being heard (host.play_audio, host.speak).
+function app.on_playback(ev: any)
+	voice.on_playback(ev)
+end
+
+function app.on_mic(ev: any)
+	voice.on_mic(ev)
 end
 
 -- Every platform event a module asked to watch (host.watch):
@@ -153,6 +185,7 @@ function app.on_module_failure(info: any)
 	S.module_failure = info
 	pairing.interrupted(info)
 	if not info.rejected then
+		voice.dictation_cut_off("a module failed")
 		chat.interrupted()
 		local stopped = voice.interrupt()
 		S.show_toast(if stopped then "Voice stopped. Check your draft." else "Action interrupted. Check before retrying.", true)

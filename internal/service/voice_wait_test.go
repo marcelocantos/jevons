@@ -41,16 +41,33 @@ func TestAWaitedListenIsToldWhatWasHeardAndStartsFast(t *testing.T) {
 			mic.write(t, "INSERT INTO mic(pk,value) VALUES(?,?)", i+2,
 				encoded(record{"type": "audio", "data": base64.StdEncoding.EncodeToString(make([]byte, 3200))}))
 		}
+		began := time.Now() // before the audio is sent: nothing is told before it has been heard
 		c.sync("mic", mic)
-		began, got := time.Now(), ""
-		for time.Since(began) < time.Second {
+		// 2 s of sound within 1 s, when it is the past; told about once a
+		// second. The waited listen is told twice, however long the machine
+		// takes to get there, so look until it has been. The paced one is
+		// told nothing in its first second and once in its second; what is
+		// read is only of that first second if it was read before a second
+		// had passed, by the real clock, since the audio went in.
+		var told, inFirstSecond string
+		want := map[bool]int{false: 0, true: 2}[waited]
+		for time.Since(began) < patience {
 			c.sync("words", words)
-			got = words.scalar(t, "SELECT COALESCE(group_concat(value),'') FROM words")
+			told = words.scalar(t, "SELECT COALESCE(group_concat(value),'') FROM words")
+			if time.Since(began) < time.Second {
+				inFirstSecond = told
+			}
+			if waited && strings.Count(told, `"heard"`) >= want || !waited && time.Since(began) >= time.Second {
+				break
+			}
 			time.Sleep(20 * time.Millisecond)
 		}
-		// 2 s of sound within 1 s, when it is the past; told about once a second.
-		if told := strings.Count(got, `"heard"`); told != map[bool]int{false: 0, true: 2}[waited] {
-			t.Errorf("waited %t: told %d times: %s", waited, told, got)
+		got := told
+		if !waited {
+			got = inFirstSecond
+		}
+		if n := strings.Count(got, `"heard"`); n != want {
+			t.Errorf("waited %t: told %d times: %s", waited, n, got)
 		}
 	}
 }

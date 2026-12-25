@@ -4,8 +4,14 @@
 
 -- Submit device-owned actions. A request stays in the outbox until its
 -- matching acknowledgement has been read. What the owner writes and sends
--- is not a request: it is rows (compose.luau). Neither is the conversation:
--- the chat asks the replica's rows itself (transcript.luau).
+-- (a message, an answer, an edit) is not a request: it is rows (compose.luau,
+-- M.edit below). Neither is the conversation: the chat asks the replica's
+-- rows itself (transcript.luau). Nor is what voice needs from the Mac: what
+-- it can do, the shared settings, a reply's spoken form and the account of a
+-- speech fetch are rows too (voice.luau). What still goes as a request is a
+-- spoken reply relayed through the Mac as a clip (too large for a row until
+-- sqlpipe carries large values), the picture upload and the notification
+-- permission. The service answers nothing else.
 -- Only pairing, before a device has a replica, uses the bootstrap client.
 local json = require("json")
 local M = {}
@@ -63,26 +69,29 @@ function M.flush()
 	end
 end
 
+-- An edit of a sent message is a row of its own: it takes its own place in
+-- the conversation, and the service reads it from the device's database.
+-- Reopening the sheet can observe the same row, never create another
+-- submission. reply(ok, result, status) is told when the landing says what
+-- became of it.
+function M.edit(body: any, reply: any)
+	local facts = require("facts")
+	local ok = facts.exec([[INSERT INTO owner_message (id, thread_id, text, written_at, revises, was, speaker)
+		VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, -1)) ON CONFLICT(id) DO NOTHING]],
+		{body.key, body.thread, body.text, facts.now_ms(), body.of, body.was, if body.speaker == nil then -1 elseif body.speaker then 1 else 0})
+	if ok then
+		edits[body.key] = reply
+		M.flush()
+	elseif reply then
+		reply(false, "Could not keep this edit. Check device storage.", 422)
+	end
+end
+
 function M.request(method: string, path: string, body: any, reply: any)
 	-- A synced outbox persists until it is acknowledged. A private
 	-- response must never be staged in that database.
 	if path == "/v1/secrets/answer" then
 		if reply then reply(false, "Answer this request in T3 Code.", 403) end
-		return
-	end
-	-- An edit occupies its own place in the conversation. Reopening the
-	-- sheet can observe the same row, never create another submission.
-	if path == "/v1/thread/edit" and host.device_exec then
-		local facts = require("facts")
-		local ok = facts.exec([[INSERT INTO owner_message (id, thread_id, text, written_at, revises, was, speaker)
-			VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, -1)) ON CONFLICT(id) DO NOTHING]],
-			{body.key, body.thread, body.text, facts.now_ms(), body.of, body.was, if body.speaker == nil then -1 elseif body.speaker then 1 else 0})
-		if ok then
-			edits[body.key] = reply
-			M.flush()
-		elseif reply then
-			reply(false, "Could not keep this edit. Check device storage.", 422)
-		end
 		return
 	end
 	local id = host.request_id()

@@ -58,25 +58,40 @@ func (s *Server) locationMaster(fn func(*session) error) error {
 	if id == "" {
 		return errors.New("set location_device to the Fold's pairing ID in jevons.json")
 	}
+	return s.padMaster(id, fn)
+}
+
+// padMaster runs fn with the chat master of a paired pad: its open session,
+// under the session's lock, or else the master opened for the call alone.
+func (s *Server) padMaster(id string, fn func(*session) error) error {
+	if l := s.sessionOf(id); l != nil {
+		return s.locationOn(l, fn)
+	}
 	s.mu.Lock()
-	l := s.sessions[id]
-	if l != nil {
+	if s.hasSession(id) {
+		// One made since, or closed and not yet removed.
 		s.mu.Unlock()
-		l.mu.Lock()
-		defer l.mu.Unlock()
-		if l.closed {
-			return errors.New("location session closed")
+		if l := s.sessionOf(id); l != nil {
+			return s.locationOn(l, fn)
 		}
-		return fn(l)
+		return errors.New("pad session closed")
 	}
 	defer s.mu.Unlock()
-	chat, err := s.openChatMaster(id)
+	chat, err := s.openPairedChatMaster(id)
 	if err != nil {
 		return err
 	}
 	defer chat.close()
 	seen := Received(s.registry.Root, []string{id})[id]
 	return fn(&session{chat: chat, location: s.location, user: &personal{dev: Device{ID: id}, state: settings{Synced: seen.Synced}}})
+}
+
+func (s *Server) locationOn(l *session, fn func(*session) error) error {
+	if !l.lockOpen(&l.mu) {
+		return errors.New("location session closed")
+	}
+	defer l.mu.Unlock()
+	return fn(l)
 }
 
 // Count an outstanding read as present. After a disconnect, allow
@@ -95,7 +110,7 @@ func (l *session) openPadAdvice() string {
 }
 
 func (s *Server) locationAllowed() error {
-	devices, err := s.registry.Devices()
+	devices, err := s.chatDevices()
 	if err != nil {
 		return err
 	}

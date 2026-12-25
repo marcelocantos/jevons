@@ -18,10 +18,11 @@ const measure = ([nodes]) => {
 }
 const vm = await createVM({ hostNames: ['measure'], host: (name, args) => name === 'measure' ? measure(args) : null })
 vm.load({
-  links: source('links'),
+  links: source('links'), linkmenu: source('linkmenu'),
   system: source('system'),
   state: source('state'),
   markdown: source('markdown'),
+  clock: source('clock'), replyimages: source('replyimages'), topicart: source('topicart'),
   probe: `
 local md = require("markdown")
 require("system").init({ capabilities = { measure = true } }, "test")

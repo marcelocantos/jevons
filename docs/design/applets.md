@@ -116,11 +116,15 @@ The service refuses a name it does not know, reading the names from
 
 One rule for everything Jevons plays, in `soundturn.luau`:
 
-1. While the microphone records (a dictation, the voice check), nothing sounds
-   or shakes. Opening it stops whatever is sounding. Hands-free listening that
-   has heard nothing yet is the exception: an alert that falls due closes it,
-   sounds, and hands-free opens it again afterwards (`soundturn.recorder`'s
-   `give_way`). Once words are being said it holds the alert like any recording.
+1. While the owner dictates (a dictation, the voice check), nothing sounds
+   or shakes, and a listen they begin stops whatever is sounding. Hands-free
+   listening that has heard nothing yet is the exception. On a host with the
+   one echo-cancelled microphone (Android: `mic_stream`,
+   `docs/design/voice-simplification.md` step 3) an alert that falls due
+   simply sounds over the open microphone. On any other host it closes the
+   microphone, sounds, and hands-free opens it again afterwards
+   (`soundturn.recorder`'s `give_way`). Once words are being said it holds the
+   alert like any recording.
 2. Otherwise one sound at a time, each to its end, with half a second after an
    alert. Only the owner cuts a sound off: Stop, mute, the microphone. The one
    thing an alert itself stops is a sound the owner asked to hear (Play and Use
@@ -140,19 +144,17 @@ recording, or no alert would ever sound: the host keeps nothing it hears unless
 the phrase is in it, and playing a sound neither closes nor restarts it.
 "Mute Jevons" silences replies and cues, not alerts: pause the ticker.
 
-Hands-free has two tones that do sound beside the open microphone, so a phone
-in a pocket says what it is doing: one when it starts listening, and a soft
-rising tick for each beat of the pause before a turn sends itself (three, the
-sent sound being the fourth). Each is a single sine of 40 ms or less, which
-the recogniser does not write down (`countdown_live_test.go` measures that
-against the hosted recogniser). They are cues: off with the cue setting and
-under "Mute Jevons".
+Hands-free has one tone that sounds beside the open microphone, so a phone in
+a pocket says when it starts listening: a single sine of 40 ms, which the
+recogniser does not write down. It is a cue: off with the cue setting and under
+"Mute Jevons". (The pause before a turn sends itself was once counted aloud
+with ticks too. The owner found them more annoying than useful, 2026-12-22, and
+only the dots on the screen count it now.)
 
-The pad's own microphone hears a tick, so for half a second after one its
-level says nothing about the owner. The owner's speech comes first: a reply or
-an alert never closes a microphone that has just heard a voice begin, judged
-by its level, before any word of it is back. Sound that lasts eight seconds
-with no word is a noise, and a reply stops waiting behind it.
+The owner's speech comes first: a reply or an alert never closes a microphone
+that has just heard a voice begin, judged by its level, before any word of it
+is back. Sound that lasts eight seconds with no word is a noise, and a reply
+stops waiting behind it.
 
 This is playback order in the app's memory. None of it is stored or sent.
 

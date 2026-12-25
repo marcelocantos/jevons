@@ -11,19 +11,29 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.util.*;
 import java.util.concurrent.*;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import org.json.JSONObject;
 
 /**
  * The one logger. Every line the app chooses to emit, native or from a module's
- * host.log, goes through here and nowhere else: it is written to logcat, and to the journal on
- * the device, before the call returns, and sent to the daemon whenever the pad is connected. The
- * gate refuses a direct android.util.Log, System.out or printStackTrace anywhere else in the app.
+ * host.log, goes through here and nowhere else: it is written to logcat and into the device
+ * database's {@code pad_log} (PadLog), where sqlpipe carries it to the daemon with the pad's other
+ * facts. Nothing is staged on the device outside that database: there is no journal and no queue.
+ * The gate refuses a direct android.util.Log, System.out or printStackTrace anywhere else in the app.
  *
- * <p>Nothing here may log about itself through itself: a send that fails is counted, and the count
- * travels with the next batch that gets through.
+ * <p>The database is opened by DeviceSync, a little after the process starts. Until it attaches,
+ * lines wait here in memory (bounded: the oldest go first, and the count is written as a line when
+ * the database opens), as on iOS. A process that dies in that window loses the waiting lines, and
+ * the platform's own record of the death (ExitReporter) is what says how it ended; a Java crash
+ * also leaves its exception head in the process-state summary the platform keeps with that record.
+ *
+ * <p>An error is committed before the call returns when it can be (off the main thread, within
+ * {@link #ERROR_WAIT_MS}), and the last line of a process that is about to die is committed
+ * within {@link #FATAL_WAIT_MS}; other lines go to the database's writer at once and are committed
+ * in the next batch, a few milliseconds behind.
+ *
+ * <p>Nothing here may log about itself through itself: a line the database could not take is
+ * counted, and the count is written as the next line.
  */
 final class HostLog {
   static final String DEBUG = "debug", INFO = "info", WARN = "warn", ERROR = "error",
@@ -31,44 +41,109 @@ final class HostLog {
   static final String LOGCAT_TAG = "Jevons", REDACTED = "[redacted]";
   /** A value shorter than this is not treated as a secret: it would blank ordinary words. */
   static final int MIN_SECRET = 8;
-  static final int BATCH_LINES = 400, MAX_STACK = 6000;
-  static final long BATCH_BYTES = 512L * 1024;
-  /** How a batch reaches the daemon: PadSession's request, with the pad token. */
-  interface Sender {
-    /** Commits to the local device pipe and returns the last imported sequence, or -1. */
-    long send(Map<String, Object> body);
+  static final int MAX_STACK = 6000;
+  /** Lines held while no database is attached: the oldest go first. */
+  static final int WAITING = 2000;
+  static final long ERROR_WAIT_MS = 200, FATAL_WAIT_MS = 2000;
+
+  /** Where rows go once the device database is open: DeviceSync's queue for its writer. */
+  interface Sink {
+    /**
+     * Takes the row for the database's writer and waits up to {@code waitMs} for it to be committed.
+     * False when it cannot take it (closed): the row waits here for the next sink.
+     */
+    boolean accept(PadLog.Row row, long waitMs);
+    /** Waits up to {@code waitMs} for everything accepted so far to be committed. */
+    void flush(long waitMs);
   }
 
-  private static volatile LogJournal journal;
+  private static final Object gate = new Object();
+  private static final ArrayDeque<PadLog.Row> waiting = new ArrayDeque<>();
+  private static Sink sink;
+  private static int turnedAway;
   private static final Set<String> secrets = ConcurrentHashMap.newKeySet();
   /** Secrets blanked only while somebody holds them, with how many do. */
   private static final Map<String, Integer> held = new ConcurrentHashMap<>();
-  private static final ExecutorService shipper = Executors.newSingleThreadExecutor(r -> {
-    Thread t = new Thread(r, "host-log");
-    t.setDaemon(true);
-    return t;
-  });
-  private static final AtomicBoolean shipping = new AtomicBoolean();
-  private static volatile long failedSends;
+  private static boolean started;
 
   private HostLog() {}
 
   /** Once per process, before anything else logs (JevonsApp). */
   static synchronized void start(Context context) {
-    if (journal != null)
+    if (started)
       return;
-    journal = new LogJournal(new File(context.getFilesDir(), "jevons-log"));
+    started = true;
+    LegacyJournal.migrate(new File(context.getFilesDir(), LegacyJournal.FOLDER));
     Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
     Thread.setDefaultUncaughtExceptionHandler((thread, problem) -> {
-      // The last line of a process that is about to die: forced to storage.
-      write(FATAL, "crash", "uncaught on " + thread.getName() + ": " + stack(problem), null, true);
-      if (previous != null)
-        previous.uncaughtException(thread, problem);
+      // The platform keeps the head of the exception with its record of this process's death,
+      // which is all there is when the database is not open yet.
+      try {
+        ExitReporter.crashed(problem);
+        // The last line of a process that is about to die: committed before it goes.
+        write(FATAL, "crash", "uncaught on " + thread.getName() + ": " + stack(problem), null);
+      } finally {
+        if (previous != null)
+          previous.uncaughtException(thread, problem);
+      }
     });
   }
-  /** For tests: a journal in a folder of their own. */
-  static synchronized void use(LogJournal replacement) {
-    journal = replacement;
+
+  /** The device database is open: rows that waited go first, in order. Replaces an earlier sink. */
+  static void attach(Sink to) {
+    synchronized (gate) {
+      sink = to;
+      if (turnedAway > 0) {
+        to.accept(row(WARN, "HostLog", turnedAway + " lines were dropped before the device database opened", null), 0);
+        turnedAway = 0;
+      }
+      for (PadLog.Row row; (row = waiting.poll()) != null;)
+        to.accept(row, 0);
+    }
+  }
+  /** This sink is closing: lines wait for the next. */
+  static void detach(Sink from) {
+    synchronized (gate) {
+      if (sink == from)
+        sink = null;
+    }
+  }
+  /** For tests: no sink, nothing waiting. */
+  static void reset() {
+    synchronized (gate) {
+      sink = null;
+      waiting.clear();
+      turnedAway = 0;
+    }
+  }
+  /** Rows nobody has taken yet (for tests and the lab). */
+  static int waitingRows() {
+    synchronized (gate) {
+      return waiting.size();
+    }
+  }
+
+  /** A row for the database that has not been through the redaction pass (a module's, a migrated line). */
+  static void submit(PadLog.Row row) {
+    Sink to;
+    synchronized (gate) {
+      to = sink;
+      if (to == null) {
+        hold(row);
+        return;
+      }
+    }
+    if (!to.accept(row, 0))
+      synchronized (gate) {
+        hold(row);
+      }
+  }
+  private static void hold(PadLog.Row row) {
+    waiting.add(row);
+    if (waiting.size() > WAITING) {
+      waiting.poll();
+      turnedAway++;
+    }
   }
 
   static void d(String tag, String message) {
@@ -77,22 +152,22 @@ final class HostLog {
     Log.d(LOGCAT_TAG, redact(str(tag) + ": " + str(message)));
   }
   static void i(String tag, String message) {
-    write(INFO, tag, message, null, false);
+    write(INFO, tag, message, null);
   }
   static void w(String tag, String message) {
-    write(WARN, tag, message, null, false);
+    write(WARN, tag, message, null);
   }
   static void w(String tag, String message, Throwable problem) {
-    write(WARN, tag, message + ": " + stack(problem), null, false);
+    write(WARN, tag, message + ": " + stack(problem), null);
   }
   static void e(String tag, String message) {
-    write(ERROR, tag, message, null, false);
+    write(ERROR, tag, message, null);
   }
   static void e(String tag, String message, Throwable problem) {
-    write(ERROR, tag, message + ": " + stack(problem), null, false);
+    write(ERROR, tag, message + ": " + stack(problem), null);
   }
   static void log(String level, String tag, String message, Map<String, Object> fields) {
-    write(level, tag, message, fields, false);
+    write(level, tag, message, fields);
   }
 
   /** host.log(...): a module's line, at level info with tag "module". */
@@ -103,7 +178,7 @@ final class HostLog {
         text.append(' ');
       text.append(a instanceof Map || a instanceof Collection ? json(redactValue(a)) : str(a));
     }
-    write(INFO, "module", text.toString(), null, false);
+    write(INFO, "module", text.toString(), null);
   }
 
   /**
@@ -219,8 +294,13 @@ final class HostLog {
     return s.length() > MAX_STACK ? s.substring(0, MAX_STACK) : s;
   }
 
-  private static void write(
-      String level, String tag, String message, Map<String, Object> fields, boolean sync) {
+  private static PadLog.Row row(String level, String tag, String message, Map<String, Object> fields) {
+    long at = System.currentTimeMillis();
+    return new PadLog.Row(PadLog.HOST, PadLog.hostLine(at, level, tag, message,
+        fields == null || fields.isEmpty() ? null : json(redactValue(fields))), at);
+  }
+
+  private static void write(String level, String tag, String message, Map<String, Object> fields) {
     String text = redact(str(message));
     tag = redact(str(tag));
     switch (level) {
@@ -234,100 +314,34 @@ final class HostLog {
       default:
         Log.i(LOGCAT_TAG, tag + ": " + text);
     }
-    LogJournal j = journal;
-    if (j == null)
-      return;
-    StringBuilder body = new StringBuilder(text.length() + 96);
-    body.append("\"t\":").append(System.currentTimeMillis())
-        .append(",\"level\":").append(JSONObject.quote(level))
-        .append(",\"tag\":").append(JSONObject.quote(tag))
-        .append(",\"message\":").append(JSONObject.quote(text));
-    if (fields != null && !fields.isEmpty())
-      body.append(",\"fields\":").append(json(redactValue(fields)));
-    j.append(body.toString(), sync || level.equals(ERROR));
-  }
-
-  static boolean shipping() {
-    return shipping.get();
-  }
-  /** Whether there are lines the daemon has not taken. */
-  static boolean pending() {
-    LogJournal j = journal;
-    return j != null && j.pending();
-  }
-
-  /**
-   * Sends what the daemon has not taken, oldest first, a batch at a time, until there is none
-   * left or a batch fails. Called whenever the pad finds itself connected; returns at once.
-   */
-  static void ship(String platform, Map<String, Object> app, Sender sender) {
-    LogJournal j = journal;
-    if (j == null || !j.pending() || !shipping.compareAndSet(false, true))
-      return;
-    shipper.execute(() -> {
-      try {
-        while (true) {
-          List<String> lines = j.read(j.shipped(), BATCH_LINES, BATCH_BYTES);
-          if (lines.isEmpty())
-            return;
-          List<Object> decoded = new ArrayList<>(lines.size());
-          long lastSent = -1;
-          for (String line : lines)
-            try {
-              decoded.add(decode(line));
-              lastSent = LogJournal.seq(line);
-            } catch (Exception malformed) {
-              // A line that does not parse cannot be sent; the rest still are.
-            }
-          Map<String, Object> body = map("platform", platform, "journal", j.id(), "current", app,
-              "dropped", j.dropped(), "dropped_before", j.droppedBefore(), "failed_sends",
-              failedSends, "lines", decoded);
-          long through = sender.send(body);
-          if (through < 0) {
-            failedSends++;
-            return;
-          }
-          failedSends = 0;
-          long before = j.shipped();
-          long next = advance(before, through, lastSent, LogJournal.seq(lines.get(lines.size() - 1)));
-          if (next <= before)
-            return; // the daemon confirmed nothing new: try again on the next connection
-          j.acked(next);
-        }
-      } catch (RuntimeException problem) {
-        failedSends++;
-        Log.e(LOGCAT_TAG, redact("host-log: " + problem));
-      } finally {
-        shipping.set(false);
+    PadLog.Row row = row(level, tag, text, fields);
+    Sink to;
+    synchronized (gate) {
+      to = sink;
+      if (to == null) {
+        hold(row);
+        return;
       }
-    });
-  }
-
-  /**
-   * How far the journal may count as shipped after a batch: through what the daemon confirmed
-   * (`through`), and never back. Lines the batch could not send because they do not parse are
-   * passed over only once the daemon has confirmed every line of the batch that could be sent
-   * (`lastSent`, -1 when none could); never past what the daemon has not confirmed.
-   */
-  static long advance(long shipped, long through, long lastSent, long batchLast) {
-    long next = Math.max(shipped, through);
-    if (through >= lastSent)
-      next = Math.max(next, batchLast);
-    return next;
-  }
-
-  /** host.logs({since?, limit?}): the journal's own lines, oldest first, for a module to read. */
-  static List<Object> read(long after, int limit) {
-    List<Object> result = new ArrayList<>();
-    LogJournal j = journal;
-    if (j == null)
-      return result;
-    for (String line : j.read(after, limit, Long.MAX_VALUE))
-      try {
-        result.add(decode(line));
-      } catch (Exception malformed) {
-        // Left out.
+    }
+    long wait = level.equals(FATAL) ? FATAL_WAIT_MS : level.equals(ERROR) && !onMainThread() ? ERROR_WAIT_MS : 0;
+    if (!to.accept(row, wait))
+      synchronized (gate) {
+        hold(row);
       }
-    return result;
+  }
+
+  private static boolean onMainThread() {
+    android.os.Looper main = android.os.Looper.getMainLooper();
+    return main != null && main.getThread() == Thread.currentThread();
+  }
+
+  /** Waits up to {@code waitMs} for what has been logged to be committed (the app is going to the background). */
+  static void flush(long waitMs) {
+    Sink to;
+    synchronized (gate) {
+      to = sink;
+    }
+    if (to != null)
+      to.flush(waitMs);
   }
 }

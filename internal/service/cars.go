@@ -8,6 +8,7 @@ import (
 	"os"
 	"regexp"
 	"sync"
+	"time"
 )
 
 // Which paired Bluetooth devices are the owner's cars is the owner's say,
@@ -67,6 +68,14 @@ func openCars(path string) (*sharedCars, error) {
 			old++
 		}
 	}
+	// Held to the clock (heldTime): a pad carries these on.
+	now := time.Now()
+	for id, choice := range c.choices {
+		if heldTime(&choice.At, now) {
+			c.choices[id] = choice
+			old++
+		}
+	}
 	if old > 0 {
 		return c, save(path, c.choices)
 	}
@@ -115,9 +124,13 @@ func (l *session) takeCarMarks() (bool, error) {
 		return false, nil
 	}
 	marks := map[string]carChoice{}
+	now := time.Now()
 	for r := range l.device.db.Rows("SELECT id, name, counts, at FROM car_flag") {
 		if err := r.Err(); err != nil {
 			return false, err
+		}
+		if l.aheadOfClock("car flag", r.Text(0), r.Int64(3), now) {
+			continue
 		}
 		marks[r.Text(0)] = carChoice{Name: r.Text(1), Counts: r.Int64(2) != 0, At: r.Int64(3)}
 	}
@@ -167,10 +180,8 @@ func (l *session) writeCarChoices() error {
 // shareCars writes the shared choices to the database of every open session
 // that holds an older version.
 func (s *Server) shareCars() {
-	for _, l := range s.openSessions() {
-		l.mu.Lock()
+	for l := range s.eachOpenSession() { // l.mu held, session open
 		err := l.writeCarChoices()
-		l.mu.Unlock()
 		if err != nil {
 			log.Printf("car choices: %v", err)
 		}

@@ -43,12 +43,16 @@ assert.equal(vm.call('keep', 'b', 1, { text: 'for b' }), true)
 assert.equal(vm.call('keep', 'a', 1, { text: 'an older writer' }), false, 'an older revision does not overwrite')
 assert.deepEqual([draft('a'), draft('b')], [[1, false, 'for a'], [1, false, 'for b']])
 
-// A send names the revision it is. Another revision, or one already sent, writes nothing.
-assert.equal(vm.call('send', 'm0', 'a', 2, 'for a', false), false, 'that revision is not there')
+// A send is written whatever the draft's state (🎯T1540). It names the revision
+// it is only when that revision is there and no other message names it.
+assert.equal(vm.call('send', 'm0', 'b', 2, 'not for b', false), true, 'that revision is not there: written, naming none')
 assert.equal(vm.call('send', 'm1', 'a', 1, 'for a', true), true)
-assert.equal(vm.call('send', 'm2', 'a', 1, 'for a', true), false, 'that revision is sent')
+assert.equal(vm.call('send', 'm2', 'a', 1, 'for a again', true), true, 'that revision is sent: written, naming none')
 assert.deepEqual(rows(device, 'SELECT id, thread_id, text, spoken, draft_rev FROM owner_message'),
-  [{ id: 'm1', thread_id: 'a', text: 'for a', spoken: 1, draft_rev: 1 }])
+  [{ id: 'm0', thread_id: 'b', text: 'not for b', spoken: 0, draft_rev: null }, { id: 'm1', thread_id: 'a', text: 'for a', spoken: 1, draft_rev: 1 },
+    { id: 'm2', thread_id: 'a', text: 'for a again', spoken: 1, draft_rev: null }])
+device.prepare("DELETE FROM owner_message WHERE id IN ('m0', 'm2')").run()
+device.prepare("UPDATE owner_message SET pk = 1 WHERE id = 'm1'").run()
 assert.deepEqual([draft('a'), draft('b')], [[1, true, 'for a'], [1, false, 'for b']], 'only that draft is spent')
 
 // A newer draft is untouched by an older send, whatever its words.

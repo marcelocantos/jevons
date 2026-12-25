@@ -26,6 +26,7 @@
 -- file the agent's commands read, which the agent can then see, is
 -- confirmed on its own before anything is sent.
 
+local linkmenu = require("linkmenu")
 local M = {}
 
 local S = require("state")
@@ -309,7 +310,8 @@ local function card_view(c: any, n: number, of: number): any
 	if host_name then
 		table.insert(rows, words("It gave a link to " .. host_name .. ". This link has not been checked: look at the address before you sign in.",
 			{ color = "secondary", font = { size = 13 } }))
-		table.insert(rows, { type = "link", id = "secrets.url." .. k, url = c.url, https_only = true, title = "Open " .. host_name, font = { size = 15 } })
+		linkmenu.bind("secrets.url." .. k, c.url)
+		table.insert(rows, { type = "link", id = "secrets.url." .. k, on_long_press = true, url = c.url, https_only = true, title = "Open " .. host_name, font = { size = 15 } })
 	end
 	if not can_answer() then
 		table.insert(rows, words("Jevons on this device cannot answer it. Update the app, or answer in T3 Code.", { id = "secrets.update." .. k }))
@@ -370,8 +372,6 @@ function M.topic(id: string): any?
 end
 
 -- A service from before topic_id can only show the original private card.
-local CARD_SHARE = 0.6
-
 function M.card(): any?
 	if #cards == 0 or S.read_only or (cards[1].topic_id or "") ~= "" then
 		return nil
@@ -381,21 +381,7 @@ function M.card(): any?
 		table.insert(views, card_view(c, i, #cards))
 	end
 	local node = if #views == 1 then views[1] else { type = "vstack", id = "secrets.cards", spacing = 8, max_width = "infinity", children = views }
-	-- The card is always in a scroll window, no taller than itself nor than CARD_SHARE of
-	-- the viewport. The chat is a column of fixed height, which the keyboard shortens: a
-	-- card laid straight in it was squeezed until the field being typed into had no height,
-	-- and Android then took the focus and the keyboard away. In a window the card keeps its
-	-- height, what opening the keyboard changes is the window's height alone, and Save and
-	-- Decline can always be scrolled to.
-	local sc = if host.screen then host.screen() else nil
-	local limit = if type(sc) == "table" and type(sc.height) == "number" and sc.height > 0 then math.floor(sc.height * CARD_SHARE) else 420
-	-- The chat's own margins take a little of the width: measured a little narrower, a card is
-	-- measured no shorter than it is drawn.
-	local width = if type(sc) == "table" and type(sc.width) == "number" and sc.width > 32 then sc.width - 32 else nil
-	local size = system.measure(node, if width then { width = width } else {})
-	-- A measure of nothing is no measure: a window of no height would hide the card.
-	local height = if size and type(size.height) == "number" and size.height > 0 and size.height < limit then math.ceil(size.height) else limit
-	return { type = "scroll", id = "secrets.scroll", height = height, max_width = "infinity", children = { node } }
+	return system.window("secrets.scroll", node)
 end
 
 return M

@@ -4,7 +4,6 @@
 package service
 
 import (
-	"bytes"
 	"encoding/json"
 	"log"
 	"os"
@@ -47,6 +46,22 @@ func TestPrepareTopicLinksDropsWhatAPadMustNotOpen(t *testing.T) {
 	}
 	if len(topic["links"].([]record)) != 2 {
 		t.Fatal(topic["links"])
+	}
+}
+
+func TestPrepareTopicLinksTakesALoneLink(t *testing.T) {
+	topic := record{"id": "step", "link": " https://example.com/audit "}
+	if problems := prepareTopicLinks(topic); len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	links, _ := topic["links"].([]record)
+	if len(links) != 1 || links[0]["url"] != "https://example.com/audit" || links[0]["label"] != "Open page" || topic["link"] != nil {
+		t.Fatalf("%+v", topic)
+	}
+	both := record{"id": "step", "link": "https://example.com/a", "links": []any{record{"label": "A", "url": "https://example.com/a"}}}
+	prepareTopicLinks(both)
+	if links, _ = both["links"].([]record); len(links) != 1 || links[0]["label"] != "A" {
+		t.Fatalf("%+v", links)
 	}
 }
 
@@ -127,8 +142,8 @@ func TestLoadTopicsStoresOnlyWebLinks(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	var logged bytes.Buffer
-	log.SetOutput(&logged)
+	logged := &syncBuffer{}
+	log.SetOutput(logged)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	chat, err := openLink(filepath.Join(home, "chat.db"), chatDDL, true)
 	if err != nil {
@@ -149,23 +164,22 @@ func TestLoadTopicsStoresOnlyWebLinks(t *testing.T) {
 	if strings.Contains(logged.String(), "javascript") || !strings.Contains(logged.String(), "its scheme is not http or https") || !strings.Contains(logged.String(), "not an object") || !strings.Contains(logged.String(), "bare") {
 		t.Fatalf("drop was silent: %s", logged.String())
 	}
-	if !strings.Contains(chat.scalar(t, "SELECT topic_json FROM topics WHERE id='bare'"), "Nothing to open") {
+	if !strings.Contains(chat.scalar(t, "SELECT json_object('title',title,'summary',summary,'detail',detail,'state',state,'links',links,'ask_hash',ask_hash) FROM topic WHERE id='bare'"), "Nothing to open") {
 		t.Fatal("a ready topic with no link was not served")
 	}
-	stored := chat.scalar(t, "SELECT topic_json FROM topics WHERE id='focus'")
+	stored := chat.scalar(t, "SELECT json_object('title',title,'summary',summary,'detail',detail,'state',state,'links',links,'ask_hash',ask_hash) FROM topic WHERE id='focus'")
 	if strings.Contains(stored, "javascript") || strings.Contains(stored, "nope") || !strings.Contains(stored, "https://example.com/review") {
 		t.Fatalf("topic row: %s", stored)
 	}
-	column := chat.scalar(t, "SELECT links FROM topics WHERE id='focus'")
-	if column != `[{"label":"Read the review","url":"https://example.com/review"}]` || chat.scalar(t, "SELECT links FROM topic WHERE id='focus'") != column {
+	column := chat.scalar(t, "SELECT links FROM topic WHERE id='focus'")
+	if column != `[{"label":"Read the review","url":"https://example.com/review"}]` {
 		t.Fatalf("links column: %s", column)
 	}
-	// A reader that never mentions the new column still sees the topic.
-	if !strings.Contains(chat.scalar(t, "SELECT topic_json FROM topics WHERE id='work'"), "http://notes.example/a") {
+	if !strings.Contains(chat.scalar(t, "SELECT json_object('title',title,'summary',summary,'detail',detail,'state',state,'links',links,'ask_hash',ask_hash) FROM topic WHERE id='work'"), "http://notes.example/a") {
 		t.Fatal("in-progress link was dropped")
 	}
 	// The question hash ignores links: the same topic with another link is the same question.
-	before := chat.scalar(t, "SELECT topic_json FROM topics WHERE id='focus'")
+	before := chat.scalar(t, "SELECT json_object('title',title,'summary',summary,'detail',detail,'state',state,'links',links,'ask_hash',ask_hash) FROM topic WHERE id='focus'")
 	var parsed map[string]any
 	if json.Unmarshal([]byte(before), &parsed) != nil {
 		t.Fatal(before)
@@ -183,7 +197,7 @@ func TestLoadTopicsStoresOnlyWebLinks(t *testing.T) {
 	if err := l.loadTopics(); err != nil {
 		t.Fatal(err)
 	}
-	after := chat.scalar(t, "SELECT topic_json FROM topics WHERE id='focus'")
+	after := chat.scalar(t, "SELECT json_object('title',title,'summary',summary,'detail',detail,'state',state,'links',links,'ask_hash',ask_hash) FROM topic WHERE id='focus'")
 	parsed = nil
 	if json.Unmarshal([]byte(after), &parsed) != nil {
 		t.Fatal(after)
@@ -250,8 +264,8 @@ func TestLinkChangeKeepsTheOpenQuestion(t *testing.T) {
 // A standing topic problem is logged when it appears and when it clears,
 // not on every re-read (notes/log-gaps-2026-12-18.md item 13).
 func TestTopicProblemsAreLoggedOnTransition(t *testing.T) {
-	var out bytes.Buffer
-	log.SetOutput(&out)
+	out := &syncBuffer{}
+	log.SetOutput(out)
 	defer log.SetOutput(os.Stderr)
 	var p problemLog
 	start := time.Now()
@@ -265,5 +279,29 @@ func TestTopicProblemsAreLoggedOnTransition(t *testing.T) {
 	got := out.String()
 	if strings.Count(got, "topics: problem: links[0]") != 1 || strings.Count(got, "topics: cleared after 1m30s: links[0]") != 1 {
 		t.Fatalf("want one problem line and one cleared line:\n%s", got)
+	}
+}
+
+func TestTopicLinkOpensOnSelectionOnlyWhenItCan(t *testing.T) {
+	topic := record{"id": "go", "links": []any{
+		map[string]any{"label": "Vellum", "url": "https://vellum.example.ts.net/view", "open": true},
+		map[string]any{"label": "Plain", "url": "https://example.com/a", "open": false},
+		map[string]any{"label": "Unmarked", "url": "https://example.com/b"},
+		map[string]any{"label": "Insecure", "url": "http://example.com/c", "open": true},
+		map[string]any{"label": "Credentials", "url": "https://u:p@example.com/d", "open": true},
+		map[string]any{"label": "Odd", "url": "https://example.com/e", "open": "yes"},
+	}}
+	problems := prepareTopicLinks(topic)
+	kept, _ := topic["links"].([]record)
+	if len(kept) != 3 || kept[0]["open"] != true || kept[1]["open"] != nil || kept[2]["open"] != nil {
+		t.Fatalf("kept %+v", kept)
+	}
+	if len(problems) != 3 {
+		t.Fatalf("problems %v", problems)
+	}
+	for _, p := range problems {
+		if strings.Contains(p, "u:p") {
+			t.Fatalf("a problem repeats a credential: %q", p)
+		}
 	}
 }

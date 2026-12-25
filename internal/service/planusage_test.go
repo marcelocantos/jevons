@@ -4,7 +4,9 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -249,5 +251,67 @@ func TestPlanUsageRefreshWithOnlyTimeDriftWritesNothing(t *testing.T) {
 	}
 	if got := pad.column(t, "SELECT CAST(used_percent AS INTEGER) FROM usage_limit"); !reflect.DeepEqual(got, []string{"41"}) {
 		t.Fatalf("used after a real change = %v", got)
+	}
+}
+
+// A restarting meter serves its previous run's snapshot, marked starting and
+// dated when it was computed. It is not a reading: the pads keep what they
+// hold and are told why, in words the usage widget tells apart
+// (android UsageView.PROBLEM_STARTING and PROBLEM_CANNOT_START).
+func TestPlanUsageStartingMeterIsAProblemNotAReading(t *testing.T) {
+	old := time.Now().Add(-6 * time.Hour).UTC().Format(time.RFC3339Nano)
+	cases := []struct {
+		name, body, want string
+	}{
+		{"starting", `{"starting":true,"computed_at":"` + old + `","backends":[{"provider":"claude","windows":[{"name":"weekly","used_percent":80}]}]}`,
+			"Usage meter starting."},
+		{"cannot start", `{"starting":true,"replay_error":"disk I/O error","computed_at":"` + old + `","backends":[]}`,
+			"Usage meter cannot start: disk I/O error."},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(c.body)) }))
+			defer source.Close()
+			reading, err := readPlanUsage(t.Context(), source.Client(), source.URL)
+			if reading != nil || err == nil {
+				t.Fatalf("a starting meter read as %v, %v", reading, err)
+			}
+			if got := planProblem(err); got != c.want {
+				t.Fatalf("problem = %q, want %q", got, c.want)
+			}
+			// What the widget matches on.
+			prefix := "Usage meter starting"
+			if c.name == "cannot start" {
+				prefix = planProblemCannotStart
+			}
+			if !strings.HasPrefix(planProblem(err), prefix) {
+				t.Fatalf("problem %q lacks the prefix %q", planProblem(err), prefix)
+			}
+		})
+	}
+	if got := planProblem(errors.New("usage plugin snapshot is stale")); got != planProblemUnavailable {
+		t.Fatalf("an ordinary failure = %q", got)
+	}
+}
+
+func TestPlanUsageCollectorReportsStartingThenRecovers(t *testing.T) {
+	now := time.Now().UTC()
+	var starting atomic.Bool
+	starting.Store(true)
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if starting.Load() {
+			w.Write([]byte(`{"starting":true,"computed_at":"` + now.Add(-time.Hour).Format(time.RFC3339Nano) + `","backends":[]}`))
+			return
+		}
+		w.Write([]byte(`{"computed_at":"` + time.Now().UTC().Format(time.RFC3339Nano) + `","backends":[{"provider":"claude","windows":[{"name":"weekly"}]}]}`))
+	}))
+	defer source.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	shared := make(chan planUsage, 4)
+	go collectPlanUsage(ctx, source.URL, func(u planUsage) { shared <- u })
+	first := <-shared
+	if first.reading != nil || first.problem != planProblemStarting {
+		t.Fatalf("while starting: reading %v, problem %q", first.reading, first.problem)
 	}
 }

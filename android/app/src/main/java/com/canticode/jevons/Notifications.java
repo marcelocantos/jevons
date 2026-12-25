@@ -30,6 +30,84 @@ final class Notifications {
 
   final PadSession session;
 
+  /**
+   * How long a heads-up banner hangs over the top of the screen: SystemUI's own decay, five
+   * seconds, before the owner's accessibility setting lengthens it (alerting), and a second more.
+   */
+  static final long BANNER_MS = 5000, BANNER_MARGIN_MS = 1000;
+
+  /**
+   * What is shown while an approval is up (docs/design/step-up.md): nothing alerts over the
+   * host's screen. A notification posted then, by the module or a push, is held and posted when
+   * the approval ends, the last of each id; one taken down meanwhile is not. And the last banner
+   * that alerted is kept, so that a screen it came just before waits for it to go. Pure, so that
+   * it can be tested whole; Notifications holds the one there is.
+   */
+  static final class Hold {
+    private static final long NONE = Long.MIN_VALUE;
+    private final Map<String, Map<String, Object>> held = new LinkedHashMap<>();
+    private long alerted = NONE;
+
+    /** Whether spec (by its id) is held rather than posted now: while an approval is up. */
+    synchronized boolean hold(boolean approving, String id, Map<String, Object> spec) {
+      if (!approving)
+        return false;
+      held.remove(id);
+      held.put(id, spec);
+      return true;
+    }
+    synchronized void cancel(String id) {
+      held.remove(id);
+    }
+    /** What was held, to post now: nothing while an approval is still up. */
+    synchronized List<Map<String, Object>> release(boolean approving) {
+      if (approving || held.isEmpty())
+        return Collections.emptyList();
+      List<Map<String, Object>> out = new ArrayList<>(held.values());
+      held.clear();
+      return out;
+    }
+    /** A banner went up at `at` (elapsed realtime). */
+    synchronized void alerted(long at) {
+      alerted = at;
+    }
+    /** How much longer, at `now`, the last banner may hang there, for a banner that lasts `lasts`: 0 when gone. */
+    synchronized long banner(long now, long lasts) {
+      if (alerted == NONE || now < alerted)
+        return 0;
+      return Math.max(0, alerted + lasts - now);
+    }
+  }
+  static final Hold hold = new Hold();
+  /** The context the held notifications are posted with: the application's. */
+  private static volatile Context heldIn;
+
+  /**
+   * How much longer, in milliseconds, a banner of this app's may hang over the screen: 0 when
+   * none alerted lately. It lasts as long as SystemUI keeps one up, the owner's accessibility
+   * timeout included.
+   */
+  static long alerting(Context context) {
+    long lasts = BANNER_MS;
+    android.view.accessibility.AccessibilityManager a11y = context.getSystemService(android.view.accessibility.AccessibilityManager.class);
+    if (a11y != null)
+      lasts = a11y.getRecommendedTimeoutMillis((int) BANNER_MS, android.view.accessibility.AccessibilityManager.FLAG_CONTENT_CONTROLS
+          | android.view.accessibility.AccessibilityManager.FLAG_CONTENT_ICONS | android.view.accessibility.AccessibilityManager.FLAG_CONTENT_TEXT);
+    return hold.banner(android.os.SystemClock.elapsedRealtime(), lasts + BANNER_MARGIN_MS);
+  }
+
+  /** The approval ended: what was held is posted (StepUp). On the main thread. */
+  static void release() {
+    Context context = heldIn;
+    if (context == null)
+      return;
+    for (Map<String, Object> spec : hold.release(StepUp.showing())) {
+      String problem = post(context, spec);
+      if (problem != null)
+        HostLog.w("Notifications", "a notification held over an approval was not shown: " + problem);
+    }
+  }
+
   Notifications(PadSession session) {
     this.session = session;
   }
@@ -75,6 +153,7 @@ final class Notifications {
 
   /** host.cancel_notification(id): takes it down, and forgets it if it was still to come. */
   void cancel(String id) {
+    hold.cancel(id);
     Context context = session.context;
     context.getSystemService(NotificationManager.class).cancel(id, NOTIFICATION_NUMBER);
     PendingIntent scheduled = PendingIntent.getBroadcast(context, 0, showIntent(context, id),
@@ -162,6 +241,10 @@ final class Notifications {
     NotificationManager manager = context.getSystemService(NotificationManager.class);
     if (manager == null || !manager.areNotificationsEnabled())
       return PadSession.DENIED;
+    // Nothing alerts over an approval's screen: it is posted when the approval ends.
+    heldIn = context.getApplicationContext();
+    if (hold.hold(StepUp.showing(), id, spec))
+      return null;
     // A distinct action per id keeps one pending intent per notification.
     Intent open = new Intent(context, MainActivity.class)
                       .setAction(OPEN_ACTION + "." + id)
@@ -171,14 +254,16 @@ final class Notifications {
     PendingIntent tap = PendingIntent.getActivity(context, 0, open,
         PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
     String body = s(spec, "body");
-    Notification.Builder builder = new Notification.Builder(context, channel(manager, spec))
+    String channel = channel(manager, spec);
+    boolean quiet = yes(spec.get("silent")) || showingAlready(manager, id, s(spec, "title"), body);
+    Notification.Builder builder = new Notification.Builder(context, channel)
                                        .setSmallIcon(android.R.drawable.ic_dialog_info)
                                        .setContentTitle(s(spec, "title"))
                                        .setContentText(body)
                                        .setStyle(new Notification.BigTextStyle().bigText(body))
                                        .setAutoCancel(!yes(spec.get("ongoing")))
                                        .setOngoing(yes(spec.get("ongoing")))
-                                       .setOnlyAlertOnce(yes(spec.get("silent")))
+                                       .setOnlyAlertOnce(quiet)
                                        .setContentIntent(tap);
     if (spec.get("subtext") instanceof String)
       builder.setSubText(s(spec, "subtext"));
@@ -227,8 +312,38 @@ final class Notifications {
                                   .build());
       builder.addAction(button.build());
     }
+    // A channel that peeks puts a banner over the top of the screen: an approval's screen
+    // that comes up while it is there waits for it to go. Noted before it is posted.
+    NotificationChannel made = manager.getNotificationChannel(channel);
+    noteBanner(hold, made == null ? NotificationManager.IMPORTANCE_NONE : made.getImportance(),
+        android.os.SystemClock.elapsedRealtime());
     manager.notify(id, NOTIFICATION_NUMBER, builder.build());
     return null;
+  }
+
+  /**
+   * A post on a channel of importance HIGH or above peeks, silent or not, so every one is noted:
+   * the screen waits for its banner. Lower channels never peek.
+   */
+  static void noteBanner(Hold hold, int importance, long now) {
+    if (importance >= NotificationManager.IMPORTANCE_HIGH)
+      hold.alerted(now);
+  }
+
+  /**
+   * Whether the shade already shows this id with these words. Posting it again updates it in
+   * place without a second sound or buzz: an alert alerts once for what it says.
+   */
+  private static boolean showingAlready(NotificationManager manager, String id, String title,
+      String body) {
+    for (StatusBarNotification n : manager.getActiveNotifications()) {
+      if (!id.equals(n.getTag()) || n.getId() != NOTIFICATION_NUMBER)
+        continue;
+      Bundle extras = n.getNotification().extras;
+      return title.equals(str(extras.getCharSequence(Notification.EXTRA_TITLE)))
+          && body.equals(str(extras.getCharSequence(Notification.EXTRA_TEXT)));
+    }
+    return false;
   }
 
   private static Bitmap picture(Map<String, Object> image) {

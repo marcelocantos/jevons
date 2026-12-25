@@ -113,6 +113,7 @@ def main():
     ap.add_argument("--image", default=DEFAULT_IMAGE, help="sdkmanager system image path")
     ap.add_argument("--device", default=DEFAULT_DEVICE, help="avdmanager hardware profile")
     ap.add_argument("--keep", action="store_true", help="keep the run directory afterwards")
+    ap.add_argument("--no-sweep", action="store_true", help="leave run directories from earlier runs alone")
     ap.add_argument("command", nargs=argparse.REMAINDER)
     args = ap.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -125,7 +126,8 @@ def main():
     port, lock = take_port()
     serial = f"emulator-{port}"
     base = Path(subprocess.run(["scratch-root"], capture_output=True, text=True).stdout.strip() or tempfile.gettempdir())
-    sweep(base)
+    if not args.no_sweep:
+        sweep(base)
     run_dir = Path(tempfile.mkdtemp(prefix=f"jevons-emulator-{port}-", dir=base))
     (run_dir / "owner").write_text(str(os.getpid()))
     # Unique across runs: Spyder's idle-halt watcher keys its keeps on the AVD name.
@@ -185,9 +187,13 @@ def main():
             time.sleep(2)
         print(f"lab emulator: {serial} booted", flush=True)
         # Spyder halts emulators it thinks are idle (🎯T308); keep this one for the run.
-        subprocess.run([spyder, "idle-halt", "keep", avd, "--for", "3h", "--reason", "jevons lab run " + run_dir.name],
-                       check=True, capture_output=True, text=True, timeout=60)
-        kept = True
+        # Refused (Spyder asks for the owner's credential), the run goes on: an emulator a journey
+        # is driving is not idle. Said, so a run that is halted anyway is explained.
+        keep = subprocess.run([spyder, "idle-halt", "keep", avd, "--for", "3h", "--reason", "jevons lab run " + run_dir.name],
+                              capture_output=True, text=True, timeout=60)
+        kept = keep.returncode == 0
+        if not kept:
+            print(f"lab emulator: Spyder would not keep {avd} from its idle halt: {(keep.stderr or keep.stdout).strip()}", flush=True)
         return subprocess.run(command, env=env).returncode
     finally:
         stop()

@@ -32,6 +32,84 @@ public final class SheetStructureTest {
     assertNotEquals(PadViews.structure(strip(52, List.of())), PadViews.structure(strip(156, List.of())));
   }
 
+  /** Asking the strip to reveal a row is bound in place: no rebuild of the sheet, no refill of the rows. */
+  @Test
+  public void aRevealRequestRebuildsAndRefillsNothing() {
+    List<Object> rows = List.of(map("type", "hstack", "id", "topics.row.1"));
+    Map<String, Object> quiet = strip(156, rows);
+    Map<String, Object> asked = strip(156, rows);
+    asked.put("reveal", "topics.row.1");
+    asked.put("reveal_token", 3.0);
+    assertEquals(PadViews.structure(sheet(quiet), true), PadViews.structure(sheet(asked), true));
+    assertEquals(PadViews.filled(quiet), PadViews.filled(asked));
+  }
+
+  /** Asking a transcript to ease to its end (the scroll-to-bottom button) is bound in place too. */
+  @Test
+  public void anEaseToEndRequestRebuildsAndRefillsNothing() {
+    List<Object> rows = List.of(map("type", "text", "id", "chat.message.1"));
+    Map<String, Object> quiet = map("type", "scroll", "id", "chatTranscript", "anchor", "bottom",
+        "on_end", true, "to_end_token", 0.0, "children", rows);
+    Map<String, Object> asked = new HashMap<>(quiet);
+    asked.put("to_end_token", 1.0);
+    asked.put("end_row", "chat.message.1");
+    asked.put("end_row_pulls", true);
+    asked.put("on_end_token", 5.0);
+    assertEquals(PadViews.structure(sheet(quiet), true), PadViews.structure(sheet(asked), true));
+    assertEquals(PadViews.filled(quiet), PadViews.filled(asked));
+  }
+
+  /** Asking where the reader stands, and asking for a place, are bound in place too. */
+  @Test
+  public void anAskForAPlaceRebuildsAndRefillsNothing() {
+    List<Object> rows = List.of(map("type", "text", "id", "chat.message.1"));
+    Map<String, Object> quiet = map("type", "scroll", "id", "chatTranscript", "anchor", "bottom",
+        "on_end", true, "to_end_token", 0.0, "children", rows);
+    Map<String, Object> asked = new HashMap<>(quiet);
+    asked.put("on_place", true);
+    asked.put("place", map("row", "chat.message.1", "offset", -40.0, "token", 7.0));
+    assertEquals(PadViews.structure(sheet(quiet), true), PadViews.structure(sheet(asked), true));
+    assertEquals(PadViews.filled(quiet), PadViews.filled(asked));
+  }
+
+  /** A transcript built again opens where a reader away from the end was, and nowhere else. */
+  @Test
+  public void aReaderAwayFromTheEndIsKeptForTheViewThatReplacesTheirs() {
+    PadViews.Reading kept = PadViews.readingAt(PadViews.Stand.AWAY, "chat.message.7", -40);
+    assertEquals("chat.message.7", kept.row);
+    assertEquals(-40, kept.offset);
+    assertNotNull(PadViews.readingAt(PadViews.Stand.WITHIN, "chat.message.7", -900));
+    assertNull(PadViews.readingAt(PadViews.Stand.AT_END, "chat.message.7", 0));
+    assertNull(PadViews.readingAt(PadViews.Stand.AT_BOTTOM, "chat.message.7", -900));
+    assertNull(PadViews.readingAt(PadViews.Stand.AWAY, "", 0));
+    // Put there, with the row's top 40 px above the view's.
+    assertEquals(940, PadViews.settleTarget(PadViews.Stand.AWAY, true, true, false, false, 2000,
+        2000, 0, 900, -40));
+  }
+
+  /** A row asked for goes where it was asked to be, or as near as the content allows. */
+  @Test
+  public void aPlacedRowStopsWithinTheContent() {
+    // The row at 900, 40 px of it above the top of the view: scrolled to 940.
+    assertEquals(940, PadViews.placeOffset(900, -40, 2000));
+    // Its top 30 px below the top of the view.
+    assertEquals(870, PadViews.placeOffset(900, 30, 2000));
+    // Never past the end of the content, nor before its start.
+    assertEquals(1000, PadViews.placeOffset(900, -400, 1000));
+    assertEquals(0, PadViews.placeOffset(20, 60, 1000));
+  }
+
+  /** A revealed row goes to the top of the view, but never past the end of the content. */
+  @Test
+  public void aRevealedRowStopsAtTheEndOfTheContent() {
+    // Content 500 in a view of 120: the row at 300 can be at the top.
+    assertEquals(300, PadViews.revealOffset(300, 500, 120));
+    // Few rows below it: the list's end is at the bottom, short of the row at the top.
+    assertEquals(380, PadViews.revealOffset(450, 500, 120));
+    // Content that fits needs no scroll.
+    assertEquals(0, PadViews.revealOffset(60, 100, 120));
+  }
+
   /** A new height alone does not refill a scroll: what is in it (a field, its focus) stays. */
   @Test
   public void resizingAnIdentifiedScrollDoesNotRefillIt() {
@@ -67,6 +145,21 @@ public final class SheetStructureTest {
     Map<String, Object> message = map("type", "text_field", "id", "chat.draft",
         "placeholder", "Message", "disabled", false, "value", "kept");
     assertEquals(PadViews.structure(connecting, true), PadViews.structure(message, true));
+  }
+
+  /**
+   * Where a module puts the draft's caret (selection) changes with every word it dictates: it is
+   * set on the field in place, never a reason to rebuild the sheet (the draft left the window with
+   * each word, and the keyboard with it).
+   */
+  @Test
+  public void aChangeOfSelectionDoesNotRebuildTheSheet() {
+    Map<String, Object> before = map("type", "text_field", "id", "chat.draft", "value", "I'm",
+        "selection", map("start", 3.0, "end", 3.0, "unit", "utf8"));
+    Map<String, Object> after = map("type", "text_field", "id", "chat.draft", "value", "I'm tilting",
+        "selection", map("start", 11.0, "end", 11.0, "unit", "utf8"));
+    assertEquals(PadViews.structure(before, true), PadViews.structure(after, true));
+    assertEquals(PadViews.structure(before), PadViews.structure(after));
   }
 
   /**

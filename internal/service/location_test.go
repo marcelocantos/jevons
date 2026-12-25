@@ -323,14 +323,14 @@ func TestCloseEndsAStopStillBeingAskedFor(t *testing.T) {
 	loc.settle(time.Now())
 	select {
 	case <-asked:
-	case <-time.After(5 * time.Second):
+	case <-time.After(patience):
 		t.Fatal("the owed stop was never asked for")
 	}
 	finished := make(chan struct{})
 	go func() { loc.close(); close(finished) }()
 	select {
 	case <-finished:
-	case <-time.After(5 * time.Second):
+	case <-time.After(patience):
 		t.Fatal("close did not end a stop still being asked for")
 	}
 	before, err := os.ReadFile(file)

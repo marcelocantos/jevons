@@ -35,7 +35,10 @@ func main() {
 		return
 	}
 	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(service.ErrWriter(), err)
+		if coded := (exitError{}); errors.As(err, &coded) {
+			os.Exit(coded.code)
+		}
 		os.Exit(1)
 	}
 }
@@ -61,21 +64,29 @@ func run() error {
 		}
 		return json.NewEncoder(os.Stdout).Encode(report)
 	}
-	if len(os.Args) > 1 && os.Args[1] == "speech" {
-		return speech(os.Args[2:], os.Stdin, os.Stdout)
-	}
 	if len(os.Args) > 1 && os.Args[1] == "location" {
 		return location(os.Args[2:])
+	}
+	if len(os.Args) > 1 && os.Args[1] == "mcp" {
+		// The agent tools (mcp.go). It finds the installed service's home
+		// itself and does not read JEVONS_HOME.
+		return mcpMain(os.Args[2:])
+	}
+	if len(os.Args) > 1 && os.Args[1] == "review" {
+		// The conductor of review mode, beside the service: it holds no key
+		// and needs no JEVONS_HOME (review.go, internal/review).
+		return reviewCommand(os.Args[2:])
 	}
 	if len(os.Args) > 1 && os.Args[1] != "lab" {
 		return local(os.Args[1:])
 	}
 	if len(os.Args) < 2 {
-		return errors.New("usage: jevons notify raise|clear | speech check | applet | serve | connect | pad | lab --home EMPTY_DIRECTORY [--addr 127.0.0.1:0] [--offline-first]")
+		return errors.New("usage: jevons notify raise|clear | open | applet | memory | stepup | signal | mcp | outbound | serve | connect | pad | presence | why TOPIC | lab --home EMPTY_DIRECTORY [--addr 127.0.0.1:0] [--offline-first]")
 	}
 	fs := flag.NewFlagSet("lab", flag.ContinueOnError)
 	home := fs.String("home", "", "empty scratch directory")
 	addr := fs.String("addr", "127.0.0.1:0", "loopback address")
+	stepUpSocket := fs.Bool("step-up", false, "answer `jevons stepup` requests on the notice socket in --home, as the service does, for the lab's own step-up")
 	bundleJourney := fs.Bool("bundle-journey", false, "keep the synthetic pairing and publication across a lab restart")
 	offline := fs.Bool("offline-first", false, "fail the first bundle request")
 	interrupt := fs.Bool("interrupt-first-sync", false, "interrupt the first device and chat exchanges")
@@ -91,6 +102,9 @@ func run() error {
 	devicePort := fs.Int("device-port", 0, "with --refuse-voice or --record-voice: the loopback port a device reaches the lab on, when it is not the one the lab listens on (adb reverse)")
 	recordVoice := fs.Bool("record-voice", false, "a recogniser of the lab's own that keeps in --home exactly what each stream was sent and when; no keys and no provider")
 	slowVoice := fs.Duration("slow-voice", 0, "with --live-voice: answer each dictation's own credential, and with --refuse-voice start refuse the start, this late")
+	wakeFCM := fs.String("wake-fcm", "", "wake the lab device through FCM with the service account in this login keychain item (service/account)")
+	wakeAPNs := fs.String("wake-apns", "", "wake the lab device through APNs with the signing key in this login keychain item (service/key id)")
+	wakeTeam := fs.String("wake-apns-team", "", "with --wake-apns: the Apple team that owns the key")
 	refuseVoice := fs.String("refuse-voice", "", "with --live-voice: grant dictation credentials only at the tap, for a provider of the lab's own that refuses the socket (socket) or the stream's start (start)")
 	if err := fs.Parse(os.Args[2:]); err != nil {
 		return err
@@ -114,6 +128,13 @@ func run() error {
 	}
 	defer lab.Close()
 	lab.LabAPK(*home)
+	if *stepUpSocket {
+		stop, err := lab.LabStepUp(*home)
+		if err != nil {
+			return err
+		}
+		defer stop()
+	}
 	if *bundleJourney {
 		if err := lab.BundleJourney(*home, resume); err != nil {
 			return err
@@ -141,6 +162,11 @@ func run() error {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		lab.UseMachine(ctx, *machinePort)
+	}
+	if *wakeFCM != "" || *wakeAPNs != "" {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		lab.UseWakes(ctx, *wakeFCM, *wakeAPNs, *wakeTeam)
 	}
 	if *usageLimits {
 		if *usageLimitsPort < 0 || *usageLimitsPort > 65535 {
@@ -176,6 +202,7 @@ func run() error {
 	if *interrupt {
 		handler = service.InterruptFirstSync(lab)
 	}
+	handler = service.LabOutages(lab, handler)
 	// Further stdin lines change the synthetic topics (answer, snooze, ask).
 	go func() {
 		in := bufio.NewScanner(os.Stdin)
@@ -185,18 +212,10 @@ func run() error {
 				continue
 			}
 			if err := lab.Control(line); err != nil {
-				fmt.Fprintln(os.Stderr, "lab control:", err)
+				fmt.Fprintln(service.ErrWriter(), "lab control:", err)
 			}
 		}
 	}()
-	return serve(ln, handler)
-}
-
-func listen(addr string, handler http.Handler) error {
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return err
-	}
 	return serve(ln, handler)
 }
 
@@ -211,8 +230,20 @@ func local(args []string) error {
 	if root == "" {
 		return errors.New("set JEVONS_HOME to a private Jevons data directory")
 	}
+	if args[0] == "status" {
+		return status(root, args[1:], os.Stdout)
+	}
 	if args[0] == "notify" {
 		return notify(root, args[1:])
+	}
+	if args[0] == "memory" {
+		return memory(root, args[1:], os.Stdout)
+	}
+	if args[0] == "presence" {
+		return presence(root, args[1:], os.Stdout, service.Presence, time.Sleep)
+	}
+	if args[0] == "why" {
+		return why(root, args[1:], os.Stdout, service.Why)
 	}
 	if args[0] == "practice" {
 		if len(args) != 1 {
@@ -227,6 +258,18 @@ func local(args []string) error {
 	if args[0] == "applet" {
 		return applet(root, args[1:], os.Stdout)
 	}
+	if args[0] == "open" {
+		return openCommand(root, args[1:], os.Stdout, service.ControlOpen, time.Sleep)
+	}
+	if args[0] == "stepup" {
+		return stepUp(root, args[1:], os.Stdin, os.Stdout, os.Stderr, service.StepUp, time.Sleep)
+	}
+	if args[0] == "signal" {
+		return signalCommand(root, args[1:], os.Stdin, os.Stdout, service.Outbound)
+	}
+	if args[0] == "outbound" {
+		return outbound(root, args[1:], os.Stdin, os.Stdout, service.Outbound)
+	}
 	if args[0] == "serve" {
 		fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 		addr := fs.String("addr", "127.0.0.1:0", "local listening address")
@@ -237,6 +280,8 @@ func local(args []string) error {
 		if err != nil || !net.ParseIP(h).IsLoopback() || fs.NArg() != 0 {
 			return errors.New("choose a numeric loopback address")
 		}
+		// The log is the owner's alone and never names the tailnet.
+		service.SecureLog()
 		// Each start says which build it is and how long each step took, and
 		// a step that hangs says so (notes/log-gaps-2026-12-18.md item 7: a
 		// start blocked on a dead volume was found only by a SIGQUIT).
@@ -263,10 +308,28 @@ func local(args []string) error {
 		// Usage is collected in the background, independently of serving pads.
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		st.stage("start usage and machine feeds")
+		st.stage("start commentary")
+		if err := srv.StartCommentary(ctx); err != nil {
+			return fmt.Errorf("start commentary: %w", err)
+		}
+		st.stage("start usage, machine and car feeds")
 		srv.UseUsageTrend(ctx)
 		srv.UsePlanUsage(ctx)
 		srv.UseMachine(ctx)
+		// Whether an app other than Jevons has the Mac's microphone: the pads
+		// hold their own open microphone meanwhile (service/macmic.go).
+		srv.UseMacMic(ctx, probeMacMic)
+		// Whether the owner is at this Mac, from its own input alone: a card
+		// that needs them here waits until they are (service/presence.go).
+		srv.UseMacPresence(ctx, probeMacActivity)
+		srv.UseTeslaCar(ctx)
+		// Topics' pictures, drawn by local models in the background
+		// (topicart.go); only this command draws them.
+		srv.DrawTopicArt()
+		// Its own memory, and what it started holds (service/memory.go).
+		srv.WatchMemory(ctx)
+		// Closed-app wakes read their keys off the start-up path (wake.go).
+		srv.UseWakes(ctx)
 		service.StartHomeWifiSweep(ctx)
 		st.stage("listen")
 		ln, err := net.Listen("tcp", *addr)
@@ -275,6 +338,32 @@ func local(args []string) error {
 		}
 		st.ready(ln.Addr().String())
 		return serve(ln, srv)
+	}
+	if args[0] == "commentary-lab" {
+		// A check of the device half of play-test commentary beside the
+		// service: one app's commentary from spyder, a stand-in recogniser,
+		// notes written to the lab's directory. It holds no key and no
+		// sign-in (internal/service/commentarylab.go).
+		fs := flag.NewFlagSet("commentary-lab", flag.ContinueOnError)
+		home := fs.String("home", "", "empty scratch directory; the notes are written here")
+		app := fs.String("app", "", "the game's app id")
+		spyder := fs.String("spyder", "", "spyder's origin (default the standard daemon)")
+		spyderAuth := fs.String("spyder-auth", "", "file with that spyder's local credential (default the standard daemon's)")
+		devices := fs.String("devices", "", "comma-separated devices to listen to (default any)")
+		pause := fs.Int("pause", 0, "seconds of quiet before notes are written")
+		hold := fs.Int("hold", 0, "longest a finished note waits, in seconds")
+		refuse := fs.String("refuse", "", "tell the device nobody is listening, for this reason")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		var only []string
+		if *devices != "" {
+			only = strings.Split(*devices, ",")
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return service.RunCommentaryLab(ctx, &service.CommentaryLabArgs{Home: *home, App: *app, Spyder: *spyder,
+			SpyderAuth: *spyderAuth, Devices: only, PauseSeconds: *pause, HoldSeconds: *hold, Refuse: *refuse})
 	}
 	if args[0] == "connect" {
 		// The one-time pairing code arrives on standard input, never as an
@@ -313,6 +402,30 @@ func local(args []string) error {
 	}
 	if args[0] == "topics" && len(args) == 3 && args[1] == "check" {
 		return service.CheckTopicFile(args[2])
+	}
+	if args[0] == "revoke" && len(args) <= 2 {
+		// A lost device: cut it off now. No argument lists the paired devices.
+		if len(args) == 1 {
+			lines, err := service.RevokeList(root)
+			if err != nil {
+				return err
+			}
+			if len(lines) == 0 {
+				fmt.Println("no devices are paired")
+				return nil
+			}
+			for _, l := range lines {
+				fmt.Println(l)
+			}
+			fmt.Println("revoke one with: jevons revoke ID|NODE|NAME")
+			return nil
+		}
+		said, err := service.RevokeDevice(root, args[1])
+		if err != nil {
+			return err
+		}
+		fmt.Println("revoked", said, "- its token stops working on its next request; its conversation is deleted")
+		return nil
 	}
 	if args[0] == "pad" && len(args) >= 2 {
 		r := service.Registry{Root: root}
@@ -355,12 +468,59 @@ func local(args []string) error {
 			}
 			fmt.Printf("Node %s may pair over the tailnet until %s.\n", args[2], time.Now().Add(d).Format(time.TimeOnly))
 			return nil
+		case args[1] == "settings":
+			// What a device's Settings holds, and the settings every device
+			// shares, as the service last received them: answered from its
+			// files, so the device need not be awake nor the screen open.
+			rest, asJSON := args[2:], false
+			if n := len(rest); n > 0 && rest[n-1] == "--json" {
+				rest, asJSON = rest[:n-1], true
+			}
+			if len(rest) > 1 {
+				return errors.New("usage: jevons pad settings [DEVICE|--global] [--json]")
+			}
+			if len(rest) == 0 || rest[0] == "--global" {
+				global, err := service.GlobalSettingsOf(root)
+				if err != nil {
+					return err
+				}
+				if asJSON {
+					return json.NewEncoder(os.Stdout).Encode(global)
+				}
+				global.Print(os.Stdout)
+				if len(rest) == 0 {
+					list, err := r.Devices()
+					if err != nil {
+						return err
+					}
+					fmt.Println("\nFor one device's settings: jevons pad settings DEVICE")
+					for _, d := range list {
+						fmt.Printf("  %q  %s\n", d.Name, d.ID)
+					}
+				}
+				return nil
+			}
+			pad, err := service.PadSettingsOf(root, rest[0])
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return json.NewEncoder(os.Stdout).Encode(pad)
+			}
+			pad.Print(os.Stdout)
+			return nil
 		case args[1] == "withdraw" && (len(args) == 2 || len(args) == 3):
 			// Cancel the live pairing code; with a node, only one bound to it.
 			return r.Withdraw(args[2:]...)
 		case args[1] == "close" && len(args) == 3:
 			// Shut a node's tailnet pairing window.
 			return service.Close(root, args[2])
+		case args[1] == "view":
+			// What a pad shows now, in words (onscreen.luau).
+			return padViewCommand(root, args[2:], os.Stdout, service.ControlPadView, time.Now())
+		case args[1] == "heard":
+			// One drive's record of what "Hey Jevons" heard (wakedrive.luau).
+			return padHeardCommand(root, args[2:], os.Stdout, service.ControlHeard, time.Now())
 		case args[1] == "list" && (len(args) == 2 || (len(args) == 3 && args[2] == "--json")):
 			list, err := r.Devices()
 			if err != nil {
@@ -375,33 +535,20 @@ func local(args []string) error {
 			if err != nil {
 				return err
 			}
-			if len(args) == 3 {
-				type row struct {
-					ID, Name, Node string
-					Chat           bool
-					Received       int
-					Synced         int64
-					Running        service.RunningBundle `json:",omitzero"`
+			// Chat in the registry is chat asked for. Whether the pairing
+			// has it is the running service's to say (a fingerprint's
+			// approval, docs/design/step-up.md); a service that is not
+			// running, or needs none, says nothing here.
+			approval := map[string]service.StepUpPairingInfo{}
+			if reply, err := service.StepUp(root, service.StepUpCommand{Op: "pairings"}); err == nil && reply.Gated {
+				for _, p := range reply.Pairings {
+					approval[p.Device] = p
 				}
-				code, err := service.CodeState(root)
+			}
+			if len(args) == 3 {
+				out, err := padDevices(root, list, seen, windows, approval)
 				if err != nil {
 					return err
-				}
-				out := struct {
-					Devices []row
-					Windows []service.Window
-					Code    service.Code
-				}{Devices: []row{}, Windows: windows, Code: code}
-				for _, d := range list {
-					x := row{ID: d.ID, Name: d.Name, Node: d.Node, Chat: d.Chat, Received: -1}
-					if s, ok := seen[d.ID]; ok {
-						x.Received = s.Position
-						x.Running = s.Running
-						if !s.Synced.IsZero() {
-							x.Synced = s.Synced.Unix()
-						}
-					}
-					out.Devices = append(out.Devices, x)
 				}
 				return json.NewEncoder(os.Stdout).Encode(out)
 			}
@@ -416,6 +563,9 @@ func local(args []string) error {
 				line := fmt.Sprintf("%s  %q  chat=%t", d.ID, d.Name, d.Chat)
 				if d.Node != "" {
 					line += "  node=" + d.Node
+				}
+				if p, ok := approval[d.ID]; ok && d.Chat {
+					line += "  (chat: " + p.Words + ")"
 				}
 				if s, ok := seen[d.ID]; ok {
 					if s.Position >= 0 {
@@ -432,12 +582,34 @@ func local(args []string) error {
 			}
 			return nil
 		case args[1] == "chat" && len(args) == 4 && (args[3] == "on" || args[3] == "off"):
-			return r.Set(args[2], args[3])
+			if err := r.Set(args[2], args[3]); err != nil || args[3] == "off" {
+				return err
+			}
+			// On is chat asked for. Where a fingerprint must approve it, say
+			// so now, and where the card is: the owner is not left to wonder
+			// why the device still has none.
+			switch reply, err := service.StepUp(root, service.StepUpCommand{Op: "trust", Device: args[2]}); {
+			case err != nil:
+				fmt.Println("Chat is on in the registry. The Jevons service did not say whether it needs a fingerprint's approval:", err)
+			case reply.Status == "pending":
+				fmt.Printf("Chat for it waits for your fingerprint on %s (until %s). jevons pad trust %s asks again and waits.\n",
+					reply.Approvers, time.UnixMilli(reply.Expires).Format("15:04"), args[2])
+			case reply.Status == "bootstrap":
+				fmt.Printf("%s\nIt has no chat yet. To give it: jevons pad trust %s\n", reply.Note, args[2])
+			default:
+				fmt.Println(reply.Note)
+			}
+			return nil
+		case args[1] == "trust" && len(args) == 3:
+			// Ask that a pairing with chat on have it: a fingerprint on a
+			// device that approves, or, when there is none, the owner's word
+			// typed at this terminal (docs/design/step-up.md).
+			return padTrust(root, args[2], os.Stdout, os.Stderr, service.StepUp, time.Sleep, terminalLine)
 		case args[1] == "revoke" && len(args) == 3:
 			return service.Revoke(root, args[2])
 		}
 	}
-	return errors.New("usage: jevons serve [--addr HOST:PORT] | connect --url URL --access LEVEL [--thread ID] [--topics PATH] < code | topics check PATH | pad pair | pad deliver DEVICE BUNDLE [NODE [REPLACES]] | pad expect NODE [DURATION [DEVICE]] | pad close NODE | pad withdraw [NODE] | pad list [--json] | pad chat ID on|off | pad revoke ID|NODE")
+	return errors.New("usage: jevons serve [--addr HOST:PORT] | revoke [DEVICE|NODE|NAME] | connect --url URL --access LEVEL [--thread ID] [--topics PATH] < code | topics check PATH | pad pair | pad deliver DEVICE BUNDLE [NODE [REPLACES]] | pad expect NODE [DURATION [DEVICE]] | pad close NODE | pad withdraw [NODE] | pad list [--json] | pad view [DEVICE] [--json] | pad heard [DEVICE] [--keep] [--json] | pad settings [DEVICE|--global] [--json] | pad chat ID on|off | pad trust ID | pad revoke ID|NODE")
 }
 
 // deliver needs Spyder on PATH; DEVICE is a Spyder hardware id, never an alias.

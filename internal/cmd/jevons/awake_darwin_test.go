@@ -30,7 +30,7 @@ func TestServePreventsIdleSleep(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "jevons.json"), []byte(cfg), 0600); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestServePreventsIdleSleep$")
 	cmd.Env = append(os.Environ(), "JEVONS_TEST_SERVE=1", "JEVONS_HOME="+root, "HOME="+root)

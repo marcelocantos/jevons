@@ -43,13 +43,21 @@ import java.util.function.Supplier;
  * may ask while it is being told for the start of that stretch, once. The host sends it nowhere
  * until asked, and lets it go when not asked ({@link NearMiss}).
  *
+ * <p>A phrase marked busy is heard while the app's own listen or voice has the microphone too, as
+ * soon as the recogniser's partial words carry it; one marked stay reaches the module where the
+ * app is, and never opens it.
+ *
  * <p>The host gives the phrases no meaning and words no notice of its own. The spec is the
- * module's: {phrases = {{id, say = {...}, like?, confirm?, near?, more?, within?, anywhere?}}, language?, alone?,
+ * module's: {phrases = {{id, say = {...}, like?, confirm?, near?, more?, within?, anywhere?, busy?, stay?, sound?}},
+ * language?, alone?, account?,
  * notice = {channel, title, text, shared?}, prompt = {channel, title, text}, paused = {title,
  * text}}; alone: nothing is heard while another app records, which host.phrases() reports as
  * other_recording, app.on_phrase({other_recording}) tells of as it changes, and the notice says
- * in its shared words. paused is said when the system stopped the listening, so it travels with the
- * service's start and is there before any module has run. host.phrases(nil) stops listening.
+ * in its shared words. account: while it is set, the module is told of every stretch once it is
+ * over, words and all (app.on_phrase({stretch}): {@link StretchNote}'s account with match, matched,
+ * said, near), a phrase heard in it or not; nothing is kept here and no word is logged. paused is
+ * said when the system stopped the listening, so it travels with the service's start and is there
+ * before any module has run. host.phrases(nil) stops listening.
  */
 public final class WakeService extends Service {
   static final String TAG = "WakeService";
@@ -73,6 +81,11 @@ public final class WakeService extends Service {
   interface Listener {
     /** A registered phrase; false when no module could take it now. */
     boolean phrase(Map<String, Object> ev);
+    /**
+     * A registered phrase marked stay, wherever the app is (behind, the screen off); false when
+     * no module is there to take it. The app is never brought forward for one.
+     */
+    boolean stay(Map<String, Object> ev);
     /** The ears cannot hear (why), or can again (""). */
     void trouble(String why);
     /** Another app began (true) or stopped (false) recording. */
@@ -82,19 +95,27 @@ public final class WakeService extends Service {
      * dropped, and the app is not opened.
      */
     boolean near(Map<String, Object> ev);
+    /** The account of one stretch, for a module that asked for them (account). It holds words. */
+    void stretch(Map<String, Object> account);
   }
 
   static final class Config {
     List<PhraseMatch.Phrase> phrases = new ArrayList<>();
     String language = "", title = "", text = "", promptTitle = "", promptText = "";
     String channel = "", promptChannel = "", pausedTitle = "", pausedText = "", shared = "";
-    boolean alone;
+    boolean alone, account;
   }
 
   private static final Handler main = new Handler(Looper.getMainLooper());
   private static Config config;
   private static Listener listener;
   private static boolean inFront, busy;
+  /**
+   * Whether what the app records or plays is its own, in this process (hosted recognition, its
+   * voice): the ears may then keep their microphone beside it for a busy phrase. The platform's
+   * recogniser records in another process, which the system silences while ours records.
+   */
+  private static boolean shareable = true;
   private static Map<String, Object> pending;
   private static long pendingAt, since;
   private static String trouble = "";
@@ -121,7 +142,7 @@ public final class WakeService extends Service {
   private static boolean starting;
   private static final Runnable unhold = () -> {
     if (running != null && running.ears != null && !busy)
-      running.ears.hold(false);
+      running.ears.hold(false, true);
   };
 
   private WakeEars ears;
@@ -254,6 +275,7 @@ public final class WakeService extends Service {
     c.phrases = PhraseMatch.parse(spec.get("phrases"));
     c.language = str(spec.get("language")).replace('_', '-');
     c.alone = yes(spec.get("alone"));
+    c.account = yes(spec.get("account"));
     Map<String, Object> notice = obj(spec.get("notice")), prompt = obj(spec.get("prompt"));
     Map<String, Object> paused = obj(spec.get("paused"));
     c.channel = s(notice, "channel");
@@ -269,14 +291,15 @@ public final class WakeService extends Service {
   }
 
   /**
-   * host.phrases(): {on, in_front, patterns, other_recording?, trouble?, since?, stretches,
-   * recogniser_ms}. patterns: a phrase may give its words as patterns (like).
+   * host.phrases(): {on, in_front, patterns, busy, other_recording?, trouble?, since?, stretches,
+   * recogniser_ms, sound_ms?}. sound_ms: how long ago sound last reached the ears. patterns: a phrase may give its words as patterns (like). busy: a phrase may
+   * be marked busy and stay (PhraseMatch).
    */
   static Map<String, Object> state() {
     // startForegroundService returns before the service is running. Until that start is
     // refused, a wanted listen is reported as on, so the module does not treat the gap as a stop.
     boolean on = config != null && (running != null || (starting && trouble.isEmpty()));
-    Map<String, Object> m = map("on", on, "in_front", inFront, "patterns", true);
+    Map<String, Object> m = map("on", on, "in_front", inFront, "patterns", true, "busy", true);
     if (!on && config != null && trouble.isEmpty())
       m.put("trouble", "listening is not running");
     else if (!trouble.isEmpty())
@@ -285,6 +308,8 @@ public final class WakeService extends Service {
       m.put("other_recording", true);
     if (running != null && running.ears != null) {
       m.put("since", since / 1000.0);
+      if (running.ears.heardAt > 0)
+        m.put("sound_ms", (double) (SystemClock.elapsedRealtime() - running.ears.heardAt));
       m.put("stretches", (double) running.ears.stretches);
       m.put("recogniser_ms", (double) running.ears.recogniserMs);
     }
@@ -334,33 +359,38 @@ public final class WakeService extends Service {
     main.post(WakeService::deliverPending);
   }
 
-  /** The app's own listen or voice has the audio (on), or has finished. */
-  static void busy(boolean on) {
+  /**
+   * The app's own listen or voice has the audio (on), or has finished. ownAudio: all of it is
+   * recorded in this process, so the ears may keep listening beside it for a busy phrase.
+   */
+  static void busy(boolean on, boolean ownAudio) {
     if (Looper.myLooper() != main.getLooper()) {
-      main.post(() -> busy(on));
+      main.post(() -> busy(on, ownAudio));
       return;
     }
     busy = on;
+    shareable = ownAudio;
     if (on)
       nearMisses.drop();
     main.removeCallbacks(unhold);
     if (running == null || running.ears == null)
       return;
     if (on)
-      running.ears.hold(true);
+      running.ears.hold(true, shareable);
     else
       main.postDelayed(unhold, AFTER_BUSY_MS);
   }
 
   /**
    * A listen of the app's own is about to open the microphone: the ears let go now, and take it
-   * back by themselves if that listen never starts.
+   * back by themselves if that listen never starts. ownAudio: the listen records in this process
+   * (hosted recognition), so the ears may keep listening beside it for a busy phrase.
    */
-  static void stepAside() {
+  static void stepAside(boolean ownAudio) {
     nearMisses.drop();
     if (running == null || running.ears == null)
       return;
-    running.ears.hold(true);
+    running.ears.hold(true, ownAudio);
     main.removeCallbacks(unhold);
     main.postDelayed(unhold, STEP_ASIDE_MS);
   }
@@ -458,8 +488,28 @@ public final class WakeService extends Service {
     }
     channels(this, config);
     since = System.currentTimeMillis();
-    ears = new WakeEars(this, this::heard, WakeService::troubled, this::crowded);
-    ears.hold(busy);
+    ears = new WakeEars(this, new WakeEars.Words() {
+      @Override
+      public void heard(String readings, boolean busy, boolean partial) {
+        WakeService.this.heard(readings, busy, partial);
+      }
+      @Override
+      public boolean carries(String readings, boolean first) {
+        Config c = config;
+        boolean front = inFront && listener != null;
+        return c != null && (PhraseMatch.first(c.phrases, readings, front) != null
+            || (first && PhraseMatch.near(c.phrases, readings, front) != null));
+      }
+      @Override
+      public void noted(Map<String, Object> account) {
+        account.putAll(verdict);
+        verdict = NOT_LOOKED_AT;
+        Config c = config;
+        if (c != null && c.account && listener != null)
+          listener.stretch(account);
+      }
+    }, WakeService::troubled, this::crowded);
+    ears.hold(busy, shareable);
     ears.start();
     getSystemService(NotificationManager.class).cancel(PAUSED);
     if (!trouble.isEmpty()) {
@@ -477,9 +527,13 @@ public final class WakeService extends Service {
     if (ears != null)
       ears.stop();
     ears = null;
+    boolean wanted = running == this && config != null;
     if (running == this)
       running = null;
     elsewhere = false;
+    // Stopped by the system, not by the module: no screen may go on inviting the phrase.
+    if (wanted)
+      troubled("listening is not running");
     super.onDestroy();
   }
 
@@ -488,7 +542,10 @@ public final class WakeService extends Service {
     Config c = config;
     if (c == null || ears == null)
       return;
-    ears.expect(PhraseMatch.forms(c.phrases, inFront && listener != null, 100), c.language, c.alone);
+    boolean front = inFront && listener != null;
+    ears.note(c.account);
+    ears.expect(PhraseMatch.forms(c.phrases, front, 100), c.language, c.alone,
+        !PhraseMatch.busy(c.phrases).isEmpty(), !front && PhraseMatch.sounded(c.phrases));
     getSystemService(NotificationManager.class).notify(NOTICE, notice(c));
   }
 
@@ -509,19 +566,45 @@ public final class WakeService extends Service {
       listener.otherRecording(on);
   }
 
-  /** What one stretch of speech was written down as: one reading a line. */
-  private void heard(String readings) {
+  /** What became of the words last looked at, for the stretch's account (match: matched, near, none or ""). */
+  private Map<String, Object> verdict = NOT_LOOKED_AT;
+  private static final Map<String, Object> NOT_LOOKED_AT = Map.of("match", "", "matched", "", "said", "", "near", "");
+
+  private static Map<String, Object> verdict(String match, PhraseMatch.Hit hit, String near) {
+    return map("match", match, "matched", hit == null ? "" : hit.id, "said", hit == null ? "" : hit.said, "near", near);
+  }
+
+  /**
+   * What one stretch of speech was written down as, one reading a line. busy: the app listened or
+   * spoke during it, so only the phrases marked busy are heard in it. partial: the recogniser's
+   * words so far: only a busy phrase is taken from them, at once, and the rest of the stretch is
+   * given up so that it is not heard twice.
+   */
+  private void heard(String readings, boolean busy, boolean partial) {
     Config c = config;
     if (c == null)
       return;
     boolean front = inFront && listener != null;
+    List<PhraseMatch.Phrase> phrases = busy || partial ? PhraseMatch.busy(c.phrases) : c.phrases;
     // A lab build only: what a test said, so its phrases can be checked. Never the owner's words.
-    if (BuildConfig.LAB)
-      HostLog.d(TAG, "lab readings: " + readings.replace('\n', '|'));
-    PhraseMatch.Hit hit = PhraseMatch.first(c.phrases, readings, front);
-    if (hit != null)
+    if (BuildConfig.LAB && !partial)
+      HostLog.d(TAG, "lab readings" + (busy ? " (busy)" : "") + ": " + readings.replace('\n', '|'));
+    if (phrases.isEmpty())
+      return;
+    PhraseMatch.Hit hit = PhraseMatch.first(phrases, readings, front);
+    if (hit != null || !partial)
+      verdict = verdict(hit != null ? "matched" : "none", hit, "");
+    if (hit != null && partial) {
+      if (BuildConfig.LAB)
+        HostLog.d(TAG, "lab partial hit: " + hit.id + ": " + readings.replace('\n', '|'));
+      if (ears != null)
+        ears.cut();
+      // A partial hit has no sound of its own stretch yet (WakeEars.sound is the last whole one):
+      // no pitch, and the module does not judge whose voice it was.
+      deliver(hit, readings, null);
+    } else if (hit != null)
       checked(hit, readings, ears == null ? null : ears.sound());
-    else
+    else if (!busy && !partial)
       near(c, readings, front);
   }
 
@@ -574,6 +657,9 @@ public final class WakeService extends Service {
         nearMisses.told(miss);
       }
     }
+    String dropped = clip == null ? "no sound of it was kept" : listener == null ? "no module was there to ask"
+        : miss != null && nearMisses.beingHeard() ? "another near miss was still being checked" : "the module could not take it";
+    verdict = verdict("near", found, took ? "asked" : dropped);
     // Nothing to hear, no module to ask, or one already being heard. A lab build says so.
     if (!took && BuildConfig.LAB)
       HostLog.d(TAG, "lab rehear dropped");
@@ -583,14 +669,16 @@ public final class WakeService extends Service {
   private void checked(PhraseMatch.Hit hit, String readings, byte[] sound) {
     // A module may have asked for the stretch's sound, to keep it or to check the phrase against
     // it. Until one does, nothing of the sound is held.
+    // How high the voice was (VoicePitch): the module turns away a phrase another voice said.
+    double[] pitch = sound != null && sound.length > 0 ? VoicePitch.of(sound) : null;
     if (Takes.listens())
-      Takes.stretch(this, hit.id, sound, () -> deliver(hit, readings));
+      Takes.stretch(this, hit.id, sound, () -> deliver(hit, readings, pitch));
     else
-      deliver(hit, readings);
+      deliver(hit, readings, pitch);
   }
 
   /** A registered phrase was heard: the module is told, or the app is brought to the front. */
-  private void deliver(PhraseMatch.Hit hit, String readings) {
+  private void deliver(PhraseMatch.Hit hit, String readings, double[] pitch) {
     if (config == null || running != this)
       return;
     // A phrase was heard: a second hearing still on its way is of older words.
@@ -600,7 +688,19 @@ public final class WakeService extends Service {
     Map<String, Object> ev = map("id", hit.id, "said", hit.said, "rest", hit.rest, "text",
         (end < 0 ? readings : readings.substring(0, end)).trim(), "background", !front, "t",
         SystemClock.elapsedRealtime() / 1000.0);
-    HostLog.i(TAG, "heard a registered phrase: " + hit.id + (front ? "" : " (behind)"));
+    if (pitch != null && pitch[0] > 0) {
+      ev.put("hz", Math.round(pitch[0] * 10) / 10.0);
+      ev.put("voiced", Math.round(pitch[1] * 100) / 100.0);
+    }
+    HostLog.i(TAG, "heard a registered phrase: " + hit.id + (front ? "" : " (behind)")
+        + (pitch != null && pitch[0] > 0 ? " hz=" + Math.round(pitch[0]) : ""));
+    PhraseMatch.Phrase phrase = PhraseMatch.named(config.phrases, hit.id);
+    if (phrase != null && phrase.stay) {
+      // Done where the app is: nothing is brought forward, and nothing waits for the front.
+      if (listener == null || !listener.stay(ev))
+        HostLog.w(TAG, "no module to take " + hit.id + ": dropped");
+      return;
+    }
     // A lab measurement with the screen off: the phrase is logged and nothing is brought forward.
     if (BuildConfig.LAB && new File(getFilesDir(), "lab-wake-quiet").exists())
       return;

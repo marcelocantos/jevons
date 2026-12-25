@@ -85,12 +85,9 @@ func (s *Server) warm(ctx context.Context, device string) {
 	w.minting[device] = true
 	w.mu.Unlock()
 
-	// A device at its cap dictates through the relay: a key made for it
-	// would never leave the Mac, and would cost a key request.
-	seconds := 0
-	if s.liveKeys(device) < maxLiveKeys {
-		seconds = min(maxDictationSeconds, s.secondsLeft())
-	}
+	// No key is made past the day's allowance or the month's Soniox budget:
+	// it could never leave the Mac.
+	seconds := min(maxDictationSeconds, s.secondsLeft())
 	var made *warmKey
 	var err error
 	if seconds >= 1 {
@@ -117,12 +114,14 @@ func (s *Server) warm(ctx context.Context, device string) {
 	w.minting[device] = false
 	if err != nil {
 		// Silent to the host, which asks for its own key at the tap.
+		s.noteSonioxRefusal(err)
 		if _, already := w.failed[device]; !already {
 			log.Printf("voice: warm keys for device %s pause: %v; tried again at most once a minute", device, err)
 		}
 		w.failed[device] = time.Now()
 	} else if made != nil {
 		delete(w.failed, device)
+		s.noteSonioxRefusal(nil)
 	}
 	if made != nil && time.Now().Before(w.likely[device]) {
 		w.keys[device] = made

@@ -5,15 +5,13 @@ package com.canticode.jevons;
 import static com.canticode.jevons.Values.*;
 
 import android.Manifest;
-import android.media.AudioFormat;
-import android.media.AudioRecord;
-import android.media.MediaRecorder;
 import java.util.*;
 
 /**
- * Foreground hosted recognition. Each listen owns its microphone and two in-memory pipes.
+ * Foreground hosted recognition. Each listen reads the app's one microphone ({@link Mic}) and owns
+ * two in-memory pipes.
 
- * <p>The microphone is open only between listen and the end of the session: stop() (the
+ * <p>The listen reads the microphone only between listen and the end of the session: stop() (the
  * module's), the daemon ending it, the app leaving the foreground ({@link #close}), a new
  * module replacing the one that asked, or a failure all close it. Each ends the listen with
  * exactly one final (or one error), except the app leaving and a module swap, which close it
@@ -45,9 +43,16 @@ final class HostedSpeech {
   private VoiceLink pipes;
   private Capture capture;
   boolean live, stopping;
+  /** Start field: this listen takes up where the turn's last one stopped. */
+  static final String CARRIED = "carried";
+  /** How long the microphone is kept for the listen that takes up a stopped one, after its end. */
+  static final long CARRY_MILLIS = 1000;
+  /** A stop that may be taken back (hold): the microphone goes on, and is kept here unsent. */
+  private boolean hold;
+  private Mic.Tap spare;
 
   int recordingSession() {
-    return capture == null || capture.record == null ? -1 : capture.record.getAudioSessionId();
+    return Mic.session;
   }
   String[] heard = {""};
 
@@ -62,15 +67,17 @@ final class HostedSpeech {
   }
 
   /**
-   * One listen's microphone: whether it is still wanted and its recorder. Each listen has its
-   * own, so a reader thread that is still inside {@code read} after Stop can only ever switch
-   * off its own listen's capture, never the next one's.
+   * One listen's reading of the microphone: whether it is still wanted and its reader. Each listen
+   * has its own, so a reader thread that is still inside {@code read} after Stop can only ever
+   * switch off its own listen's capture, never the next one's.
    */
   static final class Capture {
     volatile boolean on = true;
     /** The owner stopped: the tail is being sent, then the link is told (stop). */
     volatile boolean ending;
-    AudioRecord record;
+    /** The tail is sent and nothing reads the microphone any more: it may be kept for the next listen. */
+    volatile boolean drained;
+    Mic.Tap tap;
     PowerMeter.Capture measurement;
   }
 
@@ -157,7 +164,16 @@ final class HostedSpeech {
   }
 
   void listen(Map<String, Object> options) {
+    // carry: the owner was speaking as the last listen's pause ran out. What the microphone has
+    // heard since is this listen's beginning.
+    Mic.Tap carried = null;
+    boolean carry = yes(options.get("carry"));
+    if (carry) {
+      carried = spare;
+      spare = null;
+    }
     close();
+    Mic.Tap from = carried;
     int mine = generation;
     String topic = s(options, "topic");
     // The thread the chat is bound to: the daemon puts the conversation into the brief only
@@ -169,41 +185,80 @@ final class HostedSpeech {
     String dictation = s(options, "session");
     // wait: a hands-free turn nobody has spoken in yet. Nothing is sent until someone does.
     boolean wait = yes(options.get("wait"));
+    // preroll_ms: the owner was already speaking when the module asked (over a reply, or as one
+    // ended): what the microphone heard in that long before now is sent first (Mic's ring).
+    int preroll = (int) Math.max(0, n(options, "preroll_ms", 0));
+    // mend: the module holds a turn's pause while the relay is mended (MendedLink), so the relay
+    // may outlive a restart of the service. A module that does not say so gets the plain relay.
+    boolean mend = yes(options.get("mend"));
     session.requests.permissions(new String[] {Manifest.permission.RECORD_AUDIO}, granted -> {
       // The owner stopped, the app left the foreground, or another listen was asked for while
       // the permission prompt was up: this one does not start.
       // A refusal is a fact whatever has happened to this listen meanwhile: it is always reported.
       if (!granted.contains(Manifest.permission.RECORD_AUDIO)) {
+        letGo(from);
         session.emit("on_speech", map("error", PadSession.DENIED));
         return;
       }
-      if (mine != generation || !session.active || !session.audioAllowed())
+      if (mine != generation || !session.active || !session.audioAllowed()) {
+        letGo(from);
         return;
-      begin(topic, thread, direct, dictation, wait);
+      }
+      begin(topic, thread, direct, dictation, wait, preroll, mend, carry, from);
     });
   }
 
-  private void begin(String topic, String thread, boolean direct, String dictation, boolean wait) {
+  private void begin(String topic, String thread, boolean direct, String dictation, boolean wait,
+      int preroll, boolean mend, boolean carry, Mic.Tap carried) {
     int mine = ++generation;
     live = true;
+    hold = false;
     stopping = false;
     linkStopped = false;
     heard = new String[] {""};
+    // The pitch of what is sent, against the words' times: the module judges whose they are.
+    VoicePitch.Timeline timeline = new VoicePitch.Timeline();
+    times = timeline;
     asked = System.nanoTime();
     firstWords = 0;
     java.util.function.Consumer<String> receive = text -> step(mine, () -> message(mine, text));
     Runnable gone = () -> step(mine, () -> lost(mine));
     String id = dictation.isEmpty() ? UUID.randomUUID().toString() : dictation;
-    java.util.function.Function<java.util.function.Consumer<String>, VoiceLink> make = got -> direct
-        ? new DirectRecognition(session, ahead, id, got, why -> step(mine, () -> lostDirect(mine, why)),
-            () -> new VoicePipes(session, got, gone))
-        : new VoicePipes(session, got, gone);
+    // A link to the provider, or through the Mac. Either is made again when it goes, with the audio
+    // kept, when the module asked (mend).
+    MendedLink.Maker plain = (r, f) -> {
+      if (!direct)
+        return new VoicePipes(session, r, f);
+      DirectRecognition d = new DirectRecognition(session, ahead, id, r, why -> {
+        HostLog.i("Jevons", "voice: the direct link ended: " + why);
+        f.run();
+      }, () -> new VoicePipes(session, r, f));
+      d.kept = mend;
+      return d;
+    };
+    java.util.function.Function<java.util.function.Consumer<String>, VoiceLink> make = got -> timeline.measured(mend
+        ? new MendedLink(plain, got, gone,
+            on -> step(mine, () -> mending(mine, on)), (task, delay) -> session.main.postDelayed(task, delay),
+            android.os.SystemClock::elapsedRealtime)
+        : plain.make(got, gone));
     pipes = wait ? new WaitingLink(room, make, receive, open -> opening(mine, open)) : make.apply(receive);
     if (wait)
       HostLog.i("Jevons", "voice: hands-free waits for a voice; nothing is sent");
-    pipes.start(startFields(topic, thread));
-    startCapture(mine, pipes);
+    Map<String, Object> fields = startFields(topic, thread);
+    if (carried != null && carried.ended())
+      carried = null; // its microphone closed meanwhile: a new one opens
+    if (carry)
+      fields.put(CARRIED, true);
+    if (carried != null) {
+      // Its first audio is already past, so it goes faster, as after a wait.
+      fields.put(WaitingLink.WAITED, true);
+    }
+    pipes.start(fields);
+    startCapture(mine, pipes, preroll, carried);
   }
+  /** This listen's pitch and word times; null before the first listen. */
+  private VoicePitch.Timeline times;
+
   /** What the waits have learnt of the noise around, from one listen to the next. */
   private final WaitingLink.Room room = new WaitingLink.Room();
 
@@ -266,46 +321,47 @@ final class HostedSpeech {
     return mine == generation && live && !stopping;
   }
 
-  private void startCapture(int mine, VoiceLink out) {
-    if (!mayOpenMicrophone(mine, generation, live, stopping))
+  private static void letGo(Mic.Tap tap) {
+    if (tap != null)
+      tap.close();
+  }
+
+  /** The microphone kept for a listen that takes up the last one: nobody took it, or nobody will. */
+  private void dropSpare() {
+    Mic.Tap tap = spare;
+    spare = null;
+    letGo(tap);
+  }
+
+  private void startCapture(int mine, VoiceLink out, int preroll, Mic.Tap carried) {
+    if (!mayOpenMicrophone(mine, generation, live, stopping)) {
+      letGo(carried);
       return;
-    byte[] injected = labAudio();
-    AudioRecord r = null;
-    if (injected == null) {
-      int minimum = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
-          AudioFormat.ENCODING_PCM_16BIT);
-      int size = Math.max(minimum, FRAME_BYTES * 4);
-      try {
-        r = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, size);
-      } catch (SecurityException | IllegalArgumentException problem) {
-        finish(mine, map("error", PadSession.DENIED));
-        return;
-      }
-      if (r.getState() != AudioRecord.STATE_INITIALIZED) {
-        r.release();
-        finish(mine, map("error", PadSession.UNAVAILABLE));
-        return;
-      }
-      try {
-        r.startRecording();
-      } catch (IllegalStateException problem) {
-        // Another app holds the microphone, or the recorder went away since it was made.
-        r.release();
-        finish(mine, map("error", PadSession.UNAVAILABLE));
+    }
+    // A lab build: a listen hears the test's file from its start, unless it takes up what the
+    // microphone was already hearing (the lab's file of an interruption, Mic.Lab).
+    byte[] injected = carried != null || preroll > 0 && session.mic.labPlaying() ? null : labAudio();
+    Mic.Tap tap = carried;
+    if (injected == null && tap == null) {
+      tap = session.mic.open(preroll);
+      if (tap == null) {
+        finish(mine, map("error", session.mic.problem));
         return;
       }
     }
     Capture mineCapture = new Capture();
-    mineCapture.record = r;
+    mineCapture.tap = tap;
     if (BuildConfig.LAB && session.backgroundAudio())
-      mineCapture.measurement = PowerMeter.Capture.start(r != null);
+      mineCapture.measurement = PowerMeter.Capture.start(tap != null && tap.real);
     capture = mineCapture;
     session.busyState.capturing(true);
-    // The microphone is open: only now is the owner being listened to.
-    session.emit("on_speech", map("started", true));
-    final AudioRecord live = r;
-    Source source = injected != null ? new Replay(injected, () -> mineCapture.on) : live::read;
+    // The listen has the microphone: only now is the owner being listened to.
+    // preroll_ms: how much of what was heard before it this listen sends first (the module logs it).
+    int before = tap == null ? 0 : tap.prerollMs;
+    if (before > 0)
+      HostLog.i("Jevons", "voice: the listen begins with ms=" + before + " of what the microphone had heard");
+    session.emit("on_speech", before > 0 ? map("started", true, "preroll_ms", before) : map("started", true));
+    Source source = injected != null ? new Replay(injected, () -> mineCapture.on) : tap;
     if (BuildConfig.LAB && injected != null) {
       // A long locked listen takes new fixture sound without reopening the mic.
       java.io.File next = new java.io.File(session.context.getFilesDir(), "lab-next.pcm");
@@ -334,6 +390,7 @@ final class HostedSpeech {
         step(mine, () -> readFailed(mine));
       } else if (mineCapture.ending && mineCapture.on) {
         // The tail is sent: only now does the link hear the stop.
+        mineCapture.drained = true;
         step(mine, () -> stopLink(mine));
       }
     }, "hosted-recognition-capture");
@@ -394,7 +451,7 @@ final class HostedSpeech {
     }
   }
 
-  /** Where a capture thread reads audio from: AudioRecord.read. */
+  /** Where a capture thread reads audio from: as AudioRecord.read. */
   interface Source {
     int read(byte[] buffer, int offset, int length);
   }
@@ -477,8 +534,40 @@ final class HostedSpeech {
     }
   }
 
+  /** How often, and how many times, a microphone that went is opened again before the listen fails. */
+  private static final long REOPEN_MILLIS = 300;
+  private static final int REOPENS = 15;
+
+  /**
+   * The microphone went under the listen (the sound moved to or from the car): it is opened again,
+   * and the listen goes on over the same link.
+   */
   private void readFailed(int mine) {
-    finish(mine, map("error", READ_FAILED));
+    if (mine != generation || !live)
+      return;
+    if (stopping) {
+      stopLink(mine);
+      return;
+    }
+    HostLog.i("Jevons", "voice: the microphone went mid-dictation; opened again");
+    stopCapture();
+    reopen(mine, REOPENS);
+  }
+
+  private void reopen(int mine, int tries) {
+    if (mine != generation || !live)
+      return;
+    if (stopping) {
+      stopLink(mine);
+      return;
+    }
+    Mic.Tap tap = session.mic.open(0);
+    if (tap != null)
+      startCapture(mine, pipes, 0, tap);
+    else if (tries > 0)
+      session.main.postDelayed(guarded(() -> reopen(mine, tries - 1), problem -> failed(mine, problem)), REOPEN_MILLIS);
+    else
+      finish(mine, map("error", READ_FAILED));
   }
 
   /** What the module is told when the microphone fails mid-listen. */
@@ -487,7 +576,12 @@ final class HostedSpeech {
   static final String FELL_BEHIND = "hosted: the voice connection fell behind, so the dictation stopped";
 
   private void levelHeard(int mine, double level) {
-    if (mine != generation || !live || stopping || session.vm == null || !session.vm.defines("on_level"))
+    if (mine != generation || !live || stopping)
+      return;
+    session.loudness.heard(level, android.os.SystemClock.uptimeMillis());
+    if (BuildConfig.LAB)
+      HostLog.i("Jevons", "lab level=" + level);
+    if (session.vm == null || !session.vm.defines("on_level"))
       return;
     session.call("on_level", map("level", level));
   }
@@ -496,13 +590,21 @@ final class HostedSpeech {
     if (mine != generation || !live)
       return;
     Outcome outcome;
+    VoicePitch.Timeline timeline = times;
     try {
-      outcome = handle(obj(decode(text)), heard);
+      Map<String, Object> m = obj(decode(text));
+      if (timeline != null && "text".equals(s(m, "type")))
+        timeline.take(m);
+      outcome = handle(m, heard);
     } catch (Exception problem) {
       lost(mine);
       return;
     }
     Map<String, Object> event = outcome.event();
+    // The words as spans of speech with the pitch heard in each (VoicePitch): the module keeps
+    // only the owner's (owner.luau).
+    if (event != null && event.containsKey("text") && timeline != null && timeline.any())
+      event.put("spans", timeline.spans());
     if (event != null) {
       // The direct link was not made and the relay stood in: the module shows why.
       DirectRecognition direct = direct();
@@ -531,24 +633,22 @@ final class HostedSpeech {
       session.emit("on_speech", event);
   }
 
+  /** The relay went and is being dialled again (on), or is back (off): the module holds its pause meanwhile. */
+  private void mending(int mine, boolean on) {
+    if (mine != generation || !live)
+      return;
+    HostLog.i("Jevons", on ? "voice: link lost mid-dictation, mending" : "voice: link mended");
+    // The mended relay times its words from where it took up: they no longer line up with the
+    // pitch measured here, so no span from now on has one (and the module keeps it).
+    if (on && times != null)
+      times.untimed();
+    session.emit("on_speech", map("mending", on));
+  }
+
   private void lost(int mine) {
     if (mine != generation || !live)
       return;
     finish(mine, map("error", stopping ? UNFINISHED : "hosted: the Mac could not be reached for hosted recognition"));
-  }
-
-  /** The direct link failed after its stream opened: the listen ends with the owner's words for why. */
-  private void lostDirect(int mine, String why) {
-    if (mine != generation || !live)
-      return;
-    Map<String, Object> event = map("error", "hosted: " + why, "engine", "direct");
-    DirectRecognition d = direct();
-    if (d != null) {
-      // The audio already sent still counts against the day's allowance.
-      event.put("session", d.session());
-      event.put("seconds", d.seconds());
-    }
-    finish(mine, event);
   }
 
   /** When the listen was asked for, its first words came, and the owner stopped: for the timing log. */
@@ -559,6 +659,16 @@ final class HostedSpeech {
 
   /** The owner is done: no more audio, and the daemon sends the rest. */
   void stop() {
+    stop(false);
+  }
+
+  /**
+   * keep: the pause ended it, not the owner, so it may be taken back (listen {carry}). The
+   * microphone goes on after the tail, and what it hears is kept here, sent to nobody, until
+   * the next listen takes it or the turn is over.
+   */
+  void stop(boolean keep) {
+    hold = keep && live && !stopping;
     if (!live) {
       generation++; // a listen still asking for the microphone does not start
       return;
@@ -586,14 +696,31 @@ final class HostedSpeech {
     if (mine != generation || !live || !stopping || linkStopped)
       return;
     linkStopped = true;
+    Capture c = capture;
+    if (hold && c != null && c.tap != null && c.drained) {
+      dropSpare();
+      spare = c.tap;
+      c.tap = null;
+    }
     stopCapture();
     pipes.stop();
-    // No end from the daemon in time: the last words are not known, so this is no final.
+    awaitEnd(mine, STOP_GRACE_MILLIS
+        + DirectRecognition.MAX_REPLAY * 2 * DirectRecognition.FRAME_DELAY_MS);
+  }
+
+  /**
+   * No end from the daemon in time: the last words are not known, so this is no final. While the
+   * relay is being mended (MendedLink) the stop is still on its way: the wait starts again.
+   */
+  private void awaitEnd(int mine, long delay) {
     session.main.postDelayed(guarded(() -> {
-      if (mine == generation && live && stopping)
+      if (mine != generation || !live || !stopping)
+        return;
+      if (pipes != null && pipes.mending())
+        awaitEnd(mine, STOP_GRACE_MILLIS);
+      else
         finish(mine, map("error", UNFINISHED));
-    }, problem -> failed(mine, problem)), STOP_GRACE_MILLIS
-        + (DirectRecognition.MAX_WAITING + DirectRecognition.MAX_REPLAY) * DirectRecognition.FRAME_DELAY_MS);
+    }, problem -> failed(mine, problem)), delay);
   }
 
   /** Ends the listen and tells the module once. */
@@ -601,10 +728,19 @@ final class HostedSpeech {
     if (mine != generation)
       return;
     boolean wasLive = live;
+    Mic.Tap kept = spare;
+    spare = null;
     close();
+    spare = kept;
     if (wasLive && event != null) {
       session.emit("on_speech", event);
     }
+    if (kept != null)
+      // The module says at once whether it listens on; the listen itself comes in a later step.
+      session.main.postDelayed(() -> {
+        if (spare == kept)
+          dropSpare();
+      }, CARRY_MILLIS);
   }
 
   private void stopCapture() {
@@ -613,18 +749,13 @@ final class HostedSpeech {
     if (c == null)
       return;
     session.busyState.capturing(false);
+    session.loudness.ended();
     if (c.measurement != null) c.measurement.finish();
     c.on = false;
-    AudioRecord r = c.record;
-    c.record = null;
-    if (r != null) {
-      try {
-        r.stop();
-      } catch (IllegalStateException ignored) {
-        // Not recording.
-      }
-      r.release();
-    }
+    Mic.Tap tap = c.tap;
+    c.tap = null;
+    if (tap != null)
+      tap.close();
   }
 
   /**
@@ -636,7 +767,9 @@ final class HostedSpeech {
     live = false;
     stopping = false;
     linkStopped = false;
+    hold = false;
     stopCapture();
+    dropSpare();
     if (pipes != null)
       pipes.close();
     pipes = null;

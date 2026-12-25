@@ -100,7 +100,7 @@ const problems = (tree) => [...labelProblems(tree), ...decisionProblems(tree), .
 const logs = []
 const host = (name, args) => { if (name === 'log') { logs.push(String(args[0])); return null } return null }
 const mini = {
-  theme: all.theme, icons: all.icons, buttons: all.buttons, decide: all.decide,
+  theme: all.theme, icons: all.icons, buttons: all.buttons, phrase: all.phrase, decide: all.decide,
   main: `local icons = require("icons")
 local decide = require("decide")
 local app = {}
@@ -148,7 +148,7 @@ await check('a button with nothing written on it shows its id and the log names 
 })
 
 await check('a button whose visible words are drawn in its content speaks those words, not its id', () => {
-  const caption = 'Dictation lost its connection. Some words may be missing. Check the draft, then tap Send.'
+  const caption = 'Hands-free paused: another app is using the microphone. It goes on by itself when that is over.'
   const other = 'Working…'
   const out = resolve({ type: 'vstack', children: [
     { type: 'button', id: 'voice.quiet', style: 'plain', content: { type: 'text', id: 'voiceStatus', text: caption } },
@@ -165,6 +165,47 @@ await check('a button whose visible words are drawn in its content speaks those 
   assert.equal(out.children[2].label, 'chat gear', 'artwork with no words still takes the id')
   assert.equal(out.children[3].label, 'Close', 'an explicit label is not replaced by the drawn text')
   assert.deepEqual(problems(out), [])
+})
+
+await check('a button that may ask for a fingerprint is drawn with a mark in its corner, and takes no more room', () => {
+  const out = resolve({ type: 'vstack', children: [
+    { type: 'hstack', children: [
+      { type: 'button', id: 'go', title: 'Send with fingerprint', style: 'prominent', fingerprint: true, max_width: 'infinity' },
+      { type: 'button', id: 'no', title: "Don't send", role: 'destructive', max_width: 'infinity' },
+    ] },
+    // Stacked buttons that decide are put in a row by buttons.luau, then marked.
+    { type: 'vstack', spacing: 4, children: [
+      { type: 'button', id: 'ok', title: 'Approve', style: 'prominent', fingerprint: true },
+      { type: 'button', id: 'refuse', title: 'Refuse', role: 'destructive' },
+    ] },
+    { type: 'button', id: 'run', title: 'Run on Mac', fingerprint: true, disabled: true },
+  ] })
+  const found = {}
+  const look = (n) => {
+    if (Array.isArray(n)) return n.forEach(look)
+    if (!n || typeof n !== 'object') return
+    if (n.type === 'zstack' && n.id?.endsWith('.marked')) found[n.children[0].id] = n
+    Object.values(n).forEach(look)
+  }
+  look(out)
+  assert.deepEqual(Object.keys(found).sort(), ['go', 'ok', 'run'])
+  const stacked = out.children[1].children
+  assert.equal(stacked.length, 1, 'the two that decide are still put in one row')
+  assert.equal(stacked[0].type, 'hstack')
+  const [button, mark] = found.go.children
+  assert.equal(button.title, 'Send with fingerprint')
+  assert.equal(found.go.max_width, 'infinity', 'it keeps its share of the row')
+  assert.equal(mark.frame_align, 'topTrailing')
+  assert.equal(mark.passthrough, true, 'a tap on the mark presses the button')
+  assert.equal(mark.children[0].type, 'drawing')
+  assert.ok(found.run.children[1].opacity < 1, 'the mark dims with a disabled button')
+  assert.equal(labelProblems(out).length, 0)
+})
+
+await check('only stepup.luau asks the host for a fingerprint, so every such control goes through stepup.button', () => {
+  for (const [name, text] of Object.entries(all)) {
+    if (name !== 'stepup') assert.doesNotMatch(text, /[.]step_up_sign\(|h\.step_up_sign|host\.authenticate|[.]authenticate\(/, `${name} asks for a fingerprint past stepup.button`)
+  }
 })
 
 await check('a button made of artwork alone carries a label, and one with words keeps its own', () => {
@@ -209,6 +250,22 @@ await check('a prominent button in a section row keeps words you can read', () =
   const red = resolve({ type: 'section', children: [{ type: 'button', id: 'd', title: 'Decline', style: 'prominent', role: 'destructive' }] })
   assert.equal(red.children[0].role, 'destructive')
   assert.equal(red.children[0].style, 'prominent', 'destructive ink is already readable')
+})
+
+await check('an icon button gets the tile unless it states its own surface, and then it is drawn on that alone', () => {
+  const [tile, round] = resolve({ type: 'hstack', children: [
+    { type: 'button', id: 't', icon: 'send', label: 'Send' },
+    { type: 'button', id: 'r', icon: 'chevron', label: 'Down', tint: '#FFFFFF', width: 48, height: 48, corner: 24, background: 'accent', shadow: { radius: 6 } },
+  ] }).children
+  assert.deepEqual([tile.width, tile.height, tile.corner], [44, 44, 13], 'the tile every icon button has')
+  assert.notEqual(tile.background, undefined)
+  // The scroll-to-bottom circle: a second surface (the tile) over its own showed the fill round the
+  // tile's edge as four arcs, and the tile's dark ink was drawn on the accent.
+  assert.deepEqual([round.width, round.height, round.corner, round.background], [48, 48, 24, 'accent'], 'its own size, corner and fill, kept')
+  assert.deepEqual(round.shadow, { radius: 6 }, 'and its shadow')
+  assert.equal(round.content.type, 'drawing')
+  assert.equal(JSON.stringify(round.content.ops).includes('#FFFFFF'), true, 'its chevron is white, as it said')
+  assert.equal(round.color, '#FFFFFF')
 })
 
 await check('two outcomes in a section sit side by side, 16 apart, each taking half', () => {

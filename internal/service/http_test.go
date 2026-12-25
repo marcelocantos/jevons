@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 type client struct {
@@ -121,21 +122,23 @@ func TestIsolatedJourney(t *testing.T) {
 	c.token = result.Token
 	c.call("GET", "status", nil, 200)
 	chat := clientLink(t, chatDDL, false)
-	device := clientLink(t, deviceDDL, true)
+	device := clientLink(t, deviceDDL+"\n"+ownerMessageDDL, true)
 	c.sync("chat", chat)
-	if !strings.Contains(chat.scalar(t, "SELECT value FROM conversation"), "Riverside") {
+	if !strings.Contains(chatPage(t, chat), "Riverside") {
 		t.Fatal("missing seed")
 	}
-	for i, expected := range []string{"503", "200", "200"} {
-		device.write(t, "DELETE FROM pad_state")
-		device.write(t, "INSERT INTO pad_state(pad_id,key,value,at) VALUES('client',?,?,1)", []string{"request/a", "request/b", "request/c"}[i], `{"method":"POST","path":"/v1/thread/send","body":{"text":"Please keep both routes","key":"once","thread":"mac-lab"}}`)
+	// The lab turns the first send away (503): the message is not refused for
+	// it, and lands once, however many exchanges follow.
+	device.write(t, "INSERT INTO owner_message(id,thread_id,text,written_at) VALUES('once','mac-lab','Please keep both routes',?)", time.Now().UnixMilli())
+	for i, expected := range []string{"landed", "landed", "landed"} {
 		c.sync("device", device)
 		c.sync("chat", chat)
-		if got := chat.scalar(t, "SELECT CAST(status AS TEXT) FROM ack"); got != expected {
-			t.Fatalf("got status %s expected %s", got, expected)
+		got := chat.scalar(t, "SELECT CASE WHEN t3_message_id != '' THEN 'landed' WHEN refused != '' THEN 'refused' ELSE 'waiting' END FROM landing WHERE owner_message='once'")
+		if got != expected {
+			t.Fatalf("exchange %d: %s, expected %s", i, got, expected)
 		}
 	}
-	if strings.Count(chat.scalar(t, "SELECT value FROM conversation"), "Please keep both routes") != 1 {
+	if strings.Count(chatPage(t, chat), "Please keep both routes") != 1 {
 		t.Fatal("duplicate send")
 	}
 	mic := clientLink(t, micDDL, true)
@@ -219,7 +222,7 @@ func TestInitialSyncCanRecover(t *testing.T) {
 	c.sync("device", clientLink(t, deviceDDL, true))
 	chat := clientLink(t, chatDDL, false)
 	c.sync("chat", chat)
-	if !strings.Contains(chat.scalar(t, "SELECT value FROM conversation"), "Riverside") {
+	if !strings.Contains(chatPage(t, chat), "Riverside") {
 		t.Fatal("lost conversation after recovery")
 	}
 }

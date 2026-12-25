@@ -11,301 +11,18 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import { createVM } from '../app/vm.js'
-import { deviceFacts, threadRows } from './replica.mjs'
 import { SPEECH_NOTICE, shownWords } from './speech_notice.mjs'
+import { COMMANDS_ON_SCREEN, modules, pad, page, source } from './voice_pad.mjs'
 
-const source = (name) => readFileSync(new URL(`../../padmod/bundle/${name}.luau`, import.meta.url), 'utf8')
-const modules = (caps) => ({
-  exchange: "return { request = host.request }",
-  compose: source('compose'),
-  facts: source('facts'),
-  chat: source('chat'),
-  reactions: source('reactions'),
-  theme: source('theme'),
-  chat_events: source('chat_events'),
-  ears: source('ears'),
-  liveloc: source('liveloc'),
-  phrase: source('phrase'),
-  nearhome: source('nearhome'),
-  nearing: source('nearing'),
-  crop: source('crop'),
-  car: source('car'),
-  system: 'return {}',
-  clock: source('clock'),
-  turn: source('turn'),
-  doubts: source('doubts'),
-  shown: source('shown'),
-  json: source('json'),
-  transcript: source('transcript'),
-  voice: source('voice'),
-  soundturn: source('soundturn'),
-  sounds: source('sounds'),
-  picture: source('picture'),
-  overlay: source('overlay'),
-  decide: source('decide'),
-  markdown: source('markdown'),
-  links: source('links'),
-  // The pinned topics have their own test (topics_test.mjs).
-  // Its refresh gives the chat one topic whose title is not boring, so the hints can be seen to leave it out.
-  topics: 'local T = {} function T.refresh(c) c.topics = c.topics or { list = { { id = "k", title = "Rotate key a8Kd92LmQx71ZpT4" } } } end function T.strip() return {} end function T.attach() end function T.step() end function T.export() return {} end function T.import() end function T.selected() return nil end function T.sent() end function T.caption() return { type = "text", text = "" } end function T.action() return false end return T',
-  state: `local S = { chat = nil, read_only = false }
-function S.show_toast(message) S.toast = message end
-local caps = { ${caps.map((c) => `${c} = true`).join(', ')} }
-function S.can(name) return caps[name] == true end
-return S`,
-  pairing: 'local P = {} function P.paired() return true end function P.open() end function P.interrupted() end return P',
-  main: `
-local S = require("state")
-local chat = require("chat")
-local voice = require("voice")
-local app = require("chat_events")
-function app.inject()
-    local turn = require("turn")
-    turn.on("hear", function()
-        host.listen({})
-        voice.on_speech({text = "never sent", final = true})
-        error("injected handler failure")
-    end)
-end
-function app.jevons() S.app_cli = "jevons" end
-function app.open() chat.open() end
--- Exercise the section alongside the chat in this module harness. The app
--- suite drives the real sheet, its navigation and its two entry points.
-local settings, picking = false, false
-function app.act(id, v)
-    if id == "voice.settings" then
-        settings, picking = not settings, false
-        if settings then voice.refresh_settings() end
-        return true
-    elseif id == "voice.voices" or id == "voice.voices.back" then
-        picking = id == "voice.voices"
-    end
-    return chat.action(id, v)
-end
-function app.state() return S.chat end
-function app.sheet() return { sheet = chat.sheet(), speaker = voice.speaker(true), section = if settings then voice.settings_view(picking) else nil } end
-function app.car(on, connected) S.in_car, S.car_connected = on, connected end
-function app.disconnected() S.mac_unreachable = true end
-function app.reconnected() S.mac_unreachable = false voice.reconnected() end
-function app.imminent() voice.on_system({name="com.canticode.jevons.ACTION_UPDATE_IMMINENT"}) end
-function app.speech(ev) voice.on_speech(ev) end
-function app.corrected(text) return voice.corrected(text) end
-function app.key(ev) voice.on_hardware_key(ev) end
-function app.spoken(text) return voice.spoken_form(text) end
-function app.marked() local n = 0 for _, m in S.chat.messages do if voice.spoken(m) then n += 1 end end return n end
-function app.lifecycle(l) S.lifecycle = l voice.on_lifecycle(l) chat.on_lifecycle(l) end
-function app.abandon() voice.abandon(S.chat) end
-function app.rebind(id) S.chat.thread_id = id end
-function app.listening() return voice.listening() end
-function app.busy() return voice.busy() or chat.busy() end
-function app.toast() return S.toast end
-function app.fresh_module() require("doubts").reset() end
-function app.doubted(text, doubts) return require("doubts").doubted(text, doubts) end
-function app.level(ev) voice.on_level(ev) end
-function app.runs(active, by_id) S.chat.active_run = active for _, m in S.chat.messages do if by_id and by_id[m.id] then m.run = by_id[m.id] end end end
-function app.landed() chat.on_chat() end
--- Whether something is under way, judged from the chat's and the voice's own state, not by
--- chat.in_motion (which is what this checks): a reply being written or a send on its way, a
--- turn, a reply being said, hands-free waiting to listen again, or (setting, from the
--- harness's own record of the requests) a setting the daemon has still to take.
-function app.motion(setting)
-	local c = S.chat
-	if c == nil or (S.lifecycle ~= nil and S.lifecycle ~= "active") then return false end
-	if c.running or setting then return true end
-	for _, m in c.messages do if m.live or m.pending then return true end end
-	return voice.busy() or (type(c.voice) == "table" and c.voice.sticky == true)
-end
-function app.readTimer() return S.chat and S.chat.timer end
-function app.due() local at = require("clock").next_due() return if at then at - require("clock").uptime() else nil end
-function app.alert() require('soundturn').alert('t', require('sounds').resolve('three'), true) end
-function app.backlog(p) voice.set_backlog(p) end
-function app.cap(n) S.voice_backlog_cap = n end
-function app.yield() return voice.yield("another app took the sound") end
-function app.phase() return voice.phase() end
-function app.restore(s) S.chat = nil chat.restore(s) end
-function app.save() return chat.save() end
-return app`,
-})
-function timedChoice(body) {
-  const { at, ...choice } = body
-  assert.ok(Number.isSafeInteger(at) && at > 0)
-  return choice
-}
+// The Mac's Unix time, which a status's back_at is read against: the pad's wall clock, not its uptime
+// (the host's now(), which the tests move by clock.t, and which a back_at is never compared with).
+const wallNow = () => Math.floor(Date.now() / 1000)
 
-const HOSTS = ['background_audio', 'tone', 'pad_state', 'request', 'after', 'cancel', 'listen', 'stop_listening', 'speak', 'stop_speaking', 'event', 'pref', 'set_pref', 'haptic', 'play_audio', 'stop_audio', 'voices', 'now', 'capture_keys', 'adjust_volume', 'field', 'request_id', 'invalidate', 'prepare_listen']
-
-// The device database (facts.luau) is in memory, as h.device; opts.device shares another pad's. A message the
-// owner sends is a row of it, seen among the requests as ['ROW', 'owner_message', {text, key, thread, spoken}]:
-// answering it is the service writing where it landed.
-// What the service says in place of a reply it will not read out (voice.OnScreen).
-const ON_SCREEN = 'My reply is on the screen.'
-const daemonSays = (vm, text) => vm.call('spoken', text) || (/[^\s·]/.test(text) ? ON_SCREEN : '')
-
-async function pad(caps, prefs = {}, opts = {}) {
-  const facts = deviceFacts((message, settle) => calls.request.push(['ROW', 'owner_message', message, settle]), opts.device?.prepare ? opts.device : undefined)
-  const device = facts.db, rows = facts.query
-  const calls = { background_audio: [], tone: [], pad_state: [], request: [], words: [], after: [], listen: [], stop_listening: [], speak: [], stop_speaking: [], event: [], haptic: [], play_audio: [], stop_audio: [], voices: [], capture_keys: [], adjust_volume: [], field: [], invalidate: [], prepare_listen: [] }
-  const clock = { t: 100, ids: 0 }
-  // hooks.stop runs inside host.stop_listening: a host that answers the stop before it returns.
-  const hooks = {}
-  const pendingWords = []
-  const daemonWords = { text: undefined }
-  // The agent replies the pad has been served, by id, so the daemon can answer for them.
-  const served = new Map()
-  const remember = (v) => {
-    if (v && typeof v === 'object' && Array.isArray(v.messages)) {
-      for (const m of v.messages) if (m && m.from === 'agent' && typeof m.id === 'string') served.set(m.id, String(m.text ?? ''))
-    }
-  }
-  const host = (name, args) => {
-    if (name === 'pad_state') { calls.pad_state.push(args); return true }
-    if (name === 'now') return clock.t
-    if (name === 'request_id') return 'dictation-' + (++clock.ids)
-    // The spoken form of a reply (🎯T160) is asked of the daemon before the device speaks it.
-    // It is answered after each call into the VM (never inside one): by default the daemon
-    // answers with the reply's spoken form, or ON_SCREEN when it has none, as the service does; daemonWords.text(body) ->
-    // string answers with other words, and daemonWords.text = null makes it not answer.
-    if (name === 'request' && args[1] === '/v1/speech/words') { calls.words.push(args); pendingWords.push(args); return null }
-    if (name === 'pref') return prefs[args[0]] ?? null
-    if (name === 'set_pref') { prefs[args[0]] = args[1]; return null }
-    if (name === 'device_schema' && hooks.schema) return hooks.schema(...args)
-    if (name === 'chat_info') return { state: 'live', seq: 1 }
-    if (facts.host[name]) return facts.host[name](...args)
-    // host.background_audio() asks what the host holds: the grant stays from a notice
-    // given until a nil lets it go.
-    if (name === 'background_audio' && args.length === 0) {
-      const last = calls.background_audio.at(-1)
-      return { held: !!(last && last[0]) && !opts.refuseBackground, interrupted: false }
-    }
-    calls[name]?.push(args)
-    if (name === 'background_audio') return !!args[0] && !opts.refuseBackground
-    if (name === 'stop_listening' && hooks.stop) hooks.stop()
-    if (name === 'after') return calls.after.length
-    if (name === 'cancel') { calls.after[args[0] - 1] = null; return null }
-    if (name in calls) return null
-    throw new Error('unexpected host.' + name)
-  }
-  const vm = await createVM({ hostNames: [...HOSTS, 'chat_info', ...facts.names], host, variant: 'wasm' })
-  vm.load(modules(caps), 'main')
-  const call = vm.call.bind(vm)
-  for (const how of ['call', 'invoke']) {
-    const raw = vm[how].bind(vm)
-    vm[how] = (...a) => {
-      a.forEach(remember)
-      const landing = typeof a[0] === 'function'
-      if (landing) a[0](...a.slice(1))
-      const result = landing ? call('landed') : raw(...a)
-      while (pendingWords.length) {
-        const ask = pendingWords.shift()
-        const words = daemonWords.text === undefined
-          ? daemonSays(vm, served.get(ask[2].message) ?? '')
-          : daemonWords.text && daemonWords.text(ask[2])
-        if (words) vm.invoke(ask[3], true, { text: words }, 200)
-        else vm.invoke(ask[3], false, daemonWords.status ? 'No spoken paragraph.' : 'the daemon did not answer', daemonWords.status ?? 0)
-      }
-      return result
-    }
-  }
-  // A setting written to the daemon stays to be taken until its newest write is answered with
-  // success or refused (4xx); one that failed goes again with the next read. Judged from the
-  // requests and their answers here, not from the voice's own record (V.dirty).
-  const taken = new Set()
-  {
-    const raw = vm.invoke.bind(vm)
-    vm.invoke = (ref, ok, res, status, ...rest) => {
-      if (typeof ref !== 'function' && (ok === true || (typeof status === 'number' && status >= 400 && status < 500))) taken.add(ref)
-      return raw(ref, ok, res, status, ...rest)
-    }
-  }
-  const settingUntaken = () => {
-    const newest = new Map()
-    for (const r of calls.request) if (r[0] === 'POST' && r[1] === '/v1/voice/settings') newest.set(r[2]?.setting, r[3])
-    for (const ref of newest.values()) if (!taken.has(ref)) return true
-    return false
-  }
-  // The thread is the service's rows (replica.mjs). These journeys were written as reads of it, each
-  // answered with a page: a read is kept among the requests as a marker (READ), so that a journey
-  // still says where in the order of things the thread changed, and answering one writes the page's
-  // rows and tells the app the replica changed. A read answered with a failure is a replica that
-  // cannot be read.
-  const READ = Symbol('the thread, as of now')
-  const reached = new Set()
-  const tell = threadRows(facts.replica, () => vm.call('landed'))
-  const reading = () => { calls.request.push(['GET', '/v1/thread', undefined, READ]) }
-  {
-    const raw = vm.call.bind(vm)
-    vm.call = (name, ...a) => {
-      const result = raw(name, ...a)
-      if (name === 'open' || name === 'restore') reading()
-      return result
-    }
-  }
-  const answer = (i, ...r) => {
-    if (calls.request[i][3] !== READ) return vm.invoke(calls.request[i][3], ...r)
-    const [ok, body] = r
-    remember(body)
-    if (!ok || typeof body !== 'object' || body.configured !== true) return tell(ok ? body : 'not a page')
-    // (A page said how far the thread reached, `next`, whether or not it brought the message there:
-    // the thread's rows reach as far by holding one, here something the chat does not show.)
-    for (const m of body.messages ?? []) reached.add(body.thread_id + ':' + m.position)
-    const messages = [...(body.messages ?? [])]
-    if (typeof body.next === 'number' && body.next >= 0 && !reached.has(body.thread_id + ':' + body.next)) {
-      reached.add(body.thread_id + ':' + body.next)
-      messages.push({ id: 'reach-' + body.next, position: body.next, from: 'other', text: 'Something the chat does not show.' })
-    }
-    return tell({ ...body, messages })
-  }
-  // Fires the newest timer whose delay is `seconds`: 1 is the thread read, 2 the silence.
-  // A chat with nothing under way reads on a change, or at its next moment due or its 30 s
-  // backstop, not every second (chat.luau, next_read). So for 1, with no 1 s timer, the chat's
-  // own read timer is fired, and only when nothing is under way: a turn, a reply being said or
-  // dirty settings must have the 1 s read (in_motion).
-  const fire = (seconds) => {
-    let i = calls.after.findLastIndex((t) => t && t[0] === seconds)
-    if (seconds === 1) {
-      // A second passes: the voice's beat if it has one, else whatever the chat's clock holds, and
-      // the thread is there to be changed.
-      if (i === -1) {
-        const id = vm.call('readTimer')
-        i = id && calls.after[id - 1] ? id - 1 : -1
-      }
-      reading()
-      if (i !== -1) { const t = calls.after[i]; calls.after[i] = null; vm.invoke(t[1]) }
-      return
-    }
-    if (i === -1 && seconds === 0) { reading(); return }
-    assert.notEqual(i, -1, `no ${seconds} s timer is waiting`)
-    const t = calls.after[i]; calls.after[i] = null; vm.invoke(t[1])
-    if (seconds === 0) reading()
-  }
-  const sheet = () => JSON.stringify(vm.call('sheet'))
-  // The recogniser's session ends with these words; the turn does not.
-  const hear = (text) => vm.call('speech', { text, final: true })
-  // A second tap: the host is told to stop and answers with nothing more.
-  const tapSend = () => { vm.call('act', 'voice.talk'); vm.call('speech', { text: '', final: true }) }
-  // Assertions read the actual SQL choices. Seed values remain legacy host inputs.
-  const choices = new Proxy(prefs, {
-    get(target, name) {
-      if (typeof name === 'string' && device.prepare("SELECT 1 FROM sqlite_schema WHERE name='setting'").get()) {
-        const row = device.prepare("SELECT value FROM setting WHERE name=?").get(name)
-        if (row) return JSON.parse(row.value)
-      }
-      return target[name]
-    }
-  })
-  return { vm, calls, answer, fire, sheet, hear, tapSend, clock, prefs: choices, hooks, daemonWords, device, rows, declare: facts.host.device_schema }
-}
-const page = (running, next, messages) => ({ configured: true, thread_id: 'thread-jevons', title: 'Jevons', running, next, messages })
-
-// Hands-free's two tones beside an open microphone: it is listening (880 Hz), and the ticks
-// that count the pause before a turn sends itself.
+// Hands-free's one tone beside an open microphone: it is listening (880 Hz). The pause before a
+// turn sends itself was once counted aloud with ticks; the owner found them more annoying than
+// useful (2026-12-22), so nothing sounds while it runs down, in hands-free or on a tap.
 const listenTones = (calls) => calls.tone.filter(([t]) => t.hz === 880).length
-const countTicks = (calls) => calls.tone.map(([t]) => t).filter((t) => t.hz !== 880)
 
-// The pause is counted aloud only in hands-free, and the count is the owner's to stop: new
-// words start it again from its first tick, "Mute Jevons" and the cue setting silence it, and
-// a turn begun by a tap has none.
 {
   const { vm, calls, answer, fire, sheet, clock } = await pad(['speech', 'speak', 'audio_play', 'background_audio'], { jevonsVoiceSource: 'device' })
   vm.call('open')
@@ -313,127 +30,30 @@ const countTicks = (calls) => calls.tone.map(([t]) => t).filter((t) => t.hz !== 
   sheet()
   vm.call('jevons')
   const beats = (n) => { for (let i = 0; i < n; i++) fire(0.25) }
-  const said = (text) => vm.call('speech', { text, final: false })
-  // A tap: the same pause, in silence.
+  // A tap: the pause runs down in silence.
   vm.call('act', 'voice.talk')
   vm.call('speech', { started: true })
-  said('typed by voice with the screen in hand')
+  vm.call('speech', { text: 'typed by voice with the screen in hand', final: false })
   beats(11)
-  assert.equal(calls.tone.length, 0, 'a tapped turn is not counted aloud')
+  assert.equal(calls.tone.length, 0, 'a tapped turn makes no sound while the pause runs down')
   beats(1)
   vm.call('speech', { text: 'typed by voice with the screen in hand', final: true })
-  assert.equal(calls.play_audio.at(-1)[0].filename, 'sent.wav')
   vm.invoke(calls.play_audio.at(-1)[1], { finished: true })
   answer(calls.request.length - 1, true, { message_id: 'm0', delivery: 'started' }, 200)
-  // Hands-free.
+  // Hands-free: the same, whatever the pause does.
   vm.call('act', 'voice.talk.long_press')
   assert.equal(vm.call('hands_free_selected'), true)
   if (!vm.call('listening')) { clock.t += 20; fire(1) }
   assert.equal(vm.call('listening'), true)
   vm.call('speech', { started: true })
-  said('one two three')
+  const tones = calls.tone.length
+  vm.call('speech', { text: 'one two three', final: false })
   beats(7)
-  assert.deepEqual(countTicks(calls).map((t) => t.hz), [1319, 1480])
-  // The owner speaks again: the pause starts again, and so does the count.
-  said('one two three four five six seven')
-  beats(2)
-  assert.equal(countTicks(calls).length, 2, 'no tick while the owner is speaking')
+  vm.call('speech', { text: 'one two three four five six seven', final: false })
+  beats(11)
+  assert.equal(calls.tone.length, tones, 'hands-free does not count the pause aloud')
   beats(1)
-  assert.deepEqual(countTicks(calls).map((t) => t.hz), [1319, 1480, 1319])
-  // "Mute Jevons": the count goes on in silence, and is heard again after.
-  said('one two three four five six seven eight nine ten eleven')
-  vm.call('act', 'voice.speaker.long_press')
-  assert.equal(vm.call('listening'), true)
-  beats(4)
-  assert.equal(countTicks(calls).length, 3, 'a muted pad does not tick')
-  vm.call('act', 'voice.speaker.long_press')
-  beats(2)
-  assert.deepEqual(countTicks(calls).map((t) => t.hz), [1319, 1480, 1319, 1480])
-  // The cue setting turns the ticks off with the other cues.
-  vm.call('act', 'voice.cue.off')
-  beats(3)
-  assert.equal(countTicks(calls).length, 4, 'no tick with cues off')
-  vm.call('act', 'voice.cue.on')
-  beats(3)
   assert.equal(calls.stop_listening.length, 2, 'the pause still ends the turn')
-}
-
-// A tick that a recogniser wrote down as a word would start the pause again at every tick, for
-// good. Three counts in a row that each began with hardly a word more than the last, and the
-// rest of the turn is counted in silence: it ends one pause later, and its log says what happened.
-{
-  const { vm, calls, answer, fire, sheet } = await pad(['speech', 'speak', 'audio_play', 'background_audio'], { jevonsVoiceSource: 'device' })
-  vm.call('open')
-  answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
-  sheet()
-  vm.call('act', 'voice.talk.long_press')
-  vm.call('speech', { started: true })
-  let text = 'what I said'
-  vm.call('speech', { text, final: false })
-  let fired = 0
-  // The recogniser "hears" each first tick as a word.
-  while (calls.stop_listening.length === 0 && fired < 200) {
-    const had = countTicks(calls).length
-    fire(0.25)
-    fired++
-    if (countTicks(calls).length > had && countTicks(calls).at(-1).hz === 1319) {
-      text += ' bip'
-      vm.call('speech', { text, final: false })
-    }
-  }
-  // Four counts began with a tick; the fourth was the third faint one and made no sound.
-  assert.equal(countTicks(calls).length, 3, 'the ticks stop')
-  assert.equal(fired, 3 * 3 + 12, 'the turn ends one pause after the ticks stop')
-  assert.ok(calls.event.some(([, what]) => /counted in silence/.test(what)), 'the log says so')
-  // A count that brought real words is not faint: three more words each time never goes quiet.
-  vm.call('speech', { text, final: true })
-}
-{
-  const { vm, calls, answer, fire, sheet } = await pad(['speech', 'speak', 'audio_play', 'background_audio'], { jevonsVoiceSource: 'device' })
-  vm.call('open')
-  answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
-  sheet()
-  vm.call('act', 'voice.talk.long_press')
-  vm.call('speech', { started: true })
-  let text = 'a thought'
-  vm.call('speech', { text, final: false })
-  for (let pause = 0; pause < 6; pause++) {
-    for (let i = 0; i < 4; i++) fire(0.25)
-    text += ' and then some more'
-    vm.call('speech', { text, final: false })
-  }
-  assert.equal(countTicks(calls).length, 6, 'an owner who pauses to think hears every count begin')
-}
-
-// The pad's own microphone hears each tick, loudly. That is not the owner speaking: the level
-// straight after a tick does not extend the pause (2026-12-22: the level rule above, which gives
-// the pause a fresh start when it hears a voice in its last second, took the last tick for one).
-// A voice in the same last second, clear of the tick, still does.
-for (const voice of [false, true]) {
-  const h = await pad(['speech', 'speech_on_device', 'speech_hosted', 'speech_confirmed', 'speak', 'audio_play', 'background_audio'],
-    { jevonsVoiceRecognition: 'hosted' })
-  h.vm.call('open')
-  h.answer(0, true, page(false, 1, []), 200)
-  h.sheet()
-  h.answer(h.calls.request.findIndex(r => r[1] === '/v1/recognition/status'), true, { available: true, name: 'Soniox' }, 200)
-  h.vm.call('act', 'voice.talk.long_press')
-  assert.equal(h.vm.call('listening'), true)
-  h.vm.call('speech', { started: true })
-  h.vm.call('speech', { text: 'Please keep', final: false, confirmed: true, engine: 'direct' })
-  const beat = () => { h.clock.t += 0.25; h.fire(0.25) }
-  const level = (...levels) => { for (const l of levels) h.vm.call('level', { level: l }) }
-  level(0.05, 0.05)
-  for (let i = 0; i < 9; i++) beat()
-  assert.deepEqual(countTicks(h.calls).map((t) => t.hz), [1319, 1480, 1661])
-  // The last tick has just sounded, three quarters of a second before the stop.
-  level(0.6, 0.7)
-  if (voice) {
-    h.clock.t += 0.6
-    level(0.05, 0.4, 0.5)
-  }
-  for (let i = 0; i < 3; i++) beat()
-  assert.equal(h.vm.call('state').turn.phase, voice ? 'listening' : 'stopping',
-    voice ? 'a voice clear of the tick gives the pause a fresh start' : 'the tick did not extend the pause')
 }
 
 // 🎯T1522. Only a host that granted background audio can continue a turn.
@@ -462,16 +82,10 @@ for (const voice of [false, true]) {
     const text = 'Question number ' + position
     const reply = 'Answer number ' + position
     hear(text)
-    // The 3 s pause is counted aloud behind the keyguard: a tick at each
-    // quarter of it, each higher than the last, and the fourth beat is the stop.
-    const before = countTicks(calls).length
-    const heard = []
-    for (let tick = 1; tick <= 12; tick++) {
-      fire(0.25)
-      if (countTicks(calls).length > before + heard.length) heard.push([tick, countTicks(calls).at(-1).hz])
-    }
-    assert.deepEqual(heard, [[3, 1319], [6, 1480], [9, 1661]])
-    assert.ok(countTicks(calls).every((t) => t.ms <= 40 && t.volume <= 0.2), 'a tick is short and soft')
+    // The 3 s pause runs down behind the keyguard in silence.
+    const before = calls.tone.length
+    for (let tick = 1; tick <= 12; tick++) fire(0.25)
+    assert.equal(calls.tone.length, before, 'no tick sounds')
     vm.call('speech', { text: '', final: true })
     assert.equal(calls.request.at(-1)[2].text, text)
     assert.equal(calls.play_audio.at(-1)[0].filename, 'sent.wav')
@@ -521,6 +135,37 @@ for (const voice of [false, true]) {
   assert.equal(calls.request.filter(r => r[0] === 'ROW').length, 3)
 }
 
+// The car's mic without a call. With one of the owner's cars connected, or car mode on, the
+// notice asks the host to open a Bluetooth route's mic in voice-recognition mode (CarMic.java),
+// and says so again when the car comes or goes mid-session. The host's account of which route it
+// took, and why, is a client.voice line the service log relays.
+{
+  const { vm, calls, answer, sheet } = await pad(['speech', 'speak', 'audio_play', 'background_audio'], { jevonsVoiceSource: 'device' })
+  vm.call('open')
+  answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
+  sheet()
+  vm.call('act', 'voice.talk.long_press')
+  assert.equal(calls.background_audio[0][0].car_mic ?? null, null, 'no car: the call route, as before')
+  vm.call('car', false, true)
+  assert.equal(calls.background_audio.at(-1)[0].car_mic, 'voice_recognition', 'the car connected mid-session')
+  assert.equal(calls.background_audio.at(-1)[0].live, true, 'the notice still says live')
+  const told = calls.background_audio.length
+  vm.call('car', true, true)
+  assert.equal(calls.background_audio.length, told, 'car mode on as well changes nothing the host is told')
+  vm.call('car', false, false)
+  assert.equal(calls.background_audio.at(-1)[0].car_mic ?? null, null, 'the car went')
+  vm.call('car', true, false)
+  assert.equal(calls.background_audio.at(-1)[0].car_mic, 'voice_recognition', 'car mode by hand')
+  vm.call('on_car_mic', { route: 'voice_recognition', reason: 'opened', how: 'system', reopens: 0, mode: 0 })
+  vm.call('on_car_mic', { route: 'call', reason: 'the car opened no audio within 4 s', how: '', reopens: 1, mode: 0 })
+  const lines = calls.event.filter(([kind, summary]) => kind === 'client.voice' && summary.startsWith('car mic'))
+    .map(([, summary, detail]) => [summary, detail.reason, detail.how ?? null, detail.reopens])
+  assert.deepEqual(lines, [
+    ['car mic: voice-recognition', 'opened', 'system', 0],
+    ['car mic: call fallback', 'the car opened no audio within 4 s', null, 1],
+  ])
+}
+
 // 🎯T1522. A call or a duck after words, behind the keyguard: the turn
 // is not closed. The microphone stops, the lock screen says paused, and
 // when the audio is back the same turn hears again and sends itself with
@@ -567,7 +212,7 @@ for (const voice of [false, true]) {
 }
 
 {
-  const { vm, calls, answer, fire, sheet, hear } = await pad(['speech', 'speak', 'audio_play', 'background_audio'], { jevonsVoiceSource: 'device' })
+  const { vm, calls, answer, fire, sheet, hear, rows } = await pad(['speech', 'speak', 'audio_play', 'background_audio'], { jevonsVoiceSource: 'device' })
   vm.call('open')
   answer(0, true, page(false, 1, []), 200)
   sheet()
@@ -577,16 +222,18 @@ for (const voice of [false, true]) {
   vm.call('speech', { started: true })
   vm.call('speech', { text: 'words that never become final', final: false })
   // The recogniser fails under them: they are kept, unconfirmed, and the
-  // turn cannot send itself. Locked, nobody can send them either.
+  // turn cannot send itself. Locked, nobody can send them either, and
+  // hands-free goes on all the same.
   vm.call('speech', { error: 'network' })
   fire(0.3)
   vm.call('speech', { started: true })
   for (let tick = 0; tick < 12; tick++) fire(0.25)
   vm.call('speech', { text: '', final: true })
-  assert.equal(vm.call('hands_free_selected'), false)
-  assert.deepEqual(calls.background_audio.at(-1).slice(0, 2).map(v => v ?? null), [null, 'prop_nack'])
-  vm.call('lifecycle', 'active')
-  assert.equal(vm.call('state').draft, 'words that never become final')
+  assert.equal(calls.request.filter(r => r[1] === 'owner_message').length, 0, 'a broken dictation was sent')
+  for (const wait of [0.7, 1, 1]) if (!vm.call('listening')) fire(wait)
+  assert.equal(vm.call('hands_free_selected'), true, 'hands-free waited for a hand')
+  assert.equal(vm.call('state').draft, '', 'the broken words are out of the way of the next')
+  assert.equal(rows("SELECT text FROM parked_draft WHERE gone = 0")[0].text, 'words that never become final', 'and are kept')
 }
 
 // 🎯T1522. A call ends while the link to the Mac is down: the suspended
@@ -736,15 +383,15 @@ for (const end of ['long press', 'silence']) {
   vm.call('open')
   h.answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
   h.sheet()
-  const status = () => h.calls.request.findLastIndex(r => r[1] === '/v1/recognition/status')
-  h.answer(status(), true, { available: true, name: 'Soniox' }, 200)
+  h.capability('recognition', { available: true, name: 'Soniox' })
   h.prefs.jevonsVoiceRecognition = 'hosted'
   const words = 'a thought '.repeat(22) + 'OK'
   vm.call('act', 'voice.talk')
   vm.call('speech', { text: words, final: false, engine: 'hosted' })
   vm.call('speech', { error: 'hosted: the Mac could not be reached for hosted recognition' })
+  // The Mac restarts: the link is down, and its rows stand as they were.
+  vm.call('disconnected')
   vm.call('act', 'voice.settings')
-  h.answer(status(), false, 'unreachable', 0)
   vm.call('act', 'voice.settings')
   h.fire(0.5)
   const check = () => {
@@ -752,17 +399,18 @@ for (const end of ['long press', 'silence']) {
     assert.equal(h.calls.pad_state.at(-1)[1] ?? null, null)
     assert.equal(h.rows("SELECT text FROM thread_draft WHERE thread_id = 'thread-jevons'")[0].text, words)
     assert.equal(h.sheet().split(words).length, 2, 'one visible copy')
-    assert.ok(h.sheet().includes('Dictation lost its connection'), 'visible interruption')
+    assert.doesNotMatch(h.sheet(), /lost its connection|missing/, 'nothing is said of it')
   }
   check()
   vm.call('restore', vm.call('save'))
   check()
+  vm.call('reconnected')
   vm.call('act', 'voice.settings')
-  h.answer(status(), true, { available: true, name: 'Soniox' }, 200)
+  h.capability('recognition', { available: true, name: 'Soniox' })
   vm.call('act', 'voice.settings')
   vm.call('act', 'voice.talk')
   vm.call('imminent')
-  assert.deepEqual(h.calls.pad_state.at(-1), ['dictating', { active: true }])
+  assert.deepEqual(h.calls.pad_state.at(-1), ['dictating', { active: true, words: true }])
   assert.equal(vm.call('listening'), true)
   vm.call('speech', { text: 'continued', final: false, engine: 'direct' })
   vm.call('disconnected')
@@ -770,52 +418,26 @@ for (const end of ['long press', 'silence']) {
   vm.call('act', 'voice.talk')
   assert.equal(h.calls.stop_listening.length, stops + 1, 'an open direct stream can finish without the Mac')
   vm.call('imminent')
-  assert.deepEqual(h.calls.pad_state.at(-1), ['dictating', { active: true }])
+  assert.deepEqual(h.calls.pad_state.at(-1), ['dictating', { active: true, words: true }])
   assert.equal(vm.call('listening'), true)
   vm.call('speech', { text: 'continued here', final: true, confirmed: true, engine: 'direct' })
-  assert.equal(vm.call('state').draft, words + ' continued here')
-  assert.equal(h.calls.request.filter(r => r[1] === 'owner_message').length, 0)
+  // What was broken off is parked, whole, and what was said next is a message of its own.
+  assert.equal(vm.call('state').draft, '')
+  assert.deepEqual(h.rows('SELECT text FROM parked_draft WHERE gone = 0').map((r) => r.text), [words])
+  assert.deepEqual(h.calls.request.filter(r => r[1] === 'owner_message').map((r) => r[2].text), ['continued here'])
   vm.close()
 }
 
-// The spoken form: the first paragraph, without Markdown, links or marks.
+// The spoken form: the reply's first block, as the daemon says it (voice.Speech), to the same table.
 {
-  const { vm, clock } = await pad(['speech', 'speak'])
-  assert.equal(vm.call('spoken', '**Landed**: `chat.luau` talks, see [the diff](https://x.test/d).\n\n## Evidence\n- one'),
-    'Landed: chat.luau talks, see the diff.')
-  assert.equal(vm.call('spoken', '🎯T148 is in progress.\nOne build remains.\n\nMore.'), 'target T148 is in progress. One build remains.')
-  // Only a first block that is a paragraph of prose is read; anything else is silence.
-  for (const reply of [
-    '```sh\nmake gate\n```\n\nThat is the command.',
-    '~~~\ncode\n~~~',
-    '    indented code\n\nProse after.',
-    '\tindented code',
-    '## Verdict\n\nIt works.',
-    'Verdict\n=======\n\nIt works.',
-    'Verdict\n---\n\nIt works.',
-    '- first item\n- second',
-    '* first item',
-    '1. first step\n2. second',
-    '> quoted words',
-    '| a | b |\n|---|---|\n| 1 | 2 |',
-    'a | b\n---|---\n1 | 2',
-    '---\n\nAfter a rule.',
-    '<details>hidden</details>',
-    '',
-    '  \n\n',
-  ]) assert.equal(vm.call('spoken', reply), '', JSON.stringify(reply) + ' is not read aloud')
-  assert.equal(vm.call('spoken', '·'), '', 'the private acknowledgement is never spoken')
-  assert.equal(vm.call('spoken', ' ·\n'), '')
-  assert.equal(vm.call('spoken', 'A · B is fine.'), 'A · B is fine.')
-  // The paragraph never takes in the block after it, blank line or not.
-  assert.equal(vm.call('spoken', 'Run this.\n```sh\nrm -rf build\n```'), 'Run this.')
-  assert.equal(vm.call('spoken', 'Three things changed:\n- one\n- two'), 'Three things changed:')
-  assert.equal(vm.call('spoken', 'The answer.\n## Detail\nMore.'), 'The answer.')
-  assert.equal(vm.call('spoken', '\n\n  The answer, after blank lines.\n\nMore.'), 'The answer, after blank lines.')
-  assert.equal(vm.call('spoken', 'It is 3 - 2 = 1, not a list.'), 'It is 3 - 2 = 1, not a list.')
-  assert.equal(vm.call('spoken', '2026 was the year.'), '2026 was the year.')
-  const long = vm.call('spoken', 'First sentence here. ' + 'word '.repeat(200))
-  assert.ok(long.length <= 500 && !long.endsWith(' '))
+  const { vm } = await pad(['speech', 'speak'])
+  const table = JSON.parse(readFileSync(new URL('../../voice/testdata/spoken.json', import.meta.url), 'utf8'))
+  for (const [reply, want] of table) assert.equal(vm.call('spoken', reply), want, JSON.stringify(reply))
+  // Said whole, however long, in parts the daemon splits the same way (voice.Parts).
+  const long = 'First sentence here. ' + 'word '.repeat(200)
+  assert.equal(vm.call('spoken', long), long.trim(), 'a long first block is not cut')
+  const parts = JSON.parse(readFileSync(new URL('../../voice/testdata/spoken_parts.json', import.meta.url), 'utf8'))
+  for (const c of parts) assert.deepEqual(vm.call('spoken_parts', vm.call('spoken', c.text)), c.parts, JSON.stringify(c.text.slice(0, 40)))
 }
 
 // An effect can fail after posting capture and queuing a callback.
@@ -1017,7 +639,7 @@ for (const end of ['long press', 'silence']) {
 
   for (const [on, connected] of [[false, true], [true, false]]) {
     vm.call('car', on, connected)
-    vm.call('act', 'chat.draft', 'In the car')
+    vm.call('act', 'chat.draft', 'In the car ' + on)
     vm.call('act', 'chat.send')
     assert.equal(sent().speaker, true)
   }
@@ -1079,7 +701,8 @@ for (const end of ['long press', 'silence']) {
   const row = h.calls.request.at(-1)
   assert.deepEqual(row.slice(0, 2), ['ROW', 'owner_message'])
   const slow = h.vm.call('due')
-  assert.ok(slow > 40 && slow <= 45, `a send on its way has its 45 s moment (${slow})`)
+  // (Its one moment is when its bubble would say it is not on the Mac yet: 5 s.)
+  assert.ok(slow > 4 && slow <= 5, `a send on its way has its 5 s moment (${slow})`)
   // A read goes out while it is on its way; it lands before the read is answered, and the answer
   // brings the thread's copy of it, so that one pass sees both.
   h.clock.t += 1
@@ -1162,7 +785,7 @@ assert.equal(calls.listen[0][0].require_on_device, true)
 assert.ok(calls.listen[0][0].hints.includes('Jevons') && calls.listen[0][0].hints.includes('Spyder'), 'the recogniser is told the owner\'s own words')
 // Never a topic's own words: they can carry a code or a key (the Overseer, 2026-12-14).
 assert.ok(!calls.listen[0][0].hints.some(h => h.includes('a8Kd92LmQx71ZpT4')), JSON.stringify(calls.listen[0][0].hints))
-assert.match(sheet(), /Listening/)
+assert.match(sheet(), /"voiceDots"/)
 vm.call('speech', { text: 'what is', final: false })
 assert.equal(vm.call('state').draft, 'what is')
 
@@ -1178,7 +801,8 @@ assert.equal(calls.listen.length, 3)
 assert.equal(vm.call('state').draft, 'What is')
 vm.call('speech', { text: 'in progress', final: false })
 assert.equal(vm.call('state').draft, 'What is in progress')
-assert.match(sheet(), /🎙 ●●●●●/)
+assert.match(sheet(), /🎙 Sends on pause · tap to cancel/)
+assert.match(sheet(), /"label":"14 of 14 left"/)
 
 // A recogniser that gives up with words it had not made final, and is started again: those words are
 // all that will come of that listen, and the next listen's words follow them. They are never taken for a
@@ -1202,7 +826,7 @@ assert.match(sheet(), /🎙 ●●●●●/)
 // final words are sent as typed ones are.
 for (let i = 0; i < 11; i++) fire(0.25)
 assert.equal(calls.stop_listening.length, 0)
-assert.match(sheet(), /🎙 ●○○○○/)
+assert.match(sheet(), /"label":"2 of 14 left"/)
 fire(0.25)
 assert.equal(calls.stop_listening.length, 1)
 vm.call('speech', { text: 'in progress?', final: true })
@@ -1213,12 +837,16 @@ assert.equal(vm.call('state').draft, '')
 assert.equal(vm.call('marked'), 0, 'the owner is not shown how a message was entered')
 answer(calls.request.length - 1, true, { message_id: 'm2', delivery: 'started' }, 200)
 
-// The agent is working: a visible state, and nothing spoken yet, not even what it writes on the way.
+// The agent is working: what it has finished writing is said as it lands, while the run goes on
+// (2026-12-23: only a run's last message was said, and an answer before a worker's report in the
+// same run was dropped).
 fire(0)
 answer(calls.request.length - 1, true, page(true, 3, [
   { id: 'i2', position: 2, from: 'owner', text: 'What is in progress?', message_id: 'm2' },
   { id: 'i3', position: 3, from: 'agent', text: 'Checking the ledger.' } ]), 200)
-assert.equal(calls.speak.length, 0)
+assert.equal(calls.speak.length, 1)
+assert.equal(calls.speak[0][0].text, 'Checking the ledger.')
+vm.invoke(calls.speak[0][1], { finished: true })
 
 // A new bundle arrives while the agent works: the reply is still spoken.
 vm.call('restore', vm.call('save'))
@@ -1229,26 +857,26 @@ answer(calls.request.length - 1, true, page(true, 3, []), 200)
 fire(1)
 answer(calls.request.length - 1, true, page(false, 4, [
   { id: 'i4', position: 4, from: 'agent', text: 'Two workers are **in progress**.\n\n## Voice\nDetail the owner reads.' } ]), 200)
-assert.equal(calls.speak[0][0].text, 'Two workers are in progress.')
+assert.equal(calls.speak[1][0].text, 'Two workers are in progress.')
 assert.match(sheet(), /Detail the owner reads/)
 assert.match(sheet(), /Speaking/)
 fire(1)
 answer(calls.request.length - 1, true, page(false, 4, []), 200)
-assert.equal(calls.speak.length, 1, 'a reply is spoken once')
+assert.equal(calls.speak.length, 2, 'a reply is spoken once')
 
 // A tap on the microphone stops the voice at once and the owner has the turn.
 const listens = calls.listen.length, hushes = calls.stop_speaking.length
 vm.call('act', 'voice.talk')
 assert.equal(calls.stop_speaking.length, hushes + 1)
 assert.equal(calls.listen.length, listens + 1)
-vm.invoke(calls.speak[0][1], { stopped: true })
-assert.match(sheet(), /Listening/, 'the stopped speech answering late does not end the listening')
+vm.invoke(calls.speak[1][1], { stopped: true })
+assert.match(sheet(), /"voiceDots"/, 'the stopped speech answering late does not end the listening')
 
 // A second tap sends; nothing heard sends nothing.
 const before = calls.request.length
 tapSend()
 assert.equal(calls.request.length, before)
-assert.doesNotMatch(sheet(), /Listening/)
+assert.doesNotMatch(sheet(), /"voiceDots"/)
 
 // Typed words stay ahead of spoken ones in the same message.
 vm.call('act', 'chat.draft', 'Re the brief:')
@@ -1262,6 +890,24 @@ assert.equal(vm.call('state').draft, 'Re the brief: shorten it')
 vm.call('act', 'chat.send')
 assert.equal(calls.request.at(-1)[2].text, 'Re the brief: shorten it')
 
+// A picture the owner attached by hand is part of the message like any other draft content: a
+// dictated message on an empty box sends with it. Nothing refuses it or says "Not sent" (the owner
+// attached it a moment before; 2026-12-22 19:17).
+{
+  const PICTURE = 'ab'.repeat(32)
+  vm.call('stage', PICTURE)
+  const before = calls.request.length
+  vm.call('act', 'voice.talk')
+  hear('What triggers this message?')
+  tapSend()
+  assert.equal(calls.request.length, before + 1, 'a dictated message with a picture attached was held')
+  const sent = calls.request.at(-1)[2]
+  assert.equal(sent.text, 'What triggers this message?')
+  assert.doesNotMatch(sheet(), /Not sent|image is attached/)
+  assert.equal(vm.call('state').draft, '', 'the sent words are gone from the draft')
+  assert.ok(!(vm.call('state').attachments?.length > 0), 'the picture went with the message')
+}
+
 // A tap on the status line while listening cancels: the words stay in the draft, unsent.
 vm.call('act', 'voice.talk')
 hear('never mind')
@@ -1270,11 +916,11 @@ vm.call('act', 'voice.quiet')
 vm.call('speech', { text: '', final: true })
 assert.equal(calls.request.length, unsent)
 assert.equal(vm.call('state').draft, 'never mind')
-assert.doesNotMatch(sheet(), /Listening/)
+assert.doesNotMatch(sheet(), /"voiceDots"/)
 vm.call('act', 'chat.draft', '')
 
 // A host that never answers the stop still ends the turn, but its last words are not known:
-// nothing is sent, the words stay in the draft and the owner is told (review finding 5).
+// nothing is sent and the words stay in the draft, with nothing said (review finding 5).
 {
   vm.call('act', 'voice.talk')
   hear('are you there')
@@ -1284,7 +930,7 @@ vm.call('act', 'chat.draft', '')
   assert.equal(calls.request.length, before, 'an unanswered stop sends nothing')
   assert.equal(vm.call('listening'), false)
   assert.equal(vm.call('state').draft, 'are you there')
-  assert.match(sheet(), /last words did not arrive/)
+  assert.doesNotMatch(sheet(), /did not arrive/)
   vm.call('act', 'chat.draft', '')
 }
 
@@ -1336,7 +982,7 @@ vm.call('act', 'chat.draft', '')
   assert.equal(vm.call('state').draft, 'move the strip to the top', 'pending interim words are in the box')
   // The caret is the field's: the tap put it where the finger fell, and nothing asks for it at the end (🎯T169).
   assert.doesNotMatch(sheet(), /caret_end/, 'no node option moves the caret')
-  assert.doesNotMatch(sheet(), /Listening/)
+  assert.doesNotMatch(sheet(), /"voiceDots"/)
   // The pause that was running never sends it, and late words from the host are dropped.
   for (let i = 0; i < 40; i++) { const t = calls.after.findLastIndex((x) => x && x[0] === 0.25); if (t === -1) break; fire(0.25) }
   vm.call('speech', { text: 'move the strip to the top now', final: true })
@@ -1437,7 +1083,7 @@ vm.call('act', 'chat.draft', '')
   h.vm.call('open')
   h.answer(0, true, page(false, 1, []), 200)
   h.sheet()
-  h.answer(h.calls.request.findIndex(r => r[1] === '/v1/recognition/status'), true, { available: true, name: 'Soniox' }, 200)
+  h.capability('recognition', { available: true, name: 'Soniox' })
   const last = () => h.calls.listen.at(-1)[0]
   h.vm.call('act', 'voice.talk')
   assert.equal(last().hosted, true)
@@ -1448,7 +1094,7 @@ vm.call('act', 'chat.draft', '')
   assert.equal(h.vm.call('listening'), true)
   assert.equal(last().hosted, true)
   assert.equal(last().wait, true, 'hands-free waits for a voice')
-  assert.match(h.sheet(), /Listening/, 'and says it is listening')
+  assert.match(h.sheet(), /"voiceDots"/, 'and says it is listening')
   const listens = h.calls.listen.length
   h.vm.call('speech', { text: 'Please keep', final: false, confirmed: true, engine: 'direct' })
   h.vm.call('speech', { text: 'Please keep', final: true, confirmed: true, engine: 'direct' })
@@ -1457,6 +1103,110 @@ vm.call('act', 'chat.draft', '')
   assert.equal(last().wait, undefined, 'which streams at once')
 }
 
+// A service restart is never visible in hands-free (the owner, 2026-12-22: "transcription was
+// interrupted again due to the Mac being unavailable"). The host keeps the audio while the relay is
+// dialled again (MendedLink, asked for with mend) and says so (mending): the pause is not counted
+// while words cannot come back, so a dictation that spans the restart goes on and sends itself whole.
+{
+  const h = await pad(['speech', 'speech_on_device', 'speech_hosted', 'speech_confirmed', 'speak', 'audio_play', 'background_audio'],
+    { jevonsVoiceRecognition: 'hosted' })
+  h.vm.call('open')
+  h.answer(0, true, page(false, 1, []), 200)
+  h.sheet()
+  h.capability('recognition', { available: true, name: 'Soniox' })
+  h.vm.call('act', 'voice.talk.long_press')
+  assert.equal(h.calls.listen.at(-1)[0].mend, true, 'a hosted listen asks the host to mend its relay')
+  h.vm.call('lifecycle', 'inactive')
+  h.vm.call('lifecycle', 'background')
+  h.vm.call('speech', { started: true })
+  const before = h.calls.request.length
+  h.vm.call('speech', { text: 'Please check the build', final: false, confirmed: true })
+  // The service restarts: the link to the Mac drops, and the relay with it.
+  h.vm.call('restarting')
+  h.vm.call('speech', { mending: true })
+  const listens = h.calls.listen.length
+  for (let i = 0; i < 40; i++) { h.clock.t += 0.25; h.fire(0.25) }
+  for (let i = 0; i < 3; i++) h.fire(1)
+  assert.equal(h.vm.call('listening'), true, 'ten seconds of mending neither paused nor stopped the listen')
+  assert.equal(h.calls.listen.length, listens, 'and nothing listened again over it')
+  assert.equal(h.calls.background_audio.at(-1)[0].live, true, 'the lock screen still says live')
+  assert.doesNotMatch(h.sheet(), /paused|unreachable/i)
+  assert.equal(h.calls.request.slice(before).filter(r => r[2] && r[2].text).length, 0)
+  // Back: the new relay's words follow the old ones, and the pause is counted afresh from here.
+  h.vm.call('reconnected')
+  h.vm.call('speech', { mending: false })
+  h.vm.call('speech', { text: 'Please check the build and the tests', final: false, confirmed: true })
+  for (let i = 0; i < 12; i++) h.fire(0.25)
+  h.vm.call('speech', { text: 'Please check the build and the tests', final: true, confirmed: true })
+  const sent = h.calls.request.slice(before).filter(r => r[2] && r[2].text)
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0][2].text, 'Please check the build and the tests')
+  assert.equal(h.vm.call('hands_free_selected'), true)
+}
+// Locked, with nobody speaking: a link down for less than S.MAC_AWAY_AFTER seconds is a restart and
+// hands-free goes on as it was; only one down for longer pauses it (the lock screen says paused), and
+// it listens again by itself when the Mac is back.
+{
+  const h = await pad(['speech', 'speech_on_device', 'speech_hosted', 'speech_confirmed', 'speak', 'audio_play', 'background_audio'],
+    { jevonsVoiceRecognition: 'hosted' })
+  h.vm.call('open')
+  h.answer(0, true, page(false, 1, []), 200)
+  h.sheet()
+  h.capability('recognition', { available: true, name: 'Soniox' })
+  h.vm.call('act', 'voice.talk.long_press')
+  h.vm.call('lifecycle', 'inactive')
+  h.vm.call('lifecycle', 'background')
+  h.vm.call('speech', { started: true })
+  h.vm.call('restarting')
+  for (let second = 0; second < 15; second++) { h.clock.t += 1; h.fire(1) }
+  assert.equal(h.vm.call('listening'), true, 'a restart paused hands-free')
+  assert.equal(h.calls.background_audio.at(-1)[0].live, true)
+  assert.doesNotMatch(h.sheet(), /unreachable/i)
+  for (let second = 0; second < 7; second++) { h.clock.t += 1; h.fire(1) }
+  assert.equal(h.vm.call('listening'), false, 'an outage pauses it')
+  assert.equal(h.calls.background_audio.at(-1)[0].live, false)
+  h.vm.call('reconnected')
+  h.fire(1)
+  assert.equal(h.vm.call('listening'), true, 'and it listens again when the Mac is back')
+}
+
+// A bundle just loaded does not yet know whether the Mac's recogniser is there. Hands-free with the
+// hosted one chosen (and no device stand-in) waits for the answer, paused once; it does not open
+// a listen that fails on every beat (2026-12-22 22:24:10-14: "listening ended: voice is off:
+// hosted recognition cannot be used" three times a second, "paused" flapping between reasons).
+{
+  const h = await pad(['speech', 'speech_on_device', 'speech_hosted', 'speech_confirmed', 'speak'],
+    { jevonsVoiceRecognition: 'hosted' })
+  h.vm.call('open')
+  h.answer(0, true, page(false, 1, []), 200)
+  h.sheet()
+  h.capability('recognition', { available: true, name: 'Soniox' })
+  h.vm.call('act', 'voice.talk.long_press')
+  assert.equal(h.vm.call('listening'), true)
+  // The app starts again (as at 22:24:10, after a send): a new module, its state restored, and
+  // nothing yet heard from the Mac about recognition.
+  h.vm.call('speech', { text: '', final: true, ended: true })
+  const handover = h.vm.call('save')
+  const g = await pad(['speech', 'speech_on_device', 'speech_hosted', 'speech_confirmed', 'speak'],
+    { jevonsVoiceRecognition: 'hosted' })
+  g.vm.call('restore', handover)
+  g.vm.call('open')
+  g.answer(0, true, page(false, 1, []), 200)
+  g.sheet()
+  // Every timer due, a second at a time, for four seconds.
+  const beat = () => {
+    g.clock.t += 1
+    const due = g.calls.after.map((x, k) => [k, x]).filter(([, x]) => x && x[0] <= 1)
+    for (const [k, x] of due) if (g.calls.after[k] === x) { g.calls.after[k] = null; g.vm.invoke(x[1]) }
+  }
+  for (let i = 0; i < 4; i++) beat()
+  assert.doesNotMatch(JSON.stringify(g.calls.event), /voice is off/,
+    'a listen was opened before the recogniser was known, and failed')
+  assert.equal(g.vm.call('state').voice.sticky, true, 'hands-free is still on')
+  g.capability('recognition', { available: true, name: 'Soniox' })
+  for (let i = 0; i < 3; i++) beat()
+  assert.equal(g.vm.call('listening'), true, 'hands-free listens once the recogniser is there')
+}
 // A fresh connection can take longer than the configured pause to return words.
 for (const edge of ['level', 'final', 'relay', 'failed', 'empty']) {
   const h = await pad(['speech', 'speech_on_device', 'speech_hosted', 'speech_confirmed', 'speak'],
@@ -1464,17 +1214,22 @@ for (const edge of ['level', 'final', 'relay', 'failed', 'empty']) {
   h.vm.call('open')
   h.answer(0, true, page(false, 1, []), 200)
   h.sheet()
-  h.answer(h.calls.request.findIndex(r => r[1] === '/v1/recognition/status'), true, { available: true, name: 'Soniox' }, 200)
+  h.capability('recognition', { available: true, name: 'Soniox' })
   h.vm.call('act', 'voice.talk')
   const words = (text, final = false) => h.vm.call('speech', { text, final, confirmed: true, engine: 'direct' })
   const ticks = n => { for (let i = 0; i < n; i++) h.fire(0.25) }
   words('Please keep')
   ticks(11)
   if (edge === 'level') {
+    // Sound is no word (the owner's cough reset the pause, 2026-12-23): the pause runs out on its own
+    // however loud the room got...
     for (const level of [0.05, 0.05, 0.3, 0.4]) h.vm.call('level', { level })
     ticks(1)
+    assert.equal(h.vm.call('state').turn.phase, 'stopping', 'a sound with no word does not extend the pause')
+    // ...and if it was the owner speaking again, the words the stop flushes carry the turn on.
+    words('Please keep talking', true)
     assert.equal(h.vm.call('state').turn.phase, 'listening', 'speech resumed before the words arrived')
-    words('Please keep talking')
+    assert.equal(h.vm.call('state').draft, 'Please keep talking')
   } else {
     ticks(1)
     words('Please keep talking', true)
@@ -1483,17 +1238,19 @@ for (const edge of ['level', 'final', 'relay', 'failed', 'empty']) {
     if (edge === 'empty') {
       ticks(8)
       words('', true)
-      assert.match(h.sheet(), /missing/)
-      assert.equal(h.vm.call('listening'), true)
-      assert.equal(h.vm.call('state').draft, 'Please keep talking')
+      // Silence, and the provider said so: the owner had finished, and it goes (2026-12-25).
+      assert.doesNotMatch(h.sheet(), /missing/)
+      assert.equal(h.calls.request.filter(r => r[1] === 'owner_message').at(-1)[2].text, 'Please keep talking')
+      assert.equal(h.vm.call('state').draft, '')
       continue
     }
     words('to me')
     ticks(12)
     if (edge === 'failed') {
       h.vm.call('speech', { error: 'hosted: The recording could not be transcribed.' })
-      assert.match(h.sheet(), /missing/)
-      assert.equal(h.vm.call('listening'), true)
+      // The host has done all it can: it is not sent, and nothing is said of it.
+      assert.doesNotMatch(h.sheet(), /missing/)
+      assert.equal(h.calls.request.filter(r => r[1] === 'owner_message').length, 0)
       assert.equal(h.vm.call('state').draft, 'Please keep talking to me')
       continue
     }
@@ -1503,16 +1260,22 @@ for (const edge of ['level', 'final', 'relay', 'failed', 'empty']) {
   }
 }
 
-// Only the installer restores a cold process. A reload keeps the
+// Hands-free is a device fact (step 6): a cold process (an app restart or an update) takes it up
+// from the device database, and the installer's own callback adds nothing. A reload keeps the
 // selection. Background and another recorder both fence an automatic open.
 {
-  const h = await pad(['speech', 'speak', 'audio_play'])
+  const first = await pad(['speech', 'speak', 'audio_play'])
+  first.vm.call('open')
+  first.answer(0, true, page(false, 1, []), 200)
+  first.vm.call('act', 'voice.talk.long_press')
+  assert.equal(first.vm.call('listening'), true)
+  const h = await pad(['speech', 'speak', 'audio_play'], {}, { device: first.device })
   const { vm, calls } = h
   vm.call('open')
   const read = () => h.answer(calls.request.findLastIndex(r => r[1].startsWith('/v1/thread')), true, page(false, 1, []), 200)
   read()
   h.sheet()
-  assert.equal(vm.call('hands_free_selected'), false)
+  assert.equal(vm.call('hands_free_selected'), true, 'the new process took hands-free from the device')
   vm.call('on_hands_free_update')
   h.fire(1)
   read()
@@ -1527,27 +1290,184 @@ for (const edge of ['level', 'final', 'relay', 'failed', 'empty']) {
   vm.call('on_phrase', { other_recording: true })
   assert.equal(vm.call('listening'), false)
   assert.match(h.sheet(), /Hands-free paused.*another app/)
-  const cues = calls.play_audio.length
-  h.fire(4)
-  assert.equal(calls.play_audio.length, cues + 1)
+  // (Worked out, not stored: no cue, and nothing to clear. Only the owner's draft is held.)
   vm.call('on_phrase', { other_recording: false })
   h.fire(1)
   read()
   assert.equal(vm.call('listening'), true)
 }
 
-// An empty draft held for editing blocks automatic reopening until blur.
+// Restarts are state (step 6): the held draft is a device fact too. A process that starts over an
+// edited draft is still held, not listening, until the owner taps the microphone; one that starts
+// with hands-free off stays off.
+{
+  const first = await pad(['speech', 'speak'])
+  first.vm.call('open')
+  first.answer(0, true, page(false, 1, []), 200)
+  first.vm.call('act', 'voice.talk.long_press')
+  first.vm.call('act', 'chat.draft', 'Mine.')
+  assert.equal(first.vm.call('listening'), false)
+  const again = await pad(['speech', 'speak'], {}, { device: first.device })
+  again.vm.call('open')
+  again.answer(0, true, page(false, 1, []), 200)
+  again.sheet()
+  for (let i = 0; i < 3; i++) { again.clock.t += 1; again.fire(1) }
+  assert.equal(again.vm.call('hands_free_selected'), true, 'hands-free came back on')
+  assert.equal(again.vm.call('listening'), false, 'the draft is still held after the restart')
+  assert.match(again.sheet(), /Hands-free paused.*draft is yours/)
+  again.vm.call('act', 'voice.talk')
+  assert.equal(again.vm.call('listening'), true, 'the owner clears it')
+  again.vm.call('act', 'voice.talk.long_press') // off
+  const third = await pad(['speech', 'speak'], {}, { device: first.device })
+  third.vm.call('open')
+  third.answer(0, true, page(false, 1, []), 200)
+  third.sheet()
+  assert.equal(third.vm.call('hands_free_selected'), false, 'off stays off across a restart')
+}
+
+// In hands-free a touch on the box is not an edit (2026-12-22: listens ended at 20:58, 21:00 and
+// 21:03 on touches, "the system thinking I was editing"). Listening goes on. The caret in the draft
+// with the keyboard up for three seconds is editing: the listen ends, and the draft is held until the
+// owner clears it (the toggle, a tap on the microphone, a send or an empty draft).
+// A host that says the keyboard is down has focus alone count for nothing.
+for (const keyboard of [undefined, true, false]) {
+  const h = await pad(['speech', 'speak'], {}, keyboard === undefined ? {} : { screen: () => ({ width: 400, height: 800, keyboard: { visible: keyboard, height: keyboard ? 300 : 0 } }) })
+  h.vm.call('open')
+  h.answer(0, true, page(false, 1, []), 200)
+  h.vm.call('act', 'voice.talk.long_press')
+  h.vm.call('act', 'chat.draft.tap')
+  assert.equal(h.vm.call('listening'), true, 'a touch on the box ended the listen')
+  assert.doesNotMatch(h.sheet(), /Hands-free paused/)
+  h.vm.call('act', 'chat.draft.focus')
+  h.fire(0.25)
+  h.clock.t += 2
+  h.fire(0.25)
+  assert.equal(h.vm.call('listening'), true, 'two seconds of focus is not yet editing')
+  h.clock.t += 1.5
+  h.fire(0.25)
+  if (keyboard === false) {
+    assert.equal(h.vm.call('listening'), true, 'focus with the keyboard down is not editing')
+    continue
+  }
+  assert.equal(h.vm.call('listening'), false, 'the keyboard held up is editing')
+  assert.match(h.sheet(), /Hands-free paused.*draft is yours/)
+  assert.match(h.sheet(), /mic_sticky_paused/, 'paused has a look of its own')
+  // The draft is held until the owner says otherwise: a blur is not that; a tap on the microphone is.
+  h.vm.call('act', 'chat.draft.blur')
+  h.fire(1)
+  assert.equal(h.vm.call('listening'), false, 'only the owner clears the held draft')
+  h.vm.call('act', 'voice.talk')
+  assert.equal(h.vm.call('listening'), true)
+  assert.match(h.sheet(), /mic_sticky_on/)
+  h.vm.call('act', 'voice.talk.long_press')
+  assert.equal(h.vm.call('state').voice.sticky, false)
+}
+// An edit pauses hands-free once, when it happens; the owner's turn-on wins and holds until a new
+// edit or focus (2026-12-22 21:44: after an edit every attempt to listen jumped straight back to
+// "hands-free paused, editing the draft", the caret still in the box with the keyboard up). The
+// edited words stay, and what is said next goes after them and sends with them.
+for (const how of ['toggle', 'tap']) {
+  const h = await pad(['speech', 'speak'], {}, { screen: () => ({ width: 400, height: 800, keyboard: { visible: true, height: 300 } }) })
+  // Each beat: whatever of the tick and the one-second beat is waiting.
+  const beats = (n) => { for (let i = 0; i < n; i++) { h.clock.t += 0.25; for (const d of [0.25, 1]) if (h.calls.after.some((x) => x && x[0] === d)) h.fire(d) } }
+  h.vm.call('open')
+  h.answer(0, true, page(false, 1, []), 200)
+  h.vm.call('act', 'voice.talk.long_press')
+  assert.equal(h.vm.call('listening'), true)
+  h.vm.call('act', 'chat.draft.focus')
+  h.vm.call('act', 'chat.draft', 'Edited by hand.')
+  beats(20)
+  assert.equal(h.vm.call('listening'), false, 'the edit paused hands-free')
+  assert.match(h.sheet(), /Hands-free paused/)
+  if (how === 'toggle') {
+    h.vm.call('act', 'voice.talk.long_press')
+    assert.equal(h.vm.call('state').voice.sticky, false)
+    h.vm.call('act', 'voice.talk.long_press')
+  } else {
+    h.vm.call('act', 'voice.talk')
+  }
+  assert.equal(h.vm.call('state').voice.sticky, true)
+  beats(24)
+  assert.equal(h.vm.call('listening'), true, `${how}: turned on after an edit, hands-free stayed on`)
+  assert.doesNotMatch(h.sheet(), /Hands-free paused/)
+  h.hear('and then this')
+  assert.equal(h.vm.call('state').draft, 'Edited by hand. and then this', 'the dictation goes after the edited words')
+  // A new focus is a new claim: held with the keyboard up, it pauses again.
+  h.vm.call('act', 'chat.draft.blur')
+  h.vm.call('act', 'chat.draft.focus')
+  beats(20)
+  assert.equal(h.vm.call('listening'), false, 'a new focus held is editing again')
+}
+// One stored pause: the owner's typing and the beat finding words in the draft are the same pause,
+// logged once, however they take turns (21:13:35-40 and 21:49 on 2026-12-22: "the owner typed in the
+// draft" and "words are waiting in the draft" alternated once a second).
 {
   const h = await pad(['speech', 'speak'])
   h.vm.call('open')
   h.answer(0, true, page(false, 1, []), 200)
   h.vm.call('act', 'voice.talk.long_press')
-  h.vm.call('act', 'chat.draft.tap')
-  assert.match(h.sheet(), /Hands-free paused.*editing/)
-  h.vm.call('act', 'chat.draft.blur')
   assert.equal(h.vm.call('listening'), true)
+  for (let i = 0; i < 6; i++) {
+    h.vm.call('act', 'chat.draft', 'Typed ' + i)
+    h.clock.t += 1
+    h.fire(1)
+  }
+  const pauses = h.calls.event.filter((e) => /hands-free paused/.test(JSON.stringify(e)))
+  assert.equal(pauses.length, 1, `one pause, not one per beat: ${JSON.stringify(pauses)}`)
+  assert.equal(h.vm.call('listening'), false)
+  // Emptying the draft is the owner clearing it: hands-free listens again.
+  h.vm.call('act', 'chat.draft', '')
+  h.clock.t += 1
+  h.fire(1)
+  h.answer(h.calls.request.findLastIndex(r => r[1].startsWith('/v1/thread')), true, page(false, 1, []), 200)
+  assert.equal(h.vm.call('listening'), true, 'an empty draft holds nothing')
+}
+// Between turns too: a touch on the box holds nothing, and focus held holds the draft until the owner
+// taps the microphone (a blur is not the owner clearing it).
+for (const focused of [false, true]) {
+  const h = await pad(['speech', 'speak'])
+  h.vm.call('open')
+  h.answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
   h.vm.call('act', 'voice.talk.long_press')
-  assert.equal(h.vm.call('state').voice.sticky, false)
+  h.hear('a question')
+  for (let i = 0; i < 12; i++) h.fire(0.25)
+  h.vm.call('speech', { text: '', final: true })
+  h.answer(h.calls.request.length - 1, true, { message_id: 'm2', delivery: 'started' }, 200)
+  h.fire(0)
+  h.answer(h.calls.request.length - 1, true, page(false, 3, [
+    { id: 'i2', position: 2, from: 'owner', text: 'a question', message_id: 'm2' },
+    { id: 'i3', position: 3, from: 'agent', text: 'An answer.' } ]), 200)
+  h.vm.call('act', 'chat.draft.tap')
+  if (focused) h.vm.call('act', 'chat.draft.focus')
+  h.fire(1)
+  h.clock.t += 60 // the reply ends long after the tap
+  const listens = h.calls.listen.length
+  h.vm.invoke(h.calls.speak.at(-1)[1], { finished: true })
+  for (let i = 0; i < 20; i++) { if (h.calls.after.findLastIndex((x) => x && x[0] === 0.7) === -1) break; h.fire(0.7) }
+  if (focused) {
+    assert.equal(h.calls.listen.length, listens, 'the caret is in the draft: the microphone stays shut')
+    assert.match(h.sheet(), /Hands-free paused.*draft is yours/)
+    h.vm.call('act', 'chat.draft.blur')
+    h.fire(1)
+    assert.equal(h.vm.call('listening'), false, 'a blur does not clear the held draft')
+    h.vm.call('act', 'voice.talk')
+    assert.equal(h.vm.call('listening'), true, 'a tap on the microphone does')
+  } else {
+    assert.equal(h.calls.listen.length, listens + 1, 'a touch with no focus held hands-free')
+    assert.doesNotMatch(h.sheet(), /Hands-free paused.*draft is yours/)
+  }
+}
+
+// A picture on the draft does not stop hands-free from listening: voice sends what the draft holds,
+// as the Send button does, and the picture is on the screen as a tile.
+{
+  const h = await pad(['speech', 'speak'])
+  h.vm.call('open')
+  h.answer(0, true, page(false, 1, []), 200)
+  h.vm.call('stage', 'cd'.repeat(32))
+  h.vm.call('act', 'voice.talk.long_press')
+  assert.equal(h.vm.call('listening'), true, 'hands-free with a picture attached did not listen')
+  assert.doesNotMatch(h.sheet(), /Hands-free paused/)
 }
 // The ring says what is so. Paused, nothing listens and nothing will until the owner acts: that is
 // not the three dots, which promise the microphone comes back by itself (2026-12-22: "the dot dot
@@ -1558,11 +1478,15 @@ for (const edge of ['level', 'final', 'relay', 'failed', 'empty']) {
   h.answer(0, true, page(false, 1, []), 200)
   h.vm.call('act', 'voice.talk.long_press')
   assert.match(h.sheet(), /mic_sticky_on/)
-  h.vm.call('act', 'chat.draft.tap')
-  assert.match(h.sheet(), /Hands-free paused.*editing/)
+  h.vm.call('act', 'chat.draft.focus')
+  h.fire(0.25)
+  h.clock.t += 4
+  h.fire(0.25)
+  assert.match(h.sheet(), /Hands-free paused.*draft is yours/)
   assert.match(h.sheet(), /mic_sticky_paused/, 'paused has a look of its own')
   assert.doesNotMatch(h.sheet(), /mic_sticky_busy|mic_sticky_on/)
   h.vm.call('act', 'chat.draft.blur')
+  h.vm.call('act', 'voice.talk')
   assert.equal(h.vm.call('listening'), true)
   assert.match(h.sheet(), /mic_sticky_on/)
   assert.doesNotMatch(h.sheet(), /mic_sticky_paused/)
@@ -1583,7 +1507,8 @@ for (const edge of ['level', 'final', 'relay', 'failed', 'empty']) {
   assert.match(h.sheet(), /mic_sticky_on/, 'open: it says listening')
   assert.equal(listenTones(h.calls), 1, 'and the tone says so at the same moment')
 }
-// Tapping the draft keeps the words and pauses hands-free.
+// Typing in the draft keeps the words and pauses hands-free. (A touch alone does not: the words go
+// on, and send themselves after the pause as ever.)
 {
   const h = await pad(['speech', 'speech_on_device', 'speak'])
   h.vm.call('open')
@@ -1592,9 +1517,11 @@ for (const edge of ['level', 'final', 'relay', 'failed', 'empty']) {
   assert.equal(h.vm.call('listening'), true)
   h.hear('hands free words')
   h.vm.call('act', 'chat.draft.tap')
+  assert.equal(h.vm.call('listening'), true, 'a touch is not an edit')
+  h.vm.call('act', 'chat.draft', 'hands free words!')
   assert.equal(h.vm.call('listening'), false)
   assert.equal(h.vm.call('state').voice.sticky, true)
-  assert.equal(h.vm.call('state').draft, 'hands free words')
+  assert.equal(h.vm.call('state').draft, 'hands free words!')
   // Long past the pause: nothing is sent and the microphone stays shut until the owner starts it.
   const listens = h.calls.listen.length
   const posts = () => h.calls.request.filter((r) => r[1] === 'owner_message').length
@@ -1603,11 +1530,12 @@ for (const edge of ['level', 'final', 'relay', 'failed', 'empty']) {
   drain(0.25, 80)
   drain(0.7, 5)
   h.vm.call('speech', { text: 'hands free words and more', final: true })
-  assert.equal(posts(), before, 'nothing is sent after the tap')
+  assert.equal(posts(), before, 'nothing is sent after the edit')
   assert.equal(h.calls.listen.length, listens, 'listening does not start again by itself')
   assert.equal(h.vm.call('listening'), false)
-  h.vm.call('speech', { error: 'hosted: The recording could not be transcribed.' })
-  assert.match(h.sheet(), /words may be missing/)
+  h.vm.call('speech', { error: 'hosted: What you said last could not be transcribed, so it is not in the draft. Say it again.' })
+  assert.match(h.sheet(), /What you said last could not be transcribed, so it is not in the draft\. Say it again\./)
+  assert.doesNotMatch(h.sheet(), /hosted:/)
 }
 
 // A tap while the turn is already ending ("Sending…": the pause ran out, the host's final words
@@ -1630,7 +1558,7 @@ for (const edge of ['level', 'final', 'relay', 'failed', 'empty']) {
   assert.equal(h.vm.call('state').draft, 'almost gone')
 }
 
-// Hands-free between turns: a tap on the box while the reply is being said, or while the
+// Hands-free between turns: the caret put in the box while the reply is being said, or while the
 // microphone is shut for a moment, pauses hands-free until blur.
 {
   const h = await pad(['speech', 'speak'])
@@ -1648,6 +1576,9 @@ for (const edge of ['level', 'final', 'relay', 'failed', 'empty']) {
   assert.equal(h.calls.speak.at(-1)[0].text, 'An answer.')
   const listens = h.calls.listen.length
   h.vm.call('act', 'chat.draft.tap')
+  h.vm.call('act', 'chat.draft.focus')
+  h.fire(1)
+  h.clock.t += 4
   assert.equal(h.vm.call('state').voice.sticky, true)
   h.vm.invoke(h.calls.speak.at(-1)[1], { finished: true })
   for (let i = 0; i < 20; i++) { if (h.calls.after.findLastIndex((x) => x && x[0] === 0.7) === -1) break; h.fire(0.7) }
@@ -1662,7 +1593,7 @@ vm.call('act', 'voice.pause.0')
 vm.call('act', 'voice.talk')
 hear('take your time')
 for (let i = 0; i < 40; i++) fire(0.25)
-assert.match(sheet(), /🎙 Listening/)
+assert.match(sheet(), /"voiceDots"/)
 tapSend()
 assert.equal(calls.request.at(-1)[2].text, 'take your time')
 vm.call('act', 'voice.pause.3')
@@ -1673,7 +1604,7 @@ const stops = calls.stop_listening.length
 vm.call('act', 'chat.close')
 assert.equal(calls.stop_listening.length, stops + 1)
 
-// A reply that opens with code is not read aloud by the device's own voice either.
+// A reply that opens with code is said by the device's own voice as the one sentence for code.
 {
   const { vm, calls, answer, fire, sheet, hear, tapSend, clock } = await pad(['speech', 'speak'])
   vm.call('open')
@@ -1687,14 +1618,14 @@ assert.equal(calls.stop_listening.length, stops + 1)
   answer(calls.request.length - 1, true, page(false, 3, [
     { id: 'i2', position: 2, from: 'owner', text: 'show me the command', message_id: 'm2' },
     { id: 'i3', position: 3, from: 'agent', text: '```sh\nmake gate\n```\n\nThat runs the checks.' } ]), 200)
-  assert.deepEqual(calls.speak.map((c) => c[0].text), [ON_SCREEN], 'nothing of the reply itself is said')
+  assert.deepEqual(calls.speak.map((c) => c[0].text), [COMMANDS_ON_SCREEN], 'the code is not read out, nor what follows it')
   vm.invoke(calls.speak[0][1], { finished: true })
   assert.doesNotMatch(sheet(), /Speaking/)
   assert.doesNotMatch(sheet(), /not spoken/, 'whether a reply was spoken is never shown')
 }
 
-// A reply owed aloud that is not to be read out is answered with one fixed sentence, in the
-// reply's own turn: once, for a spoken turn or with the speaker on, and for nothing else.
+// A reply owed aloud that holds no paragraph (a list, a heading) is said too, in the reply's own
+// turn: once, for a spoken turn or with the speaker on, and for nothing else.
 {
   const scene = async (caps = ['speech', 'speak']) => {
     const h = await pad(caps)
@@ -1728,26 +1659,22 @@ assert.equal(calls.stop_listening.length, stops + 1)
     h.verdict = (id) => h.rows('SELECT state FROM reply_voice WHERE message_id = ?', [id])[0]?.state
     return h
   }
-  // A spoken turn: a list, and a paragraph only the service refuses.
+  // A spoken turn: a list, said item by item, and again in its new words when amended.
   {
     const h = await scene()
-    let id = h.turn('what is left', '- one\n- two')
-    assert.deepEqual(h.said(), [ON_SCREEN])
+    const id = h.turn('what is left', '- one\n- two')
+    assert.deepEqual(h.said(), ['one. two'])
     assert.match(h.sheet(), /Speaking/)
     h.end()
     assert.equal(h.verdict(id), 'spoken')
     for (let i = 0; i < 5; i++) h.poll()
-    assert.deepEqual(h.said(), [ON_SCREEN], 'said once')
+    assert.deepEqual(h.said(), ['one. two'], 'said once')
     h.amend(id, '- one\n- three')
-    assert.deepEqual(h.said(), [ON_SCREEN], 'and not again for an amendment that opens with a list too')
-    h.daemonWords.text = () => ON_SCREEN
-    id = h.turn('and the gate', 'A paragraph the service refuses.')
-    assert.deepEqual(h.said(), [ON_SCREEN, ON_SCREEN])
+    assert.deepEqual(h.said(), ['one. two', 'one. three'], 'and again in its new words')
     h.end()
     h.poll()
     assert.equal(h.said().length, 2)
     // A dot is never spoken.
-    h.daemonWords.text = undefined
     h.turn('nothing', '·')
     h.poll()
     assert.equal(h.said().length, 2, 'silent for a dot')
@@ -1758,7 +1685,31 @@ assert.equal(calls.stop_listening.length, stops + 1)
     const h = await scene()
     const id = h.turn('a typed one', '- three', false)
     h.poll()
-    assert.deepEqual([h.said().length, h.calls.words.length, h.verdict(id)], [0, 0, 'silent'])
+    assert.deepEqual([h.said().length, h.calls.words.length, h.verdict(id)], [0, 0, 'skipped'])
+    h.vm.close()
+  }
+  // The owner tapped the speaker off (it had been on) and later speaks a turn, outside hands-free:
+  // the tap stopped what was owed when they made it, and a message sent afterwards is answered
+  // aloud as any dictated one is (the reply-queue journey's dictated switch).
+  {
+    const h = await scene()
+    h.vm.call('act', 'voice.speaker')
+    h.vm.call('act', 'voice.speaker')
+    assert.match(h.sheet(), /"Speak to me/, 'the speaker is off')
+    const id = h.turn('what is left', '- one\n- two')
+    assert.deepEqual(h.said(), ['one. two'], 'the turn dictated after the tap is answered aloud')
+    assert.equal(h.rows('SELECT speaker FROM owner_message WHERE text = ?', ['what is left'])[0].speaker, 1)
+    h.end()
+    assert.equal(h.verdict(id), 'spoken')
+    h.vm.close()
+  }
+  // In hands-free the tap stands: the speaker stays off until it is tapped again.
+  {
+    const h = await scene()
+    h.vm.call('act', 'voice.talk.long_press')
+    h.vm.call('act', 'voice.speaker')
+    const id = h.turn('what is left', '- one\n- two')
+    assert.deepEqual([h.said().length, h.verdict(id)], [0, 'skipped'], 'hands-free with the speaker tapped off is not answered aloud')
     h.vm.close()
   }
   // Typed, with the speaker on.
@@ -1766,7 +1717,7 @@ assert.equal(calls.stop_listening.length, stops + 1)
     const h = await scene()
     h.vm.call('act', 'voice.speaker')
     h.turn('a typed one', '# Three', false)
-    assert.deepEqual(h.said(), [ON_SCREEN])
+    assert.deepEqual(h.said(), ['Three'])
     h.end()
     h.vm.close()
   }
@@ -1778,9 +1729,9 @@ assert.equal(calls.stop_listening.length, stops + 1)
     for (let i = 0; i < 40; i++) {
       h.clock.t += 1
       h.poll()
-      if (h.said().length === 2 && h.verdict(id) === 'due') h.end({ error: 'no voice' })
+      if (h.said().length === 2 && h.verdict(id) === undefined) h.end({ error: 'no voice' })
     }
-    assert.deepEqual(h.said(), [ON_SCREEN, ON_SCREEN])
+    assert.deepEqual(h.said(), ['one', 'one'])
     assert.equal(h.verdict(id), 'skipped')
     h.vm.close()
   }
@@ -1800,9 +1751,9 @@ assert.equal(calls.stop_listening.length, stops + 1)
     h.fire(0)
     assert.equal(h.calls.play_audio.at(-1)[0].filename, 'alert.wav')
     h.vm.call('act', 'voice.speaker')
-    // The hosted voice, which is told the reply by name: the service answers with the sentence.
+    // The hosted voice, which is told the reply by name.
     const asked = () => h.calls.request.filter((r) => r[1] === '/v1/speech')
-    const id = h.turn('a typed one', '- three', false)
+    const id = h.turn('a typed one', '- three things are left over', false)
     assert.equal(asked().length, 0, 'the alert is sounding')
     h.vm.invoke(h.calls.play_audio.at(-1)[1], { finished: true })
     h.clock.t += 0.6
@@ -1815,7 +1766,7 @@ assert.equal(calls.stop_listening.length, stops + 1)
     h.vm.call('act', 'voice.talk')
     h.poll([{ id: 'i98', position: 98, from: 'owner', text: 'x', message_id: 'm98' }, { id: 'i99', position: 99, from: 'agent', text: '- four' }])
     assert.deepEqual([asked().length, h.said().length], [1, 0], 'the microphone is open')
-    h.hear('reply is on the screen')
+    h.hear('three things are left over')
     const sends = () => h.calls.request.filter((r) => r[1] === 'owner_message').length
     const before = sends()
     h.tapSend()
@@ -1871,7 +1822,7 @@ assert.equal(calls.stop_listening.length, stops + 1)
   typed('one', 2)
   assert.equal(calls.speak.length, 0)
   assert.doesNotMatch(sheet(), /Not spoken/)
-  assert.match(JSON.stringify(calls.event.at(-1)), /reply not spoken: typed turn/)
+  assert.match(JSON.stringify(calls.event.at(-1)), /reply not spoken: not asked for aloud/)
   // The speaker, turned on by a tap, stays on: replies to typed turns are spoken, and so is
   // what the agent says unprompted; a tap turns it off and stops the voice at once.
   assert.match(sheet(), /"speaker"/)
@@ -1881,8 +1832,8 @@ assert.equal(calls.stop_listening.length, stops + 1)
   typed('two', 4)
   assert.equal(calls.speak.at(-1)[0].text, 'Answer to two')
   assert.equal(vm.call('marked'), 0)
-  // A second reply arrives while the first is being said: the first finishes, then the newest
-  // is said, and the one in between is dropped.
+  // Replies arrive while the first is being said: the first finishes, then each is said in
+  // order; none is dropped (2026-12-23).
   fire(1)
   answer(calls.request.length - 1, true, page(false, 9, [
     { id: 'i6', position: 6, from: 'other', text: 'Worker report.' },
@@ -1893,6 +1844,9 @@ assert.equal(calls.stop_listening.length, stops + 1)
   assert.equal(calls.speak.at(-1)[0].text, 'Answer to two', 'the one being said is not cut off')
   vm.invoke(calls.speak.at(-1)[1], { finished: true })
   assert.equal(calls.speak.length, during + 1)
+  assert.equal(calls.speak.at(-1)[0].text, 'In between.')
+  vm.invoke(calls.speak.at(-1)[1], { finished: true })
+  assert.equal(calls.speak.length, during + 2)
   assert.equal(calls.speak.at(-1)[0].text, 'The newest.')
   // A tap turns it off and stops the voice; it is back to following the microphone.
   const stops = calls.stop_speaking.length
@@ -1943,8 +1897,9 @@ assert.equal(calls.stop_listening.length, stops + 1)
   assert.equal(calls.speak.length, spoke)
 }
 
-// The reply to a spoken turn is the answer to that turn, told by the run it belongs to where the
-// thread read says so, not the next thing the agent happens to say.
+// Every finished reply after a spoken turn is said, oldest first: one the agent gave a worker's
+// report in another run as well as the answer (rule 3 of docs/design/voice-simplification.md;
+// before it, only the turn's own run was said). The answer, in a run still going, waits for it.
 {
   const { vm, calls, answer, fire, sheet, hear, tapSend, clock } = await pad(['speech', 'speak'])
   vm.call('open')
@@ -1963,7 +1918,8 @@ assert.equal(calls.stop_listening.length, stops + 1)
     { id: 'i4', position: 4, from: 'agent', text: 'Noted, worker.', run: 'r1' } ]), active_run: 'r2' }, 200)
   fire(1)
   answer(calls.request.length - 1, true, { ...page(true, 4, []), active_run: 'r2' }, 200)
-  assert.equal(calls.speak.length, 0, 'the reply to something else is not taken for the answer')
+  assert.deepEqual(calls.speak.map((c) => c[0].text), ['Noted, worker.'], 'a finished reply after the turn is said')
+  vm.invoke(calls.speak.at(-1)[1], { finished: true })
   fire(1)
   answer(calls.request.length - 1, true, { ...page(true, 5, [
     { id: 'i5', position: 5, from: 'agent', text: 'The build is green.', run: 'r2' } ]), active_run: 'r3' }, 200)
@@ -1991,6 +1947,8 @@ assert.equal(calls.stop_listening.length, stops + 1)
   for (let i = 0; i < 8; i++) fire(0.25)
   fire(1)
   answer(calls.request.findLastIndex((r) => r[0] === 'GET' && r[1].startsWith('/v1/thread')), true, page(false, 2, []), 200)
+  // Nothing is sent, so the microphone is shut at once, its tail dropped, before the voice starts.
+  assert.deepEqual(calls.stop_listening.at(-1), [{ now: true }], 'shut at once, not drained')
   assert.equal(calls.speak.at(-1)[0].text, 'A worker finished.')
   assert.ok(calls.stop_listening.length > closed)
   assert.equal(vm.call('listening'), false)
@@ -2098,20 +2056,34 @@ assert.equal(calls.stop_listening.length, stops + 1)
   assert.equal(vm.call('listening'), true)
   assert.doesNotMatch(sheet(), /Didn't catch|recognition/)
 
-  // A cough written down as a word is not a turn: nothing is sent, and it goes on listening.
-  hear('Um.')
-  for (let i = 0; i < 12; i++) fire(0.25)
-  vm.call('speech', { text: '', final: true })
+  // A cough is no word, whatever the recogniser wrote for it (2026-12-23): it never reaches the draft,
+  // starts no pause, sends nothing, and the microphone stays open (the quiet limit runs on regardless).
+  for (const cough of ['Um.', '[cough]', '<coughing>', 'Ahem.', '...', '(clears throat)', '*coughs*', 'Hm, ha']) {
+    hear(cough)
+    for (let i = 0; i < 12; i++) fire(0.25)
+    assert.equal(vm.call('state').draft, '', 'a cough written as ' + cough + ' is not in the draft')
+    assert.equal(vm.call('state').turn.phase, 'listening', cough + ' does not end the turn')
+  }
   assert.equal(calls.request.filter((r) => r[0] === 'POST').length, quietAt)
-  assert.equal(vm.call('state').draft, '')
-  assert.match(JSON.stringify(calls.event.at(-1)), /only noise was heard, not sent/)
-  fire(0.7)
+  assert.equal(calls.stop_listening.length, stopsAt)
   assert.equal(vm.call('listening'), true)
 
-  // While the turn is with the agent the ring shows it is busy, never a dark microphone.
-  hear('second question')
-  for (let i = 0; i < 12; i++) fire(0.25)
+  const partial = (text) => vm.call('speech', { text, final: false })
+  // A cough beside words is clipped from them, and never starts the pause again: three seconds after the
+  // last real word the turn is sent, however much was coughed since.
+  partial('second question')
+  for (let i = 0; i < 8; i++) fire(0.25)
+  partial('second question [cough]')
+  assert.equal(vm.call('state').draft, 'second question')
+  partial('second question Ahem, um')
+  for (let i = 0; i < 2; i++) fire(0.25)
+  partial('second question Ahem.')
+  assert.equal(vm.call('state').draft, 'second question')
+  for (let i = 0; i < 2; i++) fire(0.25)
   vm.call('speech', { text: '', final: true })
+  assert.equal(calls.request.at(-1)[2].text, 'second question')
+
+  // While the turn is with the agent the ring shows it is busy, never a dark microphone.
   answer(calls.request.length - 1, true, { message_id: 'm4', delivery: 'started' }, 200)
   assert.match(sheet(), /mic_sticky_busy/)
   assert.equal(vm.call('listening'), false)
@@ -2172,7 +2144,9 @@ assert.equal(calls.stop_listening.length, stops + 1)
 
 // Hands-free: a reply that arrives while the owner is mid-sentence waits for their turn, however
 // long they go on, and is said once their turn is sent (the owner, 2026-12-17: queue replies up
-// rather than drop them). Until 2026-12-17 one that waited more than 30 s was dropped.
+// rather than drop them). It landed after they began composing, so the turn they send does not
+// overtake it (the refinement of rule 3 of docs/design/voice-simplification.md). Until 2026-12-17
+// one that waited more than 30 s was dropped.
 {
   const { vm, calls, answer, fire, sheet, hear, clock, rows } = await pad(['speech', 'speak'])
   vm.call('open')
@@ -2229,12 +2203,17 @@ assert.equal(calls.stop_listening.length, stops + 1)
   fire(1)
   answer(calls.request.findLastIndex((r) => r[0] === 'GET' && r[1].startsWith('/v1/thread')), true, page(false, 5, []), 200)
   assert.equal(calls.speak.length, 3, 'each reply is said once')
-  // A run's own way to its reply is text only: its last message is the reply.
-  read([{ id: 'd1', position: 6, from: 'agent', text: 'Now the clerk note.', run: 'r4' }, { id: 'd2', position: 7, from: 'agent', text: 'Fourth answer.', run: 'r4' }], true, 'r4')
-  assert.equal(calls.speak.length, 3, 'nothing of a run is said while it runs')
+  // Every message of a run is said, each as it lands, in order, whether or not the run goes on
+  // (2026-12-23: a story followed in the same run by a worker's report was dropped, because only a
+  // run's last message was said).
+  read([{ id: 'd1', position: 6, from: 'agent', text: 'Here is the story.', run: 'r4' }, { id: 'd2', position: 7, from: 'agent', text: 'Fourth answer.', run: 'r4' }], true, 'r4')
+  assert.equal(calls.speak.length, 4, 'a finished message is said while its run goes on')
+  assert.equal(calls.speak[3][0].text, 'Here is the story.')
   read([{ id: 'd2', position: 7, from: 'agent', text: 'Fourth answer.', run: 'r4' }])
-  assert.equal(calls.speak.length, 4)
-  assert.equal(calls.speak[3][0].text, 'Fourth answer.')
+  assert.equal(calls.speak.length, 4, 'the next waits for the one being said')
+  vm.invoke(calls.speak[3][1], { finished: true })
+  assert.equal(calls.speak.length, 5)
+  assert.equal(calls.speak[4][0].text, 'Fourth answer.')
 }
 
 // The app leaving the foreground cuts a reply off without the owner stopping it: it stays owed and
@@ -2250,7 +2229,7 @@ assert.equal(calls.stop_listening.length, stops + 1)
   assert.equal(calls.speak.length, 1)
   vm.call('lifecycle', 'inactive')
   vm.invoke(calls.speak[0][1], { stopped: true })
-  assert.equal(rows("SELECT state FROM reply_voice WHERE message_id = 'away'")[0].state, 'due')
+  assert.equal(rows("SELECT state FROM reply_voice WHERE message_id = 'away'")[0]?.state, undefined)
   vm.call('lifecycle', 'active')
   fire(1)
   answer(calls.request.findLastIndex((r) => r[0] === 'GET' && r[1].startsWith('/v1/thread')), true, page(false, 2, []), 200)
@@ -2304,8 +2283,8 @@ const lastRead = (calls) => calls.request.findLastIndex((r) => r[0] === 'GET' &&
   assert.equal(calls.speak.length, 1)
   vm.invoke(calls.speak[0][1], { stopped: true })
   const [row] = rows("SELECT state, why FROM reply_voice WHERE message_id = 'cut'")
-  assert.equal(row.state, 'due', 'a stop the owner did not make leaves the reply owed')
-  assert.match(row.why, /interrupted/)
+  assert.equal(row, undefined, 'a stop the owner did not make leaves the reply owed: no end is written')
+  assert.ok(calls.event.some((e) => /interrupted/.test(JSON.stringify(e))))
   fire(1)
   answer(lastRead(calls), true, page(false, 2, []), 200)
   assert.equal(calls.speak.length, 1, 'not straight back into the call')
@@ -2357,7 +2336,7 @@ const lastRead = (calls) => calls.request.findLastIndex((r) => r[0] === 'GET' &&
   assert.equal(calls.speak.length, 1)
   vm.call('restore', vm.call('save'))
   vm.invoke(calls.speak[0][1], { stopped: true })
-  assert.equal(rows("SELECT state FROM reply_voice WHERE message_id = 'swap'")[0].state, 'due', 'a swap is not the owner stopping it')
+  assert.equal(rows("SELECT state FROM reply_voice WHERE message_id = 'swap'")[0]?.state, undefined, 'a swap is not the owner stopping it')
   fire(1)
   answer(lastRead(calls), true, page(false, 2, []), 200)
   assert.equal(calls.speak.length, 2, 'the new bundle says it')
@@ -2378,12 +2357,14 @@ const lastRead = (calls) => calls.request.findLastIndex((r) => r[0] === 'GET' &&
   vm.call('abandon')
   vm.call('rebind', 'thread-other')
   vm.invoke(calls.speak[0][1], { stopped: true })
-  assert.equal(rows("SELECT state FROM reply_voice WHERE message_id = 'moved'")[0].state, 'due')
+  assert.equal(rows("SELECT state FROM reply_voice WHERE message_id = 'moved'")[0]?.state, undefined)
 }
 
 // What is owed is per conversation and outlives the app (review of round 2, cv 5236, 5239): the
 // boundary and the owner's choice are this device's facts for each thread, and a reply is never
 // judged against the page of a conversation it is not in.
+const NOT_ASKED = 'not asked for aloud'
+const OVERTAKEN = 'the owner sent a message after it'
 const pageOf = (thread, running, next, messages) => ({ ...page(running, next, messages), thread_id: thread, title: thread })
 
 // The model owns the transcript and the owner's choices. SQLite and the
@@ -2432,7 +2413,7 @@ async function speakerScenario({ runs = true } = {}) {
     while (speechIndex < h.calls.speak.length) {
       const [speech, done] = h.calls.speak[speechIndex++]
       const outcome = [...replies.values()].find((r) => r.text === speech.text ||
-        (speech.text === ON_SCREEN && r.code && r.owed && r.read && !r.reason && !r.finished))
+        (speech.text === COMMANDS_ON_SCREEN && r.code && r.owed && r.read && !r.reason && !r.finished))
       if (!outcome?.owed || outcome.finished || outcome.reason) unexpected.push('unexpected speech: ' + speech.text)
       if (outcome) outcome.finished = true
       h.vm.invoke(done, { finished: true })
@@ -2485,7 +2466,10 @@ async function speakerScenario({ runs = true } = {}) {
     if (spoken) t.typed = 0
     else if (t.typed != null) t.typed++
     if (!spoken) for (const turn of t.awaiting.values()) turn.typed = true
-    const audible = !t.muted && (spoken || t.speaker || t.typed < 3)
+    // A tap on the speaker holds what is owed and what is typed (hands-free is no part of this
+    // model); a turn spoken afterwards is a fresh ask, and lifts the tap's hold with it.
+    const audible = spoken || (!t.muted && (t.speaker || t.typed < 3))
+    if (spoken) t.muted = false
     assert.equal(h.calls.request[sent][2].speaker, audible, JSON.stringify([id, spoken, t.muted, t.typed, t.speaker, h.calls.request[sent][2].speaker]))
     if (spoken || audible) {
       for (const turn of t.awaiting.values()) {
@@ -2494,6 +2478,15 @@ async function speakerScenario({ runs = true } = {}) {
         turn.overlap = true
       }
       t.awaiting.set(id, { key, spoken, cancelled: !audible, variants: new Set() })
+    }
+    // Rule 3: what is owed aloud follows the owner's latest message.
+    t.latest = { asked: audible, cancelled: false, answered: false }
+    // A reply not yet said is older than this message now: it is given up.
+    for (const reply of replies.values()) {
+      if (reply.thread === t.id && reply.owed && !reply.finished && !reply.reason) {
+        reply.reason = OVERTAKEN
+        reply.chosen = false
+      }
     }
     const owner = { id, position: t.messages.length + 1, message_id, from: 'owner', text: 'Ask ' + id, run: runs ? id : undefined }
     t.pending.push(owner)
@@ -2507,11 +2500,15 @@ async function speakerScenario({ runs = true } = {}) {
     const owner = newest ? t.pending.pop() : t.pending.shift()
     const msg = { id, position: t.messages.length + 1, from: 'agent', run: runs ? owner?.run ?? id : undefined, text }
     const turn = t.awaiting.get(owner?.id)
-    const owed = t.speaker || !!turn
-    const reason = turn?.cancelled ? 'the owner turned off reply audio' : undefined
+    // Owed when the speaker is on or the owner's latest message asked; which turn it answers
+    // does not matter (rule 3 of docs/design/voice-simplification.md).
+    const latest = t.latest
+    const owed = t.speaker || !!latest?.asked
+    const reason = !t.speaker && latest?.asked && latest.cancelled ? 'the owner turned off reply audio' : undefined
     const variants = turn && !t.speaker && !reason ? [...turn.variants] : []
     for (const variant of variants) overlaps.add(variant)
-    replies.set(id, { id, thread: t.id, text, code, owed, reason: owed && reason, chosen: owed && !!turn?.cancelled, variants })
+    replies.set(id, { id, thread: t.id, text, code, owed, reason: owed && reason, chosen: owed && !!reason, variants })
+    if (latest) latest.answered = true
     if (turn) turn.answer = id
     t.last = owed ? reason ? 'skipped' : 'spoken' : 'silent'
     t.messages.push(msg)
@@ -2527,6 +2524,7 @@ async function speakerScenario({ runs = true } = {}) {
         t.speaker = action === 'speaker on'
         t.muted = !t.speaker
         if (!t.speaker) for (const turn of t.awaiting.values()) turn.cancelled = true
+        if (!t.speaker && t.latest) t.latest.cancelled = true
         h.vm.call('act', 'voice.speaker')
         break
       case 'switch away':
@@ -2596,10 +2594,15 @@ async function speakerScenario({ runs = true } = {}) {
     for (const reply of replies.values()) {
       const verdict = row('SELECT state, why FROM reply_voice WHERE message_id = ?', [reply.id])
       if (!reply.owed) {
-        if (reply.read && verdict?.state !== 'silent') result.push(`${reply.id}: unowed reply ${JSON.stringify(verdict)}`)
+        if (reply.read && verdict?.state !== 'skipped') result.push(`${reply.id}: unowed reply ${JSON.stringify(verdict)}`)
         continue
       }
-      if (verdict?.state === 'silent' || (reply.read && !verdict)) {
+      // Overtaken by a message of the owner's: no longer owed, whether or not an end was written.
+      if (reply.reason === OVERTAKEN) {
+        if (verdict && verdict.state !== 'skipped') result.push(`${reply.id}: overtaken reply ${JSON.stringify(verdict)}`)
+        continue
+      }
+      if ((!reply.reason && verdict?.state === 'skipped' && verdict.why === NOT_ASKED) || (reply.read && !verdict)) {
         result.push(`${reply.id}: owed reply ${JSON.stringify(verdict)}`)
         for (const variant of reply.variants) result.push(`${reply.id}: ${variant} lost an answer`)
       }
@@ -2626,7 +2629,7 @@ async function speakerScenario({ runs = true } = {}) {
     return [
       'poll', 'background', 'kill', current === 0 ? 'switch away' : 'switch back',
       'dictate', 'type',
-      t.speaker || (!t.muted && (t.typed < 2 || [...t.awaiting.values()].some((turn) => !turn.cancelled))) ? 'speaker off' : 'speaker on',
+      t.speaker || (!t.muted && (t.typed < 2 || (t.latest?.asked && !t.latest.cancelled && !t.latest.answered))) ? 'speaker off' : 'speaker on',
       'reply arrives',
     ]
   }
@@ -2652,71 +2655,9 @@ for (const [name, setup] of Object.entries(overlapCases)) {
   })
 }
 
-await test('each dictate keeps its own reply when a typed run finishes between them', async () => {
-  const model = await speakerScenario()
-  try {
-    const answers = () => model.device.prepare('SELECT voice_reply FROM owner_message ORDER BY pk').all().map(r => r.voice_reply)
-    for (const action of ['dictate', 'type', 'dictate', 'kill']) await model.step(action)
-    assert.deepEqual(answers(), ['', '', ''])
-    await model.step('reply arrives while dead', false, true)
-    await model.step('restart')
-    assert.deepEqual(answers(), ['', '', 'thread-jevons-5'])
-    await model.step('reply arrives', false, true)
-    assert.deepEqual(answers(), ['', 'thread-jevons-6', 'thread-jevons-5'])
-    await model.step('reply arrives')
-    assert.deepEqual(answers(), ['thread-jevons-7', 'thread-jevons-6', 'thread-jevons-5'])
-    assert.deepEqual(model.problems(), [])
-  } finally {
-    model.close()
-  }
-})
-
-await test('a transcript without run IDs does not collapse three answers into one', async () => {
-  const model = await speakerScenario({ runs: false })
-  try {
-    for (const action of ['dictate', 'type', 'dictate', 'kill', 'reply arrives while dead',
-      'reply arrives while dead', 'reply arrives while dead', 'restart']) await model.step(action)
-    assert.deepEqual(model.problems(), [])
-  } finally {
-    model.close()
-  }
-})
-
-for (const [name, setup] of [
-  ['a reply between dictates', ['dictate', 'dictate', 'reply arrives', 'dictate', 'reply arrives', 'reply arrives']],
-  ['a typed turn first', ['type', 'dictate', 'reply arrives', 'dictate', 'reply arrives', 'reply arrives']],
-  ['a typed turn between', ['dictate', 'type', 'reply arrives', 'dictate', 'reply arrives', 'reply arrives']],
-  ['a switch between dictates', ['dictate', 'switch away', 'switch back', 'dictate', 'reply arrives', 'reply arrives']],
-  ['a switch before the replies', ['dictate', 'dictate', 'switch away', 'switch back', 'reply arrives', 'reply arrives']],
-  ['replies while dead', ['dictate', 'type', 'kill', 'reply arrives while dead', 'restart', 'dictate', 'reply arrives', 'reply arrives']],
-]) {
-  await test(`without run IDs each dictate keeps its own reply (${name})`, async () => {
-    const model = await speakerScenario({ runs: false })
-    try {
-      for (const action of [...setup, 'poll']) await model.step(action)
-      assert.deepEqual(model.problems(), [])
-    } finally {
-      model.close()
-    }
-  })
-}
-
-await test('an outstanding pre-upgrade dictate survives a new dictate', async () => {
-  const model = await speakerScenario()
-  try {
-    await model.step('dictate')
-    await model.step('kill')
-    // Appending the new columns leaves the old send with NULLs and
-    // its claim still in voice_thread. The second send has its own row.
-    model.device.exec(`UPDATE owner_message SET voice_reply = NULL, voice_run = NULL, voice_position = NULL;
-      UPDATE voice_thread SET await_after = 1`)
-    for (const action of ['restart', 'dictate', 'reply arrives', 'reply arrives']) await model.step(action)
-    assert.deepEqual(model.problems(), [])
-    assert.equal(model.device.prepare('SELECT await_after FROM voice_thread').get().await_after, null)
-  } finally {
-    model.close()
-  }
-})
+// Which dictate a reply answers is no longer kept (owner_message.voice_reply, voice_thread.await_after):
+// the replies owed are those after the owner's latest message (rule 3 of
+// docs/design/voice-simplification.md), checked over random runs by voice_rules_test.mjs.
 
 for (const [name, setup] of [
   ['an old agent message', ['speaker on']],
@@ -2758,7 +2699,13 @@ await test('generated voice histories keep the speaker latch and account for owe
         actions.add(action)
         const newest = action.startsWith('reply') && pick(2) === 1
         trace.push(action + (code ? ' (code)' : '') + (newest ? ' (newest)' : ''))
-        const returned = await model.step(action, code, newest)
+        let returned
+        try {
+          returned = await model.step(action, code, newest)
+        } catch (e) {
+          console.error(`voice model run ${run + 1} step ${i + 1}: ${trace.join(' → ')}`)
+          throw e
+        }
         for (const problem of model.problems()) {
           const kind = problem.split(': ')[1].split(' ').slice(0, 3).join(' ')
           const key = returned ? `${kind} after ${returned}` : kind
@@ -2875,15 +2822,13 @@ await test('a schema failure and retry leave the saved voice choice in charge', 
     { id: 'x2', position: 3, from: 'agent', text: 'Second in X.', run: 'r2' }]
   answer(lastRead(calls), true, page(false, 3, inX), 200)
   assert.equal(calls.speak.length, 1)
-  assert.equal(rows("SELECT state FROM reply_voice WHERE message_id = 'x2'")[0].state, 'due')
+  assert.equal(rows("SELECT state FROM reply_voice WHERE message_id = 'x2'")[0]?.state, undefined)
   fire(1)
   answer(lastRead(calls), true, pageOf('thread-y', false, 7, []), 200)
   fire(0)
   answer(lastRead(calls), true, pageOf('thread-y', false, 7, []), 200)
-  for (const r of rows("SELECT message_id, state, why, thread_id FROM reply_voice WHERE message_id IN ('x1', 'x2') ORDER BY message_id")) {
-    assert.equal(r.state, 'due', `${r.message_id} stays owed in its own conversation (${r.why})`)
-    assert.equal(r.thread_id, 'thread-jevons')
-  }
+  // Owed is the absence of an end: none is written while it waits.
+  assert.deepEqual(rows("SELECT message_id, state, why FROM reply_voice WHERE message_id IN ('x1', 'x2')"), [], 'both stay owed in their own conversation')
   assert.doesNotMatch(sheet(), /not spoken/, 'nothing was given up')
   // The other conversation has its own latch.
   assert.doesNotMatch(sheet(), /speaker_on/)
@@ -2922,11 +2867,12 @@ await test('a schema failure and retry leave the saved voice choice in charge', 
   vm.call('act', 'voice.speaker')
   fire(1)
   answer(lastRead(calls), true, pageOf('thread-short', false, 3, [{ id: 's3', position: 3, from: 'agent', text: 'Short and new.', run: 'r1' }]), 200)
-  const [row] = rows("SELECT state, thread_id FROM reply_voice WHERE message_id = 's3'")
-  assert.ok(row, 'the reply at position 3 is decided')
-  assert.equal(row.thread_id, 'thread-short')
-  assert.equal(calls.speak.length, 1)
+  assert.equal(calls.speak.length, 1, 'the reply at position 3 is owed')
   assert.equal(calls.speak[0][0].text, 'Short and new.')
+  vm.invoke(calls.speak[0][1], { finished: true })
+  const [row] = rows("SELECT state, thread_id FROM reply_voice WHERE message_id = 's3'")
+  assert.equal(row?.state, 'spoken')
+  assert.equal(row.thread_id, 'thread-short')
 }
 
 // The app is killed straight after the owner's message lands, before the agent has started on it:
@@ -2977,8 +2923,7 @@ await test('a schema failure and retry leave the saved voice choice in charge', 
   again.fire(1)
   again.answer(lastRead(again.calls), true, page(false, 3, []), 200)
   const [row] = again.rows("SELECT state, why FROM reply_voice WHERE message_id = 'late'")
-  assert.ok(row, 'the reply that finished while the app was dead is decided')
-  assert.equal(again.calls.speak.length, 1, `said on the next start (${row.state}: ${row.why})`)
+  assert.equal(again.calls.speak.length, 1, `said on the next start (${JSON.stringify(row)})`)
   assert.equal(again.calls.speak[0][0].text, 'Finished while closed.')
   // A later reply is spoken too. Restarting leaves the manual latch on.
   again.vm.invoke(again.calls.speak[0][1], { finished: true })
@@ -2999,7 +2944,7 @@ await test('a schema failure and retry leave the saved voice choice in charge', 
   fire(1)
   answer(lastRead(calls), true, page(false, 2, [{ id: 'flaky', position: 2, from: 'agent', text: 'A flaky voice.', run: 'r1' }]), 200)
   vm.invoke(calls.speak[0][1], { error: 'engine busy' })
-  assert.equal(rows("SELECT state FROM reply_voice WHERE message_id = 'flaky'")[0].state, 'due', 'one failure is tried again')
+  assert.equal(rows("SELECT state FROM reply_voice WHERE message_id = 'flaky'")[0]?.state, undefined, 'one failure is tried again')
   clock.t += 6
   fire(1)
   answer(lastRead(calls), true, page(false, 2, []), 200)
@@ -3038,12 +2983,10 @@ await test('a schema failure and retry leave the saved voice choice in charge', 
   assert.equal(calls.speak[1][0].text, 'After return.')
 }
 
-// The age limit counts only time the voice was free: a long dictation never costs the reply it
-// was waiting for. A reply held off by the system past the limit is skipped visibly ("recent"),
-// or still said ("all", car mode). The line saying so is read from the rows, so it outlives a
-// restart, and a tap on it is kept too.
+// However long the owner talks, a reply that landed meanwhile is not lost: a long dictation never
+// costs the reply it was waiting for (the owner, 2026-12-17).
 {
-  const { vm, calls, answer, fire, sheet, clock, rows } = await pad(['speech', 'speak'])
+  const { vm, calls, answer, fire, sheet, clock } = await pad(['speech', 'speak'])
   vm.call('open')
   answer(0, true, page(false, 1, []), 200)
   sheet()
@@ -3058,18 +3001,20 @@ await test('a schema failure and retry leave the saved voice choice in charge', 
   assert.equal(calls.speak.length, 1, 'four minutes of the owner talking is not waiting')
   assert.equal(calls.speak[0][0].text, 'Worth the wait.')
 }
-for (const policy of ['recent', 'all']) {
+
+// A reply held off by the system (a long call) is tried twice, then given up, in the log and
+// for good: a restart does not say it.
+{
   const first = await pad(['speech', 'speak'])
   const { vm, calls, answer, fire, sheet, clock, rows } = first
   vm.call('open')
   answer(0, true, page(false, 1, []), 200)
   sheet()
-  vm.call('backlog', policy)
   vm.call('act', 'voice.speaker')
   fire(1)
   const msgs = [{ id: 'held', position: 2, from: 'agent', text: 'Held off.', run: 'r1' }]
   answer(lastRead(calls), true, page(false, 2, msgs), 200)
-  // A long call: every try is cut off by the system. The second is the last, in car mode too.
+  // A long call: every try is cut off by the system. The second is the last.
   vm.invoke(calls.speak[0][1], { stopped: true })
   for (let i = 0; i < 100; i++) {
     const n = calls.speak.length
@@ -3091,35 +3036,7 @@ for (const policy of ['recent', 'all']) {
   assert.doesNotMatch(again.sheet(), /not spoken/, 'nor after a restart')
   assert.equal(again.calls.speak.length, 0, 'a reply given up is not said after a restart')
 }
-// A reply still owed after the age limit is given up, except where every reply is said (car mode).
-for (const policy of ['recent', 'all']) {
-  const first = await pad(['speech', 'speak'])
-  first.vm.call('open')
-  first.answer(0, true, page(false, 1, []), 200)
-  first.sheet()
-  first.vm.call('act', 'voice.speaker')
-  first.fire(1)
-  const msgs = [{ id: 'old', position: 2, from: 'agent', text: 'Long owed.', run: 'r1' }]
-  first.answer(lastRead(first.calls), true, page(false, 2, msgs), 200)
-  first.vm.invoke(first.calls.speak[0][1], { stopped: true })
-  first.device.exec("UPDATE reply_voice SET waited_ms = 200000 WHERE message_id = 'old'")
-  const again = await pad(['speech', 'speak'], {}, { device: first.device })
-  again.vm.call('backlog', policy)
-  again.vm.call('open')
-  again.answer(0, true, page(false, 2, msgs), 200)
-  again.fire(1)
-  again.answer(lastRead(again.calls), true, page(false, 2, []), 200)
-  const [row] = again.rows("SELECT state, why FROM reply_voice WHERE message_id = 'old'")
-  if (policy === 'all') {
-    assert.equal(again.calls.speak.length, 1, 'car mode says it however long it waited')
-    continue
-  }
-  assert.equal(row.state, 'skipped')
-  assert.match(row.why, /waited more than 180 s/)
-  assert.equal(again.calls.speak.length, 0)
-}
-
-// Car mode's cap (🎯T1485): with every reply owed however long it waited, only the newest few
+// Car mode's cap (🎯T1485): only the newest few replies
 // are said after a long absence; the older ones are given up, each with its reason. And a reply
 // that yields to another app's sound (a call) stops at once, stays owed, and is
 // said again from its start, once.
@@ -3128,7 +3045,6 @@ for (const policy of ['recent', 'all']) {
   vm.call('open')
   answer(0, true, page(false, 1, []), 200)
   sheet()
-  vm.call('backlog', 'all')
   vm.call('cap', 3)
   vm.call('act', 'voice.speaker')
   fire(1)
@@ -3137,7 +3053,7 @@ for (const policy of ['recent', 'all']) {
   fire(1)
   answer(lastRead(calls), true, page(false, 7, [3, 4, 5, 6, 7].map(n => ({ id: 'late' + n, position: n, from: 'agent', text: `Reply ${n}.`, run: 'r' + n }))), 200)
   const states = () => Object.fromEntries(rows("SELECT message_id, state FROM reply_voice WHERE message_id LIKE 'late%'").map(r => [r.message_id, r.state]))
-  assert.deepEqual(states(), { late3: 'skipped', late4: 'skipped', late5: 'due', late6: 'due', late7: 'due' }, 'only the newest three wait')
+  assert.deepEqual(states(), { late3: 'skipped', late4: 'skipped' }, 'only the newest three wait')
   assert.match(rows("SELECT why FROM reply_voice WHERE message_id = 'late3'")[0].why, /more than 3 replies were waiting/)
   vm.invoke(calls.speak[0][1], { finished: true })
   fire(1)
@@ -3149,7 +3065,7 @@ for (const policy of ['recent', 'all']) {
   assert.equal(vm.call('yield'), true)
   assert.equal(calls.stop_speaking.length, stops + 1, 'it stops at once')
   assert.equal(vm.call('phase'), 'idle')
-  assert.equal(states().late5, 'due', 'and stays owed')
+  assert.equal(states().late5, undefined, 'and stays owed')
   const said = calls.speak.length
   for (let i = 0; i < 40 && calls.speak.length === said; i++) {
     clock.t += 1
@@ -3232,7 +3148,9 @@ for (const policy of ['recent', 'all']) {
   for (let p = 3; p < 72; p++) later.push({ id: 'o' + p, position: p, from: 'agent', text: 'Step ' + p + '.', run: 'r9' })
   later.push({ id: 'now', position: 72, from: 'agent', text: 'Much later.', run: 'r9' })
   answer(lastRead(calls), true, page(false, 72, later), 200)
-  vm.invoke(calls.speak.at(-1)[1], { finished: true })
+  // Each is said in turn (every message the agent finishes is a reply).
+  for (let said = 0; said < calls.speak.length && said < 200; said++) vm.invoke(calls.speak[said][1], { finished: true })
+  assert.equal(calls.speak.at(-1)[0].text, 'Much later.')
   assert.equal(rows("SELECT COUNT(*) AS n FROM reply_voice WHERE message_id = 'gone'")[0].n, 0, 'pruned with the transcript')
   assert.equal(rows("SELECT state FROM reply_voice WHERE message_id = 'now'")[0].state, 'spoken')
 }
@@ -3321,7 +3239,7 @@ for (const policy of ['recent', 'all']) {
 // Hands-free: an answer that never comes does not keep the microphone shut; and the thread read
 // puts a microphone that was left shut back.
 {
-  const { vm, calls, answer, fire, sheet, hear, clock } = await pad(['speech', 'speak'])
+  const { vm, calls, answer, fire, sheet, hear, clock, capability } = await pad(['speech', 'speak'])
   vm.call('open')
   answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
   sheet()
@@ -3341,13 +3259,13 @@ for (const policy of ['recent', 'all']) {
   fire(0.7)
   assert.equal(vm.call('listening'), true)
 }
-// Hands-free never waits on the agent without a bound (2026-12-22: the owner, driving, found the
-// microphone in its waiting state for over a minute while the Overseer was busy). Whatever the agent
-// is doing, the microphone is the owner's again ANSWER_WAIT (10 s) after a turn is sent; the turn
-// stays owed, so a reply that comes later is still said, once the owner has stopped speaking.
-// Every case here is a different thing the wait could have been stuck on.
-async function handsFreeSent(question) {
-  const h = await pad(['speech', 'speak'])
+// Hands-free never waits on the agent (2026-12-22: the owner, driving, found the microphone in its
+// waiting state for over a minute while the Overseer was busy; later, once more, for a whole
+// working indicator). Whatever the agent is doing, the microphone is the owner's as soon as a turn
+// is sent; the turn stays owed, so a reply that comes later is still said, once the owner has
+// stopped speaking. Only a voice speaking, or a dictation still being sent, shuts it.
+async function handsFreeSent(question, caps = ['speech', 'speak'], prefs = {}) {
+  const h = await pad(caps, prefs)
   const { vm, calls, answer, fire, sheet, hear, clock } = h
   vm.call('open')
   answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
@@ -3367,21 +3285,17 @@ async function handsFreeSent(question) {
   return { ...h, read, second, owner, posts: () => calls.request.filter((r) => r[1] === 'owner_message').length }
 }
 
-// A busy agent: nothing has come back for a minute. The microphone is shut for ten seconds, not
-// sixty; it is open again, showing listening, not the waiting dots. The reply, when it comes, closes
-// it once the owner has been quiet, and is said.
+// A busy agent: nothing has come back for a minute. The microphone is open at once, showing
+// listening, not the waiting dots. The reply, when it comes, closes it once the owner has been
+// quiet, and is said.
 {
   const { vm, calls, sheet, second, fire, clock, rows } = await handsFreeSent('what is the plan')
   const opened = calls.listen.length
-  for (let i = 0; i < 8; i++) second(true)
-  assert.equal(vm.call('listening'), false, 'shut while the answer is awaited')
-  assert.match(sheet(), /mic_sticky_busy/)
   second(true)
   second(true)
-  assert.equal(vm.call('listening'), true, 'ten seconds on, the microphone is the owner\'s again')
+  assert.equal(vm.call('listening'), true, 'the agent is working and the microphone is the owner\'s')
   assert.equal(calls.listen.length, opened + 1)
   assert.match(sheet(), /mic_sticky_on/)
-  assert.ok(calls.event.some((e) => /no answer to the spoken turn in 10 s: the microphone reopens/.test(JSON.stringify(e))))
   // It stays open, however long the agent takes, without another turn being made of it.
   for (let i = 0; i < 40; i++) second(true)
   for (let i = 0; i < 12; i++) fire(0.25) // three quiet seconds on the open microphone
@@ -3389,6 +3303,8 @@ async function handsFreeSent(question) {
   assert.equal(calls.speak.length, 0)
   // The reply comes at last. The owner is quiet, so it is said, never over an open microphone.
   second(false, [{ id: 'i3', position: 3, from: 'agent', text: 'The plan, after a minute.', run: 'r1' }])
+  // The microphone is shut at once, its tail dropped: nothing of it is wanted.
+  assert.deepEqual(calls.stop_listening.at(-1), [{ now: true }], 'the microphone is shut at once')
   assert.equal(calls.speak.length, 1, 'the late reply is still said')
   assert.equal(calls.speak[0][0].text, 'The plan, after a minute.')
   assert.equal(vm.call('listening'), false, 'the microphone closes for it')
@@ -3398,8 +3314,8 @@ async function handsFreeSent(question) {
   assert.equal(vm.call('listening'), true, 'and opens again after it')
 }
 
-// A reply that never comes: the owner can speak again, and that is simply another turn. The bound
-// applies to it as well, so nothing waits for ever.
+// A reply that never comes: the owner can speak again, and that is simply another turn, which
+// the microphone does not wait on either.
 {
   const { vm, calls, sheet, second, fire, hear, posts, answer, clock } = await handsFreeSent('hello?')
   for (let i = 0; i < 10; i++) second(true)
@@ -3410,7 +3326,6 @@ async function handsFreeSent(question) {
   vm.call('speech', { text: '', final: true })
   assert.equal(posts(), before + 1, 'a new utterance while a reply is pending is another turn')
   answer(calls.request.length - 1, true, { message_id: 'm3', delivery: 'started' }, 200)
-  assert.match(sheet(), /mic_sticky_busy/, 'and it too awaits its answer')
   for (let i = 0; i < 12; i++) {
     clock.t += 1
     fire(1)
@@ -3419,6 +3334,434 @@ async function handsFreeSent(question) {
       { id: 'i4', position: 3, from: 'owner', text: 'are you still there', message_id: 'm3' } ]), 200)
   }
   assert.equal(vm.call('listening'), true, 'no answer to the second turn either: it listens again')
+}
+
+// The owner can break in while Jevons speaks (hands-free, a host with the one microphone:
+// mic_stream). The microphone stays open through the reply, behind the platform's echo canceller
+// (host.mic), and reports its level (on_mic); the device's own voice, mostly cancelled, is the
+// floor, and the owner is a good deal over it for a third of a second.
+async function speaking(caps = ['speech', 'speak', 'mic_stream'], prefs = {}) {
+  const h = await handsFreeSent('what is the plan', caps, prefs)
+  h.second(true)
+  h.second(true)
+  for (let i = 0; i < 12; i++) h.fire(0.25)
+  h.second(false, [{ id: 'i3', position: 3, from: 'agent', text: 'The plan is to ship the fix tonight and then test it on both devices.', run: 'r1' }])
+  assert.equal(h.calls.speak.length, 1, 'the reply is being said')
+  h.stops = h.calls.stop_speaking.length
+  h.reports = (...levels) => { for (const level of levels) { h.clock.t += 0.1; h.vm.call('mic', { level }) } }
+  // The 0.4 s timers that have come due (the reply turned up again after being turned down).
+  h.due = () => h.calls.after.forEach((t, i) => {
+    if (t && t[0] === 0.4 && h.calls.afterAt[i] + 0.4 <= h.clock.t + 1e-9) { h.calls.after[i] = null; h.vm.invoke(t[1]) }
+  })
+  return h
+}
+// A car's screen and wheel (nowplaying.luau, car.luau): what the voice is doing, at a glance, and
+// the wheel's next and previous on the reply being said.
+{
+  const h = await speaking()
+  const { vm, calls, clock, rows } = h
+  assert.deepEqual(vm.call('glance'), { state: 'speaking', line: 'The plan is to ship the fix tonight and then test it on both devices.', queued: 0 })
+  vm.call('car', false, true)
+  vm.call('nowplaying')
+  const spec = calls.media_session.at(-1)[0]
+  assert.equal(spec.title, 'The plan is to ship the fix tonight and then test it on both devices.', "the car shows the reply's first line")
+  assert.ok(spec.art?.ops, 'and its tile')
+  // Next: the reply stops, settled as skipped, and is not said again.
+  assert.equal(vm.call('skip'), true)
+  assert.equal(vm.call('phase') === 'speaking', false)
+  assert.equal(rows("SELECT state FROM reply_voice WHERE message_id = 'i3'")[0].state, 'skipped')
+  assert.equal(vm.call('skip'), false, 'nothing to skip')
+  const said = calls.speak.length
+  for (let i = 0; i < 6; i++) { clock.t += 1; h.fire(1) }
+  assert.equal(calls.speak.length, said, 'a skipped reply is not said again')
+}
+{
+  const h = await speaking()
+  const { vm, calls, clock } = h
+  // Previous: the reply being said starts again from its start.
+  assert.equal(vm.call('replay'), null)
+  for (let i = 0; i < 6 && calls.speak.length === 1; i++) { clock.t += 1; h.fire(1) }
+  assert.equal(calls.speak.length, 2, 'said again')
+  assert.match(calls.speak.at(-1)[0].text, /^The plan is to ship/)
+}
+
+{
+  const h = await speaking()
+  const { vm, calls, clock, rows } = h
+  assert.equal(calls.mic.at(-1)[0], true, 'the microphone is open while the reply is said')
+  // The echo the canceller leaves, over the first second and after: nothing triggers.
+  h.reports(...Array(10).fill(0.05), ...Array(30).fill(0.06))
+  assert.equal(calls.stop_speaking.length, h.stops, 'the device\'s own echo does not stop it')
+  // A loud moment of two reports is not a voice yet.
+  h.reports(0.3, 0.3, 0.06)
+  assert.equal(calls.stop_speaking.length, h.stops)
+  // The owner: three reports well over the floor.
+  const listens = calls.listen.length
+  h.reports(0.3, 0.3, 0.3)
+  assert.ok(calls.stop_speaking.length > h.stops, 'the voice stops at once')
+  assert.equal(calls.listen.length, listens + 1, 'and the microphone is theirs')
+  assert.equal(vm.call('listening'), true)
+  assert.ok(calls.event.some((e) => /barge-in: the owner spoke over the reply/.test(JSON.stringify(e))))
+  // Their words: the barge-in stands, the reply they cut is not said again.
+  vm.call('speech', { started: true })
+  vm.call('speech', { text: 'wait stop that is wrong', final: false })
+  for (let i = 0; i < 10; i++) { clock.t += 0.25; h.fire(0.25) }
+  assert.equal(calls.speak.length, 1, 'the cut reply is not said again')
+  assert.equal(rows("SELECT state FROM reply_voice WHERE message_id = 'i3'")[0].state, 'skipped')
+}
+// Not at the first second of a reply (the canceller settles), nor with no echo floor to compare:
+// a sustained level is judged against the floor of this reply.
+{
+  const h = await speaking()
+  const { calls } = h
+  h.reports(0.3, 0.3, 0.3, 0.3)
+  assert.equal(calls.stop_speaking.length, h.stops, 'a loud first second is the canceller settling')
+  h.reports(...Array(8).fill(0.2))
+  // The floor is the middle of what settled, 0.2: a level as loud as that is not over it.
+  h.reports(0.3, 0.3, 0.3, 0.3)
+  assert.equal(calls.stop_speaking.length, h.stops, 'a level near what settled is the reply\'s own')
+}
+// An owner who begins to speak at once, inside the first second, does not raise the floor out
+// of reach: the middle of that second is the echo, and they are over it after it.
+{
+  const h = await speaking()
+  const { calls } = h
+  h.reports(0.05, 0.05, 0.05, 0.05, 0.3, 0.3, 0.3, 0.05, 0.05, 0.05)
+  assert.equal(calls.stop_speaking.length, h.stops, 'nothing triggers while the canceller settles')
+  h.reports(0.3, 0.3, 0.3)
+  assert.ok(calls.stop_speaking.length > h.stops, 'and they are heard as soon as it has')
+}
+// A host that cannot listen says why, in the service\'s log, and the reply is said as ever.
+{
+  const h = await speaking()
+  h.vm.call('mic', { error: 'the microphone could not start: busy' })
+  assert.ok(h.calls.event.some((e) => /microphone could not open: the microphone could not start: busy/.test(JSON.stringify(e))))
+  h.reports(...Array(10).fill(0.05), 0.5, 0.5, 0.5)
+  assert.equal(h.calls.stop_speaking.length, h.stops, 'with no microphone there is nothing to hear the owner')
+}
+// A level that was not the owner: the words that come back are the reply's own, so it is said
+// again from the start; and with no words at all the reply is said again too.
+for (const echoed of [true, false]) {
+  const h = await speaking()
+  const { vm, calls, clock } = h
+  h.reports(...Array(10).fill(0.05), ...Array(5).fill(0.06), 0.3, 0.3, 0.3)
+  assert.ok(calls.stop_speaking.length > h.stops)
+  vm.call('speech', { started: true })
+  if (echoed) vm.call('speech', { text: 'the plan is to ship the fix tonight', final: false })
+  // Nothing came back at all: after four seconds the owner's silence is the answer.
+  if (!echoed) { clock.t += 4; h.fire(4) }
+  for (let i = 0; i < 4; i++) h.second(false, [{ id: 'i3', position: 3, from: 'agent', text: 'The plan is to ship the fix tonight and then test it on both devices.', run: 'r1' }])
+  assert.equal(calls.speak.length, 2, 'it was not the owner: the reply is said again' + (echoed ? ' (its own words came back)' : ' (nothing was said)'))
+}
+// The interruptions the lab Pixel Tablet never heard (2026-12-24: 11 of 24), from the levels its
+// microphone reported (barge_traces.json; voice_barge_test.mjs runs the rule alone over all of
+// them, and the rule as it was). The canceller chops the owner's voice while the reply plays; the
+// reply stops all the same, within half a second of their first loud report.
+{
+  const { traces } = JSON.parse(readFileSync(new URL('./barge_traces.json', import.meta.url), 'utf8'))
+  const missed = traces.filter((t) => t.kind === 'barge' && !t.heard_then)
+  assert.equal(missed.length, 3)
+  for (const t of missed) {
+    const h = await speaking()
+    let stopped = -1
+    for (let i = 0; i < t.levels.length && stopped < 0; i++) {
+      h.reports(t.levels[i] / 1000)
+      if (h.calls.stop_speaking.length > h.stops) stopped = i
+    }
+    assert.ok(stopped >= 0 && stopped - t.onset <= 4, `${t.name}: the reply stops within half a second of the owner's first loud report (report ${stopped}, onset ${t.onset})`)
+    assert.equal(h.vm.call('listening'), true, 'and the microphone is theirs')
+    assert.equal(h.calls.listen.at(-1)[0].preroll_ms, undefined, '(the device recogniser here takes no pre-roll)')
+  }
+  // And a reply nobody speaks over is said to its end.
+  for (const t of traces.filter((t) => t.kind === 'reply')) {
+    const h = await speaking(['speech', 'speak', 'mic_stream', 'audio_gain'])
+    h.reports(...t.levels.map((l) => l / 1000))
+    assert.equal(h.calls.stop_speaking.length, h.stops, `${t.name}: what the canceller leaves of the reply does not stop it`)
+    assert.equal(h.calls.audio_gain.length, 0, 'nor turn it down')
+  }
+}
+// The reply is turned down at the first loud report, before anything says it is the owner, so
+// the canceller has less to take out of their first words (host.audio_gain, where the host has
+// it); 0.4 s with no other loud report and it is turned up again.
+{
+  const h = await speaking(['speech', 'speak', 'mic_stream', 'audio_gain'])
+  const { calls, clock } = h
+  const tick = (level) => { h.reports(level); h.due() }
+  for (let i = 0; i < 20; i++) tick(0.008)
+  assert.equal(calls.audio_gain.length, 0, 'nothing is turned down for the room')
+  // A door: one loud report.
+  tick(0.3)
+  assert.deepEqual(calls.audio_gain, [[0.3]], 'turned down at the first loud report')
+  tick(0.008); tick(0.008); tick(0.008)
+  assert.equal(calls.audio_gain.length, 1, 'held for 0.4 s')
+  tick(0.008)
+  assert.deepEqual(calls.audio_gain.at(-1), [1], 'nobody spoke: turned up again')
+  assert.equal(calls.audio_gain.length, 2)
+  assert.equal(calls.stop_speaking.length, h.stops, 'and the reply goes on')
+  assert.match(JSON.stringify(calls.event), /the reply is turned down.*the reply is turned up again; nobody spoke/)
+  // A chopped voice: it stays down from the first loud report to the stop, and is not turned up
+  // and down between the reports the canceller left.
+  for (let i = 0; i < 12; i++) tick(0.008)
+  tick(0.237); tick(0.066); tick(0.287); tick(0.044)
+  assert.equal(calls.audio_gain.length, 3, 'down once, and held through the dips')
+  assert.deepEqual(calls.audio_gain.at(-1), [0.3])
+  tick(0.152)
+  assert.ok(calls.stop_speaking.length > h.stops, 'the owner: the reply stops')
+  const after = calls.audio_gain.length
+  for (let i = 0; i < 10; i++) { clock.t += 0.1; h.due() }
+  assert.ok(calls.audio_gain.slice(3).every((g) => g[0] === 1), 'nothing turns a stopped reply down again')
+  assert.ok(calls.audio_gain.length <= after + 1)
+}
+// A reply that ends while it is turned down is turned up as it ends: the host starts each clip at
+// full volume, and the module does not rely on it.
+{
+  const h = await speaking(['speech', 'speak', 'mic_stream', 'audio_gain'])
+  const { vm, calls } = h
+  h.reports(...Array(20).fill(0.008), 0.3)
+  assert.deepEqual(calls.audio_gain, [[0.3]])
+  vm.invoke(calls.speak[0][1], { finished: true })
+  assert.deepEqual(calls.audio_gain.at(-1), [1], 'turned up as the reply ends')
+  for (let i = 0; i < 10; i++) { h.clock.t += 0.1; h.due() }
+  assert.equal(calls.audio_gain.length, 2, 'and the timer left over does nothing')
+}
+// A host that cannot turn a clip down (one from before host.audio_gain) is never asked to.
+{
+  const h = await speaking()
+  h.reports(...Array(20).fill(0.008), 0.3, 0.008, 0.3)
+  assert.equal(h.calls.audio_gain.length, 0)
+}
+// With no echo canceller (the host says so as it opens the microphone) the reply's own sound is
+// as loud as a voice: nothing breaks in, and the log says why, once.
+{
+  const h = await speaking(['speech', 'speak', 'mic_stream', 'audio_gain'])
+  h.vm.call('mic', { info: 'echo canceller missing, noise suppressor missing', echo_cancelled: false })
+  h.reports(...Array(20).fill(0.05), 0.5, 0.5, 0.5, 0.5)
+  assert.equal(h.calls.stop_speaking.length, h.stops)
+  assert.equal(h.calls.audio_gain.length, 0)
+  assert.equal(h.calls.event.filter((e) => /nothing breaks in on this reply: the microphone has no echo canceller/.test(JSON.stringify(e))).length, 1)
+  // The canceller back (another microphone): the next loud voice is the owner.
+  h.vm.call('mic', { info: 'echo canceller on, noise suppressor on', echo_cancelled: true })
+  h.reports(...Array(20).fill(0.008), 0.5, 0.5, 0.5)
+  assert.ok(h.calls.stop_speaking.length > h.stops)
+}
+// A reply cut off by what was not the owner is said again whole: the same sound does not cut it
+// off a second time.
+{
+  const h = await speaking()
+  const { calls, clock } = h
+  const reply = [{ id: 'i3', position: 3, from: 'agent', text: 'The plan is to ship the fix tonight and then test it on both devices.', run: 'r1' }]
+  h.reports(...Array(15).fill(0.05), 0.3, 0.3, 0.3)
+  assert.ok(calls.stop_speaking.length > h.stops)
+  h.vm.call('speech', { started: true })
+  clock.t += 4; h.fire(4)
+  for (let i = 0; i < 4; i++) h.second(false, reply)
+  assert.equal(calls.speak.length, 2, 'said again')
+  const stops = calls.stop_speaking.length
+  h.reports(...Array(15).fill(0.05), 0.3, 0.3, 0.3, 0.3)
+  assert.equal(calls.stop_speaking.length, stops, 'and not cut off again')
+  assert.ok(calls.event.some((e) => /nothing breaks in on this reply: it was cut off once by what was not the owner/.test(JSON.stringify(e))))
+}
+// The listen a barge-in opens is the hosted recogniser's, direct or relayed, and it starts with what
+// the microphone had already heard (preroll_ms), so the owner's first words, said before the trigger, are sent first
+// (2026-12-22, the Fold: "my sentence actually started 'Let me test this by interrupting you'" and
+// those words were lost). While the reply plays the microphone shows listening, as it is: the owner
+// can speak over it.
+// Hands-free through the hosted recogniser on a host with the one microphone, up to a reply being
+// said: h.before is how many times the host had been told of the microphone when hands-free began.
+async function hostedSpeaking(direct, prefs = {}, opts = {}) {
+  const REC = 'jevonsVoiceRecognition', FALLBACK = 'jevonsVoiceFallback'
+  const caps = ['speech', 'speech_on_device', 'speech_hosted', 'speech_started', 'speak', 'audio_play', 'mic_stream', ...(direct ? ['speech_direct'] : []), ...(opts.phrases ? ['phrases'] : [])]
+  const h = await pad(caps, { [REC]: 'hosted', [FALLBACK]: 'off', jevonsVoiceSource: 'device', ...prefs }, opts)
+  const { vm, calls, answer, fire, sheet, clock, capability } = h
+  vm.call('open')
+  answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
+  sheet()
+  capability('recognition', { available: true, name: 'Soniox' })
+  sheet()
+  assert.ok(calls.mic.every((m) => m[0] === false), 'before hands-free nothing asks for the microphone')
+  const before = calls.mic.length
+  vm.call('act', 'voice.talk.long_press')
+  assert.equal(calls.listen.at(-1)[0].hosted, true, 'hands-free listens through the hosted recogniser')
+  vm.call('speech', { started: true })
+  vm.call('speech', { text: 'what is the plan', final: false, engine: direct ? 'direct' : 'hosted' })
+  for (let i = 0; i < 12; i++) fire(0.25)
+  vm.call('speech', { text: 'what is the plan', final: true, confirmed: true, engine: direct ? 'direct' : 'hosted' })
+  answer(calls.request.length - 1, true, { message_id: 'm2', delivery: 'started' }, 200)
+  fire(0)
+  const owner = { id: 'i2', position: 2, from: 'owner', text: 'what is the plan', message_id: 'm2' }
+  const read = (running, messages = []) =>
+    answer(calls.request.findLastIndex((r) => r[0] === 'GET' && r[1].startsWith('/v1/thread')), true, page(running, 2 + messages.length, [owner, ...messages]), 200)
+  const second = (running, messages) => { clock.t += 1; fire(1); read(running, messages) }
+  read(true)
+  second(true)
+  second(true)
+  for (let i = 0; i < 12; i++) fire(0.25)
+  const reply = [{ id: 'i3', position: 3, from: 'agent', text: 'The plan is to ship the fix tonight and then test it on both devices.', run: 'r1' }]
+  second(false, reply)
+  assert.equal(calls.speak.length, 1, 'the reply is being said')
+  const reports = (...levels) => { for (const level of levels) { clock.t += 0.1; vm.call('mic', { level }) } }
+  return { ...h, before, second, reply, reports }
+}
+for (const direct of [true, false]) {
+  const h = await hostedSpeaking(direct)
+  const { vm, calls, fire, sheet, clock, before, reports } = h
+  assert.equal(calls.mic[before][0], true, 'the microphone is open from the moment hands-free is on')
+  assert.ok(calls.mic.slice(before).every((m) => m[0] === true), 'and has not been closed since: not for the send, not for the reply')
+  assert.match(sheet(), /mic_sticky_on/, 'while the reply plays the microphone shows listening, not the dots')
+  assert.doesNotMatch(sheet(), /mic_sticky_busy/)
+  const stops = calls.stop_speaking.length, listens = calls.listen.length
+  reports(...Array(10).fill(0.02), 0.03, 0.15, 0.3, 0.3, 0.3)
+  assert.ok(calls.stop_speaking.length > stops, 'the voice stops at once')
+  assert.equal(calls.listen.length, listens + 1)
+  const asked = calls.listen.at(-1)[0]
+  assert.equal(asked.hosted, true, 'the barge-in listen is the hosted recogniser\'s')
+  assert.equal(asked.direct, direct ? true : undefined, direct ? 'direct, as every hosted listen here' : 'relayed')
+  assert.equal(asked.preroll_ms, 1500, 'and it starts with what the microphone heard before the trigger')
+  assert.match(JSON.stringify(calls.event), /barge-in: the owner spoke over the reply.*0\.03,0\.15,0\.3,0\.3\]/, 'the log has the levels the pre-roll spans')
+  assert.match(sheet(), /mic_sticky_on/, 'while the listen opens it shows listening: nothing said is lost')
+  vm.call('speech', { started: true, preroll_ms: 1500 })
+  assert.match(JSON.stringify(calls.event), /barge-in: the listen began with what the microphone had heard.*1500/)
+  vm.call('speech', { text: 'let me test this by interrupting you', final: false, engine: direct ? 'direct' : 'hosted' })
+  clock.t += 4
+  fire(4)
+  assert.equal(calls.speak.length, 1, 'the owner\'s words came: the cut reply is not said again')
+  assert.match(JSON.stringify(vm.call('state').draft), /let me test this/, 'from the first word')
+}
+// Barge-in is for hands-free on a host with the capability: a tapped turn's reply, and a host
+// without it, are said as before.
+{
+  // (A host from before the one microphone, with its barge-in watch: never asked for either.)
+  const h = await speaking(['speech', 'speak', 'barge_in_v2'])
+  assert.equal(h.calls.mic.length, 0, 'a host without mic_stream is not asked for the microphone')
+  h.reports(...Array(10).fill(0.05), 0.5, 0.5, 0.5, 0.5)
+  assert.equal(h.calls.stop_speaking.length, h.stops)
+}
+
+// The reply ends: hands-free listens again at once, with no dead time after the voice (the
+// microphone hears through the device's own sound, so there is nothing to wait out). A voice that
+// was rising as it ended, not yet for long enough to be taken for the owner, is in what the
+// microphone kept, and the listen begins with it.
+for (const rising of [false, true]) {
+  const h = await hostedSpeaking(true)
+  const { vm, calls, fire, reports } = h
+  reports(...Array(10).fill(0.02), ...Array(5).fill(0.03), ...(rising ? [0.3, 0.3] : []))
+  const listens = calls.listen.length
+  // (One may be left from the send before the reply: it opens nothing once the turn has moved on.)
+  const waits = () => calls.after.filter((t) => t && t[0] === 0.7).length
+  const waiting = waits()
+  vm.invoke(calls.speak.at(-1)[1], { finished: true })
+  assert.equal(waits(), waiting, 'nothing waits 0.7 s for the voice to die away')
+  fire(0)
+  assert.equal(calls.listen.length, listens + 1, 'it listens again at once')
+  assert.equal(calls.listen.at(-1)[0].preroll_ms, rising ? 1500 : undefined, rising ? 'from before the voice that was rising' : 'from now: nobody was speaking')
+  assert.equal(calls.listen.at(-1)[0].wait, true)
+  assert.equal(calls.mic.at(-1)[0], true)
+}
+// A host without the one microphone has one side at a time, as before: it waits for its own voice
+// to die away before it listens.
+{
+  const h = await speaking(['speech', 'speak'])
+  h.vm.invoke(h.calls.speak.at(-1)[1], { finished: true })
+  assert.ok(h.calls.after.some((t) => t && t[0] === 0.7))
+  assert.equal(h.calls.mic.length, 0)
+}
+// An alert that falls due while hands-free listens and has heard nothing plays over the open
+// microphone: it does not close it, and the listen goes on.
+{
+  const h = await hostedSpeaking(true)
+  const { vm, calls, fire } = h
+  vm.invoke(calls.speak.at(-1)[1], { finished: true })
+  fire(0)
+  assert.equal(vm.call('listening'), true)
+  const listens = calls.listen.length, plays = calls.play_audio.length
+  vm.call('alert')
+  fire(0)
+  assert.equal(calls.play_audio.length, plays + 1, 'the alert sounds')
+  assert.equal(calls.play_audio.at(-1)[0].filename, 'alert.wav')
+  assert.equal(vm.call('listening'), true, 'and the microphone stays the owner\'s')
+  assert.equal(calls.listen.length, listens, 'the listen was not closed and opened for it')
+  assert.ok(!calls.event.some((e) => /an alert was due/.test(JSON.stringify(e))))
+}
+// Hands-free off: the host is told to close the microphone in the same moment.
+{
+  const h = await hostedSpeaking(true)
+  h.vm.call('act', 'voice.talk.long_press')
+  assert.equal(h.calls.mic.at(-1)[0], false, 'the microphone closes with hands-free')
+}
+// After a turn is sent the next listen waits as it does on any host (the sent tone, then a moment),
+// though the microphone stays open: an answer that is ready at once is said first, not held back
+// behind a listen opened in that instant, and a noisy room opens no connection only to close it for
+// the reply (cv 8401: handsfree_quiet_journey.py's car made four connections where three are due).
+{
+  const REC = 'jevonsVoiceRecognition', FALLBACK = 'jevonsVoiceFallback'
+  const caps = ['speech', 'speech_on_device', 'speech_hosted', 'speech_started', 'speak', 'audio_play', 'speech_direct', 'mic_stream']
+  const { vm, calls, answer, fire, sheet, clock, capability } = await pad(caps, { [REC]: 'hosted', [FALLBACK]: 'off', jevonsVoiceSource: 'device' })
+  vm.call('open')
+  answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
+  sheet()
+  capability('recognition', { available: true, name: 'Soniox' })
+  sheet()
+  vm.call('act', 'voice.talk.long_press')
+  vm.call('speech', { started: true })
+  vm.call('speech', { text: 'what is the plan', final: false, engine: 'direct' })
+  for (let i = 0; i < 12; i++) fire(0.25)
+  vm.call('speech', { text: 'what is the plan', final: true, confirmed: true, engine: 'direct' })
+  answer(calls.request.length - 1, true, { message_id: 'm2', delivery: 'started' }, 200)
+  fire(0)
+  assert.equal(calls.mic.at(-1)[0], true, 'the microphone is still open after the send')
+  assert.equal(calls.listen.length, 1, 'no listen opens in the instant a turn is sent')
+  assert.equal(vm.call('listening'), false)
+  // The answer is ready within the moment: it is said, and nothing was opened to be closed for it.
+  const owner = { id: 'i2', position: 2, from: 'owner', text: 'what is the plan', message_id: 'm2' }
+  const reply = { id: 'i3', position: 3, from: 'agent', text: 'The plan is to ship the fix tonight.', run: 'r1' }
+  answer(calls.request.findLastIndex((r) => r[0] === 'GET' && r[1].startsWith('/v1/thread')), true, page(false, 3, [owner, reply]), 200)
+  assert.equal(calls.speak.length, 1, 'an answer that is ready at once is said at once')
+  assert.equal(calls.listen.length, 1, 'and no listen was opened only to be closed for it')
+}
+// The Mac takes dictation (macmic.go): the open microphone is closed for as long as it does, a
+// reply being said included, and opens again by itself when the Mac has stopped.
+{
+  const h = await hostedSpeaking(true)
+  assert.equal(h.calls.mic.at(-1)[0], true)
+  h.capability('listening', { available: false, reason: 'Mac dictation', app: 'Wispr Flow' })
+  h.fire(0)
+  assert.equal(h.calls.mic.at(-1)[0], false, 'the microphone closes while the Mac takes dictation')
+  h.capability('listening', { available: true })
+  h.clock.t += 1
+  h.fire(1)
+  assert.equal(h.calls.mic.at(-1)[0], true, 'and opens again once the Mac has stopped')
+}
+// Sound going to Bluetooth: the microphone stays open through a reply there too (the owner,
+// 2026-12-23: call-quality sound during replies is accepted), unless this device's setting says
+// not to, in which case it closes for the reply, the owner cannot break in, and it opens after.
+for (const through of [true, false]) {
+  const audio = { now: { outputs: [{ type: 'builtin_speaker', sink: true }, { type: 'bluetooth_a2dp', sink: true }] } }
+  const h = await hostedSpeaking(true, through ? {} : { jevonsVoiceMicOverBluetooth: false }, { audio })
+  const { vm, calls, fire, sheet, reports } = h
+  assert.equal(calls.mic.at(-1)[0], through, through ? 'open through the reply on earbuds' : 'closed for the reply on earbuds, as set')
+  if (through) assert.match(sheet(), /mic_sticky_on/)
+  else assert.doesNotMatch(sheet(), /mic_sticky_on/, 'and the ring does not say it listens')
+  const stops = calls.stop_speaking.length
+  reports(...Array(10).fill(0.02), 0.3, 0.3, 0.3)
+  assert.equal(calls.stop_speaking.length > stops, through, through ? 'the owner breaks in' : 'nothing listens for the owner')
+  if (!through) {
+    vm.invoke(calls.speak.at(-1)[1], { finished: true })
+    fire(0)
+    assert.equal(calls.mic.at(-1)[0], true, 'it opens again after the reply')
+    assert.equal(vm.call('listening'), true)
+  }
+}
+// The plain microphone, as set (jevonsVoiceMicRaw): no echo canceller, so one side at a time. The
+// host is never asked to hold it open, and is told each listen is to be plain.
+{
+  const h = await hostedSpeaking(true, { jevonsVoiceMicRaw: true })
+  const { calls, reports } = h
+  assert.ok(calls.mic.length > 0 && calls.mic.every((m) => m[0] === false && m[1].raw === true))
+  const stops = calls.stop_speaking.length
+  reports(...Array(10).fill(0.02), 0.3, 0.3, 0.3)
+  assert.equal(calls.stop_speaking.length, stops)
+  h.vm.invoke(calls.speak.at(-1)[1], { finished: true })
+  assert.ok(calls.after.some((t) => t && t[0] === 0.7), 'and it waits for its own voice to die away')
 }
 
 // The owner's speech comes first, from its first sound and not its first word (2026-12-22: a reply
@@ -3490,7 +3833,8 @@ async function handsFreeSent(question) {
 }
 
 // A reply that lands while the owner is mid-sentence, after the microphone reopened: it waits for
-// the end of their turn and is not lost; the new turn is sent first, and the reply is said after it.
+// the end of their turn and is not lost; the new turn is sent first, and the reply is said after it
+// (it landed after they began composing, so their message does not overtake it).
 {
   const { vm, calls, second, fire, posts, answer, clock, rows } = await handsFreeSent('status please')
   for (let i = 0; i < 10; i++) second(true)
@@ -3532,6 +3876,10 @@ async function handsFreeSent(question) {
 // is back; the reply is tried once more, as any failed voice's is.
 {
   const { vm, calls, answer, fire, second, clock, sheet, rows } = await handsFreeSent('say something long')
+  // (The microphone is open while the agent works: the reply waits for two quiet seconds on it.)
+  second(true)
+  second(true)
+  for (let i = 0; i < 12; i++) fire(0.25)
   second(false, [{ id: 'i3', position: 3, from: 'agent', text: 'Something long.', run: 'r1' }])
   assert.equal(calls.speak.length, 1)
   assert.match(sheet(), /Speaking/)
@@ -3542,26 +3890,25 @@ async function handsFreeSent(question) {
   fire(120)
   assert.equal(vm.call('phase'), 'idle', 'the voice is taken as failed')
   assert.ok(calls.stop_speaking.length >= 1)
-  assert.equal(rows("SELECT state FROM reply_voice WHERE message_id = 'i3'")[0].state, 'due', 'and the reply is tried again')
+  assert.equal(rows("SELECT state FROM reply_voice WHERE message_id = 'i3'")[0]?.state, undefined, 'and the reply is tried again')
   // A late callback from the host is of no account.
   vm.invoke(calls.speak[0][1], { finished: true })
-  assert.equal(rows("SELECT state FROM reply_voice WHERE message_id = 'i3'")[0].state, 'due')
+  assert.equal(rows("SELECT state FROM reply_voice WHERE message_id = 'i3'")[0]?.state, undefined)
 }
 // The hosted voice: the owner sets it on the Mac; a pad's only choice is whether to use it. It
 // is offered only while the daemon can use it, a reply is named and never sent as text, and a
 // failed clip never switches the owner’s chosen output to local speech.
 {
-  const { vm, calls, answer, fire, sheet, hear, tapSend, clock, rows } = await pad(['speech', 'speak', 'audio_play'])
+  const { vm, calls, answer, fire, sheet, hear, tapSend, clock, rows, capability } = await pad(['speech', 'speak', 'audio_play'])
   vm.call('open')
   answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
   sheet()
-  const status = calls.request.findIndex((r) => r[1] === '/v1/speech/status')
-  answer(status, true, { available: false, reason: 'the hosted voice is off' }, 200)
+  capability('speech', { available: false, reason: 'the hosted voice is off' })
   vm.call('act', 'voice.settings')
   assert.match(sheet(), /Hosted voice: the hosted voice is off/)
   assert.doesNotMatch(sheet(), /voice\.source\.hosted/)
   vm.call('act', 'voice.source.hosted')
-  answer(calls.request.findLastIndex((r) => r[1] === '/v1/speech/status'), true, { available: true, name: 'Google Charon' }, 200)
+  capability('speech', { available: true, name: 'Google Charon' })
   assert.match(sheet(), /Google Charon/)
   const before = calls.request.length
   vm.call('act', 'voice.source.hosted')
@@ -3591,7 +3938,7 @@ async function handsFreeSent(question) {
   assert.doesNotMatch(String(vm.call("toast") ?? ''), /hosted reply/)
   assert.equal(calls.speak.length, spoken)
   assert.doesNotMatch(sheet(), /Speaking/)
-  assert.equal(rows("SELECT state FROM reply_voice WHERE message_id = 'i3'")[0].state, 'due')
+  assert.equal(rows("SELECT state FROM reply_voice WHERE message_id = 'i3'")[0]?.state, undefined)
   clock.t += 6
   fire(1)
   answer(lastRead(calls), true, page(false, 3, []), 200)
@@ -3648,6 +3995,35 @@ async function handsFreeSent(question) {
   }
 }
 
+// Earbuds fade in after a quiet spell, and took a reply's first word (2026-12-22, the owner: "your
+// replies start quiet, and I almost missed the first word"; never without them). A reply to
+// Bluetooth leads with an inaudible lead-in; one to the phone's own speaker starts at once.
+{
+  const audio = { now: { outputs: [{ type: 'builtin_speaker', sink: true }] } }
+  const { vm, calls, answer, fire, sheet, clock } = await pad(['speech', 'speak'], {}, { audio })
+  vm.call('open')
+  answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
+  sheet()
+  vm.call('act', 'voice.talk.long_press')
+  const read = (at, text) => { fire(1); answer(calls.request.findLastIndex((r) => r[0] === 'GET' && r[1].startsWith('/v1/thread')), true, page(false, at, [{ id: 'i' + at, position: at, from: 'agent', text }]), 200) }
+  const said = (at, text) => {
+    read(at, text)
+    for (let i = 0; i < 8; i++) fire(0.25)
+    fire(1)
+    answer(calls.request.findLastIndex((r) => r[0] === 'GET' && r[1].startsWith('/v1/thread')), true, page(false, at, []), 200)
+    const spoken = calls.speak.at(-1)
+    assert.equal(spoken[0].text, text)
+    vm.invoke(spoken[1], { finished: true })
+    clock.t += 1
+    fire(0.7)
+    assert.equal(vm.call('listening'), true)
+    return spoken[0]
+  }
+  assert.equal(said(2, 'On the speaker.').lead, undefined, 'no delay where none is needed')
+  audio.now = { outputs: [{ type: 'builtin_speaker', sink: true }, { type: 'bluetooth_a2dp', sink: true }] }
+  assert.equal(said(3, 'In the earbuds.').lead, 0.5, 'the earbuds wake on the lead-in, not the first word')
+}
+
 // The microphone and the device's sound never overlap.
 {
   const { vm, calls, answer, fire, sheet, hear, rows } = await pad(['speech', 'speech_on_device', 'speak', 'audio_play', 'voices'])
@@ -3665,6 +4041,7 @@ async function handsFreeSent(question) {
   vm.call('act', 'voice.settings')
   vm.call('act', 'voice.test.1')
   assert.equal(calls.stop_listening.length, stopsBefore + 1, 'the microphone closes before the voice starts')
+  assert.deepEqual(calls.stop_listening.at(-1), [{ now: true }], 'at once, its tail dropped')
   assert.equal(vm.call('listening'), false)
   assert.equal(calls.speak.at(-1)[0].voice, 'karen')
   vm.call('speech', { text: 'and the rest', final: true })
@@ -3714,11 +4091,11 @@ async function handsFreeSent(question) {
 // A pad where the owner has chosen nothing takes the hosted voice while the daemon has one, and
 // its own when it has not; "This device" chosen in the settings wins.
 {
-  const { vm, calls, answer, fire, sheet, hear, tapSend, clock } = await pad(['speech', 'speak', 'audio_play'])
+  const { vm, calls, answer, fire, sheet, hear, tapSend, clock, capability } = await pad(['speech', 'speak', 'audio_play'])
   vm.call('open')
   answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
   sheet()
-  answer(calls.request.findIndex((r) => r[1] === '/v1/speech/status'), true, { available: false, reason: 'the hosted voice is off' }, 200)
+  capability('speech', { available: false, reason: 'the hosted voice is off' })
   vm.call('rebind', 'thread-jevons')
   let at = 2
   const turn = (words, reply) => {
@@ -3740,7 +4117,7 @@ async function handsFreeSent(question) {
   clock.t += 31
   fire(1)
   answer(calls.request.findLastIndex((r) => r[0] === 'GET' && r[1].startsWith('/v1/thread')), true, page(false, at - 1, []), 200)
-  answer(calls.request.findLastIndex((r) => r[1] === '/v1/speech/status'), true, { available: true, name: 'Google Charon' }, 200)
+  capability('speech', { available: true, name: 'Google Charon' })
   const spoke = calls.speak.length
   turn('second', 'On, so the service says this.')
   assert.equal(calls.request.at(-1)[1], '/v1/speech')
@@ -3759,18 +4136,17 @@ async function handsFreeSent(question) {
   assert.equal(calls.speak.at(-1)[0].text, 'Chosen, so the device says this.')
 }
 
-// The hosted voice stays the voice the owner hears through a status ask that goes unanswered, and
-// through a cold start before any answer: neither is the service saying it has none (2026-12-18,
+// The hosted voice stays the voice the owner hears through a cold start before the Mac's speech row
+// has come, and while the Mac restarts: neither is the service saying it has none (2026-12-18,
 // replies were on the device's voice all morning). A hosted reply that fails is said in the
 // device's voice that once, the owner is told once, and the next reply tries the hosted voice
 // again. A reply the service declines to have read is not shown as a failure on either voice.
 {
-  const { vm, calls, answer, fire, sheet, hear, tapSend, clock, daemonWords } = await pad(['speech', 'speak', 'audio_play'])
+  const { vm, calls, answer, fire, sheet, hear, tapSend, clock, daemonWords, capability } = await pad(['speech', 'speak', 'audio_play'])
   vm.call('open')
   answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
   sheet()
-  // The first status ask goes unanswered (the exchange's timeout).
-  answer(calls.request.findIndex((r) => r[1] === '/v1/speech/status'), false, 'No reply. Check your connection.', 0)
+  // No speech row has come yet.
   vm.call('rebind', 'thread-jevons')
   let at = 2
   const turn = (words, reply) => {
@@ -3786,22 +4162,21 @@ async function handsFreeSent(question) {
   }
   const spoke = calls.speak.length
   turn('first', 'Unknown, so the hosted voice is tried.')
-  assert.equal(calls.request.at(-1)[1], '/v1/speech', 'an unanswered status ask does not put replies on the device voice')
+  assert.equal(calls.request.at(-1)[1], '/v1/speech', 'no speech row yet does not put replies on the device voice')
   assert.equal(calls.speak.length, spoke)
   vm.invoke(calls.request.at(-1)[3], true, { data: 'YWJj', mime: 'audio/mpeg', filename: 'reply.mp3' }, 200)
   vm.invoke(calls.play_audio.at(-1)[1], { finished: true })
 
-  // Answered, then a later ask fails: the answer stands.
+  // The row comes; the Mac then restarts, and the row stands as it was.
   clock.t += 31
   fire(1)
   answer(calls.request.findLastIndex((r) => r[0] === 'GET' && r[1].startsWith('/v1/thread')), true, page(false, at - 1, []), 200)
-  answer(calls.request.findLastIndex((r) => r[1] === '/v1/speech/status'), true, { available: true, name: 'Google Charon' }, 200)
+  capability('speech', { available: true, name: 'Google Charon' })
   clock.t += 31
   fire(1)
   answer(calls.request.findLastIndex((r) => r[0] === 'GET' && r[1].startsWith('/v1/thread')), true, page(false, at - 1, []), 200)
-  answer(calls.request.findLastIndex((r) => r[1] === '/v1/speech/status'), false, 'The service restarted.', 503)
   turn('second', 'Still the hosted voice.')
-  assert.equal(calls.request.at(-1)[1], '/v1/speech', 'one failed status ask does not switch voices')
+  assert.equal(calls.request.at(-1)[1], '/v1/speech', 'a restart of the Mac does not switch voices')
 
   // That reply's clip fails: it is said in the device's voice now, and the owner is told once.
   vm.invoke(calls.request.at(-1)[3], false, 'Hosted speech is unavailable.', 503)
@@ -3817,12 +4192,46 @@ async function handsFreeSent(question) {
   vm.invoke(calls.play_audio.at(-1)[1], { finished: true })
   assert.equal(vm.call('toast'), told, 'nothing more is shown')
 
+  // Google's per-minute limit (the review, 2026-12-22): the relay answers the Mac's sentence for
+  // the state. The reply is said in the device's voice, and the owner is shown that sentence on
+  // the first refusal, as the Mac words it, once until the hosted voice speaks again.
+  const capped = 'Google speech is paused: Google is limiting how often it is asked. It tries again by itself at 22:16. Typing still works.'
+  turn('capped', 'Capped, so the device says this.')
+  vm.invoke(calls.request.at(-1)[3], false, { reason: capped }, 503)
+  assert.equal(calls.speak.at(-1)[0].text, 'Capped, so the device says this.', 'the reply is heard')
+  assert.equal(vm.call('toast'), capped, 'the state is shown on the first refusal')
+  vm.invoke(calls.speak.at(-1)[1], { finished: true })
+  const shownCaps = vm.call('toasts')
+  turn('capped again', 'Still capped.')
+  vm.invoke(calls.request.at(-1)[3], false, { reason: capped }, 503)
+  vm.invoke(calls.speak.at(-1)[1], { finished: true })
+  assert.equal(vm.call('toasts'), shownCaps, 'shown once while it lasts')
+  turn('uncapped', 'Back again.')
+  vm.invoke(calls.request.at(-1)[3], true, { data: 'YWJj', mime: 'audio/mpeg', filename: 'reply.mp3' }, 200)
+  vm.invoke(calls.play_audio.at(-1)[1], { finished: true })
+  turn('capped later', 'Capped once more.')
+  vm.invoke(calls.request.at(-1)[3], false, { reason: capped }, 503)
+  vm.invoke(calls.speak.at(-1)[1], { finished: true })
+  assert.equal(vm.call('toasts'), shownCaps + 1, 'a new stop is shown again')
+
+  // The month's speech budget spent, from the status (a stop has back_at): the device's voice
+  // speaks, and the owner is shown why, once.
+  clock.t += 31
+  fire(1)
+  answer(calls.request.findLastIndex((r) => r[0] === 'GET' && r[1].startsWith('/v1/thread')), true, page(false, at - 1, []), 200)
+  const spent = "This month's US$10 Google speech budget is spent."
+  capability('speech', { available: false, reason: spent, back_at: 1e10 })
+  turn('spent', 'Spent, so the device says this.')
+  assert.equal(calls.speak.at(-1)[0].text, 'Spent, so the device says this.')
+  assert.equal(vm.call('toast'), spent)
+  vm.invoke(calls.speak.at(-1)[1], { finished: true })
+
   // The service answers that it has no hosted voice: the device's voice speaks, and the owner
   // is told once. A reply the service then declines (422) is not shown as a failure.
   clock.t += 31
   fire(1)
   answer(calls.request.findLastIndex((r) => r[0] === 'GET' && r[1].startsWith('/v1/thread')), true, page(false, at - 1, []), 200)
-  answer(calls.request.findLastIndex((r) => r[1] === '/v1/speech/status'), true, { available: false, reason: 'Hosted speech is not configured' }, 200)
+  capability('speech', { available: false, reason: 'Hosted speech is not configured' })
   turn('fourth', 'Off, so the device says this.')
   assert.equal(calls.speak.at(-1)[0].text, 'Off, so the device says this.')
   assert.doesNotMatch(String(vm.call('toast') ?? ''), /Cloud voice unavailable/)
@@ -3840,28 +4249,23 @@ async function handsFreeSent(question) {
 }
 
 // While the hosted voice is in use the gear lists its voices, by accent: one to hear, one to
-// keep; the pad sends only the voice's id, and never turns the hosted voice on or off.
+// keep; the pad keeps only the voice's id, as its setting row, and never turns the hosted voice
+// on or off.
 {
-  const { vm, calls, answer, fire, sheet, hear, tapSend, clock } = await pad(['speech', 'speak', 'audio_play'])
+  const { vm, calls, answer, fire, sheet, hear, tapSend, clock, capability, rows } = await pad(['speech', 'speak', 'audio_play'])
   vm.call('open')
   answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
   sheet()
-  const last = (path) => calls.request.findLastIndex((r) => r[1] === path)
-  answer(last('/v1/speech/status'), true, { available: true, name: 'Google Charon', voice: 'au-charon', voice_scope: 'all pads' }, 200)
-  vm.call('act', 'voice.settings')
-  answer(last('/v1/speech/status'), true, { available: true, name: 'Google Charon', voice: 'au-charon', voice_scope: 'all pads' }, 200)
-  answer(last('/v1/speech/voices'), true, { voices: [
+  capability('speech', { available: true, name: 'Google Charon', voice: 'au-charon', voice_scope: 'all pads' })
+  capability('voices', { voices: [
     { id: 'au-charon', name: 'Charon', accent: 'Australian', gender: 'male' },
     { id: 'au-kore', name: 'Kore', accent: 'Australian', gender: 'female' },
-    { id: 'gb-puck', name: 'Puck', accent: 'British', gender: 'male' } ] }, 200)
+    { id: 'gb-puck', name: 'Puck', accent: 'British', gender: 'male' } ] })
+  vm.call('act', 'voice.settings')
   // The settings name the voice in one row; the list is a page of its own behind it.
   assert.match(sheet(), /Google Charon  ›/)
   assert.doesNotMatch(sheet(), /Kore/)
   vm.call('act', 'voice.voices')
-  answer(last('/v1/speech/voices'), true, { voices: [
-    { id: 'au-charon', name: 'Charon', accent: 'Australian', gender: 'male' },
-    { id: 'au-kore', name: 'Kore', accent: 'Australian', gender: 'female' },
-    { id: 'gb-puck', name: 'Puck', accent: 'British', gender: 'male' } ] }, 200)
   const shown = sheet()
   assert.match(shown, /Voice, for all pads/)
   assert.ok(shown.indexOf('Australian') < shown.indexOf('Kore') && shown.indexOf('Kore') < shown.indexOf('British') && shown.indexOf('British') < shown.indexOf('Puck'))
@@ -3876,16 +4280,34 @@ async function handsFreeSent(question) {
   vm.invoke(calls.request.at(-1)[3], true, { data: 'YWJj', mime: 'audio/mpeg', filename: 'reply.mp3' }, 200)
   assert.deepEqual(calls.play_audio.at(-1)[0], { data: 'YWJj', mime: 'audio/mpeg', filename: 'reply.mp3' })
   vm.invoke(calls.play_audio.at(-1)[1], { finished: true })
-  // Asked too fast: nothing plays, nothing is shown, the next tap goes through.
+  // Asked too fast: nothing plays, the owner is told so in the Mac's words (not in the sheet),
+  // and the next tap goes through.
   const plays = calls.play_audio.length
   vm.call('act', 'voice.htest.2')
   vm.invoke(calls.request.at(-1)[3], false, 'a sample was asked for a moment ago', 429)
   assert.equal(calls.play_audio.length, plays)
+  assert.equal(vm.call('toast'), 'a sample was asked for a moment ago')
   assert.doesNotMatch(sheet(), /moment ago|Speaking/)
-  // Keep one: only the id goes; the daemon's answer is the new status and marks it.
+  // Google's limit: nothing plays, and the owner is shown the Mac's sentence - on every tap
+  // that is turned away, not once (2026-12-23: voices tried in Settings stopped playing and
+  // only the first tap said why).
+  const capped = 'Google speech is paused: Google is limiting how often it is asked. It tries again by itself at 22:16. Typing still works.'
+  for (const voiceTap of ['voice.htest.2', 'voice.htest.3', 'voice.htest.2']) {
+    const shown = vm.call('toasts')
+    vm.call('act', voiceTap)
+    vm.invoke(calls.request.at(-1)[3], false, { reason: capped }, 503)
+    assert.equal(calls.play_audio.length, plays)
+    assert.equal(vm.call('toast'), capped)
+    assert.equal(vm.call('toasts'), shown + 1, 'each refused tap says why')
+  }
+  // Keep one: only the id is kept, as this pad's setting row, and it is marked at once.
+  const asked = calls.request.length
   vm.call('act', 'voice.hpick.3')
-  assert.deepEqual(calls.request.at(-1).slice(0, 3), ['POST', '/v1/speech/voice', { voice: 'gb-puck' }])
-  vm.invoke(calls.request.at(-1)[3], true, { available: true, name: 'Google Puck', voice: 'gb-puck', voice_scope: 'all pads' }, 200)
+  assert.equal(calls.request.length, asked, 'keeping a voice asks the Mac for nothing')
+  assert.equal(rows("SELECT value FROM setting WHERE name = 'jevonsVoiceHosted'")[0]?.value, '"gb-puck"')
+  assert.match(sheet(), /"voiceCurrent"[^}]*Puck|Puck[^}]*"voiceCurrent"/, 'the voice chosen is named at the top before the Mac has it')
+  // The Mac adopts it, and its speech row names it.
+  capability('speech', { available: true, name: 'Google Puck', voice: 'gb-puck', voice_scope: 'all pads' })
   assert.match(sheet(), /"voiceCurrent"[^}]*Google Puck|Google Puck[^}]*"voiceCurrent"/, 'the voice in use is named at the top')
   assert.equal(shape(), before, 'keeping a voice moves the mark and nothing else')
   assert.match(sheet(), /"id":"voiceHostedMark.3","text":"✓"|"text":"✓","id":"voiceHostedMark.3"|voiceHostedMark\.3[^}]*✓|✓[^}]*voiceHostedMark\.3/)
@@ -3906,12 +4328,12 @@ async function handsFreeSent(question) {
 
 // Unmuting while a hosted clip is in flight cannot revive it or its fallback.
 {
-  const { vm, calls, answer, fire, sheet } = await pad(['speech', 'speech_on_device', 'speak', 'audio_play'])
+  const { vm, calls, answer, fire, sheet, capability } = await pad(['speech', 'speech_on_device', 'speak', 'audio_play'])
   vm.call('jevons')
   vm.call('open')
   answer(0, true, page(false, 1, []), 200)
   sheet()
-  answer(calls.request.findIndex(r => r[1] === '/v1/speech/status'), true, { available: true, name: 'Hosted' }, 200)
+  capability('speech', { available: true, name: 'Hosted' })
   vm.call('act', 'voice.source.hosted')
   vm.call('act', 'voice.speaker')
   fire(1)
@@ -3926,11 +4348,11 @@ async function handsFreeSent(question) {
 
 // A hosted clip that is interrupted while the service answers never plays.
 {
-  const { vm, calls, answer, fire, sheet, hear, tapSend, clock } = await pad(['speech', 'speech_on_device', 'speak', 'audio_play'])
+  const { vm, calls, answer, fire, sheet, hear, tapSend, clock, capability } = await pad(['speech', 'speech_on_device', 'speak', 'audio_play'])
   vm.call('open')
   answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
   sheet()
-  answer(calls.request.findIndex((r) => r[1] === '/v1/speech/status'), true, { available: true, name: 'Google Charon' }, 200)
+  capability('speech', { available: true, name: 'Google Charon' })
   vm.call('act', 'voice.source.hosted')
   vm.call('rebind', 'thread-jevons')
   vm.call('act', 'voice.talk')
@@ -3949,34 +4371,68 @@ async function handsFreeSent(question) {
   assert.equal(calls.play_audio.length, plays, 'a superseded clip is not played')
   assert.equal(vm.call('listening'), true)
 }
-// 🎯T148: a pad's voice settings are the daemon's, per device. A value that arrives with the chat
-// poll applies at once, without the gear open; a change in the gear is written back; whoever
-// wrote last wins. The network recogniser is used only when the setting says so.
+// 🎯T148: a pad's voice settings are shared by the owner's pads, through the Mac. A choice is the
+// pad's own setting row, with when it was made; the Mac adopts it into voice_settings, which says
+// when each value was chosen (at). A value there applies at once, without the gear open, when it is
+// no older than the pad's own row, and is kept with the Mac's time; a later choice on this pad
+// stands until the Mac has it. Nothing is sent and nothing waits on an answer. The network
+// recogniser is used only when the setting says so.
 {
   const NETWORK = 'jevonsVoiceNetwork', RECOG = 'jevonsVoiceRecognition', PAUSE = 'jevonsVoicePause', LIMIT = 'jevonsHandsFreeQuiet', CUE = 'jevonsVoiceCue', SOURCE = 'jevonsVoiceSource'
   const voicePage = (voice, next = 1) => ({ ...page(false, next, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), voice })
-  const writes = (calls) => calls.request.filter((r) => r[0] === 'POST' && r[1] === '/v1/voice/settings')
   const lastRead = (calls) => calls.request.findLastIndex((r) => r[0] === 'GET' && r[1].startsWith('/v1/thread'))
   const poll = (h, voice, next = 1) => { h.fire(1); h.answer(lastRead(h.calls), true, voicePage(voice, next), 200) }
+  // The Mac's time for each value: later than anything a pad wrote here, unless given.
+  let later = Date.now() + 3600_000
+  const at = (v, when) => {
+    const out = {}
+    for (const k of Object.keys(v)) if (k !== 'rev') out[k] = when ?? (later += 1000)
+    return { ...v, at: out }
+  }
+  const rowAt = (h, name) => h.rows('SELECT at FROM setting WHERE name = ?', [name])[0]?.at
+  const posts = (calls) => calls.request.filter((r) => r[0] === 'POST').length
 
-  // A value in the poll applies with the sheet never opened.
+  // A new bundle reads the chat before its device database has finished declaring its tables
+  // (a hot swap with a schema change, as on the Fold on 2026-12-23): the settings wait for the
+  // facts, are kept with the Mac's time once they are ready, and no write fails on the way.
+  {
+    const h = await pad(['speech', 'speech_on_device', 'speech_network', 'speak', 'device_schema_async'])
+    const schema = []
+    h.hooks.schema = (statements, done) => { schema.push({ statements, done }); return null }
+    h.fire(0)
+    h.vm.call('open')
+    const first = at({ rev: 1, recognition: 'network', pause: 4, quiet_limit: 120, cue: 'off', source: 'device' })
+    h.answer(0, true, voicePage(first), 200)
+    const failed = () => h.calls.event.filter((e) => e[0] === 'client.error' && /voice setting/.test(e[1]))
+    assert.equal(schema.length, 1, 'the device database is still being declared')
+    assert.deepEqual(failed(), [], 'nothing is written, so nothing fails, before the facts are ready')
+    h.declare(schema[0].statements)
+    h.vm.invoke(schema[0].done, true)
+    h.fire(0)
+    assert.deepEqual(failed(), [])
+    assert.equal(rowAt(h, PAUSE), first.at.pause, 'the waiting settings are kept, with the Mac\'s time, once the facts are ready')
+    assert.equal(rowAt(h, CUE), first.at.cue)
+  }
+
+  // A value in voice_settings applies with the sheet never opened.
   {
     const h = await pad(['speech', 'speech_on_device', 'speech_network', 'speak'])
-    const { vm, calls, answer, hear, tapSend, prefs } = h
+    const { vm, calls, answer, tapSend, prefs } = h
     vm.call('open')
-    answer(0, true, voicePage({ rev: 1, recognition: 'network', pause: 4, quiet_limit: 120, cue: 'off', source: 'device' }), 200)
+    const first = at({ rev: 1, recognition: 'network', pause: 4, quiet_limit: 120, cue: 'off', source: 'device' })
+    answer(0, true, voicePage(first), 200)
     assert.equal(prefs[RECOG], 'network')
     assert.equal(prefs[PAUSE], 4)
     assert.equal(prefs[LIMIT], 120)
     assert.equal(prefs[CUE], false)
     assert.equal(prefs[SOURCE], 'device')
-    assert.equal(writes(calls).length, 0, 'what the daemon holds is not written back')
+    assert.equal(rowAt(h, CUE), first.at.cue, 'a value from the Mac is kept with the Mac\'s time for it')
     vm.call('act', 'voice.talk')
     assert.equal(calls.listen.at(-1)[0].network, true, 'the network recogniser is used because the setting says so')
     assert.equal(calls.listen.at(-1)[0].require_on_device, false)
     tapSend()
-    // The next poll changes it back and the very next listen is on the device.
-    poll(h, { rev: 2, recognition: 'device', pause: 6, quiet_limit: 0, cue: 'on', source: 'hosted' })
+    // The next change on the Mac changes it back and the very next listen is on the device.
+    poll(h, at({ rev: 2, recognition: 'device', pause: 6, quiet_limit: 0, cue: 'on', source: 'hosted' }))
     assert.equal(prefs[RECOG], 'device')
     assert.equal(prefs[PAUSE], 6)
     assert.equal(prefs[LIMIT], 0)
@@ -3986,21 +4442,21 @@ async function handsFreeSent(question) {
     assert.equal(calls.listen.at(-1)[0].network, undefined)
     assert.equal(calls.listen.at(-1)[0].require_on_device, true)
     tapSend()
-    // A setting the daemon does not hold is left as the pad has it; an older answer changes nothing.
-    poll(h, { rev: 3, cue: 'off' })
+    // A setting the Mac does not hold is left as the pad has it; an older revision changes nothing.
+    poll(h, at({ rev: 3, cue: 'off' }))
     assert.equal(prefs[CUE], false)
     assert.equal(prefs[PAUSE], 6)
-    poll(h, { rev: 2, cue: 'on', pause: 4 })
+    poll(h, at({ rev: 2, cue: 'on', pause: 4 }))
     assert.equal(prefs[CUE], false, 'a revision older than the one applied is ignored')
     assert.equal(prefs[PAUSE], 6)
-    // Values outside the allowed set are not taken from a daemon either.
-    poll(h, { rev: 4, recognition: 'cloud', pause: 2.5, quiet_limit: 61, cue: 'loud', source: 'mars' })
+    // Values outside the allowed set are not taken from the Mac either.
+    poll(h, at({ rev: 4, recognition: 'cloud', pause: 2.5, quiet_limit: 61, cue: 'loud', source: 'mars' }))
     assert.equal(prefs[RECOG], 'device')
     assert.equal(prefs[PAUSE], 6)
     assert.equal(prefs[LIMIT], 0)
     assert.equal(prefs[CUE], false)
     assert.equal(prefs[SOURCE], 'hosted')
-    assert.equal(writes(calls).length, 0)
+    assert.equal(posts(calls), 0, 'nothing is sent')
     // The gear shows what is in force.
     vm.call('act', 'voice.settings')
     const lit = (id) => new RegExp('"id":"' + id.replace(/\./g, '\\.') + '"[^}]*"style":"prominent"|"style":"prominent"[^}]*"id":"' + id.replace(/\./g, '\\.') + '"').test(JSON.stringify(vm.call('sheet')))
@@ -4009,122 +4465,128 @@ async function handsFreeSent(question) {
     assert.equal(lit('voice.cue.off'), true)
     assert.equal(lit('voice.pause.6'), true)
     // With the gear open, a value that arrives shows at once, and says nothing of who set it.
-    poll(h, { rev: 5, recognition: 'network', cue: 'on' })
+    poll(h, at({ rev: 5, recognition: 'network', cue: 'on' }))
     assert.equal(lit('voice.recognise.network'), true)
     assert.equal(lit('voice.cue.on'), true)
     assert.doesNotMatch(JSON.stringify(vm.call('sheet')), /\bMac\b|changed by|set by|remote/i)
   }
 
-  // A change in the gear is written back, one setting at a time, each answered with the settings as the daemon holds them.
+  // A change in the gear is the pad's setting row, at once, with when it was made; nothing is sent.
+  // The Mac's older value does not undo it, before or after the Mac has it; a later choice made
+  // elsewhere wins.
   {
     const h = await pad(['speech', 'speech_on_device', 'speech_network', 'speak'])
     const { vm, calls, answer, sheet, prefs } = h
     vm.call('open')
-    const held = { rev: 1, recognition: 'device', pause: 3, quiet_limit: 0, cue: 'on' }
-    answer(0, true, voicePage({ ...held }), 200)
+    answer(0, true, voicePage({ rev: 1, recognition: 'device', pause: 3, quiet_limit: 0, cue: 'on', at: { recognition: 1, pause: 1, quiet_limit: 1, cue: 1 } }), 200)
     sheet()
     vm.call('act', 'voice.settings')
-    // The daemon takes a write and answers with what it holds.
-    const take = (w) => { held[w[2].setting] = w[2].value; held.rev++; vm.invoke(w[3], true, { voice: { ...held } }, 200) }
-    for (const [id, setting, value] of [
-      ['voice.recognise.network', 'recognition', 'network'], ['voice.recognise.device', 'recognition', 'device'],
-      ['voice.pause.4', 'pause', 4], ['voice.pause.0', 'pause', 0], ['voice.quiet_limit.600', 'quiet_limit', 600],
-      ['voice.cue.off', 'cue', 'off'], ['voice.source.device', 'source', 'device'],
+    let last = 0
+    for (const [id, pref, value] of [
+      ['voice.recognise.network', RECOG, 'network'], ['voice.recognise.device', RECOG, 'device'],
+      ['voice.pause.4', PAUSE, 4], ['voice.pause.0', PAUSE, 0], ['voice.quiet_limit.600', LIMIT, 600],
+      ['voice.cue.off', CUE, false], ['voice.source.device', SOURCE, 'device'],
     ]) {
-      const n = writes(calls).length
       vm.call('act', id)
-      const w = writes(calls)
-      assert.equal(w.length, n + 1, id + ' is written back')
-      assert.deepEqual(timedChoice(w.at(-1)[2]), { setting, value }, id)
-      take(w.at(-1))
+      assert.equal(prefs[pref], value, id)
+      assert.ok(rowAt(h, pref) > last, id + ' is kept with when it was chosen')
+      last = rowAt(h, pref)
     }
-    assert.equal(prefs[RECOG], 'device')
+    assert.equal(posts(calls), 0, 'a choice asks the Mac for nothing')
+    // voice_settings from before the change (the Mac has not adopted it yet) does not undo it.
+    const mine = rowAt(h, CUE)
+    poll(h, { rev: 2, recognition: 'device', pause: 3, quiet_limit: 0, cue: 'on', at: { recognition: 1, pause: 1, quiet_limit: 1, cue: mine - 1 } })
+    assert.equal(prefs[CUE], false, 'the owner\'s change stands until the Mac has it')
     assert.equal(prefs[PAUSE], 0)
-    assert.equal(prefs[LIMIT], 600)
+    // The Mac has it: the same value, at the same time.
+    poll(h, { rev: 3, cue: 'off', at: { cue: mine } })
     assert.equal(prefs[CUE], false)
-    const sent = writes(calls).length
-
-    // A poll that was already on its way, from before a change, does not undo it while its write is in flight.
-    vm.call('act', 'voice.cue.on')
-    h.fire(1)
-    answer(lastRead(calls), true, voicePage({ ...held }), 200) // still cue: off, an older revision of the same
-    assert.equal(prefs[CUE], true)
-    take(writes(calls).at(-1))
-    assert.equal(prefs[CUE], true)
-    // Two taps on one setting before the daemon answers: one write at a time, the last tap stands.
-    vm.call('act', 'voice.pause.6')
-    vm.call('act', 'voice.pause.4')
-    assert.equal(writes(calls).length, sent + 2, 'one write of a setting in flight at a time')
-    take(writes(calls).at(-1))
-    assert.equal(writes(calls).length, sent + 3)
-    assert.deepEqual(timedChoice(writes(calls).at(-1)[2]), { setting: 'pause', value: 4 })
-    take(writes(calls).at(-1))
-    assert.equal(prefs[PAUSE], 4)
-
-    // The latest change wins, made on either side.
-    poll(h, { rev: 50, recognition: 'network', pause: 6, quiet_limit: 120, cue: 'off', source: 'hosted' })
+    assert.equal(rowAt(h, CUE), mine)
+    // A later choice on another pad wins, here too.
+    poll(h, at({ rev: 4, recognition: 'network', pause: 6, quiet_limit: 120, cue: 'on', source: 'hosted' }))
     assert.equal(prefs[RECOG], 'network')
     assert.equal(prefs[PAUSE], 6)
     assert.equal(prefs[LIMIT], 120)
-    assert.equal(prefs[CUE], false)
-    assert.equal(writes(calls).length, sent + 3, 'what the daemon sent is not sent back')
+    assert.equal(prefs[CUE], true)
+    assert.equal(prefs[SOURCE], 'hosted')
+    assert.equal(posts(calls), 0, 'what the Mac holds is not sent back')
   }
 
-  // A write that fails is kept and sent again; meanwhile the daemon's older value does not undo the owner's change.
-  {
-    const h = await pad(['speech', 'speech_on_device', 'speak'])
-    const { vm, calls, answer, sheet, prefs } = h
-    vm.call('open')
-    answer(0, true, voicePage({ rev: 1, cue: 'on' }), 200)
-    sheet()
-    vm.call('act', 'voice.settings')
-    vm.call('act', 'voice.cue.off')
-    vm.invoke(writes(calls).at(-1)[3], false, 'no route', 0)
-    poll(h, { rev: 1, cue: 'on' })
-    assert.equal(prefs[CUE], false, 'the owner\'s change stands while it is not yet written')
-    assert.equal(writes(calls).length, 2, 'and is sent again with the next read')
-    assert.deepEqual(timedChoice(writes(calls).at(-1)[2]), { setting: 'cue', value: 'off' })
-    // Failing again, it is still to be written: the thread is read within the second (fire checks
-    // that from the requests), and it goes again with that read, not at the 30 s backstop.
-    vm.invoke(writes(calls).at(-1)[3], false, 'no route', 0)
-    poll(h, { rev: 1, cue: 'on' })
-    assert.equal(writes(calls).length, 3, 'sent again with the read a second later')
-    vm.invoke(writes(calls).at(-1)[3], true, { voice: { rev: 2, cue: 'off' } }, 200)
-    poll(h, { rev: 2, cue: 'off' })
-    assert.equal(prefs[CUE], false)
-    assert.equal(writes(calls).length, 3, 'once written it is not sent again')
-    // A daemon that refuses the value (older than this module) drops it rather than asking for ever.
-    vm.call('act', 'voice.cue.on')
-    vm.invoke(writes(calls).at(-1)[3], false, 'bad', 400)
-    poll(h, { rev: 2, cue: 'off' })
-    assert.equal(writes(calls).length, 4)
-    assert.equal(prefs[CUE], false, 'the daemon\'s value is the one in force again')
-  }
-
-  // What a pad chose before the daemon kept it is passed on once, and never over a value already held.
+  // Whose time it is (clock.luau). A choice made here while this pad's clock ran fast is dated ahead of
+  // what the pad can vouch for once its clock is put right, and the Mac never took it. It is the
+  // owner's choice: it is kept and dated now, so the Mac takes it, and a later choice anywhere beats
+  // it. Left as it was, the Mac would take it when its clock got there, over choices made in between.
   {
     const h = await pad(['speech', 'speech_on_device', 'speech_network', 'speak'])
-    const { vm, calls, answer, prefs } = h
-    prefs[NETWORK] = true // the Fold, set from the Mac before the daemon held it
-    prefs[PAUSE] = 4
-    prefs[CUE] = false
+    const { vm, answer, prefs } = h
     vm.call('open')
-    answer(0, true, voicePage({ rev: 1, pause: 6 }), 200)
-    const w = writes(calls).map((r) => r[2])
-    assert.deepEqual(w.find((b) => b.setting === 'recognition'), { setting: 'recognition', value: 'network', adopt: true })
-    assert.deepEqual(w.find((b) => b.setting === 'cue'), { setting: 'cue', value: 'off', adopt: true })
-    assert.equal(w.some((b) => b.setting === 'pause'), false, 'a value the daemon holds is not overridden')
-    assert.equal(prefs[PAUSE], 6, 'it is applied instead')
-    assert.equal(w.some((b) => b.setting === 'quiet_limit' || b.setting === 'source'), false, 'nothing chosen, nothing passed on')
-    assert.equal(prefs[NETWORK], true, 'the pad keeps recognising with Google meanwhile')
-    assert.equal(prefs[RECOG], 'network', 'the older boolean is carried into the three-way choice')
-    // Not again with the next read.
-    const n = writes(calls).length
-    poll(h, { rev: 1, pause: 6 })
-    assert.equal(writes(calls).length, n)
+    answer(0, true, voicePage({ rev: 1, recognition: 'device', pause: 3, quiet_limit: 0, cue: 'on', at: { recognition: 1, pause: 1, quiet_limit: 1, cue: 1 } }), 200)
+    vm.call('act', 'voice.settings')
+    const real = Date.now
+    try {
+      Date.now = () => real() + 2 * 3600_000
+      vm.call('act', 'voice.pause.4')
+      vm.call('act', 'voice.cue.off')
+      assert.ok(rowAt(h, PAUSE) > real() + 3600_000, 'chosen with the clock two hours fast')
+    } finally {
+      Date.now = real
+    }
+    // The clock is right again. Another device chose a pause five seconds ago.
+    const theirs = Date.now() - 5000
+    poll(h, { rev: 2, pause: 6, at: { pause: theirs } })
+    assert.equal(prefs[PAUSE], 4, 'the choice made here is kept')
+    assert.ok(rowAt(h, PAUSE) > theirs && rowAt(h, PAUSE) <= Date.now() + 1000, 'and dated now: ' + (rowAt(h, PAUSE) - Date.now()))
+    assert.equal(prefs[CUE], false)
+    assert.ok(rowAt(h, CUE) <= Date.now() + 1000, 'the cue too: ' + (rowAt(h, CUE) - Date.now()))
+    assert.ok(rowAt(h, PAUSE) < rowAt(h, CUE), 'in the order they were chosen')
+    // A choice made elsewhere after that is the later one.
+    const after = Date.now() + 2000
+    poll(h, { rev: 3, pause: 3, at: { pause: after } })
+    assert.equal(prefs[PAUSE], 3)
+    assert.equal(rowAt(h, PAUSE), after)
   }
 
-  // A daemon from before it kept them sends nothing: the pad goes on as it was and writes nothing back.
+  // A pad whose clock is slow: the Mac's time for a setting is ten minutes ahead of this clock. It is
+  // the Mac's, so it is taken as it is; a choice made here is dated one past it, and the Mac's older
+  // value does not undo it.
+  {
+    const real = Date.now, mac = real()
+    Date.now = () => real() - 600_000
+    try {
+      const h = await pad(['speech', 'speech_on_device', 'speech_network', 'speak'])
+      const { vm, answer, prefs } = h
+      vm.call('open')
+      const theirs = mac - 1000
+      answer(0, true, voicePage({ rev: 1, recognition: 'device', pause: 3, quiet_limit: 0, cue: 'on', at: { recognition: theirs, pause: theirs, quiet_limit: theirs, cue: theirs } }), 200)
+      assert.equal(prefs[PAUSE], 3)
+      assert.equal(rowAt(h, PAUSE), theirs, 'the Mac\'s value is kept with the Mac\'s time')
+      vm.call('act', 'voice.settings')
+      vm.call('act', 'voice.pause.4')
+      assert.ok(rowAt(h, PAUSE) > theirs && rowAt(h, PAUSE) <= mac, 'the choice is dated ' + (rowAt(h, PAUSE) - theirs) + ' ms past the Mac\'s')
+      poll(h, { rev: 2, pause: 3, cue: 'off', at: { pause: theirs, cue: theirs + 1 } })
+      assert.equal(prefs[PAUSE], 4, 'the Mac\'s older value does not undo it')
+      assert.equal(prefs[CUE], false, 'while a newer value of the Mac\'s is taken')
+    } finally {
+      Date.now = real
+    }
+  }
+
+  // What a pad chose before the Mac kept it is its row, which the Mac adopts; a value the Mac chose
+  // later is applied instead.
+  {
+    const h = await pad(['speech', 'speech_on_device', 'speech_network', 'speak'])
+    const { vm, answer, prefs } = h
+    prefs[NETWORK] = true // the Fold, set from the Mac before the daemon held it
+    prefs[PAUSE] = 4
+    vm.call('open')
+    answer(0, true, voicePage(at({ rev: 1, pause: 6 })), 200)
+    assert.equal(prefs[PAUSE], 6, 'the Mac\'s later value is applied')
+    assert.equal(prefs[NETWORK], true, 'the pad keeps recognising with Google meanwhile')
+    assert.equal(prefs[RECOG], 'network', 'the older boolean is carried into the three-way choice')
+    assert.ok(rowAt(h, RECOG) > 0, 'and is a row for the Mac to adopt')
+  }
+
+  // A Mac from before it kept them sends nothing: the pad goes on as it was, and sends nothing.
   {
     const h = await pad(['speech', 'speech_on_device', 'speech_network', 'speak'])
     const { vm, calls, answer, sheet, prefs } = h
@@ -4135,7 +4597,7 @@ async function handsFreeSent(question) {
     vm.call('act', 'voice.settings')
     vm.call('act', 'voice.cue.off')
     vm.call('act', 'voice.recognise.device')
-    assert.equal(writes(calls).length, 0)
+    assert.equal(posts(calls), 0)
     assert.equal(prefs[RECOG], 'device')
     assert.equal(prefs[CUE], false)
   }
@@ -4162,14 +4624,14 @@ async function handsFreeSent(question) {
   // The owner's choice when hosted is unavailable: these tests are of the device standing in, which
   // is "device"; voice off (the default) has its own below.
   const FALLBACK = 'jevonsVoiceFallback'
-  const status = (h) => h.calls.request.findIndex((r) => r[0] === 'GET' && r[1] === '/v1/recognition/status')
+  // state is the Mac's recognition row, as [true, row] (the old answer's shape); anything else is
+  // a Mac that has written none.
   const open = async (state) => {
     const h = await pad(caps)
     h.vm.call('open')
     h.answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
     h.sheet()
-    assert.notEqual(status(h), -1, 'the daemon is asked whether it has hosted recognition')
-    h.answer(status(h), ...state)
+    if (state[0] === true) h.capability('recognition', state[1])
     return h
   }
 
@@ -4192,7 +4654,7 @@ async function handsFreeSent(question) {
     assert.equal(h.vm.call('state').draft, 'keep these words')
     assert.equal(h.vm.call('listening'), false)
     assert.equal(h.calls.listen.length, 1)
-    assert.match(h.sheet(), /listening was interrupted/)
+    assert.doesNotMatch(h.sheet(), /listening was interrupted/)
     assert.equal(h.calls.request.some(r => r[1] === 'owner_message'), false)
     assert.equal(h.prefs[REC], 'hosted')
     assert.equal(h.prefs[FALLBACK], 'off')
@@ -4208,9 +4670,8 @@ async function handsFreeSent(question) {
     h.sheet()
     h.vm.call('act', 'voice.talk')
     assert.equal(h.calls.listen.length, 0)
-    assert.notEqual(status(h), -1)
     h.vm.call('on_module_failure', { handler: 'on_action', rejected: false })
-    h.answer(status(h), true, { available: true }, 200)
+    h.capability('recognition', { available: true })
     assert.equal(h.calls.listen.length, 0)
     h.vm.call('act', 'voice.talk')
     assert.equal(h.calls.listen.length, 1)
@@ -4246,7 +4707,26 @@ async function handsFreeSent(question) {
     // The device's recogniser is given the owner's glossary from the daemon, beside the standing words.
     const hints = h.calls.listen.at(-1)[0].hints
     assert.ok(hints.includes('Squz') && hints.includes('Canticode') && hints.includes('Jevons'), JSON.stringify(hints))
-    assert.match(h.sheet(), /Listening · Soniox: today's allowance of hosted recognition is used up\. Using this device\./)
+    assert.match(h.sheet(), /Soniox: today's allowance of hosted recognition is used up\. Using this device\./)
+  }
+
+  // The month's budget spent: the service's own words, and the date it is back.
+  {
+    const SPENT = "this month's US$30 Soniox budget is spent"
+    const h = await open([true, { available: false, reason: SPENT, back_at: wallNow() + 10 * 86400 }, 200])
+    h.prefs[REC] = 'hosted'
+    assert.match(h.sheet(), /Voice off: this month's US\$30 Soniox budget is spent \(back on \d+ [A-Z][a-z]+\)/)
+  }
+
+  // back_at is the Mac's Unix time, read against the pad's wall clock and never its uptime (clock.luau):
+  // a value that is only ahead of the uptime the tests move (100 s and counting) is long past, so no
+  // date is promised, and voice stays off with the service's words.
+  {
+    const SPENT = "this month's US$30 Soniox budget is spent"
+    const h = await open([true, { available: false, reason: SPENT, back_at: 100 + 10 * 86400 }, 200])
+    h.prefs[REC] = 'hosted'
+    assert.match(h.sheet(), /Voice off: this month's US\$30 Soniox budget is spent/)
+    assert.doesNotMatch(h.sheet(), /\(back /)
   }
 
   // A held allowance says the service's own words, promises no time, and a reason that ends a sentence
@@ -4295,8 +4775,8 @@ async function handsFreeSent(question) {
     vm.call('act', 'voice.recognise.hosted')
     assert.equal(prefs[REC], 'hosted')
     assert.match(sheet(), /What you say is sent to Soniox to be transcribed\./)
-    const w = calls.request.filter((r) => r[0] === 'POST' && r[1] === '/v1/voice/settings')
-    assert.deepEqual(timedChoice(w.at(-1)[2]), { setting: 'recognition', value: 'hosted' })
+    assert.equal(h.rows("SELECT value FROM setting WHERE name = 'jevonsVoiceRecognition'")[0]?.value, '"hosted"', 'the choice is this pad\'s row, for the Mac to adopt')
+    assert.equal(calls.request.filter((r) => r[0] === 'POST').length, 0, 'and nothing is sent')
     // Listening is hosted: one continuous listen through the daemon, nothing on the platform's recogniser.
     vm.call('act', 'voice.settings')
     vm.call('act', 'voice.talk')
@@ -4349,7 +4829,7 @@ async function handsFreeSent(question) {
     assert.equal(l.hosted, undefined)
     assert.equal(l.network, undefined)
     assert.equal(l.require_on_device, true)
-    assert.match(h.sheet(), /Listening · Soniox: today's allowance of hosted recognition is used up\. Using this device\./)
+    assert.match(h.sheet(), /Soniox: today's allowance of hosted recognition is used up\. Using this device\./)
     assert.equal(h.vm.call('listening'), true)
     // A minute later it is tried again.
     h.vm.call('act', 'voice.talk')
@@ -4359,7 +4839,7 @@ async function handsFreeSent(question) {
     assert.equal(h.calls.listen.at(-1)[0].hosted, true)
   }
 
-  // Until the daemon has answered whether it has hosted recognition, nothing is streamed to it on a
+  // Until the Mac's row says whether it has hosted recognition, nothing is streamed to it on a
   // guess: the listen is the device's own, and only a later one (after "available") is hosted.
   {
     const h = await pad(caps)
@@ -4368,7 +4848,6 @@ async function handsFreeSent(question) {
     h.vm.call('open')
     h.answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
     h.sheet()
-    assert.notEqual(status(h), -1, 'the daemon was asked')
     h.vm.call('act', 'voice.talk')
     const early = h.calls.listen.at(-1)[0]
     assert.equal(early.hosted, undefined, 'hosted was started before the daemon said it is available')
@@ -4376,7 +4855,7 @@ async function handsFreeSent(question) {
     assert.equal(early.network, undefined)
     h.vm.call('act', 'voice.talk') // ends that listen
     h.vm.call('speech', { text: '', final: true })
-    h.answer(status(h), true, { available: true, name: 'Soniox' }, 200)
+    h.capability('recognition', { available: true, name: 'Soniox' })
     h.vm.call('act', 'voice.talk')
     assert.equal(h.calls.listen.at(-1)[0].hosted, true, 'hosted once the daemon says it is available')
   }
@@ -4460,10 +4939,10 @@ async function handsFreeSent(question) {
     assert.equal(h.vm.call('listening'), true, 'the outage was counted into the pause')
   }
 
-  // Any failure of a hosted listen (whatever code the host gave it: a microphone that could not be opened,
-  // a host's own word) falls back to the device's recogniser: never a second hosted attempt, never the
-  // network's.
-  for (const error of ['hosted: the microphone could not be opened', 'hosted: the microphone stopped working', 'unavailable', 'audio_failed']) {
+  // Any failure of a hosted listen (whatever code the host gave it, a host's own word) falls back to the
+  // device's recogniser: never a second hosted attempt, never the network's. (Not the microphone's own:
+  // the device's recogniser needs the same microphone, so a busy one is waited for; see "A busy microphone".)
+  for (const error of ['hosted: Soniox stopped the dictation (400)', 'hosted: something the host said']) {
     const h = await open([true, { available: true, name: 'Soniox' }, 200])
     h.prefs[REC] = 'hosted'
     h.prefs[FALLBACK] = 'device'
@@ -4491,20 +4970,19 @@ async function handsFreeSent(question) {
   {
     const ALLOWANCE = "today's allowance of hosted recognition is used up"
     const UNREACHED = 'hosted: the Mac could not be reached for hosted recognition'
-    const lastStatus = (h) => h.calls.request.findLastIndex((r) => r[0] === 'GET' && r[1] === '/v1/recognition/status')
     const lastRead = (h) => h.calls.request.findLastIndex((r) => r[0] === 'GET' && r[1].startsWith('/v1/thread'))
     const devices = (h) => h.calls.listen.filter((l) => l[0].hosted !== true).length
 
     // The allowance is spent before the tap: no listen at all, by tap or by hands-free; the microphone
     // is the voice-off one and the line says when it is back (the daemon's back_at, in local time).
     {
-      const back = 100 + 3 * 3600
+      const back = wallNow() + 3 * 3600
       const h = await open([true, { available: false, reason: ALLOWANCE, back_at: back }, 200])
       h.prefs[REC] = 'hosted'
       const sheet = h.sheet()
       assert.match(sheet, /"id":"voice\.off"/)
       assert.doesNotMatch(sheet, /"id":"voice\.talk"/)
-      assert.match(sheet, /Voice off: today's allowance is used up \(back at \d\d:\d\d\)/)
+      assert.match(sheet, /Voice off: today's allowance of hosted recognition is used up \(back at \d\d:\d\d\)/)
       assert.match(sheet, /"disabled":true[^}]*"id":"voice\.off"|"id":"voice\.off"[^}]*"disabled":true/)
       h.vm.call('act', 'voice.talk')
       h.vm.call('act', 'voice.talk.long_press')
@@ -4532,7 +5010,7 @@ async function handsFreeSent(question) {
       assert.equal(h.calls.listen.at(-1)[0].require_on_device, true)
     }
 
-    // Other reasons say themselves: no key; the Mac's status cannot be reached at all.
+    // Other reasons say themselves: no key; the Mac cannot be reached at all.
     {
       const h = await open([true, { available: false, reason: 'hosted recognition has no key on the Mac' }, 200])
       h.prefs[REC] = 'hosted'
@@ -4541,16 +5019,16 @@ async function handsFreeSent(question) {
       assert.equal(h.calls.listen.length, 0)
     }
     {
-      const h = await open([false, 'unreachable', 0])
+      const h = await open([true, { available: true, name: 'Soniox' }, 200])
       h.prefs[REC] = 'hosted'
-      assert.match(h.sheet(), /No reply from the Mac. Dictation is off\./)
+      h.vm.call('disconnected')
+      assert.match(h.sheet(), /Mac unreachable\. Dictation is off\./)
       h.vm.call('act', 'voice.talk')
       assert.equal(h.calls.listen.length, 0)
-      // It comes back by itself: the next refresh (with the thread's read) finds it available.
-      h.clock.t += 31
+      // It comes back by itself: the link is back, and the rows with it.
+      h.vm.call('reconnected')
       h.fire(1)
       h.answer(lastRead(h), true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
-      h.answer(lastStatus(h), true, { available: true, name: 'Soniox' }, 200)
       const sheet = h.sheet()
       assert.match(sheet, /"id":"voice\.talk"/)
       assert.doesNotMatch(sheet, /Voice off/)
@@ -4560,7 +5038,17 @@ async function handsFreeSent(question) {
 
     // A hosted listen fails partway: the device's recogniser does not take over. The turn ends unsent,
     // with what was heard left in the draft; voice is off for the minute, and on again after it.
-    for (const error of [UNREACHED.replace('could not be reached', 'is busy'), `hosted: ${ALLOWANCE}`, 'hosted: the microphone could not be opened', 'audio_failed']) {
+    // What each failure says (the owner, 2026-12-23: "What does 'can't reach recognition' mean? It seems to
+    // happen a lot"): the words of what failed, never that recognition is out of reach unless the Mac says so.
+    const SAYS = new Map([
+      [UNREACHED.replace('could not be reached', 'is busy'), /Voice off: the Mac is busy for hosted recognition\. Back in a minute\./],
+      [`hosted: ${ALLOWANCE}`, new RegExp(`Voice off: ${ALLOWANCE}\\. Back in a minute\\.`)],
+      ['hosted: the last words did not arrive', /Voice off: lost the link to the Mac\. Back in a minute\./],
+      ['hosted: What you said last could not be transcribed, so it is not in the draft. Say it again.', /Voice off: nothing came back for the last dictation\. Back in a minute\./],
+      ['hosted: Soniox stopped the dictation (400)', /Voice off: Soniox stopped the dictation \(400\)\. Back in a minute\./],
+      ['hosted: the voice connection fell behind, so the dictation stopped', /Voice off: the voice link fell behind\. Back in a minute\./],
+    ])
+    for (const [error, says] of SAYS) {
       const h = await open([true, { available: true, name: 'Soniox' }, 200])
       h.prefs[REC] = 'hosted'
       h.vm.call('act', 'voice.talk')
@@ -4574,7 +5062,13 @@ async function handsFreeSent(question) {
       assert.equal(h.calls.request.filter((r) => r[1] === 'owner_message').length, sends, `${error}: sent`)
       const sheet = h.sheet()
       assert.match(sheet, /half a thought/, `${error}: the words left the draft`)
-      assert.match(sheet, /Voice off: can't reach recognition/, error)
+      assert.match(sheet, says, error)
+      assert.doesNotMatch(sheet, /can't reach recognition/, error)
+      // The service log says what failed, as a code, and what the owner was then shown.
+      const failed = h.calls.event.findLast((e) => /voice: hosted recognition failed: /.test(JSON.stringify(e)))
+      assert.ok(failed, `${error}: the failure was not logged`)
+      assert.match(JSON.stringify(failed), /"kind":"(link|no_words|pacing|provider|other)"/, JSON.stringify(failed))
+      assert.match(JSON.stringify(failed), /"shown":"Voice off: /, error)
       h.vm.call('act', 'voice.talk')
       assert.equal(h.calls.listen.length, n, `${error}: a tap listened while voice is off`)
       h.clock.t += 61
@@ -4582,6 +5076,93 @@ async function handsFreeSent(question) {
       h.vm.call('act', 'voice.talk')
       assert.equal(h.calls.listen.at(-1)[0].hosted, true, error)
       assert.equal(devices(h), 0, `${error}: the device's recogniser listened`)
+    }
+
+    // A busy microphone is not recognition failing (the owner, 2026-12-23): no voice-off window, no
+    // device recogniser. A tap says the microphone is busy and the next tap tries it again at once;
+    // hands-free waits for the microphone, as it does for another app's recording, and listens again by
+    // itself. What was heard stays in the draft. (A busy microphone reaches a hosted turn as these.)
+    for (const error of ['unavailable', 'audio_failed', 'hosted: the microphone could not be opened']) {
+      // A tap: the line says what is the matter, and a second tap listens hosted at once.
+      {
+        const h = await open([true, { available: true, name: 'Soniox' }, 200])
+        h.prefs[REC] = 'hosted'
+        h.vm.call('act', 'voice.talk')
+        h.vm.call('speech', { text: 'half a thought', final: false, engine: 'hosted' })
+        const n = h.calls.listen.length
+        const sends = h.calls.request.filter((r) => r[1] === 'owner_message').length
+        h.vm.call('speech', { error })
+        assert.equal(h.calls.listen.length, n, `${error}: the device's recogniser was started`)
+        assert.equal(h.vm.call('listening'), false, error)
+        assert.equal(h.calls.request.filter((r) => r[1] === 'owner_message').length, sends, `${error}: sent`)
+        const sheet = h.sheet()
+        assert.match(sheet, /half a thought/, `${error}: the words left the draft`)
+        assert.match(sheet, /The microphone is busy\. Tap to try again\./, error)
+        assert.doesNotMatch(sheet, /Voice off/, `${error}: voice went off for a busy microphone`)
+        assert.match(sheet, /"id":"voice\.talk"/, `${error}: the microphone button is gone`)
+        const log = h.calls.event.map((e) => JSON.stringify(e)).join('\n')
+        assert.doesNotMatch(log, /voice: hosted recognition failed/, `${error}: logged as a recognition failure`)
+        assert.match(log, /voice: the microphone is busy/, `${error}: not logged`)
+        h.vm.call('act', 'voice.talk')
+        assert.equal(h.calls.listen.length, n + 1, `${error}: the next tap did not listen`)
+        assert.equal(h.calls.listen.at(-1)[0].hosted, true, error)
+        assert.doesNotMatch(h.sheet(), /The microphone is busy/, `${error}: the note outlived the tap`)
+        assert.equal(devices(h), 0, `${error}: the device's recogniser listened`)
+      }
+      // Hands-free, nothing heard yet: it waits for the microphone and listens again by itself.
+      {
+        const h = await open([true, { available: true, name: 'Soniox' }, 200])
+        h.prefs[REC] = 'hosted'
+        h.vm.call('act', 'voice.talk.long_press')
+        assert.equal(h.vm.call('state').voice.sticky, true)
+        const n = h.calls.listen.length
+        h.vm.call('speech', { error })
+        assert.equal(h.vm.call('state').voice.sticky, true, `${error}: hands-free ended`)
+        assert.equal(h.vm.call('listening'), false, error)
+        const sheet = h.sheet()
+        assert.match(sheet, /Hands-free paused: waiting for the microphone/, error)
+        assert.doesNotMatch(sheet, /Voice off/, `${error}: voice went off for a busy microphone`)
+        assert.equal(h.calls.listen.length, n, `${error}: listened at once, under the same fault`)
+        h.clock.t += 6
+        h.fire(1)
+        h.answer(lastRead(h), true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
+        assert.equal(h.calls.listen.length, n + 1, `${error}: hands-free did not come back by itself`)
+        assert.equal(h.calls.listen.at(-1)[0].hosted, true, error)
+        assert.equal(devices(h), 0, `${error}: the device's recogniser listened`)
+        assert.doesNotMatch(h.sheet(), /waiting for the microphone/, error)
+      }
+      // Hands-free with words heard: they stay, the turn waits, and it goes on when the microphone is back.
+      {
+        const h = await open([true, { available: true, name: 'Soniox' }, 200])
+        h.prefs[REC] = 'hosted'
+        h.vm.call('act', 'voice.talk.long_press')
+        h.vm.call('speech', { text: 'half a thought', final: false, engine: 'hosted' })
+        const n = h.calls.listen.length
+        h.vm.call('speech', { error })
+        assert.equal(h.vm.call('state').voice.sticky, true, `${error}: hands-free ended`)
+        assert.match(h.sheet(), /half a thought/, `${error}: the words left the draft`)
+        assert.doesNotMatch(h.sheet(), /Voice off/, `${error}: voice went off for a busy microphone`)
+        assert.equal(h.calls.listen.length, n, error)
+        h.clock.t += 6
+        h.fire(1)
+        h.answer(lastRead(h), true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
+        h.fire(0.3) // the resumed turn hears again after its short delay
+        assert.equal(h.calls.listen.length, n + 1, `${error}: hands-free did not come back by itself`)
+        assert.equal(devices(h), 0, `${error}: the device's recogniser listened`)
+      }
+    }
+
+    // The owner's choice to use this device when hosted recognition is unavailable does not make a busy
+    // microphone the device's to open: the same microphone is busy for it too.
+    {
+      const h = await open([true, { available: true, name: 'Soniox' }, 200])
+      h.prefs[REC] = 'hosted'
+      h.prefs[FALLBACK] = 'device'
+      h.vm.call('act', 'voice.talk')
+      const n = h.calls.listen.length
+      h.vm.call('speech', { error: 'audio_failed' })
+      assert.equal(h.calls.listen.length, n, 'the device recogniser was started for a busy microphone')
+      assert.match(h.sheet(), /The microphone is busy\. Tap to try again\./)
     }
 
     // The link drops and the redial waits; meanwhile the daemon says the allowance is spent. The redial
@@ -4592,8 +5173,7 @@ async function handsFreeSent(question) {
       h.vm.call('act', 'voice.talk')
       h.vm.call('speech', { text: 'so far', final: false, engine: 'hosted' })
       h.vm.call('speech', { error: UNREACHED })
-      h.vm.call('act', 'voice.settings') // asks the daemon again
-      h.answer(lastStatus(h), true, { available: false, reason: ALLOWANCE, back_at: 100 + 3600 }, 200)
+      h.capability('recognition', { available: false, reason: ALLOWANCE, back_at: wallNow() + 3600 })
       h.fire(0.5)
       assert.equal(devices(h), 0, 'the redial was the device recogniser')
       assert.equal(h.vm.call('listening'), false)
@@ -4626,7 +5206,7 @@ async function handsFreeSent(question) {
       h.vm.call('act', 'voice.talk')
       h.vm.call('speech', { text: '', final: true, engine: 'hosted' })
       h.vm.call('act', 'voice.settings')
-      h.answer(lastStatus(h), true, { available: false, reason: ALLOWANCE, back_at: 100 + 3600 }, 200)
+      h.capability('recognition', { available: false, reason: ALLOWANCE, back_at: wallNow() + 3600 })
       h.vm.call('act', 'voice.settings')
       h.fire(1)
       h.answer(lastRead(h), true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
@@ -4642,11 +5222,10 @@ async function handsFreeSent(question) {
       h.answer(0, true, page(false, 1, []), 200)
       h.sheet()
       h.vm.call('act', 'voice.talk')
-      const pending = lastStatus(h)
       h.vm.call('lifecycle', phase)
       h.vm.call('lifecycle', 'active')
-      h.answer(pending, true, { available: true, name: 'Soniox' }, 200)
-      assert.equal(h.calls.listen.length, 0, 'late recognition status opened the microphone after ' + phase)
+      h.capability('recognition', { available: true, name: 'Soniox' })
+      assert.equal(h.calls.listen.length, 0, 'a late recognition row opened the microphone after ' + phase)
       h.vm.call('act', 'voice.talk')
       assert.equal(h.calls.listen.length, 1, 'fresh foreground tap listens')
       h.vm.call('speech', { text: 'keep these words', final: false, engine: 'hosted' })
@@ -4665,8 +5244,8 @@ async function handsFreeSent(question) {
       assert.equal(h.calls.request.slice(before).filter(r => r[0] === 'POST').length, 0, 'no background send')
     }
 
-    // Before the daemon has answered: a tap waits for it, and then listens hosted, or not at all.
-    for (const [res, hosted] of [[{ available: true, name: 'Soniox' }, true], [{ available: false, reason: ALLOWANCE, back_at: 3700 }, false]]) {
+    // Before the Mac's recognition row has come: a tap waits for it, and then listens hosted, or not at all.
+    for (const [res, hosted] of [[{ available: true, name: 'Soniox' }, true], [{ available: false, reason: ALLOWANCE, back_at: wallNow() + 3600 }, false]]) {
       const h = await pad(caps)
       h.prefs[REC] = 'hosted'
       h.vm.call('open')
@@ -4674,7 +5253,7 @@ async function handsFreeSent(question) {
       h.sheet()
       h.vm.call('act', 'voice.talk')
       assert.equal(h.calls.listen.length, 0, 'listened on a guess')
-      h.answer(status(h), true, res, 200)
+      h.capability('recognition', res)
       if (hosted) {
         assert.equal(h.calls.listen.length, 1)
         assert.equal(h.calls.listen[0][0].hosted, true)
@@ -4684,19 +5263,20 @@ async function handsFreeSent(question) {
       }
     }
 
-    // The setting is the daemon's, like the others: written when chosen here, taken from the Mac.
+    // The setting is shared, like the others: a row when chosen here, taken from the Mac when chosen later there.
     {
-      const h = await open([true, { available: false, reason: ALLOWANCE, back_at: 3700 }, 200])
+      const h = await open([true, { available: false, reason: ALLOWANCE, back_at: wallNow() + 3600 }, 200])
       h.prefs[REC] = 'hosted'
       h.fire(1)
       h.answer(lastRead(h), true, { ...page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), voice: { rev: 1, recognition: 'hosted' } }, 200)
       h.vm.call('act', 'voice.settings')
       h.vm.call('act', 'voice.fallback.device')
-      const w = h.calls.request.filter((r) => r[0] === 'POST' && r[1] === '/v1/voice/settings')
-      assert.deepEqual(timedChoice(w.at(-1)[2]), { setting: 'fallback', value: 'device' })
-      h.answer(h.calls.request.indexOf(w.at(-1)), true, { voice: { rev: 2, recognition: 'hosted', fallback: 'device' } }, 200)
+      assert.equal(h.rows("SELECT value FROM setting WHERE name = 'jevonsVoiceFallback'")[0]?.value, '"device"')
+      // An hour after the choice here, which is dated past the Mac's time for the settings it gave
+      // (replica.mjs dates those ahead of this pad's clock).
+      const later = h.rows("SELECT at FROM setting WHERE name = 'jevonsVoiceFallback'")[0].at + 3600_000
       h.fire(1)
-      h.answer(lastRead(h), true, { ...page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), voice: { rev: 3, recognition: 'hosted', fallback: 'off' } }, 200)
+      h.answer(lastRead(h), true, { ...page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), voice: { rev: 3, recognition: 'hosted', fallback: 'off', at: { recognition: later, fallback: later } } }, 200)
       assert.equal(h.prefs[FALLBACK], 'off')
       h.vm.call('act', 'voice.settings')
       h.vm.call('act', 'voice.talk')
@@ -4710,7 +5290,7 @@ async function handsFreeSent(question) {
       h.vm.call('open')
       h.answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
       h.sheet()
-      h.answer(status(h), true, { available: false, reason: ALLOWANCE, back_at: 3700 }, 200)
+      h.capability('recognition', { available: false, reason: ALLOWANCE, back_at: wallNow() + 3600 })
       h.sheet()
       h.vm.call('key', { key: 'volume_down', phase: 'down', repeat: 0, t: h.clock.t })
       h.clock.t += 0.4
@@ -4777,7 +5357,7 @@ async function handsFreeSent(question) {
     h.vm.call('open')
     h.answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
     h.sheet()
-    assert.equal(status(h), -1)
+    h.capability('recognition', { available: true, name: 'Soniox' })
     h.vm.call('act', 'voice.talk')
     assert.equal(h.calls.listen.length, 0, "a saved hosted choice must never silently use the local recogniser")
     assert.match(h.sheet(), /Voice off/)
@@ -4967,14 +5547,14 @@ async function handsFreeSent(question) {
   vm.call('act', 'chat.draft', '')
 
   // 5. The recogniser fails instead of giving the final (a hosted socket lost while ending): the
-  // words heard so far are kept, unsent, and the owner is told.
+  // words heard so far are kept, unsent.
   vm.call('act', 'voice.talk')
   vm.call('speech', { text: 'deploy to the Fold', final: false })
   vm.call('act', 'voice.talk')
   vm.call('speech', { error: 'hosted: the last words did not arrive' })
   assert.equal(sends().length, nsent, '5: a lost final sent partial words')
   assert.equal(vm.call('state').draft, 'deploy to the Fold')
-  assert.match(h.sheet(), /last words did not arrive/)
+  assert.doesNotMatch(h.sheet(), /did not arrive/)
   vm.call('act', 'chat.draft', '')
 }
 
@@ -5026,7 +5606,7 @@ async function handsFreeSent(question) {
   }
   daemonWords.text = () => 'The question mark or ellipsis sits in a little circle.'
   turn('first', 'The `?` or `…` sits in a little circle.')
-  assert.deepEqual(calls.words.at(-1).slice(0, 3), ['POST', '/v1/speech/words', { thread: 'thread-jevons', message: 'i3' }], 'the reply is named, never sent as text')
+  assert.deepEqual(calls.words.at(-1).slice(0, 3), ['WISH', 'speech_wish', { thread: 'thread-jevons', message: 'i3' }], 'the reply is named, never sent as text')
   assert.equal(calls.speak.at(-1)[0].text, 'The question mark or ellipsis sits in a little circle.')
   vm.invoke(calls.speak.at(-1)[1], { finished: true })
   // The daemon did not answer: the reply is not said in its own words, which are unmasked (a
@@ -5088,8 +5668,7 @@ for (const finalDoubts of [['t3'], undefined]) {
   h.vm.call('open')
   h.answer(0, true, { ...page(false, 1, [{ id: 'i1', position: 0, from: 'agent', text: 'Earlier.' }]), edits: true }, 200)
   h.sheet()
-  const statusAt = h.calls.request.findIndex((r) => r[1] === '/v1/recognition/status')
-  h.answer(statusAt, true, { available: true }, 200)
+  h.capability('recognition', { available: true })
   // The first read of the thread removes what earlier bundles saved.
   h.fire(1)
   h.answer(h.calls.request.length - 1, true, { ...page(false, 1, [{ id: 'i1', position: 0, from: 'agent', text: 'Earlier.' }]), edits: true }, 200)
@@ -5167,7 +5746,7 @@ for (const finalDoubts of [['t3'], undefined]) {
   h.vm.call('open')
   h.answer(0, true, page(false, 1, [{ id: 'i1', position: 0, from: 'agent', text: 'Earlier.' }]), 200)
   h.sheet()
-  h.answer(h.calls.request.findIndex((r) => r[1] === '/v1/recognition/status'), true, { available: true }, 200)
+  h.capability('recognition', { available: true })
   for (const at of h.calls.after.keys()) if (h.calls.after[at] && h.calls.after[at][0] === 0) { const t = h.calls.after[at]; h.calls.after[at] = null; h.vm.invoke(t[1]) }
   h.vm.call('rebind', 'thread-jevons')
 
@@ -5200,6 +5779,16 @@ for (const finalDoubts of [['t3'], undefined]) {
   const ends = () => h.rows('SELECT outcome, problem, ended_at IS NOT NULL AS ended FROM dictation ORDER BY pk')
   assert.deepEqual(ends(), [{ outcome: 'stopped', problem: null, ended: 1 }, { outcome: 'stopped', problem: null, ended: 1 }])
 
+  // A listen that ends without sending (the app leaves the foreground) gets no final from the
+  // host, yet its row is closed: an open row reads to the service as a microphone still streaming
+  // (2026-12-23: a 2 min listen was reported as 10 min of silence).
+  h.vm.call('act', 'voice.talk')
+  assert.equal(ends().at(-1).outcome, 'listening')
+  h.vm.call('lifecycle', 'background')
+  assert.equal(h.vm.call('listening'), false)
+  assert.deepEqual(ends().at(-1), { outcome: 'stopped', problem: null, ended: 1 }, 'a listen that sent nothing still ended its row')
+  h.vm.call('lifecycle', 'active')
+
   // A module failure stops the listen, and says so.
   h.vm.call('act', 'voice.talk')
   h.vm.call('on_module_failure', { handler: 'on_action', rejected: false })
@@ -5219,12 +5808,11 @@ for (const finalDoubts of [['t3'], undefined]) {
   assert.deepEqual(ends().at(-1), { outcome: 'failed', problem: 'Soniox did not answer within 4 s', ended: 1 })
 }
 
-// 🎯T1473: a dropped recognition link leaves the draft editable and unsent, and
-// says the connection dropped. A later confirmed final is another segment:
-// it does not send the earlier audio. A hot reload keeps the warning without pretending to restart
-// the app. A turn that never dropped still sends.
+// 🎯T1473: a recognition link that dropped for good (a host that cannot hear the audio again, or
+// that tried for minutes) leaves the draft editable and unsent, and says nothing of it. A later
+// confirmed final is another segment: it does not send the earlier audio. A turn that never
+// dropped still sends.
 {
-  const LINK = 'Dictation lost its connection. Some words may be missing. Check the draft, then tap Send.'
   const UNREACHED = 'hosted: the Mac could not be reached for hosted recognition'
   const caps = ['speech', 'speech_on_device', 'speech_hosted', 'speech_confirmed', 'speak']
   const prefs = { jevonsVoiceRecognition: 'hosted' }
@@ -5246,7 +5834,7 @@ for (const finalDoubts of [['t3'], undefined]) {
   h.vm.call('open')
   h.answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
   h.sheet()
-  h.answer(h.calls.request.findIndex((r) => r[1] === '/v1/recognition/status'), true, { available: true, name: 'Soniox' }, 200)
+  h.capability('recognition', { available: true, name: 'Soniox' })
   for (const at of h.calls.after.keys()) if (h.calls.after[at] && h.calls.after[at][0] === 0) { const t = h.calls.after[at]; h.calls.after[at] = null; h.vm.invoke(t[1]) }
 
   const quiet = () => { for (let i = 0; i < 12; i++) h.fire(0.25) }
@@ -5256,8 +5844,7 @@ for (const finalDoubts of [['t3'], undefined]) {
   }
 
   // The link drops after a partial. The turn ends with those words still
-  // unconfirmed: the draft stays, nothing is sent, and the status line names
-  // the connection. It does not say the owner was interrupted.
+  // unconfirmed: the draft stays and nothing is sent.
   h.vm.call('act', 'voice.talk')
   h.vm.call('speech', { text: 'On the focus topic', final: false, engine: 'hosted' })
   const before = sends().length
@@ -5267,22 +5854,16 @@ for (const finalDoubts of [['t3'], undefined]) {
   assert.equal(sends().length, before, 'a dropped link sent the partial')
   assert.equal(h.vm.call('state').draft, 'On the focus topic')
   assert.equal(h.vm.call('listening'), false)
-  const status = node('voiceStatus')
-  assert.equal(status.text, LINK)
-  assert.equal(status.max_width, 'infinity', 'the explanation wraps instead of being cut')
-  assert.equal(status.line_limit, undefined)
-  assert.equal(node('voice.quiet').content.text, LINK)
   assert.equal(node('chat.send').label, 'Send')
-  assert.notEqual(node('chat.send').id, node('voice.quiet').id)
-  assert.doesNotMatch(h.sheet(), /listening was interrupted|Recovered after the app restarted|last words did not arrive/)
+  assert.doesNotMatch(h.sheet(), /missing|lost its connection|listening was interrupted|Recovered after the app restarted|last words did not arrive/)
 
-  // Keep the warning through a bundle swap, without replaying it on a cold start.
+  // A bundle swap and a cold start both bring the words back, and say nothing.
   const row = h.rows("SELECT text, voice FROM thread_draft WHERE thread_id = 'thread-jevons'")[0]
   assert.equal(row.text, 'On the focus topic')
-  assert.equal(row.voice, 0, 'the warning was stored as a dictation to recover')
+  assert.equal(row.voice, 1, 'they are still a dictation’s, for the next listen to park')
   h.vm.call('restore', h.vm.call('save'))
   assert.equal(h.vm.call('state').draft, 'On the focus topic')
-  assert.ok(h.sheet().includes(LINK))
+  assert.doesNotMatch(h.sheet(), /missing|lost its connection/)
   const again = await pad(caps, prefs, { device: h.device })
   again.vm.call('open')
   again.answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
@@ -5290,6 +5871,33 @@ for (const finalDoubts of [['t3'], undefined]) {
   assert.equal(again.vm.call('state').draft, 'On the focus topic', 'the draft comes back after a restart')
   assert.doesNotMatch(again.sheet(), /lost its connection|listening was interrupted|Recovered after the app restarted/)
   again.vm.close()
+
+  // Typed words are not a broken dictation's: a dictation into them that the app is killed under
+  // leaves them all in the box when the owner next speaks, and parks nothing.
+  {
+    const start = async (device) => {
+      const p = await pad(caps, prefs, device ? { device } : {})
+      p.vm.call('open')
+      p.answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
+      p.sheet()
+      p.capability('recognition', { available: true, name: 'Soniox' })
+      return p
+    }
+    for (const [typed, kept] of [['Typed first.', true], ['', false]]) {
+      const killed = await start()
+      if (typed) killed.vm.call('act', 'chat.draft', typed)
+      killed.vm.call('act', 'voice.talk')
+      killed.vm.call('speech', { text: 'then said', final: false, engine: 'hosted' })
+      const words = String(killed.vm.call('state').draft)
+      assert.match(words, /then said/)
+      const back = await start(killed.device)
+      assert.equal(back.vm.call('state').draft, words)
+      back.vm.call('act', 'voice.talk')
+      assert.equal(back.vm.call('state').draft.trim(), kept ? words : '', kept ? 'the typed words were moved' : 'a broken dictation is parked')
+      assert.equal(back.rows('SELECT text FROM parked_draft WHERE gone = 0').length, kept ? 0 : 1)
+      back.vm.close()
+    }
+  }
 
   // The owner edits the whole draft and sends it once.
   h.vm.call('act', 'chat.draft', 'On the focus topic today')
@@ -5316,7 +5924,7 @@ for (const finalDoubts of [['t3'], undefined]) {
   finish('', true)
   assert.equal(sends().length, mid, 'ending the turn after that final sent it')
   assert.equal(h.vm.call('state').draft, 'On the focus Please review Monday')
-  assert.equal(node('voiceStatus').text, LINK)
+  assert.doesNotMatch(h.sheet(), /missing|lost its connection/)
   h.vm.call('act', 'chat.draft', '')
 
   // The same pause, with no drop, still sends the confirmed words once.
@@ -5342,11 +5950,11 @@ for (const finalDoubts of [['t3'], undefined]) {
 
 // Alerts take turns with the voice (soundturn.luau).
 {
-  const { vm, calls, answer, fire, sheet, hear, tapSend, clock } = await pad(['speech', 'speak', 'audio_play', 'speech_direct'])
+  const { vm, calls, answer, fire, sheet, hear, tapSend, clock, capability } = await pad(['speech', 'speak', 'audio_play', 'speech_direct'])
   vm.call('open')
   answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
   sheet()
-  answer(calls.request.findIndex((r) => r[1] === '/v1/speech/status'), true, { available: true, name: 'Google Charon' }, 200)
+  capability('speech', { available: true, name: 'Google Charon' })
   vm.call('act', 'voice.settings')
   vm.call('act', 'voice.source.hosted')
   vm.call('act', 'voice.settings')
@@ -5423,11 +6031,11 @@ for (const finalDoubts of [['t3'], undefined]) {
 // sees, asks for or passes a credential. When the direct link cannot be made the relay through
 // the Mac stands in, and the owner is told once why.
 {
-  const { vm, calls, answer, fire, sheet, hear, tapSend } = await pad(['speech', 'speak', 'audio_play', 'speech_direct'])
+  const { vm, calls, answer, fire, sheet, hear, tapSend, capability, fetches } = await pad(['speech', 'speak', 'audio_play', 'speech_direct', 'speech_grant_id'])
   vm.call('open')
   answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
   sheet()
-  answer(calls.request.findIndex((r) => r[1] === '/v1/speech/status'), true, { available: true, name: 'Google Charon' }, 200)
+  capability('speech', { available: true, name: 'Google Charon' })
   vm.call('act', 'voice.settings')
   vm.call('act', 'voice.source.hosted')
   vm.call('act', 'voice.settings')
@@ -5448,8 +6056,13 @@ for (const finalDoubts of [['t3'], undefined]) {
   }
   const relayed = () => calls.request.filter((r) => r[1] === '/v1/speech').length
 
+  // Each fetch the host makes has a name of its own, which the Mac keeps for the grant it gives: the
+  // report and the relayed retry carry it, so the Mac settles that grant and no other.
+  const grantOf = () => calls.play_audio.at(-1)[0].speech.grant
   let id = reply('All is well.')
-  assert.deepEqual(calls.play_audio.at(-1)[0], { speech: { thread: 'thread-jevons', message: id } }, 'the host is asked for the reply by name')
+  const first = id, firstGrant = grantOf()
+  assert.equal(typeof firstGrant, 'string')
+  assert.deepEqual(calls.play_audio.at(-1)[0], { speech: { thread: 'thread-jevons', message: id, grant: firstGrant } }, 'the host is asked for the reply by name')
   assert.equal(relayed(), 0, 'the relay is not asked')
   assert.match(sheet(), /Speaking/)
   vm.invoke(calls.play_audio.at(-1)[1], { finished: true })
@@ -5457,9 +6070,11 @@ for (const finalDoubts of [['t3'], undefined]) {
 
   // The host could not make the link: the relay speaks the reply, and the owner is told why.
   id = reply('Still well.')
+  const second = id, secondGrant = grantOf()
+  assert.notEqual(secondGrant, firstGrant, 'each fetch has a name of its own')
   vm.invoke(calls.play_audio.at(-1)[1], { error: 'direct: the Mac could not be reached for the voice link' })
   assert.equal(relayed(), 1)
-  assert.deepEqual(calls.request.at(-1).slice(0, 3), ['POST', '/v1/speech', { thread: 'thread-jevons', message: id }])
+  assert.deepEqual(calls.request.at(-1).slice(0, 3), ['POST', '/v1/speech', { thread: 'thread-jevons', message: id, grant: secondGrant }], 'the relay names the grant it retries')
   vm.invoke(calls.request.at(-1)[3], true, { data: 'YWJj', mime: 'audio/mpeg' }, 200)
   vm.invoke(calls.play_audio.at(-1)[1], { finished: true })
   // Said on voice's own line once the speaker is quiet, where a toast would be hidden.
@@ -5475,6 +6090,133 @@ for (const finalDoubts of [['t3'], undefined]) {
 
   // Nothing Luau handed the host names a credential.
   assert.doesNotMatch(JSON.stringify(calls.play_audio.filter((c) => c[0].speech).map((c) => c[0])), /key|header|authorization|token/i)
+
+  // The Mac is told how each fetch of the host's own came out, so the charge it made when it gave the
+  // credential is kept or given back by what Google did: a clip made, played or not; a failure with
+  // Google's status; none for one the Mac declined, which was never charged.
+  const direct = fetches
+  assert.deepEqual(direct().map((d) => d.outcome), ['made', 'failed'], 'the first reply was made, the second failed')
+  assert.deepEqual(direct()[0], { thread: 'thread-jevons', message: first, grant: firstGrant, outcome: 'made' })
+  assert.deepEqual(direct()[1], { thread: 'thread-jevons', message: second, grant: secondGrant, outcome: 'failed' }, 'a failure with no status says none')
+  id = reply('Over the minute.')
+  const overGrant = grantOf()
+  vm.invoke(calls.play_audio.at(-1)[1], { error: 'direct: Google declined the reply (429)' })
+  assert.deepEqual(direct().at(-1), { thread: 'thread-jevons', message: id, grant: overGrant, outcome: 'failed', code: 429 })
+  vm.invoke(calls.request.at(-1)[3], true, { data: 'YWJj', mime: 'audio/mpeg' }, 200) // the relay stands in
+  vm.invoke(calls.play_audio.at(-1)[1], { finished: true })
+
+  // An utterance the owner superseded while the host fetched it still has its fetch reported, as it
+  // failed, and no relay follows: nothing else would tell the Mac.
+  id = reply('Superseded.')
+  const fetching = calls.play_audio.at(-1)[1], supersededGrant = grantOf()
+  const sent = relayed()
+  vm.call('act', 'voice.talk')
+  vm.invoke(fetching, { error: 'direct: Google declined the reply (429)' })
+  assert.deepEqual(direct().at(-1), { thread: 'thread-jevons', message: id, grant: supersededGrant, outcome: 'failed', code: 429 })
+  assert.equal(relayed(), sent, 'a superseded utterance is not relayed')
+}
+// Every reply the agent finishes is said, in order, whole (2026-12-23). The Overseer answered with a
+// story of one 974-character paragraph and then, in the same run, reported a worker's result: only
+// the report was said, because only a run's last message was owed, and the story would have been
+// cut to 500 characters. Now the story is said first, part by part (each part one fetch, named
+// "<id>#part=N"), and the report waits for it: a newer reply never cuts one off. A part the system
+// stops is taken up again at that part, not from the start.
+{
+  const { vm, calls, answer, fire, sheet, hear, tapSend, clock, capability } = await pad(['speech', 'speak', 'audio_play', 'speech_direct', 'speech_grant_id'])
+  const story = JSON.parse(readFileSync(new URL('../../voice/testdata/spoken_parts.json', import.meta.url), 'utf8'))[1]
+  assert.equal(story.parts.length, 3)
+  vm.call('open')
+  answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
+  sheet()
+  capability('speech', { available: true, name: 'Google Charon' })
+  vm.call('act', 'voice.settings')
+  vm.call('act', 'voice.source.hosted')
+  vm.call('act', 'voice.settings')
+  vm.call('rebind', 'thread-jevons')
+  vm.call('act', 'voice.talk')
+  hear('tell the story again')
+  tapSend()
+  answer(calls.request.length - 1, true, { message_id: 'm2', delivery: 'started' }, 200)
+  fire(0)
+  const owner = { id: 'i2', position: 2, from: 'owner', text: 'tell the story again', message_id: 'm2', run: 'r1' }
+  const tale = { id: 'i3', position: 3, from: 'agent', text: story.text, run: 'r1' }
+  // The story lands while the run goes on: it is said at once, not when the run ends.
+  answer(calls.request.length - 1, true, page(true, 3, [owner, tale]), 200)
+  const asked = () => calls.play_audio.filter((c) => c[0].speech).map((c) => c[0].speech.message)
+  assert.deepEqual(asked(), ['i3#part=1'], 'the first part is asked for as soon as the story lands')
+  // The report lands in the same run while the story is said: it waits.
+  fire(0)
+  const report = { id: 'i4', position: 4, from: 'agent', text: 'Run on Mac now starts cmux.', run: 'r1' }
+  answer(calls.request.findLastIndex((r) => r[0] === 'GET' && r[1] === '/v1/thread'), true, page(false, 4, [owner, tale, report]), 200)
+  assert.deepEqual(asked(), ['i3#part=1'], 'a newer reply does not cut off the one being said')
+  assert.match(sheet(), /Speaking/)
+  vm.invoke(calls.play_audio.at(-1)[1], { finished: true })
+  assert.deepEqual(asked(), ['i3#part=1', 'i3#part=2'], 'the next part follows the first')
+  // The system stops the second part (a call): it is taken up again at that part, after the wait.
+  vm.invoke(calls.play_audio.at(-1)[1], { finished: true, stopped: true })
+  clock.t += 6
+  fire(1)
+  answer(calls.request.findLastIndex((r) => r[0] === 'GET' && r[1] === '/v1/thread'), true, page(false, 4, [owner, tale, report]), 200)
+  assert.deepEqual(asked(), ['i3#part=1', 'i3#part=2', 'i3#part=2'], 'resumed at the part it stopped in')
+  vm.invoke(calls.play_audio.at(-1)[1], { finished: true })
+  vm.invoke(calls.play_audio.at(-1)[1], { finished: true })
+  assert.deepEqual(asked(), ['i3#part=1', 'i3#part=2', 'i3#part=2', 'i3#part=3', 'i4'], 'then the report, whole')
+  vm.invoke(calls.play_audio.at(-1)[1], { finished: true })
+  assert.doesNotMatch(sheet(), /Speaking/)
+  vm.close()
+}
+// A voice's sample is never fetched from Google by the pad: the Mac keeps each sample once made, so
+// a voice tried again plays at once and trying voices back and forth asks Google once for each. A
+// pad whose host can fetch direct still asks the Mac, with no grant to name.
+{
+  const { vm, calls, answer, sheet, capability, fetches } = await pad(['speech', 'speak', 'audio_play', 'speech_direct', 'speech_grant_id'])
+  vm.call('open')
+  answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
+  sheet()
+  const status = { available: true, name: 'Google Charon', voice: 'au-charon', voice_scope: 'all pads' }
+  const voices = { voices: [{ id: 'au-charon', name: 'Charon', accent: 'Australian', gender: 'male' },
+    { id: 'gb-puck', name: 'Puck', accent: 'British', gender: 'male' }] }
+  capability('speech', status)
+  vm.call('act', 'voice.settings')
+  capability('speech', status)
+  capability('voices', voices)
+  vm.call('act', 'voice.voices')
+  capability('voices', voices)
+  sheet()
+  for (let i = 0; i < 3; i++) {
+    const plays = calls.play_audio.length
+    vm.call('act', 'voice.htest.2')
+    assert.equal(calls.play_audio.length, plays, 'no fetch is asked of the host')
+    assert.deepEqual(calls.request.at(-1).slice(0, 3), ['POST', '/v1/speech/sample', { voice: 'gb-puck' }])
+    vm.invoke(calls.request.at(-1)[3], true, { data: 'YWJj', mime: 'audio/mpeg', filename: 'reply.mp3' }, 200)
+    assert.deepEqual(calls.play_audio.at(-1)[0], { data: 'YWJj', mime: 'audio/mpeg', filename: 'reply.mp3' })
+    vm.invoke(calls.play_audio.at(-1)[1], { finished: true })
+  }
+  assert.deepEqual(fetches(), [], 'no account of a pad fetch: the pad made none')
+}
+// A clip the host fetched and then stopped was made all the same: Google was paid for it.
+{
+  const { vm, calls, answer, fire, sheet, hear, tapSend, capability, fetches } = await pad(['speech', 'speak', 'audio_play', 'speech_direct', 'speech_grant_id'])
+  vm.call('open')
+  answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
+  sheet()
+  capability('speech', { available: true, name: 'Google Charon' })
+  vm.call('act', 'voice.settings')
+  vm.call('act', 'voice.source.hosted')
+  vm.call('act', 'voice.settings')
+  vm.call('rebind', 'thread-jevons')
+  vm.call('act', 'voice.talk')
+  hear('turn 2')
+  tapSend()
+  answer(calls.request.length - 1, true, { message_id: 'm2', delivery: 'started' }, 200)
+  fire(0)
+  answer(calls.request.length - 1, true, page(false, 3, [
+    { id: 'i2', position: 2, from: 'owner', text: 'turn 2', message_id: 'm2' },
+    { id: 'i3', position: 3, from: 'agent', text: 'Stopped midway.' }]), 200)
+  const stoppedGrant = calls.play_audio.at(-1)[0].speech.grant
+  vm.invoke(calls.play_audio.at(-1)[1], { stopped: true })
+  assert.deepEqual(fetches(),
+    [{ thread: 'thread-jevons', message: 'i3', grant: stoppedGrant, outcome: 'made' }])
 }
 {
   const REC = 'jevonsVoiceRecognition', FALLBACK = 'jevonsVoiceFallback'
@@ -5482,7 +6224,7 @@ for (const finalDoubts of [['t3'], undefined]) {
   h.vm.call('open')
   h.answer(0, true, page(false, 1, []), 200)
   h.sheet()
-  h.answer(h.calls.request.findIndex((r) => r[1] === '/v1/recognition/status'), true, { available: true, name: 'Soniox' }, 200)
+  h.capability('recognition', { available: true, name: 'Soniox' })
   // Hosted dictation is chosen and available with the chat showing: the host is told a
   // direct dictation is likely, once, so it can have a credential ready. Luau passes nothing else.
   h.sheet()
@@ -5515,7 +6257,7 @@ for (const finalDoubts of [['t3'], undefined]) {
   h.answer(0, true, page(false, 1, []), 200)
   h.sheet()
   assert.equal(h.vm.call('corrected', 'ask tamzin'), 'ask tamzin', 'nothing is corrected before the service has said how')
-  h.answer(h.calls.request.findIndex((r) => r[1] === '/v1/recognition/status'), true, {
+  h.capability('recognition', {
     available: true, name: 'Soniox', terms: ['Tamsin', 'Squz'],
     replacements: [
       { heard: ['Tamzin', 'Tamzen'], written: 'Tamsin' },
@@ -5525,7 +6267,7 @@ for (const finalDoubts of [['t3'], undefined]) {
       { heard: ['work trees'], written: 'worktrees', vocabulary: false },
       { heard: ['Whisper Flow', 'Whisperflow'], written: 'Wispr Flow' },
     ],
-  }, 200)
+  })
   const fix = (t) => h.vm.call('corrected', t)
   assert.equal(fix('Ask tamzin about the work trees, then TAMZEN.'), 'Ask Tamsin about the worktrees, then Tamsin.')
   assert.equal(fix('The county code site and Whisperflow; one work tree.'), 'The Canticode site and Wispr Flow; one worktree.')
@@ -5539,6 +6281,49 @@ for (const finalDoubts of [['t3'], undefined]) {
   assert.match(h.sheet(), /ask Tamsin about Squz/)
   assert.doesNotMatch(h.sheet(), /Tamzin|Squooz/)
 }
+// A word that is also a word in its own right is corrected only in context: Astro for Astra, the
+// owner's model name (22 December 2026), but not Astro the web framework. The rule is the
+// service's own recognition-replacements.json.
+{
+  const REC = 'jevonsVoiceRecognition', FALLBACK = 'jevonsVoiceFallback'
+  const shipped = JSON.parse(readFileSync(new URL('../../service/recognition-replacements.json', import.meta.url), 'utf8'))
+  const withRules = async (replacements) => {
+    const h = await pad(['speech', 'speech_on_device', 'speech_hosted', 'speak'], { [REC]: 'hosted', [FALLBACK]: 'off' })
+    h.vm.call('open')
+    h.answer(0, true, page(false, 1, []), 200)
+    h.sheet()
+    h.capability('recognition', {
+      available: true, name: 'Soniox', terms: ['Astra'], replacements,
+    })
+    return (t) => h.vm.call('corrected', t)
+  }
+  const fix = await withRules(shipped.replacements)
+  // Where the owner said it, the words of his two messages that Soniox got wrong that night.
+  assert.equal(fix('Get Astro 6.3 to have a look at Kite Buggy.'), 'Get Astra 6.3 to have a look at Kite Buggy.')
+  assert.equal(fix('Get Astro to produce a rich HTML experience.'), 'Get Astra to produce a rich HTML experience.')
+  assert.equal(fix('Ask GPT-6.3 Astro to review it, then codex astro again.'), 'Ask GPT-6.3 Astra to review it, then codex Astra again.')
+  assert.equal(fix('I need Astro to check. Tell astro to stop. Astro 6.3.'), 'I need Astra to check. Tell Astra to stop. Astra 6.3.')
+  assert.equal(fix('GPT Astro'), 'GPT Astra')
+  // The web framework, and anything not in one of those places, is left alone.
+  for (const t of [
+    'Build the marketing site with Astro and deploy it to Cloudflare.',
+    'Is Astro or Next better for a static blog?',
+    'We moved to Astro 5 last year.',
+    'Astro',
+    'astro is fast',
+    'Codex, Astro is not a model.',
+    'The Codex. Astro starts here.',
+    'Get the Astro docs to load.',
+    'Get Astroturf to grow.',
+  ]) {
+    assert.equal(fix(t), t, t)
+  }
+  // A clause naming neither side, or in a shape the pad does not know, never applies.
+  const odd = await withRules([
+    { heard: ['Astro'], written: 'Astra', when: [{}, { after: [] }, { before: 5 }, 'codex', { after: ['codex'], before: [] }] },
+  ])
+  assert.equal(odd('Codex Astro 6.3 to go'), 'Codex Astro 6.3 to go')
+}
 console.log('voice: ok,', calls.listen.length, 'listens,', calls.speak.length, 'spoken')
 
 // The agent cannot see the speaker, so each message the owner writes keeps whether it was
@@ -5550,7 +6335,8 @@ await test('each message keeps whether the speaker was on when it was written', 
   try {
     const rows = () => model.device.prepare('SELECT spoken, speaker FROM owner_message ORDER BY pk').all().map(r => [r.spoken, r.speaker])
     for (const action of ['type', 'speaker on', 'dictate', 'type', 'speaker off', 'type', 'dictate']) await model.step(action)
-    assert.deepEqual(rows(), [[0, 0], [1, 1], [0, 1], [0, 0], [1, 0]])
+    // (The last, spoken after the tap off, is a fresh ask: its reply is spoken.)
+    assert.deepEqual(rows(), [[0, 0], [1, 1], [0, 1], [0, 0], [1, 1]])
     assert.deepEqual(model.problems(), [])
   } finally {
     model.close()
@@ -5609,6 +6395,55 @@ await test('each message keeps whether the speaker was on when it was written', 
     assert.equal(sends(h).length, 0)
   }
 
+  // The wake phrase also switches hands-free on (2026-12-22), with or without words after it, and
+  // the turn it opens is a hands-free one: it listens again once sent.
+  {
+    const h = await open()
+    assert.equal(h.vm.call('state').voice?.sticky === true, false)
+    wake(h, 'tell the worker to rebase')
+    assert.equal(h.vm.call('state').voice.sticky, true, 'hands-free is on after the phrase')
+    assert.equal(h.vm.call('listening'), true)
+    assert.equal(h.vm.call('state').draft, 'tell the worker to rebase')
+    assert.equal(h.calls.listen.length, 1, 'one microphone, not two')
+    pause(h)
+    h.vm.call('on_speech', { text: '', final: true })
+    assert.equal(sends(h).length, 1)
+    assert.equal(h.vm.call('state').voice.sticky, true, 'it stays on after the turn is sent')
+  }
+  {
+    const h = await open()
+    wake(h)
+    assert.equal(h.vm.call('state').voice.sticky, true)
+    assert.equal(h.vm.call('listening'), true)
+    assert.equal(h.calls.listen.length, 1)
+  }
+  // Already on: nothing changes. The turn it opens is the one hands-free would open.
+  {
+    const h = await open()
+    h.vm.call('act', 'voice.talk.long_press')
+    assert.equal(h.vm.call('state').voice.sticky, true)
+    const listens = h.calls.listen.length
+    h.vm.call('act', 'voice.talk') // stop the idle listen so the phrase starts a turn
+    wake(h, 'and also this')
+    assert.equal(h.vm.call('state').voice.sticky, true, 'a second phrase never toggles it off')
+  }
+  // A wake while a turn is under way (a tap) still switches it on, and starts no second turn.
+  {
+    const h = await open()
+    h.vm.call('act', 'voice.talk')
+    wake(h, 'one more thing')
+    assert.equal(h.vm.call('state').voice.sticky, true)
+    assert.equal(h.calls.listen.length, 1)
+    assert.match(h.vm.call('state').draft, /one more thing/)
+  }
+  // It ends as hands-free always does: a long press on the microphone turns it off.
+  {
+    const h = await open()
+    wake(h)
+    h.vm.call('act', 'voice.talk.long_press')
+    assert.equal(h.vm.call('state').voice.sticky, false)
+  }
+
   // Said at the end of a dictation after a pause, "send it" sends what came before it.
   {
     const h = await open()
@@ -5665,4 +6500,395 @@ await test('each message keeps whether the speaker was on when it was written', 
     assert.equal(h.vm.call('state').draft, 'Cancel')
     assert.equal(h.vm.call('listening'), true)
   }
+}
+
+// While hands-free listens through Soniox, its words say "Jevons, mic off" themselves, so the
+// phrase is not given to the host: its second microphone and the device's recogniser stop. It is
+// given back while a reply is said (nothing is transcribed then), while the relay is mended, and
+// when hands-free goes off.
+{
+  const specs = []
+  const phrases = (spec) => { if (spec) specs.push(spec); return { on: true, patterns: true, busy: true } }
+  const REC = 'jevonsVoiceRecognition'
+  const micOff = () => specs.at(-1).phrases.some((p) => p.id === 'mic_off')
+  // (The harness has no system.luau to ask: the host's capability is said here.)
+  const patch = { ears: [['return type(system.has) == "function" and system.has(capability)', 'return capability == "phrases"']] }
+  const h = await hostedSpeaking(true, {}, { phrases, patch })
+  h.vm.call('listen_for')
+  assert.equal(micOff(), true, 'a reply is being said: the device hears the phrase')
+  h.clock.t += 1
+  h.vm.invoke(h.calls.speak.at(-1)[1], { finished: true })
+  h.fire(0)
+  assert.equal(h.vm.call('listening'), true, 'it listens again')
+  assert.equal(micOff(), false, 'the dictation hears the phrase: the device does not listen for it')
+  h.vm.call('speech', { started: true })
+  h.vm.call('on_speech', { mending: true })
+  assert.equal(micOff(), true, 'no words come while the relay is mended')
+  h.vm.call('on_speech', { mending: false })
+  assert.equal(micOff(), false)
+  h.vm.call('on_speech', { text: 'so anyway Jevons mic off', final: false, engine: 'direct' })
+  assert.equal(h.vm.call('state').voice.sticky, false, 'the phrase in Soniox\'s words turns hands-free off')
+  assert.equal(micOff(), true, 'hands-free over: the phrases are all the device\'s again')
+}
+// "Jevons, mic off" (ears.luau, 2026-12-22): wherever it falls in what is said, hands-free goes off
+// and the listen ends. What was said before the phrase stays in the draft, unsent (2026-12-23);
+// the phrase and what follows it do not. Nothing is sent, and the recogniser's late words are dropped. The device's own ears say it as a phrase; a recogniser's
+// words say it as text, mishearings included ("Jevons might off").
+{
+  const sends = (h) => h.calls.request.filter((r) => r[1] === 'owner_message')
+  const freeOpen = async (typed = '') => {
+    const h = await pad(['speech', 'speak', 'haptics'])
+    h.vm.call('open')
+    h.answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
+    h.sheet()
+    if (typed) h.vm.call('act', 'chat.draft', typed)
+    h.vm.call('act', 'voice.talk.long_press')
+    assert.equal(h.vm.call('state').voice.sticky, true)
+    assert.equal(h.vm.call('listening'), true)
+    return h
+  }
+  const off = (h, draft = '') => {
+    assert.equal(h.vm.call('state').voice.sticky, false, 'hands-free is off')
+    assert.equal(h.vm.call('listening'), false, 'the microphone is off')
+    assert.deepEqual(h.calls.stop_listening.at(-1), [{ now: true }], 'shut at once, its tail not wanted')
+    assert.equal(h.vm.call('state').draft, draft, 'the words before the phrase stay, the rest are gone')
+    assert.deepEqual(h.calls.haptic.at(-1), ['light'], 'a light tap, no sound')
+    assert.equal(h.calls.play_audio.length, 0, 'no sound')
+    // Late words of that listen: nothing comes of them.
+    h.vm.call('on_speech', { text: 'Book the table for Jevons mic off', final: true })
+    for (let i = 0; i < 10; i++) { h.clock.t += 1; h.fire(1) }
+    assert.equal(h.vm.call('state').draft, draft)
+    assert.equal(sends(h).length, 0, 'nothing is sent')
+    assert.equal(h.vm.call('listening'), false, 'it does not open again by itself')
+  }
+
+  // At the end of a sentence, as the hosted recogniser writes it (its usual mishearing).
+  {
+    const h = await freeOpen()
+    h.vm.call('on_speech', { text: 'Book the table for eight', final: false })
+    h.vm.call('on_speech', { text: 'Book the table for eight. Jevons might off', final: false })
+    off(h, 'Book the table for eight.')
+  }
+  // In the middle of one: the words before it stay, what follows it does not.
+  {
+    const h = await freeOpen()
+    h.vm.call('on_speech', { text: 'So I was telling Sam', final: false })
+    h.vm.call('on_speech', { text: 'So I was telling Sam Jevons, mic off, about the', final: false })
+    off(h, 'So I was telling Sam')
+  }
+  // After words already final in the same listen: those stay as well.
+  {
+    const h = await freeOpen()
+    h.vm.call('on_speech', { text: 'First part', final: true })
+    h.vm.call('on_speech', { text: 'and then Jevons mike off', final: false })
+    off(h, 'First part and then')
+  }
+  // What the owner typed before the listen stays, and what was said joins it.
+  {
+    const h = await freeOpen('Note to self:')
+    h.vm.call('on_speech', { text: 'hello Jevons mic off', final: false })
+    off(h, 'Note to self: hello')
+  }
+  // The phrase first (a prefix): nothing was said before it, so the draft is as it was.
+  {
+    const h = await freeOpen('Note to self:')
+    h.vm.call('on_speech', { text: 'Jevons, mic off', final: false })
+    off(h, 'Note to self:')
+  }
+  {
+    const h = await freeOpen()
+    h.vm.call('on_speech', { text: 'Jevons mic off and then some more', final: true })
+    off(h)
+  }
+  // Heard by the device's own ears (app.on_phrase), as the words stream: the same.
+  {
+    const h = await freeOpen()
+    h.vm.call('on_speech', { text: 'Tell them I will be', final: false })
+    h.vm.call('on_phrase', { id: 'mic_off', said: 'jevons mic off', rest: '', text: 'jevons mic off', background: false })
+    off(h, 'Tell them I will be')
+    // What the owner reads of it (the status line, the lock screen, the car): that it is off, not
+    // what they said, and not of them as someone else (the owner, 2026-12-25).
+    assert.equal(h.vm.call('state').voice.ended, 'Hands-free off')
+  }
+  // The same, with the recogniser part-way through the phrase: the part is not the draft's.
+  {
+    const h = await freeOpen()
+    h.vm.call('on_speech', { text: 'Tell them I will be Jevons mic', final: false })
+    h.vm.call('on_phrase', { id: 'mic_off', said: 'jevons mic off', rest: '', text: 'jevons mic off', background: false })
+    off(h, 'Tell them I will be')
+  }
+  {
+    const h = await freeOpen()
+    h.vm.call('on_speech', { text: 'Tell them I will be Jevons', final: false })
+    h.vm.call('on_phrase', { id: 'mic_off', said: 'jevons mic off', rest: '', text: 'jevons mic off', background: false })
+    off(h, 'Tell them I will be')
+  }
+  // A manual listen (a tap): it ends the same way, and hands-free was never on.
+  {
+    const h = await pad(['speech', 'speak', 'haptics'])
+    h.vm.call('open')
+    h.answer(0, true, page(false, 1, []), 200)
+    h.sheet()
+    h.vm.call('act', 'voice.talk')
+    h.vm.call('on_speech', { text: 'Draft this Jevons mic off', final: false })
+    assert.equal(h.vm.call('listening'), false)
+    assert.equal(h.vm.call('state').draft, 'Draft this')
+    assert.deepEqual(h.calls.haptic.at(-1), ['light'])
+    assert.equal(sends(h).length, 0)
+  }
+  // While Jevons speaks a reply in hands-free: the reply stops, and nothing listens after it.
+  {
+    const h = await freeOpen()
+    h.vm.call('on_speech', { text: 'what is new', final: false })
+    for (let i = 0; i < 12; i++) h.fire(0.25)
+    h.vm.call('on_speech', { text: 'what is new', final: true })
+    h.answer(h.calls.request.length - 1, true, { message_id: 'm2', delivery: 'started' }, 200)
+    h.fire(0)
+    h.answer(h.calls.request.length - 1, true, page(false, 3, [
+      { id: 'i2', position: 2, from: 'owner', text: 'what is new', message_id: 'm2' },
+      { id: 'i3', position: 3, from: 'agent', text: 'A long answer about the build.' } ]), 200)
+    assert.equal(h.calls.speak.at(-1)[0].text, 'A long answer about the build.')
+    const stops = h.calls.stop_speaking.length, listens = h.calls.listen.length
+    h.vm.call('on_phrase', { id: 'mic_off', said: 'jevons mic off', rest: '', text: 'jevons mic off', background: false })
+    assert.ok(h.calls.stop_speaking.length > stops, 'the reply stops')
+    assert.equal(h.vm.call('state').voice.sticky, false)
+    for (let i = 0; i < 10; i++) { h.clock.t += 1; h.fire(1) }
+    assert.equal(h.calls.listen.length, listens, 'nothing listens after it')
+    assert.deepEqual(h.calls.haptic.at(-1), ['light'])
+  }
+  // Jevons saying the phrase itself (explaining it) is not the owner saying it.
+  {
+    const h = await freeOpen()
+    h.vm.call('on_speech', { text: 'how do I stop you', final: false })
+    for (let i = 0; i < 12; i++) h.fire(0.25)
+    h.vm.call('on_speech', { text: 'how do I stop you', final: true })
+    h.answer(h.calls.request.length - 1, true, { message_id: 'm2', delivery: 'started' }, 200)
+    h.fire(0)
+    h.answer(h.calls.request.length - 1, true, page(false, 3, [
+      { id: 'i2', position: 2, from: 'owner', text: 'how do I stop you', message_id: 'm2' },
+      { id: 'i3', position: 3, from: 'agent', text: 'Say “Jevons, mic off” and the microphone goes off.' } ]), 200)
+    const stops = h.calls.stop_speaking.length
+    h.vm.call('on_phrase', { id: 'mic_off', said: 'jevons mic off', rest: '', text: 'jevons mic off', background: false })
+    assert.equal(h.calls.stop_speaking.length, stops, 'the reply goes on')
+    assert.equal(h.vm.call('state').voice.sticky, true)
+  }
+  // "Mic off" without the name, or with words between, is dictation.
+  for (const said of ['Turn the mic off', 'mic off', 'Jevons turn the mic off', 'Kevin mic off', 'Evans mic off']) {
+    const h = await freeOpen()
+    h.vm.call('on_speech', { text: said, final: false })
+    assert.equal(h.vm.call('listening'), true, said)
+    assert.equal(h.vm.call('state').draft, said)
+    assert.equal(h.vm.call('state').voice.sticky, true)
+  }
+  // With nothing live, the phrase does nothing and says nothing.
+  {
+    const h = await pad(['speech', 'speak', 'haptics'])
+    h.vm.call('open')
+    h.answer(0, true, page(false, 1, []), 200)
+    h.sheet()
+    h.vm.call('on_phrase', { id: 'mic_off', said: 'jevons mic off', rest: '', text: 'jevons mic off', background: true })
+    assert.equal(h.calls.haptic.length, 0)
+    assert.equal(h.vm.call('listening'), false)
+  }
+  // "Hey Jevons" turns it back on, as ever.
+  {
+    const h = await freeOpen()
+    h.vm.call('on_speech', { text: 'Jevons mic off', final: false })
+    assert.equal(h.vm.call('state').voice.sticky, false)
+    h.vm.call('on_phrase', { id: 'wake', said: 'hey jevons', rest: '', text: 'Hey Jevons', background: false })
+    assert.equal(h.vm.call('state').voice.sticky, true)
+    assert.equal(h.vm.call('listening'), true)
+  }
+}
+
+// The screen stays on while the owner is speaking, as it does while they type: each stretch of
+// speech heard counts like a keystroke, and the screen's own timeout runs from the last. Not an
+// open microphone in silence, not Jevons's own voice, never with the app behind or the device
+// locked, and never a CPU hold; it follows the state, so any way a dictation ends ends the hold.
+{
+  const HANGOVER = 3
+  const open = async () => {
+    const h = await pad(['speech', 'speak', 'audio_play', 'background_audio'], { jevonsVoiceSource: 'device' }, { system: true })
+    h.vm.call('open')
+    h.answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
+    h.sheet()
+    h.vm.call('jevons')
+    h.vm.call('lifecycle', 'active')
+    // The last thing asked of the window: whether the screen is held.
+    h.held = () => h.calls.system_ui.at(-1)?.keep_awake === true
+    // Whether anything asked for the CPU to stay awake: never the voice.
+    h.cpu = () => h.calls.wake_lock.includes(true)
+    // Time passes: the hold's own timer, when one is due, runs as the host would run it.
+    h.pass = (seconds) => {
+      h.clock.t += seconds
+      for (let i = 0; i < h.calls.after.length; i++) {
+        const t = h.calls.after[i]
+        if (t && t[0] <= HANGOVER + 0.01 && t[0] !== 0.25 && t[0] !== 0 && h.calls.afterAt[i] + t[0] <= h.clock.t) {
+          h.calls.after[i] = null
+          h.vm.invoke(t[1])
+        }
+      }
+    }
+    return h
+  }
+
+  // A tapped dictation: the open microphone holds nothing; words do, until the hangover is over.
+  {
+    const h = await open()
+    const { vm, calls } = h
+    vm.call('act', 'voice.talk')
+    vm.call('speech', { started: true })
+    assert.equal(h.held(), false, 'an open microphone alone holds nothing')
+    assert.equal(calls.system_ui.length, 0, 'and the host is not even asked')
+    vm.call('speech', { text: 'a few words', final: false })
+    assert.equal(h.held(), true, 'words heard keep the screen on')
+    assert.equal(h.cpu(), false, 'the voice never asks for the CPU')
+    const asked = calls.system_ui.length
+    h.pass(2)
+    vm.call('speech', { text: 'a few words more', final: false })
+    assert.equal(calls.system_ui.length, asked, 'more speech extends the hold without asking the host again')
+    h.pass(2)
+    assert.equal(h.held(), true, 'four seconds on, but the last words were two seconds ago')
+    h.pass(HANGOVER + 0.1)
+    assert.equal(h.held(), false, 'the owner stopped: the screen is free to time out from here')
+    vm.call('speech', { text: 'a few words more and again', final: false })
+    assert.equal(h.held(), true, 'speaking again counts again')
+    h.vm.close()
+  }
+
+  // The microphone's level showing a voice counts before any word has come; a noise does not.
+  {
+    const h = await open()
+    const { vm } = h
+    vm.call('act', 'voice.talk')
+    for (const level of [0.05, 0.05, 0.05]) { h.clock.t += 0.1; vm.call('level', { level }) }
+    assert.equal(h.held(), false, 'a quiet room holds nothing')
+    for (const level of [0.3, 0.4]) { h.clock.t += 0.1; vm.call('level', { level }) }
+    assert.equal(h.held(), true, 'a voice begun, before any word, holds the screen')
+    // A sound that goes on for ever with no word is not the owner.
+    for (let i = 0; i < 120; i++) { h.pass(0.1); vm.call('level', { level: 0.4 }) }
+    h.pass(HANGOVER + 0.1)
+    assert.equal(h.held(), false, 'a noise with no word stops holding the screen')
+    h.vm.close()
+  }
+
+  // Hands-free listening in silence holds nothing; the owner speaking into it does.
+  {
+    const h = await open()
+    const { vm, calls, answer, fire } = h
+    vm.call('act', 'voice.talk.long_press')
+    if (!vm.call('listening')) { h.clock.t += 20; fire(1) }
+    for (let i = 0; i < 8; i++) { h.clock.t += 1; fire(1) }
+    assert.equal(vm.call('listening'), true)
+    assert.equal(calls.system_ui.length, 0, 'hands-free waiting for the owner holds nothing')
+    vm.call('speech', { started: true })
+    vm.call('speech', { text: 'ask something', final: false })
+    assert.equal(h.held(), true, 'the owner speaking holds it')
+    h.pass(HANGOVER + 0.1)
+    assert.equal(h.held(), false)
+    h.vm.close()
+  }
+
+  // Jevons speaking a reply is not the owner speaking: it holds nothing.
+  {
+    const h = await open()
+    const { vm, calls, answer, fire } = h
+    vm.call('act', 'voice.speaker')
+    fire(1)
+    answer(calls.request.length - 1, true, page(false, 2, [{ id: 'i2', position: 2, from: 'agent', text: 'Speaking.' }]), 200)
+    assert.equal(calls.speak.length, 1, 'a reply is being said')
+    assert.equal(vm.call('phase'), 'speaking')
+    assert.equal(calls.system_ui.length, 0, 'and the screen is left to its own timeout')
+    h.vm.close()
+  }
+
+  // The app goes behind or the device locks: the hold ends at once, speech heard there holds
+  // nothing, and returning does not bring back what was heard before leaving.
+  {
+    const h = await open()
+    const { vm, calls } = h
+    vm.call('act', 'voice.talk.long_press')
+    vm.call('speech', { started: true })
+    vm.call('speech', { text: 'in front', final: false })
+    assert.equal(h.held(), true)
+    vm.call('lifecycle', 'inactive')
+    assert.equal(h.held(), false, 'locking lets the screen go at once')
+    vm.call('lifecycle', 'background')
+    const asked = calls.system_ui.length
+    vm.call('speech', { text: 'in my pocket', final: false })
+    vm.call('level', { level: 0.05 }); vm.call('level', { level: 0.5 }); vm.call('level', { level: 0.5 })
+    h.pass(1)
+    assert.equal(calls.system_ui.slice(asked).some(w => w.keep_awake === true), false,
+      'speech behind the keyguard never holds or wakes the screen')
+    assert.equal(calls.wake_lock.includes(true), false)
+    vm.call('lifecycle', 'active')
+    assert.equal(h.held(), false, 'back in front, nothing is held until the owner speaks')
+    h.vm.close()
+  }
+
+  // A dictation that ends in any way at all still ends the hold: it is read from the state.
+  {
+    const h = await open()
+    h.vm.call('act', 'voice.talk')
+    h.vm.call('speech', { text: 'words', final: false })
+    assert.equal(h.held(), true)
+    h.vm.call('abandon')
+    h.pass(HANGOVER + 0.1)
+    assert.equal(h.held(), false, 'a dictation abandoned mid-sentence leaves nothing held')
+    h.vm.close()
+  }
+
+  // Car mode (or an applet) holding the screen is not let go by the voice letting go.
+  {
+    const h = await open()
+    h.vm.call('carAwake', true)
+    h.vm.call('act', 'voice.talk')
+    h.vm.call('speech', { text: 'words', final: false })
+    h.pass(HANGOVER + 0.1)
+    assert.equal(h.held(), true, 'car mode still holds the screen')
+    assert.equal(h.cpu(), true, 'and the CPU it asked for')
+    h.vm.call('carAwake', false)
+    assert.equal(h.held(), false)
+    h.vm.close()
+  }
+}
+
+// The owner sends a message (typed or dictated, on any pad): a reply older than it is not said
+// any more. Said now, it stops at once; waiting, it is given up; one that arrives after the send
+// is said as usual. The rule is state, a reply's position against the owner's latest message.
+{
+  const h = await speaking()
+  const { calls, rows } = h
+  const i3 = { id: 'i3', position: 3, from: 'agent', text: 'The plan is to ship the fix tonight and then test it on both devices.', run: 'r1' }
+  const typed = { id: 'i4', position: 4, from: 'owner', text: 'never mind that, what about Pippa', message_id: 'm4' }
+  const stops = calls.stop_speaking.length
+  h.read(true, [i3, typed])
+  assert.ok(calls.stop_speaking.length > stops, 'the reply being said stops when the owner has sent another message')
+  assert.notEqual(h.vm.call('phase'), 'speaking')
+  const said = rows("SELECT state, why FROM reply_voice WHERE message_id = 'i3'")[0]
+  assert.equal(said.state, 'skipped')
+  assert.match(said.why, /the owner sent a message after it/)
+  // It is not tried again, however long the voice stays free.
+  const spoken = calls.speak.length
+  for (let i = 0; i < 8; i++) { h.clock.t += 1; h.fire(1); h.read(true, [i3, typed]) }
+  assert.equal(calls.speak.length, spoken, 'the cut reply is not said again')
+  // The answer to that message is newer than it and is said.
+  h.read(false, [i3, typed, { id: 'i5', position: 5, from: 'agent', text: 'Pippa has the fix as well.', run: 'r2' }])
+  for (let i = 0; i < 12; i++) h.fire(0.25)
+  h.read(false, [i3, typed, { id: 'i5', position: 5, from: 'agent', text: 'Pippa has the fix as well.', run: 'r2' }])
+  assert.equal(calls.speak.length, spoken + 1, 'the reply after the send is said')
+  assert.equal(calls.speak.at(-1)[0].text, 'Pippa has the fix as well.')
+}
+
+// A reply the owner's message got in front of before it was ever said (it was waiting): never said.
+{
+  const h = await handsFreeSent('what is the plan', ['speech', 'speak'])
+  const { calls, rows } = h
+  const i3 = { id: 'i3', position: 3, from: 'agent', text: 'An old answer.', run: 'r1' }
+  const typed = { id: 'i4', position: 4, from: 'owner', text: 'forget that', message_id: 'm4' }
+  h.read(true, [i3, typed])
+  for (let i = 0; i < 12; i++) { h.clock.t += 1; h.fire(1); h.read(false, [i3, typed]) }
+  assert.equal(calls.speak.length, 0, 'a reply older than the owner\'s latest message is not said')
+  // Nothing needs writing: it is not after the owner's latest message, so it is not owed.
+  assert.deepEqual(rows("SELECT state FROM reply_voice WHERE message_id = 'i3' AND state = 'spoken'"), [])
 }

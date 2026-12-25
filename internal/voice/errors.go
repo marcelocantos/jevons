@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 )
 
 // Keep provider response bodies, request details and URLs out of diagnostics.
@@ -40,9 +41,19 @@ func refused(provider string, code int) error {
 type DeclinedError struct {
 	Provider string
 	Code     int
+	// Why is which limit the provider named, as a few plain tokens (its
+	// status, reason and quota name; never its words, a project or a
+	// key), so a log says what turned speech away. Empty when unnamed.
+	Why string
+	// RetryAfter is how long the provider asked to be left alone, if it
+	// said (a Retry-After header or its retry hint), else zero.
+	RetryAfter time.Duration
 }
 
 func (e *DeclinedError) Error() string {
+	if e.Why != "" {
+		return fmt.Sprintf("%s declined the request (%d: %s)", e.Provider, e.Code, e.Why)
+	}
 	return fmt.Sprintf("%s declined the request (%d)", e.Provider, e.Code)
 }
 

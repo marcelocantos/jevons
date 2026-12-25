@@ -130,6 +130,25 @@ func TestNoticeInput(t *testing.T) {
 	}
 }
 
+// A notice is a topic like any other (the owner, 2026-12-23): its id is what
+// the pad's divider and the agent's [topic <id>] line carry, so a key that
+// could not stand there is refused at the producer.
+func TestNoticeKeyMustBeATopicID(t *testing.T) {
+	n := NoticeChange{Op: "raise", Source: "voice", Key: "runaway-audio", Severity: "warning", Title: "Voice may be running away"}
+	if err := n.validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"a b", "a]b", "a[b", "a\u2028b"} {
+		n.Key = key
+		if n.validate() == nil {
+			t.Errorf("accepted key %q", key)
+		}
+	}
+	if err := (&topicFeed{}).replaceContext("notice:voice/", true, map[string]contextTopic{"notice:voice/a b": {Title: "x"}}); err == nil {
+		t.Error("replaceContext took an id a machine line cannot carry")
+	}
+}
+
 func TestNoticeListenerRejectsUnsafePaths(t *testing.T) {
 	root, err := os.MkdirTemp("", "jn-")
 	if err != nil {

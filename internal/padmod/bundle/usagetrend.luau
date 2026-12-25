@@ -603,6 +603,11 @@ function M.action(id: string): boolean
 	return false
 end
 
+-- A measure as its button says it.
+function M.measure_title(measure: string): string?
+	return MEASURE_TITLE[measure]
+end
+
 -- For tests: a fixed wall clock, and the columns and smoothing as the
 -- chart computes them.
 function M._set_clock(t: number?)

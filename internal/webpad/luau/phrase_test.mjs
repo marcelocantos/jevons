@@ -16,10 +16,12 @@ const vm = await createVM({ hostNames: [], host: () => null })
 vm.load({
   phrase: source,
   probe: `local phrase = require("phrase")
-return { normal = function(s) return phrase.normal(s) end, command = function(s) return phrase.command(s) end, fold = function(s) return phrase.fold(s) end }`,
+return { normal = function(s) return phrase.normal(s) end, command = function(s) return phrase.command(s) end, fold = function(s) return phrase.fold(s) end, clip = function(s) return phrase.clip(s) end, counted = function(s) return phrase.counted(s) end }`,
 }, 'probe')
 const normal = (s) => vm.call('normal', s)
 const command = (s) => vm.call('command', s)
+const clip = (s) => vm.call('clip', s)
+const counted = (s) => vm.call('counted', s)
 
 // The punctuation a recogniser adds at either end: ASCII and not.
 for (const [said, want] of [
@@ -77,5 +79,28 @@ assert.equal(command('hmm'), 'hmm')
 
 // Folding keeps the words and the order: it reads marks, it does not drop them.
 assert.equal(vm.call('fold', 'Wait—what… “now”'), 'wait-what... "now"')
+
+// A cough is no word (2026-12-23): the tags a recogniser may write for a sound, "ahem", and text that is
+// only punctuation or noise words are nothing; the owner's words beside them are untouched.
+for (const sound of ['[cough]', '[Cough]', '<cough>', '<coughing>', '(coughs)', '(clears throat)', '*sniff*', '[inaudible]',
+  'Ahem', 'ahem.', 'AHEM,', 'Um.', 'uh', 'Hm, ha', '...', '—', '. , .', '[cough] ahem', '   ', '']) {
+  assert.equal(clip(sound), '', JSON.stringify(sound) + ' is no speech')
+}
+assert.equal(clip('Hello [cough] there'), 'Hello there')
+assert.equal(clip('Hello there [cough]'), 'Hello there')
+assert.equal(clip('Hello there. Ahem.'), 'Hello there.')
+assert.equal(clip('Ahem, I think so'), 'I think so')
+assert.equal(clip('So (coughs) what now?'), 'So what now?')
+assert.equal(clip('Um, I think so'), 'Um, I think so', 'a filler beside words is the owner\'s disfluency, kept as written')
+// Brackets that hold anything but sounds are the owner's.
+assert.equal(clip('See the note (see below) and [the cough syrup]'), 'See the note (see below) and [the cough syrup]')
+assert.equal(clip('I have a cough'), 'I have a cough')
+assert.equal(clip('2 * 3 * 4'), '2 * 3 * 4')
+assert.equal(clip('a lot of hemming'), 'a lot of hemming')
+// What counts as new words: only the words, in order, with no punctuation, capitals or noise words.
+assert.equal(counted('Hello, there.'), counted('hello there'))
+assert.equal(counted('Hello there um'), counted('hello there'))
+assert.notEqual(counted('hello there now'), counted('hello there'))
+assert.notEqual(counted('their'), counted('there'))
 
 console.log('Phrase: punctuation and spaces at either end are no part of a command; the words are kept exactly')

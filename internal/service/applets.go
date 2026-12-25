@@ -571,12 +571,8 @@ func (s *Server) changeApplet(c AppletCommand) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, l := range s.openSessions() {
-		l.mu.Lock()
-		if !l.closed {
-			err = errors.Join(err, l.copyApplets(rows, removed, false))
-		}
-		l.mu.Unlock()
+	for l := range s.eachOpenSession() {
+		err = errors.Join(err, l.copyApplets(rows, removed, false))
 	}
 	if err != nil {
 		return nil, fmt.Errorf("applet saved but a pad projection failed: %w", err)
@@ -607,14 +603,11 @@ func (s *Server) readApplets(book *appletBook, c AppletCommand) (any, error) {
 	sessions := s.openSessions()
 	sort.Slice(sessions, func(i, j int) bool { return sessions[i].deviceID() < sessions[j].deviceID() })
 	for _, l := range sessions {
-		l.deviceMu.Lock()
-		l.mu.Lock()
 		var pads map[string]AppletPad
-		if !l.closed {
+		if l.lockDevice() {
 			pads = l.padApplets()
+			l.unlockDevice()
 		}
-		l.mu.Unlock()
-		l.deviceMu.Unlock()
 		for i := range infos {
 			if p, ok := pads[infos[i].Name]; ok {
 				p.Stopped = rows[i].Running && p.stopped >= rows[i].StartedAt

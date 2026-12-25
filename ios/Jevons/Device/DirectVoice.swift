@@ -118,12 +118,14 @@ enum DirectVoice {
 
     /// A spoken reply fetched from the speech provider, as a media table
     /// {data (base64), mime} for AudioDesk.play. what is the request Luau
-    /// made: {thread, message} or {sample = true, voice}.
+    /// made: {thread, message, grant} or {sample = true, voice, grant}; grant is Luau's
+    /// name for this fetch, which the Mac settles the charge of the grant by (the pad
+    /// reports on it, and a relayed retry names it).
     @MainActor
     static func speech(_ client: DaemonClient, _ what: [String: Any]) async throws -> [String: Any] {
         let asked = ContinuousClock.now
         var ask: [String: Any] = ["kind": "speech"]
-        for key in ["thread", "message", "voice"] {
+        for key in ["thread", "message", "voice", "grant"] {
             if let value = what[key] as? String, !value.isEmpty { ask[key] = value }
         }
         if PadValue.bool(what["sample"]) { ask["sample"] = true }
@@ -609,10 +611,16 @@ final class DirectSpeechPipe: VoiceStream {
 
     // Match the relay: 100 ms PCM frames, with a small margin to catch up.
     static let frameDelay: Duration = .milliseconds(90)
+    /// How late a frame may go and the next still keep its time. The time
+    /// between frames is counted from when each was due, not from when it
+    /// went: counted from when it went, every delay was added to all the
+    /// audio after it, and the words came later and later (the Fold, 9 s
+    /// after a 23 s dictation, 2026-12-25).
+    static let late: Duration = .milliseconds(500)
+    private var due: ContinuousClock.Instant?
     private var pacing = false
-    /// The start of a hands-free listen that waited for a voice is already
-    /// past when its link opens: the second before the voice, and the time
-    /// the link took. It goes at five times the speed it was spoken, at most
+    /// What a listen heard while its link opened is already past: the time
+    /// the link took, and in hands-free the second before the voice. It goes at five times the speed it was spoken, at most
     /// quickFrames of it, so the first words are not late (Soniox takes brief
     /// bursts and catches up: docs.soniox.com/stt/rt/error-handling). The
     /// relay does the same (voice.go).
@@ -633,10 +641,13 @@ final class DirectSpeechPipe: VoiceStream {
         }
         pacing = true
         sendAudio(waiting.removeFirst())
-        let delay = waited && paced < Self.quickFrames ? Self.quickDelay : Self.frameDelay
+        let now = ContinuousClock.now
+        let next = max(due ?? now, now - Self.late)
+            + (!waiting.isEmpty && paced < Self.quickFrames ? Self.quickDelay : Self.frameDelay)
+        due = next
         paced += 1
         Task { [weak self] in
-            try? await Task.sleep(for: delay)
+            try? await Task.sleep(until: next, clock: .continuous)
             guard let self, self.socket === socket else { return }
             self.pacing = false
             self.pump()

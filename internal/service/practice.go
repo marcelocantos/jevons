@@ -283,12 +283,10 @@ func (b *practiceBook) project(l *session, device string) error {
 
 func (s *Server) sharePractice() error {
 	var err error
-	for _, l := range s.openSessions() {
-		l.mu.Lock()
+	for l := range s.eachOpenSession() { // l.mu held, session open
 		if !l.closed {
 			err = errors.Join(err, s.practice.project(l, l.user.dev.Name))
 		}
-		l.mu.Unlock()
 	}
 	return err
 }
@@ -416,7 +414,7 @@ func (l *session) takePractice() error {
 			return err
 		}
 		row := practiceRow{r.Text(0), r.Text(1), r.Text(4), r.Int64(2), r.Int64(3)}
-		if row.at <= 0 || row.at > now.Add(time.Minute).UnixMilli() || row.kind != "erase" && row.kind != "place" && row.kind != "pause" && row.at <= now.Add(-practiceLife).UnixMilli() {
+		if row.at <= 0 || row.at > now.Add(deviceClockSlack).UnixMilli() || row.kind != "erase" && row.kind != "place" && row.kind != "pause" && row.at <= now.Add(-practiceLife).UnixMilli() {
 			continue
 		}
 		incoming = append(incoming, row)

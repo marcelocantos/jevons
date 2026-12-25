@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { createVM } from '../app/vm.js'
 
 const source = (name) => readFileSync(new URL('../../padmod/bundle/' + name + '.luau', import.meta.url), 'utf8')
-const modules = Object.fromEntries(['liveloc', 'json', 'facts', 'clock', 'phrase', 'state', 'system', 'decide'].map((n) => [n, source(n)]))
+const modules = Object.fromEntries(['liveloc', 'json', 'facts', 'clock', 'phrase', 'acknowledge', 'state', 'system', 'decide'].map((n) => [n, source(n)]))
 modules.wifetest = `
 local liveloc = require("liveloc")
 local S = require("state")

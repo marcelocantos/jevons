@@ -61,15 +61,27 @@ func (f *fakeGranter) last() (string, voice.GrantArgs) {
 	return f.key, f.args
 }
 
+// paceClock gives the service's credential pacing a clock the test moves, so a window of 200 ms
+// is 200 ms of the test's making and not of whatever the machine is doing. The returned function
+// moves it on.
+func paceClock(s *Server) func(time.Duration) {
+	var mu sync.Mutex
+	now := time.Now()
+	s.grants.mu.Lock()
+	s.grants.clock = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	s.grants.mu.Unlock()
+	return func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
+}
+
 func TestDirectVoiceCredentials(t *testing.T) {
-	var logged bytes.Buffer
-	log.SetOutput(&logged)
+	logged := &syncBuffer{}
+	log.SetOutput(logged)
 	defer log.SetOutput(os.Stderr)
 	root := t.TempDir()
 	if err := os.Chmod(root, 0700); err != nil {
 		t.Fatal(err)
 	}
-	cfg := Config{Thread: "scratch", Soniox: serviceSoniox, Speech: serviceGoogle, DailySeconds: 600, MonthlyCharacters: 1000,
+	cfg := Config{Thread: "scratch", Soniox: serviceSoniox, Speech: serviceGoogle,
 		Connection: conversation.Credential{Origin: "http://127.0.0.1:1", EnvironmentID: "lab", AccessToken: "synthetic", ExpiresAt: time.Now().Add(time.Hour)}}
 	if err := save(filepath.Join(root, "jevons.json"), cfg); err != nil {
 		t.Fatal(err)
@@ -109,7 +121,8 @@ func TestDirectVoiceCredentials(t *testing.T) {
 		t.Fatalf("the kind was not logged quoted: %q", logged.String())
 	}
 
-	wait := func() { time.Sleep(paces["recognition"].every + 20*time.Millisecond) }
+	advance := paceClock(s)
+	wait := func() { advance(paces["recognition"].every + 20*time.Millisecond) }
 	grant := func(body string) voice.Grant {
 		t.Helper()
 		var g voice.Grant
@@ -123,9 +136,12 @@ func TestDirectVoiceCredentials(t *testing.T) {
 		b, _ := json.Marshal(dictationReport{Grant: id, Session: session, Seconds: seconds, Ended: ended})
 		c.call("POST", "voice/dictation", b, 204)
 	}
+	// What is left of a notional 600 s once the day's holds and charges
+	// are taken: the audio arithmetic, apart from the start messages that
+	// also cost against the month.
 	left := func(want int) {
 		t.Helper()
-		if got := s.secondsLeft(); got != want {
+		if got := 600 - heardToday(t, s); got != want {
 			t.Fatalf("allowance left %d, want %d", got, want)
 		}
 	}
@@ -193,6 +209,7 @@ func TestDirectVoiceCredentials(t *testing.T) {
 	}
 	defer s.Close()
 	s.granter = fake
+	advance = paceClock(s) // the restarted service's pacing is new, and so is its clock
 	httpServer.Config.Handler = s
 	left(255)
 	report(warm.ID, "dictation-4", 999, true)
@@ -200,7 +217,9 @@ func TestDirectVoiceCredentials(t *testing.T) {
 	report(warm.ID, "dictation-4", 0, true)
 	left(255)
 
-	// No ending report in time: the whole hold is charged.
+	// No ending report in time: the whole hold is charged. The month's
+	// budget now has as much left as the notional 600.
+	leaveSeconds(t, s, 255)
 	wait()
 	late := grant(`{"kind":"recognition","session":"dictation-5"}`)
 	if late.Warm || late.MaxSeconds != 255 {
@@ -229,13 +248,13 @@ func TestDirectVoiceCredentials(t *testing.T) {
 	}
 	report(late.ID, "dictation-5", 10, true)
 	left(0)
-	if st := s.recognitionStatus(); st["reason"] != "today's dictation allowance is used up" || st["back_at"] == nil {
+	if st := s.recognitionStatus(); st["reason"] != "this month's US$30 Soniox budget is spent" || st["back_at"] == nil {
 		t.Fatalf("an expired hold is not final: %v", st)
 	}
 	wait()
 	c.call("POST", "voice/credential", []byte(`{"kind":"recognition","session":"dictation-6"}`), 503)
 	// The next write settles both, once (one that charges nothing).
-	if !s.reserve(0, 0) {
+	if !s.reserveOK(0, 0) {
 		t.Fatal("the write was refused")
 	}
 	if u, err := s.usageAt(time.Now()); err != nil || len(u.Grants) != 0 || u.Samples != 600*voice.SampleRate || len(u.Waived) != 1 {
@@ -260,27 +279,31 @@ func TestDirectVoiceCredentials(t *testing.T) {
 	c.call("POST", "voice/credential", []byte(`{"kind":"speech","thread":"scratch","message":"m2"}`), 422)
 	c.call("POST", "voice/credential", []byte(`{"kind":"speech","thread":"other","message":"m1"}`), 422)
 	var sg voice.Grant
-	if json.Unmarshal(c.call("POST", "voice/credential", []byte(`{"kind":"speech","thread":"scratch","message":"m1"}`), 200), &sg) != nil {
+	if json.Unmarshal(c.call("POST", "voice/credential", []byte(`{"kind":"speech","thread":"scratch","message":"m1","grant":"g1"}`), 200), &sg) != nil {
 		t.Fatal("unreadable speech grant")
 	}
 	if sg.Provider != "google" || sg.Header["X-Goog-Api-Key"] != serviceGoogle || sg.Field != "audioContent" ||
 		!strings.HasPrefix(sg.URL, "https://texttospeech.googleapis.com/") || !strings.Contains(sg.Body, "Both routes finish by the river.") || strings.Contains(sg.Body, "ridge") {
 		t.Fatalf("wrong speech grant: %+v", sg)
 	}
+	if sg.ID != "g1" {
+		t.Fatalf("the grant is named by the pad's id, not %q", sg.ID)
+	}
 	if u, err := s.usageAt(time.Now()); err != nil || u.Characters != len("Both routes finish by the river.") {
 		t.Fatalf("speech characters not reserved: %+v", u)
 	}
-	// The same words relayed at once, after the direct fetch failed, are
-	// not counted again; any later are.
-	if !s.grants.counted(d.ID, voice.Google{}.DefaultVoice(), "Both routes finish by the river.") ||
-		s.grants.counted(d.ID, voice.Google{}.DefaultVoice(), "Both routes finish by the river.") {
-		t.Fatal("a relayed fallback was counted twice, or a later one not at all")
+	// The relay of that grant, after the direct fetch failed, takes over the
+	// grant's charge rather than add one; a second claim of it, or of a
+	// grant no one made, finds nothing and is charged afresh
+	// (voicebudget_test.go settles each path).
+	if s.grants.claim(d.ID, "g1") == nil || s.grants.claim(d.ID, "g1") != nil || s.grants.claim(d.ID, "g2") != nil {
+		t.Fatal("a relayed fallback was charged twice, or a later one not at all")
 	}
 	// Speech is paced by device and kind: another message is no way round it.
 	c.call("POST", "voice/credential", []byte(`{"kind":"speech","sample":true,"voice":"`+voice.Google{}.DefaultVoice()+`"}`), 429)
-	time.Sleep(paces["speech"].every + 20*time.Millisecond)
+	advance(paces["speech"].every + 20*time.Millisecond)
 	c.call("POST", "voice/credential", []byte(`{"kind":"speech","sample":true,"voice":"`+voice.Google{}.DefaultVoice()+`"}`), 200)
-	time.Sleep(2*paces["speech"].every + 20*time.Millisecond)
+	advance(2*paces["speech"].every + 20*time.Millisecond)
 	s.grants.take("other", "speech")
 	if n := len(s.grants.buckets); n != 1 {
 		t.Fatalf("%d pacing entries kept, want only the one in use", n)
@@ -291,9 +314,9 @@ func TestDirectVoiceCredentials(t *testing.T) {
 		db *link
 		q  string
 	}{
-		{l.chat, "SELECT COALESCE(group_concat(value),'') FROM conversation"},
+		{l.chat, "SELECT COALESCE(group_concat(text),'') FROM message"},
 		{l.chat, "SELECT COALESCE(group_concat(result),'') FROM ack"},
-		{l.chat, "SELECT COALESCE(group_concat(topic_json),'') FROM topics"},
+		{l.chat, "SELECT COALESCE(group_concat(title || summary || ask || detail),'') FROM topic"},
 		{l.device, "SELECT COALESCE(group_concat(value),'') FROM pad_state"},
 	}
 	files, err := filepath.Glob(filepath.Join(root, "*"))
@@ -328,7 +351,7 @@ func wakeService(t *testing.T) (*Server, client) {
 	if err := os.Chmod(root, 0700); err != nil {
 		t.Fatal(err)
 	}
-	cfg := Config{Thread: "scratch", Soniox: serviceSoniox, Speech: serviceGoogle, DailySeconds: 600, MonthlyCharacters: 1000,
+	cfg := Config{Thread: "scratch", Soniox: serviceSoniox, Speech: serviceGoogle,
 		Connection: conversation.Credential{Origin: "http://127.0.0.1:1", EnvironmentID: "lab", AccessToken: "synthetic", ExpiresAt: time.Now().Add(time.Hour)}}
 	if err := save(filepath.Join(root, "jevons.json"), cfg); err != nil {
 		t.Fatal(err)
@@ -371,7 +394,8 @@ func TestWakeRehearBrief(t *testing.T) {
 		"likely":      {burst: 1, every: 200 * time.Millisecond},
 		"wake":        {burst: 1, every: 200 * time.Millisecond},
 	}
-	wait := func() { time.Sleep(paces["recognition"].every + 20*time.Millisecond) }
+	advance := paceClock(s)
+	wait := func() { advance(paces["recognition"].every + 20*time.Millisecond) }
 	if body := c.call("POST", "voice/credential", []byte(`{"kind":"recognition"}`), 204); len(body) != 0 || fake.calls() != 1 {
 		t.Fatalf("dictation was not kept warm: %q, %d keys", body, fake.calls())
 	}
@@ -396,7 +420,7 @@ func TestWakeRehearBrief(t *testing.T) {
 	}
 	b, _ := json.Marshal(dictationReport{Grant: g.ID, Session: "wake-1", Seconds: 3, Ended: true})
 	c.call("POST", "voice/dictation", b, 204)
-	if got := s.secondsLeft(); got != 597 {
+	if got := 600 - heardToday(t, s); got != 597 {
 		t.Fatalf("the clip was not charged, or the hold was kept: %d s left", got)
 	}
 	wait()
@@ -408,14 +432,13 @@ func TestWakeRehearBrief(t *testing.T) {
 
 // Talk that sounds like the name must cost the owner's dictation nothing:
 // near-misses have their own keys and pace. A room full of them leaves a
-// dictation every one of its three keys and its whole pace, and is itself
+// dictation its whole pace, and is itself
 // stopped by its own cap and pace.
 func TestNearMissesLeaveDictationItsKeys(t *testing.T) {
 	s, c := wakeService(t)
-	s.config.DailySeconds = 3600 // room for every hold at once
 	defer func(was map[string]pace) { paces = was }(paces)
 	paces = map[string]pace{
-		"recognition": {burst: maxLiveKeys, every: time.Hour},
+		"recognition": {burst: 3, every: time.Hour},
 		"wake":        {burst: maxLiveWakeKeys + 1, every: time.Hour},
 		"context":     {burst: 1, every: time.Hour},
 		"likely":      {burst: 1, every: time.Hour},
@@ -424,16 +447,24 @@ func TestNearMissesLeaveDictationItsKeys(t *testing.T) {
 		t.Helper()
 		return c.call("POST", "voice/credential", []byte(body), want)
 	}
+	var first voice.Grant
 	for i := range maxLiveWakeKeys {
-		ask(fmt.Sprintf(`{"kind":"recognition","session":"wake-%d","wake":true}`, i), 200)
+		body := ask(fmt.Sprintf(`{"kind":"recognition","session":"wake-%d","wake":true}`, i), 200)
+		if i == 0 && json.Unmarshal(body, &first) != nil {
+			t.Fatalf("not a grant: %s", body)
+		}
 	}
+	// A host's report that it has finished gives back the seconds, never the
+	// key's place: the key streams for its life whatever the host says.
+	ended, _ := json.Marshal(dictationReport{Grant: first.ID, Session: "wake-0", Seconds: 1, Ended: true})
+	c.call("POST", "voice/dictation", ended, 204)
 	if got := ask(`{"kind":"recognition","session":"wake-over","wake":true}`, 429); !strings.Contains(string(got), `"quiet":true`) {
 		t.Fatalf("a near-miss past the cap was not refused quietly: %s", got)
 	}
-	for i := range maxLiveKeys {
+	for i := range 3 {
 		ask(fmt.Sprintf(`{"kind":"recognition","session":"dictation-%d"}`, i), 200)
 	}
-	// Past its life a wake key stops counting; a dictation key still does.
+	// Past its life a wake key stops counting; dictation's own pace is spent.
 	ageKeys(t, s, wakeKeyLife)
 	ask(`{"kind":"recognition","session":"wake-again","wake":true}`, 200)
 	ask(`{"kind":"recognition","session":"dictation-over"}`, 429)

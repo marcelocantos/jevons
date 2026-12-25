@@ -25,6 +25,7 @@
 -- are the owner's preference. Both are facts on sqlpipe, the same on every
 -- device (docs/sqlpipe-model.md). Nothing is sent to the thread.
 
+local clock = require("clock")
 local facts = require("facts")
 local overlay = require("overlay")
 
@@ -34,6 +35,11 @@ local chrome = require("theme")
 local PRESS = "chat.react.press/"
 local LONG = ".long_press"
 local MORE = "chat.react.more"
+-- Under the emoji, apart from them: the reply, or what is selected in it,
+-- quoted into the draft (the owner, 2026-12-24: "a little quotation mark
+-- button underneath the list of emojis").
+local QUOTE = "chat.react.quote"
+local QUOTE_GAP = 12
 local SEARCH = "chat.react.search"
 local STRIP = "chat.react.strip"
 local PICKER = "chat.react.picker"
@@ -165,6 +171,9 @@ local watching = false
 local fresh = false
 local by_id: { [string]: string } = {}
 local used: { [string]: number } = {}
+-- How many selectable texts each reply was drawn in (stamp), by its id: where
+-- a selection in it can be.
+local stamped: { [string]: number } = {}
 -- Why the rail last closed, so a tap that arrives after it says so.
 local closed_by = "never opened"
 
@@ -181,35 +190,49 @@ local function trace(what: string, detail: { [string]: any }?)
 	end
 end
 
-local function apply_reaction(into: { [string]: string }, times: { [string]: number }, rows: any)
+-- Takes rows into the maps, the later of two for one message standing, and
+-- returns the latest time among them. own: the rows are this device's, taken
+-- after the service's, and one as late as the service's stands (the service's
+-- row of this device's own reaction carries the same time).
+local function apply_reaction(into: { [string]: string }, times: { [string]: number }, rows: any, own: boolean): number
+	local top = 0
 	if type(rows) ~= "table" then
-		return
+		return top
 	end
 	for _, row in rows do
 		if type(row) == "table" and type(row.message_id) == "string" and type(row.emoji) == "string" then
 			local at = tonumber(row.at) or 0
+			if at > top then
+				top = at
+			end
 			local have = times[row.message_id]
-			if have == nil or at > have then
+			if have == nil or at > have or (own and at == have) then
 				into[row.message_id] = row.emoji
 				times[row.message_id] = at
 			end
 		end
 	end
+	return top
 end
 
-local function apply_use(into: { [string]: number }, rows: any)
+local function apply_use(into: { [string]: number }, rows: any): number
+	local top = 0
 	if type(rows) ~= "table" then
-		return
+		return top
 	end
 	for _, row in rows do
 		if type(row) == "table" and type(row.emoji) == "string" and row.emoji ~= "" then
 			local at = tonumber(row.used_at) or 0
+			if at > top then
+				top = at
+			end
 			local have = into[row.emoji]
 			if have == nil or at > have then
 				into[row.emoji] = at
 			end
 		end
 	end
+	return top
 end
 
 -- The chat replica's copy of the same facts. A missing table or a host
@@ -227,15 +250,21 @@ local function chat_rows(sql: string): any
 	return nil
 end
 
+-- The service's rows are read first and their times heard (clock.heard), so
+-- that this device's own are judged against them: one of its own dated ahead
+-- of what it can vouch for is dated again, as a reaction made now, and kept
+-- (facts.settle), and the latest of the rest is kept as a time the next
+-- reaction here is later than (clock.kept).
+local STRAYS = { { "reaction", "at" }, { "emoji_use", "used_at" } }
 local function refresh()
 	local next_by: { [string]: string } = {}
 	local next_at: { [string]: number } = {}
 	local next_used: { [string]: number } = {}
-	-- This device's rows first. A later row from either side replaces one.
-	apply_reaction(next_by, next_at, facts.query("SELECT message_id, emoji, at FROM reaction", {}))
-	apply_use(next_used, facts.query("SELECT emoji, used_at FROM emoji_use", {}))
-	apply_reaction(next_by, next_at, chat_rows("SELECT message_id, emoji, at FROM message_reaction"))
-	apply_use(next_used, chat_rows("SELECT emoji, used_at FROM emoji_choice"))
+	clock.replicated("reaction", apply_reaction(next_by, next_at, chat_rows("SELECT message_id, emoji, at FROM message_reaction"), false))
+	clock.replicated("emoji", apply_use(next_used, chat_rows("SELECT emoji, used_at FROM emoji_choice")))
+	facts.settle("reaction", STRAYS)
+	clock.kept(apply_reaction(next_by, next_at, facts.query("SELECT message_id, emoji, at FROM reaction", {}), true))
+	clock.kept(apply_use(next_used, facts.query("SELECT emoji, used_at FROM emoji_use", {})))
 	by_id = next_by
 	used = next_used
 	fresh = true
@@ -288,7 +317,11 @@ end
 -- and in the log; one that changes no row (a newer reaction is already
 -- there) is not an applied one.
 local function write_reaction(id: string, emoji: string): boolean
-	local at = facts.now_ms()
+	-- A row dated ahead when the clock was fast, if the clock has been put
+	-- back since this device's rows were last looked at, is dated again
+	-- first: left, it would be the newer one, and this reaction not applied.
+	facts.settle("reaction", STRAYS)
+	local at = facts.choice_ms()
 	local ok, n = facts.exec(
 		"INSERT INTO reaction (message_id, emoji, at) VALUES (?, ?, ?) ON CONFLICT(message_id) DO UPDATE SET emoji = excluded.emoji, at = excluded.at WHERE excluded.at >= reaction.at",
 		{ id, emoji, at }
@@ -306,7 +339,8 @@ local function write_reaction(id: string, emoji: string): boolean
 end
 
 local function write_use(emoji: string)
-	local at = facts.now_ms()
+	facts.settle("reaction", STRAYS)
+	local at = facts.choice_ms()
 	local ok, why = facts.exec(
 		"INSERT INTO emoji_use (emoji, used_at) VALUES (?, ?) ON CONFLICT(emoji) DO UPDATE SET used_at = excluded.used_at WHERE excluded.used_at >= emoji_use.used_at",
 		{ emoji, at }
@@ -406,6 +440,7 @@ function M.stamp(nodes: any, message_id: string)
 	for _, node in nodes do
 		n = walk(node, PRESS .. message_id, n)
 	end
+	stamped[message_id] = n
 end
 
 function M.mark(id: string): any?
@@ -504,12 +539,27 @@ local function strip_node(): any
 			content = { type = "text", text = "😀", font = { size = 26 } },
 		})
 	end
+	local rows = #children
+	if open then
+		-- (A gap, so a reach for the last emoji does not quote.)
+		table.insert(children, { type = "vstack", height = QUOTE_GAP, children = {} })
+		table.insert(children, {
+			type = "button",
+			id = QUOTE,
+			style = "plain",
+			label = "Quote in your message",
+			min_width = TOUCH,
+			min_height = TOUCH,
+			content = { type = "text", text = "\u{201C}", font = { size = 34, weight = "bold" } },
+		})
+		rows += 1
+	end
 	return {
 		type = "scroll",
 		id = STRIP,
 		axis = "vertical",
 		width = STRIP_WIDTH,
-		height = if open then #children * ROW else 0,
+		height = if open then rows * ROW + QUOTE_GAP else 0,
 		opacity = if open then 1 else 0,
 		frame_align = "topTrailing",
 		hide_indicators = true,
@@ -668,6 +718,52 @@ local function apply_token(token: string)
 	dismiss("reaction")
 end
 
+-- What the quote button quotes: the words selected in the reply the rail is
+-- for, else the whole reply as written. nil when the rail is not open on a
+-- reply that is still there. The rail closes either way.
+--
+-- A selection is read from the host (host.field on each text the reply was
+-- drawn in): a host that cannot say, or a selection in another message, is
+-- the whole reply.
+function M.quote(): string?
+	local id = target
+	if mode == nil or id == nil then
+		trace("quote did nothing: the rail had closed (" .. closed_by .. ")", {})
+		return nil
+	end
+	local S = require("state")
+	local whole: string? = nil
+	if type(S.chat) == "table" and type(S.chat.messages) == "table" then
+		for _, m in S.chat.messages do
+			if m.id == id and m.from == "agent" and type(m.text) == "string" then
+				whole = m.text
+			end
+		end
+	end
+	local picked: string? = nil
+	local h: any = host
+	if h.field then
+		for i = 1, stamped[id] or 0 do
+			local ok, r = pcall(h.field, PRESS .. id .. "/" .. tostring(i), {})
+			if ok and type(r) == "table" and type(r.text) == "string" then
+				local a, b = tonumber(r.start), tonumber(r["end"])
+				if a and b and b > a then
+					picked = string.sub(r.text, a + 1, b)
+					break
+				end
+			end
+		end
+	end
+	dismiss("quote")
+	local words = picked or whole
+	if words == nil or string.match(words, "%S") == nil then
+		trace("quote did nothing: the reply has no words", { message = id })
+		return nil
+	end
+	trace(if picked then "quoted the selection" else "quoted the reply", { message = id, bytes = #words })
+	return words
+end
+
 -- True when this id is a reaction control the chat should not also handle.
 -- A search key returns false so the character is typed.
 function M.action(id: string, value: any): boolean
@@ -705,9 +801,19 @@ local function field_report(id: string): boolean
 	return base ~= nil and string.find(base, ".", 1, true) ~= nil
 end
 
+-- Where a scroll view stands, said by the host on its own: the end reached or
+-- left (on_end), the reader's place once it settles (on_place). A long press
+-- that starts a selection can move the transcript under it, and the host then
+-- says so; that is not the owner doing anything else (11:47 on 24 Dec: the rail
+-- opened and closed 85 ms later on "action chatTranscript.end"). A scroll the
+-- owner makes still closes the rail, as a pointer scroll (consider).
+local function scroll_report(id: string): boolean
+	return string.match(id, "%.end$") ~= nil or string.match(id, "%.place$") ~= nil
+end
+
 -- A widget that is not the rail. The action still runs; the rail goes.
 function M.note_action(id: string)
-	if mode ~= nil and not affordance(id) and not field_report(id) then
+	if mode ~= nil and not affordance(id) and not field_report(id) and not scroll_report(id) then
 		dismiss("action " .. id)
 	end
 end

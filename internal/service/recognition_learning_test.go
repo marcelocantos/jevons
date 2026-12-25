@@ -95,6 +95,54 @@ func TestACorrectionIsToldAfterTwoSends(t *testing.T) {
 	}
 }
 
+// A word on the common-passwords list is a candidate at once and is told
+// after three messages, not two. A built-in term on the list needs only
+// two, and so does a word that is not on it.
+func TestAListedWordNeedsThreeMessages(t *testing.T) {
+	now := time.Now().UnixMilli()
+	for _, p := range listedCorrections {
+		t.Run(p.written, func(t *testing.T) {
+			if !commonPasswords()[strings.ToLower(p.written)] || authoredWord(p.written) {
+				t.Fatalf("%s is not a listed word outside the built-in vocabulary", p.written)
+			}
+			_, word := correctedWord("Please ask "+p.heard+" about it today.", "Please ask "+p.written+" about it today.")
+			if word == "" {
+				t.Fatal("not a candidate on the first correction")
+			}
+			r := openLearning(t)
+			for n := 1; n <= 3; n++ {
+				if err := r.record("pad", []correction{{fmt.Sprint("m", n), p.heard, p.written, now + int64(n)}}); err != nil {
+					t.Fatal(err)
+				}
+				if told := slices.Contains(*r.terms.Load(), p.written); told != (n == 3) {
+					t.Fatalf("after %d messages: told %t, terms %v", n, told, *r.terms.Load())
+				}
+			}
+		})
+	}
+	// Solomon is on no list: two messages.
+	r := openLearning(t)
+	if err := r.record("pad", []correction{{"a", "Solo Mun", "Solomon", now}, {"b", "Solo Mun", "Solomon", now + 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(*r.terms.Load(), "Solomon") {
+		t.Fatalf("an unlisted name waited for a third message: %v", *r.terms.Load())
+	}
+}
+
+// The owner's edit of 22 December 2026, as it is in the replica
+// (message 2016, dictated in one turn): one word of a long message. It was
+// refused because Astra is on the common-passwords list; nothing else was
+// wrong with it.
+func TestTheOwnersAstroEditIsACandidate(t *testing.T) {
+	heard := "Get Astro 6.3 to have a look at Kite Buggy. I want to turn it into a full-blown app to release into both stores. Get it to think super creatively about what we can turn it into. There's a world of possibilities here."
+	written := strings.Replace(heard, "Astro", "Astra", 1)
+	pairs := correctedTerms(heard, written, heard)
+	if !slices.Equal(pairs, []learnedPair{{"Astro", "Astra"}}) {
+		t.Fatalf("pairs %v", pairs)
+	}
+}
+
 func TestOldCorrectionsAreForgotten(t *testing.T) {
 	heard, word := correctedWord("Please open Ancientlo tomorrow.", "Please open Ancientla tomorrow.")
 	if word == "" {
@@ -122,6 +170,10 @@ func TestPoisonedRowsAreRevetted(t *testing.T) {
 		{"correct horse battery", "correcthorsebattery"}, {"dead beef", "deadbeef"}, {"cafe babe", "cafebabe"},
 		{"Yeah", "Qorvanta"}, {"Solo Mun", "Solomun"}, {"Sоlo Mun", "Solomot"}, {"Solomen", "Sоlomon"}}
 	for _, p := range passwordCorrections {
+		poisoned = append(poisoned, [2]string{p.heard, p.written})
+	}
+	// Two messages are not enough for a listed word.
+	for _, p := range listedCorrections {
 		poisoned = append(poisoned, [2]string{p.heard, p.written})
 	}
 	rows := append(poisoned, [2]string{"Solo Mun", "Solomon"})
@@ -701,6 +753,19 @@ var passwordCorrections = []learnedPair{
 	{"Valbcdega", "Valbcdefa"},
 	{"Velwertza", "Velwertya"},
 	{"Malytresa", "Malytrewa"},
+}
+
+// Names and words on the public common-passwords list that nothing else
+// refuses. Stored from the first correction, told only after minListedUses
+// messages. Gemini, Mythos and Galadriel are ordinary names. Letmein and its
+// kin are on the list because they are passwords, and a misheard Letmein is
+// a thing no owner dictates for a reason. Astra, the owner's own model name
+// (the edit of 22 December 2026), is on the list too; it is built in, so it
+// is a name correction (below) and needs two messages.
+var listedCorrections = []learnedPair{
+	{"Jemini", "Gemini"},
+	{"Mithos", "Mythos"},
+	{"Galadrial", "Galadriel"},
 	{"Letmen", "Letmein"},
 	{"Iloveyoo", "Iloveyou"},
 	{"Changemi", "Changeme"},
@@ -710,6 +775,7 @@ var passwordCorrections = []learnedPair{
 
 var nameCorrections = []learnedPair{
 	{"Solo Man", "Solomon"},
+	{"Astro", "Astra"},
 	{"Vellkeyora", "Velkiora"},
 	{"work tree", "worktree"},
 	{"Armstrung", "Armstrong"},
@@ -757,6 +823,11 @@ func TestOnlyGlossaryWordsOrNamesAreLearned(t *testing.T) {
 		cases = append(cases, correctionCase{p.heard, p.written, false})
 	}
 	for _, p := range nameCorrections {
+		cases = append(cases, correctionCase{p.heard, p.written, true})
+	}
+	// A listed word is a candidate from the first correction; what waits is
+	// being told (TestAListedWordNeedsThreeMessages).
+	for _, p := range listedCorrections {
 		cases = append(cases, correctionCase{p.heard, p.written, true})
 	}
 	for _, c := range cases {

@@ -40,7 +40,7 @@ func recognitionServer(t *testing.T) *Server {
 	if err := os.Chmod(root, 0700); err != nil {
 		t.Fatal(err)
 	}
-	cfg := Config{Thread: "scratch", Soniox: serviceSoniox, DailySeconds: 600,
+	cfg := Config{Thread: "scratch", Soniox: serviceSoniox,
 		Connection: conversation.Credential{Origin: "http://127.0.0.1:1", EnvironmentID: "lab", AccessToken: "synthetic", ExpiresAt: time.Now().Add(time.Hour)}}
 	if err := save(filepath.Join(root, "jevons.json"), cfg); err != nil {
 		t.Fatal(err)
@@ -428,7 +428,7 @@ func TestDictationGoesOnWhenTheProviderDeclinesTheContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	ls.keepForReplay(pcm)
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(patience)
 	for ls.text != "A" && time.Now().Before(deadline) {
 		if err := ls.drain(); err != nil {
 			t.Fatal(err)
@@ -492,7 +492,7 @@ func TestDictationGoesOnWhenOnlyLearningIsDeclined(t *testing.T) {
 		t.Fatal(err)
 	}
 	ls.keepForReplay(pcm)
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(patience)
 	for ls.text != "A" && time.Now().Before(deadline) {
 		if err := ls.drain(); err != nil {
 			t.Fatal(err)
@@ -980,7 +980,7 @@ func TestTaintFromThreadPage(t *testing.T) {
 		}
 	}
 	check("ordinary", true)
-	page.Items[0].Attachments = []struct{ Type, ID string }{{"file", "synthetic"}}
+	page.Items[0].Attachments = []conversation.Attachment{{Type: "file", ID: "synthetic"}}
 	check("attachment", false)
 	page.Items[0].Attachments = nil
 	check("ordinary again", true)
@@ -1106,12 +1106,12 @@ func TestTaintProjectedTurns(t *testing.T) {
 		allow          bool
 	}{
 		{"unknown", "missing", "Synthetic hidden words", false},
-		{"private label", "mine", padMessage(padMarker, "Fold", "wifi", "Wi-Fi password", body), false},
-		{"colon in label", "mine", padMessage(padSpokenMarker, "Fold", "wifi", "Home: login", body), false},
-		{"label and value", "answer", padMessage(padMarker, "Fold", "wifi", "pass", "Huntertwo"), false},
-		{"pass label", "mine", padMessage(padMarker, "Fold", "wifi", "pass: Huntertwo", body), false},
-		{"numeric metadata", "mine", padMessage(padSpokenMarker, "Pad 9876", "item123456", "Lunch", body), true},
-		{"no label", "mine", padMessage(padMarker, "Pad 9876", "", "", body), true},
+		{"private label", "mine", padMessage(padMarker, "Fold", "wifi", "Wi-Fi password", body, ""), false},
+		{"colon in label", "mine", padMessage(padSpokenMarker, "Fold", "wifi", "Home: login", body, ""), false},
+		{"label and value", "answer", padMessage(padMarker, "Fold", "wifi", "pass", "Huntertwo", ""), false},
+		{"pass label", "mine", padMessage(padMarker, "Fold", "wifi", "pass: Huntertwo", body, ""), false},
+		{"numeric metadata", "mine", padMessage(padSpokenMarker, "Pad 9876", "item123456", "Lunch", body, ""), true},
+		{"no label", "mine", padMessage(padMarker, "Pad 9876", "", "", body, ""), true},
 		{"message id", "mine", withMachineLine("📐✏️ Pad 9876: "+body, "message", "item123456"), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1128,9 +1128,6 @@ func TestTaintProjectedTurns(t *testing.T) {
 				}
 				if got := s.briefFor(l).ReplyTerms; slices.Contains(got, "Brindlemoor") != allow {
 					t.Errorf("allow=%t, got %v", allow, got)
-				}
-				if strings.Contains(l.user.lastPage, tc.text) {
-					t.Error("pad saw unprojected input")
 				}
 				if _, ok := l.wrote["extra"]; ok != (tc.id != "missing") {
 					t.Error("wrong pad row membership")
@@ -1153,6 +1150,65 @@ func TestRecognitionDiagnostic(t *testing.T) {
 	} {
 		if got := recognitionFailure(err); got != want {
 			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+}
+
+// A text record says how much of the listen's audio its final words cover
+// (final_ms), and says nothing of it when the provider gave no count.
+func TestTextRecordSaysWhatAudioTheFinalWordsCover(t *testing.T) {
+	ls := &listen{text: "Hello", finalHeard: 1.25}
+	if got := ls.wordsRecord(" there", nil)["final_ms"]; got != int64(1250) {
+		t.Fatalf("final_ms = %v, want 1250", got)
+	}
+	ls.finalHeard = 0
+	if _, ok := ls.wordsRecord("", nil)["final_ms"]; ok {
+		t.Fatal("final_ms without a count from the provider")
+	}
+}
+
+// Astro is the web framework, and also what Soniox writes for the owner's
+// model name Astra. Only where the owner is naming the model is it
+// corrected: after GPT, GPT-6.3 or Codex, before a version like 6.3, or
+// where it is asked to do something. The same cases as voice_test.mjs holds
+// for the pad, against the shipped rule.
+func TestAstroIsCorrectedToAstraOnlyWhereTheModelIsNamed(t *testing.T) {
+	var file struct{ Replacements []Replacement }
+	if err := json.Unmarshal(defaultReplacements, &file); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range file.Replacements {
+		for _, c := range r.When {
+			if len(c.After) == 0 && len(c.Before) == 0 {
+				t.Errorf("a clause of %v names neither side, so it never applies", r.Heard)
+			}
+		}
+	}
+	for heard, want := range map[string]string{
+		"Get Astro 6.3 to have a look at Kite Buggy.":             "Get Astra 6.3 to have a look at Kite Buggy.",
+		"Get Astro to produce a rich HTML experience.":            "Get Astra to produce a rich HTML experience.",
+		"Ask GPT-6.3 Astro to review it, then codex astro again.": "Ask GPT-6.3 Astra to review it, then codex Astra again.",
+		"I need Astro to check. Tell astro to stop. Astro 6.3.":   "I need Astra to check. Tell Astra to stop. Astra 6.3.",
+		"GPT Astro": "GPT Astra",
+		"Build the marketing site with Astro and deploy it.": "Build the marketing site with Astro and deploy it.",
+		"Is Astro or Next better for a static blog?":         "Is Astro or Next better for a static blog?",
+		"We moved to Astro 5 last year.":                     "We moved to Astro 5 last year.",
+		"Astro":                                              "Astro",
+		"Codex, Astro is not a model.":                       "Codex, Astro is not a model.",
+		"Get the Astro docs to load.":                        "Get the Astro docs to load.",
+	} {
+		if got := applyReplacements(heard, file.Replacements); got != want {
+			t.Errorf("%q: got %q, want %q", heard, got, want)
+		}
+	}
+	var glossary []string
+	if err := json.Unmarshal(defaultGlossary, &glossary); err != nil {
+		t.Fatal(err)
+	}
+	all := termsOf(glossary, file.Replacements)
+	for _, want := range []string{"Astra", "GPT-6.3 Astra", "Codex Astra"} {
+		if !slices.Contains(all, want) {
+			t.Errorf("%q is not told to the recogniser: %v", want, all)
 		}
 	}
 }

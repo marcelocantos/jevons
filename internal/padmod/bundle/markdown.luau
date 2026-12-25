@@ -14,8 +14,11 @@
 -- The host renders inline Markdown only (bold, italics, code, links), so
 -- the blocks are parsed here: headings, bullet and numbered lists, fenced
 -- code, tables, quotes and rules. Nothing special is asked of the writer.
+-- An image, `![alt](src)`, is drawn in its place from the service's copy
+-- (replyimages.luau); where text cannot hold one, its alt text stands in.
 
 local links = require("links")
+local replyimages = require("replyimages")
 local system = require("system")
 local S = require("state")
 
@@ -32,6 +35,14 @@ local TAB_WIDTH = 4
 -- used (so the cap is soft: a build holds everything on screen, or the
 -- next build parses what this one dropped and the sheet never settles).
 local CACHE_MAX = 64
+
+-- Quotes. A quote nested deeper than QUOTE_DEPTH is drawn at that depth: the
+-- hosts drop what lies too far down a view tree. The bar is QUOTE_BAR hairlines
+-- side by side (a divider is one point thick and runs the height of its row on
+-- both hosts, so the bar needs no primitive of its own).
+local QUOTE_DEPTH = 3
+local QUOTE_BAR = 3
+local QUOTE_GAP = 8
 
 local CHEVRON_SHUT, CHEVRON_OPEN = "▸", "▾"
 -- The chevron's column, and the gap between it and what it opens, in
@@ -170,7 +181,16 @@ end
 -- The text's blocks in order, lists still flat: each item carries its
 -- indent. Headings and items are numbered in the order they are written,
 -- so a block keeps its number while more is written after it.
-local function flat_blocks(text: string): { any }
+-- depth is how many quotes the text is inside. In a quote each line keeps its
+-- own line (what was selected and quoted is several), and pictures stay words.
+-- A line that is one picture and nothing else.
+local function lone_picture(line: string): boolean
+	local from, to = replyimages.find(line)
+	return from ~= nil and string.match(string.sub(line, 1, from - 1), "^%s*$") ~= nil and string.match(string.sub(line, (to :: number) + 1), "^%s*$") ~= nil
+end
+
+local function flat_blocks(text: string, depth: number?): { any }
+	local quoted_in = depth or 0
 	local flat: { any } = {}
 	local lines: { string } = {}
 	local pos = 1
@@ -191,7 +211,9 @@ local function flat_blocks(text: string): { any }
 	end
 	local para: any = nil -- the paragraph or item a plain line continues
 	local next_id = 0
+	local code_n = 0
 	local boxes = string.find(text, "] ", 1, true) ~= nil -- there may be tasks
+	local pictured = string.find(text, "![", 1, true) ~= nil -- there may be images
 	local i = 1
 	while i <= #lines do
 		local line = (string.gsub(lines[i], "\r$", ""))
@@ -199,13 +221,23 @@ local function flat_blocks(text: string): { any }
 		local bullet_space, bullet_text = string.match(line, "^(%s*)[-*+]%s+(.+)$")
 		local number_space, number, number_text = string.match(line, "^(%s*)(%d+)[.)]%s+(.+)$")
 		if string.match(line, "^%s*```") then
+			-- Numbered from one in the order written, and whether it was
+			-- closed: the service reads the same text the same way
+			-- (terminal.go), and decides by the fence's language itself.
+			-- It closes on a line of at least as many backticks and nothing
+			-- else, so a block of four can show an example of three.
+			-- The closing line's pattern is made once, so a line in the block
+			-- costs one match, as it always has.
+			local ticks = string.match(line, "^%s*(````*)") :: string
+			local close = if ticks == "```" then "^%s*```+%s*$" else "^%s*" .. ticks .. "`*%s*$"
 			local code = {}
 			i += 1
-			while i <= #lines and not string.match(lines[i], "^%s*```") do
+			while i <= #lines and not string.match(lines[i], close) do
 				table.insert(code, (string.gsub(lines[i], "\r$", "")))
 				i += 1
 			end
-			table.insert(flat, { kind = "code", text = table.concat(code, "\n") })
+			code_n += 1
+			table.insert(flat, { kind = "code", text = table.concat(code, "\n"), n = code_n, closed = i <= #lines })
 			para = nil
 		elseif trim(line) == "" then
 			para = nil
@@ -255,23 +287,58 @@ local function flat_blocks(text: string): { any }
 			table.insert(flat, t)
 			para = nil
 		elseif string.match(line, "^%s*>") then
-			local quoted = trim((string.gsub(line, "^%s*>%s?", "")))
-			local last = flat[#flat]
-			if last and last.kind == "quote" and para == last then
-				last.text ..= " " .. quoted
-			else
-				para = { kind = "quote", text = quoted }
-				table.insert(flat, para)
+			-- Every line in a row that starts with ">", one marker off each. A
+			-- blank line, or one without ">", ends the quote.
+			local inner: { string } = {}
+			while i <= #lines and string.match(lines[i], "^%s*>") do
+				local marker = if quoted_in + 1 < QUOTE_DEPTH then "^%s*>[ \t]?" else "^[%s>]*"
+				table.insert(inner, (string.gsub((string.gsub(lines[i], "\r$", "")), marker, "", 1)))
+				i += 1
 			end
-		elseif para and para.kind ~= "quote" then
-			para.text ..= " " .. trim(line)
+			i -= 1
+			table.insert(flat, { kind = "quote", flat = flat_blocks(table.concat(inner, "\n"), quoted_in + 1) })
+			para = nil
+		elseif pictured and lone_picture(line) then
+			local _, _, alt, src = replyimages.find(line)
+			table.insert(flat, { kind = "image", alt = trim(alt :: string), src = src })
+			para = nil
+		elseif para then
+			para.text ..= (if quoted_in > 0 then "\n" else " ") .. trim(line)
 		else
 			para = { kind = "para", text = trim(line) }
 			table.insert(flat, para)
 		end
 		i += 1
 	end
-	return flat
+	if not pictured then
+		return flat
+	end
+	-- A picture inside a paragraph's words: the words before it, the
+	-- picture, and the words after, in their order.
+	local out: { any } = {}
+	for _, b in flat do
+		if b.kind == "para" and string.find(b.text, "![", 1, true) then
+			local rest = b.text
+			while true do
+				local from, to, alt, src = replyimages.find(rest)
+				if not from then
+					break
+				end
+				local before = trim(string.sub(rest, 1, from - 1))
+				if before ~= "" then
+					table.insert(out, { kind = "para", text = before })
+				end
+				table.insert(out, { kind = "image", alt = trim(alt :: string), src = src })
+				rest = string.sub(rest, (to :: number) + 1)
+			end
+			if trim(rest) ~= "" then
+				table.insert(out, { kind = "para", text = trim(rest) })
+			end
+		else
+			table.insert(out, b)
+		end
+	end
+	return out
 end
 
 -- Items from index i that are indented at least as far as the first one,
@@ -296,6 +363,7 @@ local function plain_start(text: string): string
 	local line = string.match(text, "^%s*([^\n]*)") or ""
 	line = (string.gsub(line, "^#+%s+", ""))
 	line = (string.gsub(line, "^[-*+]%s+", ""))
+	line = replyimages.in_words(line)
 	if string.sub(line, 1, 1) == "|" then
 		line = table.concat(cells(line), " · ")
 	end
@@ -333,8 +401,17 @@ function M.parse(text: string): any
 	end
 
 	local parsed: any = { blocks = root, sections = 0 }
-	if root[1] and root[1].kind == "para" then
-		parsed.summary = table.remove(root, 1)
+	-- The first paragraph, with any quotes it answers above it.
+	local quotes = 0
+	while root[quotes + 1] and root[quotes + 1].kind == "quote" do
+		quotes += 1
+	end
+	local first_words = quotes + (if root[quotes + 1] and root[quotes + 1].kind == "para" then 1 else 0)
+	if first_words > 0 then
+		parsed.summary = {}
+		for _ = 1, first_words do
+			table.insert(parsed.summary, table.remove(root, 1))
+		end
 	else
 		parsed.lead = plain_start(text)
 	end
@@ -365,7 +442,7 @@ function M.parse(text: string): any
 	end
 	if last and last.kind == "heading" then
 		local closing: { any } = {}
-		while #last.children > 0 and last.children[#last.children].kind == "para" and (last.conclusion ~= nil or #last.children > 1) do
+		while #last.children > 0 and (last.children[#last.children].kind == "para" or last.children[#last.children].kind == "quote") and (last.conclusion ~= nil or #last.children > 1) do
 			table.insert(closing, 1, table.remove(last.children))
 		end
 		for _, b in closing do
@@ -375,6 +452,14 @@ function M.parse(text: string): any
 	for _, b in root do
 		if b.kind == "heading" then
 			parsed.sections += 1
+		end
+	end
+	parsed.images = 0
+	if string.find(text, "![", 1, true) then
+		for _, b in flat do
+			if b.kind == "image" then
+				parsed.images += 1
+			end
 		end
 	end
 	return parsed
@@ -452,10 +537,39 @@ local has_link = links.has
 -- (Bare addresses become links here, per piece of inline text, so code
 -- blocks keep theirs as typed: links.luau.)
 local function text_node(text: string, o: any): any
-	return { type = "text", text = links.linkify(text), markdown = true, selectable = true, color = o.color, font = { size = o.size }, align = "leading", frame_align = "leading" }
+	-- inert: the words are part of something that takes the tap itself.
+	if o.inert then
+		return { type = "text", text = replyimages.in_words(text), markdown = true, color = o.color, font = { size = o.size }, align = "leading", frame_align = "leading" }
+	end
+	return { type = "text", text = links.linkify(replyimages.in_words(text)), markdown = true, selectable = true, color = o.color, font = { size = o.size }, align = "leading", frame_align = "leading" }
+end
+
+-- A picture's node, with an id of its own in this view (o.ids counts them;
+-- a quote's and a list's views share it).
+local function picture(src: string, alt: string, o: any): any
+	o.ids.n += 1
+	return replyimages.node(src, alt, "rimg." .. tostring(o.prefix or "md") .. "." .. tostring(o.ids.n), o)
+end
+
+-- Under words that cannot hold a picture (a list item, a heading, a table),
+-- each picture they name.
+local function pictures_under(out: { any }, text: string, o: any)
+	if not string.find(text, "![", 1, true) then
+		return
+	end
+	local at = 1
+	while true do
+		local from, to, alt, src = replyimages.find(text, at)
+		if not from then
+			return
+		end
+		table.insert(out, picture(src :: string, trim(alt :: string), o))
+		at = (to :: number) + 1
+	end
 end
 
 local blocks_view: (blocks: { any }, o: any) -> { any }
+local quote_node: (quote: any, o: any) -> any
 
 -- Moves a node of words right by o.indent.
 local function indented(node: any, o: any): any
@@ -514,8 +628,11 @@ local function add_items(list: any, items: { any }, o: any)
 			break
 		end
 		o.left -= 1
-		local row, is_open = fold_row(it.id, text_node(it.text, o), it.text, it.marker, #it.children > 0, o, marker_width)
+		local row, is_open = fold_row(it.id, text_node(replyimages.beside(it.text), o), it.text, it.marker, #it.children > 0, o, marker_width)
 		table.insert(items, row)
+		o.indent += marker_width + CHEVRON_GAP
+		pictures_under(items, it.text, o)
+		o.indent -= marker_width + CHEVRON_GAP
 		if is_open then
 			o.indent += marker_width + CHEVRON_GAP
 			for _, under in it.children do
@@ -687,8 +804,8 @@ local function cell_node(text: string, width: number, align: string, o: any): an
 	return cell
 end
 
-local function row_node(children: { any }, header: boolean?): any
-	return { type = "hstack", spacing = 0, align = "top", frame_align = "topLeading", background = if header then "secondary_background" else nil, corner = if header then HEADER_CORNER else nil, children = children }
+local function row_node(children: { any }, header: boolean?, shade: string?): any
+	return { type = "hstack", spacing = 0, align = "top", frame_align = "topLeading", background = if header then shade or "secondary_background" else nil, corner = if header then HEADER_CORNER else nil, children = children }
 end
 
 -- A table: its columns as wide as their words, wrapped to the room there
@@ -796,6 +913,71 @@ local function table_view(t: any, o: any): any?
 	return grid
 end
 
+-- A quote is rows, a bar for each quote a row is inside, then its words: so a
+-- quote in a quote adds no depth. The hosts drop what lies more than 32 tables
+-- down, two to a node, and a reply's words are already most of the way there:
+-- nested stacks lost the inner words (seen on an emulator, 2026-12-24).
+local function quote_row(node: any, depth: number, bar: string?): any
+	local row: { any } = {}
+	for level = 1, depth do
+		for _ = 1, QUOTE_BAR do
+			table.insert(row, { type = "divider", width = 1, background = bar or "secondary" })
+		end
+		if level < depth then
+			table.insert(row, { type = "vstack", width = QUOTE_GAP, children = {} })
+		end
+	end
+	table.insert(row, { type = "vstack", width = QUOTE_GAP, children = {} })
+	table.insert(row, node)
+	return { type = "hstack", spacing = 0, align = "top", frame_align = "topLeading", children = row }
+end
+
+-- One node for the rows, one under another with their bars unbroken.
+local function quote_stack(rows: { any }): any
+	return if #rows == 1 then rows[1] else { type = "vstack", align = "leading", frame_align = "leading", spacing = 0, children = rows }
+end
+
+local function quote_rows(rows: { any }, quote: any, o: any, depth: number)
+	local style = o.quote or {}
+	local i = 1
+	local first = true
+	while i <= #quote.flat do
+		local b = quote.flat[i]
+		if b.kind == "item" then
+			b, i = nest_items(quote.flat, i)
+		else
+			if b.kind == "heading" then
+				b = { kind = "para", text = "**" .. b.text .. "**" }
+			end
+			i += 1
+		end
+		if not first then
+			-- The space between two blocks, its bars running through it.
+			table.insert(rows, quote_row({ type = "vstack", height = ITEM_GAP, children = {} }, depth, style.bar))
+		end
+		first = false
+		if b.kind == "quote" then
+			quote_rows(rows, b, o, depth + 1)
+			continue
+		end
+		local inside = table.clone(o)
+		inside.color, inside.shade = style.color or "secondary", style.shade
+		inside.indent, inside.open, inside.expand_all, inside.code_extra = 0, {}, true, nil
+		inside.room = if o.room then o.room - depth * (QUOTE_BAR + QUOTE_GAP) - o.indent else nil
+		for _, node in blocks_view({ b }, inside) do
+			node.opacity = style.opacity
+			table.insert(rows, quote_row(node, depth, style.bar))
+		end
+		o.left = inside.left
+	end
+end
+
+function quote_node(quote: any, o: any): any
+	local rows: { any } = {}
+	quote_rows(rows, quote, o, 1)
+	return quote_stack(rows)
+end
+
 function blocks_view(blocks: { any }, o: any): { any }
 	local out: { any } = {}
 	for index, b in blocks do
@@ -807,8 +989,10 @@ function blocks_view(blocks: { any }, o: any): { any }
 		o.left -= 1
 		if b.kind == "para" then
 			table.insert(out, indented(text_node(b.text, o), o))
+			-- (A heading in a quote is drawn as a paragraph.)
+			pictures_under(out, b.text, o)
 		elseif b.kind == "heading" then
-			local title = text_node(b.text, o)
+			local title = text_node(replyimages.beside(b.text), o)
 			title.font = {
 				size = o.size + (if b.level <= LARGE_HEADING_LEVEL then LARGE_HEADING_EXTRA else 0),
 				weight = "bold",
@@ -819,6 +1003,7 @@ function blocks_view(blocks: { any }, o: any): { any }
 				row = { type = "vstack", align = "leading", frame_align = "leading", spacing = ITEM_GAP, children = { row, indented(text_node(b.conclusion.text, o), o) } }
 			end
 			table.insert(out, row)
+			pictures_under(out, b.text, o)
 			if is_open then
 				local under = blocks_view(b.children, o)
 				table.move(under, 1, #under, #out + 1, out)
@@ -836,9 +1021,15 @@ function blocks_view(blocks: { any }, o: any): { any }
 				color = o.color,
 				font = { size = o.size - CODE_SMALLER, design = "mono" },
 				padding = 8,
-				background = "secondary_background",
+				background = o.shade or "secondary_background",
 				corner = 6,
 			}
+			-- What the caller puts under a block (o.code_extra), such as the
+			-- topic panel's Open on Mac; nil for none.
+			local extra = if o.code_extra then o.code_extra(b) else nil
+			if extra then
+				code = { type = "vstack", align = "leading", frame_align = "leading", spacing = 4, children = { code, extra } }
+			end
 			if o.indent > 0 then
 				-- (Its own padding is inside its background.)
 				code = indented({ type = "vstack", align = "leading", frame_align = "leading", children = { code } }, o)
@@ -849,16 +1040,29 @@ function blocks_view(blocks: { any }, o: any): { any }
 			if grid then
 				table.insert(out, grid)
 			end
+			pictures_under(out, table.concat(b.header, "\n"), o)
+			for _, row in b.rows do
+				pictures_under(out, table.concat(row, "\n"), o)
+			end
 		elseif b.kind == "quote" then
-			local q = text_node(b.text, o)
-			q.color = "secondary"
-			q.padding = { 0, INDENT + o.indent, 0, 0 }
-			table.insert(out, q)
+			table.insert(out, indented(quote_node(b, o), o))
 		elseif b.kind == "rule" then
 			table.insert(out, { type = "divider" })
+		elseif b.kind == "image" then
+			table.insert(out, picture(b.src, b.alt, o))
 		end
 	end
 	return out
+end
+
+local function summary_view(out: { any }, summary: { any }, o: any)
+	-- (Nearly always one paragraph: no walk of blocks for it.)
+	if #summary == 1 and summary[1].kind == "para" and o.left > 0 then
+		table.insert(out, text_node(summary[1].text, o))
+		return
+	end
+	local nodes = blocks_view(summary, o)
+	table.move(nodes, 1, #nodes, #out + 1, out)
 end
 
 -- Whether the reply has more than its first paragraph, so it folds.
@@ -871,6 +1075,10 @@ end
 -- never part of a character, as literal text.
 local function plain_start_node(text: string, o: any): any
 	local cut = string.sub(text, 1, PLAIN_START)
+	-- (Quote markers are not shown even here.)
+	if string.find(cut, ">", 1, true) then
+		cut = (string.gsub((string.gsub(cut, "^%s*>[> \t]*", "")), "\n[ \t]*>[> \t]*", "\n"))
+	end
 	if #text > PLAIN_START then
 		-- Back off any partial character at the end.
 		local at = PLAIN_START + 1
@@ -880,6 +1088,81 @@ local function plain_start_node(text: string, o: any): any
 		cut = string.sub(text, 1, at - 1) .. "…"
 	end
 	return { type = "text", text = cut, selectable = true, color = o.color, font = { size = o.size }, lines = LEAD_LINES }
+end
+
+-- Text in pieces, in order: {quoted = false, text} for what is outside quotes
+-- (without the blank lines at its ends), {quoted = true, text} for a run of
+-- ">" lines. A ">" inside a fenced block is the block's. Nil with no quote.
+local function split_quotes(text: string): { any }?
+	if not string.find(text, ">", 1, true) then
+		return nil
+	end
+	local pieces: { any } = {}
+	local run: { string } = {}
+	local quoted, any_quote = false, false
+	local fence: string? = nil
+	local function flush()
+		while not quoted and #run > 0 and trim(run[1]) == "" do
+			table.remove(run, 1)
+		end
+		while not quoted and #run > 0 and trim(run[#run]) == "" do
+			table.remove(run)
+		end
+		if #run > 0 then
+			table.insert(pieces, { quoted = quoted, text = table.concat(run, "\n") })
+		end
+		run = {}
+	end
+	for _, line in string.split(text, "\n") do
+		line = (string.gsub(line, "\r$", ""))
+		local is_quote = fence == nil and string.match(line, "^%s*>") ~= nil
+		if is_quote ~= quoted then
+			flush()
+			quoted = is_quote
+		end
+		any_quote = any_quote or is_quote
+		if not is_quote then
+			local ticks = string.match(line, "^%s*(```+)")
+			if fence == nil then
+				fence = ticks
+			elseif ticks and #ticks >= #fence and string.match(line, "^%s*`+%s*$") then
+				fence = nil
+			end
+		end
+		table.insert(run, line)
+	end
+	flush()
+	return if any_quote then pieces else nil
+end
+
+-- Words that are not folded Markdown (the owner's own, a topic's), with their
+-- quotes drawn as quotes. plain(piece) is the node for what is outside them.
+-- o: size, color, quote? (as quote_row), inert?, room?
+function M.quoted(text: string, plain: (string) -> any, o: any): { any }
+	local pieces = split_quotes(text)
+	if not pieces then
+		return { plain(text) }
+	end
+	local out: { any } = {}
+	o.ids = o.ids or { n = 0 }
+	for _, piece in pieces do
+		if piece.quoted then
+			local view = table.clone(o)
+			view.left, view.indent, view.open, view.expand_all = VIEW_BUDGET, 0, {}, true
+			for _, b in flat_blocks(piece.text) do
+				table.insert(out, quote_node(b, view))
+			end
+		else
+			table.insert(out, plain(piece.text))
+		end
+	end
+	return out
+end
+
+-- A node the caller made, drawn as quoted "level" deep (the edit diff's
+-- lines). style as o.quote.
+function M.quote_wrap(node: any, level: number, style: any): any
+	return quote_row(node, math.min(level, QUOTE_DEPTH), style and style.bar)
 end
 
 -- The reply as nodes for a vstack. o:
@@ -892,9 +1175,13 @@ end
 --   size     the text's size in points
 --   color    the text's colour
 --   room     the width there is, in points: a table is laid out to it
+--   code_extra  function(block): a node to show under a fenced block, or
+--            nil; block has text, n (its number, from one, in the order
+--            written), lang and closed
 function M.view(text: string, o: any): { any }
 	o.left = VIEW_BUDGET
 	o.indent = 0
+	o.ids = { n = 0 }
 	local p = parse_cached(text)
 	if not p then
 		-- Not parsed yet: its start, as plain text (no Markdown, which would
@@ -907,7 +1194,7 @@ function M.view(text: string, o: any): { any }
 	local out: { any } = {}
 	if #p.blocks == 0 then
 		if p.summary then
-			table.insert(out, text_node(p.summary.text, o))
+			summary_view(out, p.summary, o)
 		end
 		return out
 	end
@@ -915,7 +1202,7 @@ function M.view(text: string, o: any): { any }
 		-- The caller folds it (a panel's detail): the reply's words, no fold of
 		-- its own, with every section open.
 		if p.summary then
-			table.insert(out, text_node(p.summary.text, o))
+			summary_view(out, p.summary, o)
 		end
 		local body = blocks_view(p.blocks, o)
 		table.move(body, 1, #body, #out + 1, out)
@@ -923,6 +1210,10 @@ function M.view(text: string, o: any): { any }
 	end
 	local expanded = o.level >= 1
 	local what = if p.sections == 1 then "1 section" elseif p.sections > 1 then tostring(p.sections) .. " sections" else "More"
+	-- (Pictures behind the fold are said, so they are not missed.)
+	if (p.images or 0) > 0 then
+		what ..= " · " .. (if p.images == 1 then "1 image" else tostring(p.images) .. " images")
+	end
 	local fold: any = {
 		type = "text",
 		id = o.prefix,
@@ -934,7 +1225,7 @@ function M.view(text: string, o: any): { any }
 		padding = { 4, 0 },
 	}
 	if p.summary then
-		table.insert(out, text_node(p.summary.text, o))
+		summary_view(out, p.summary, o)
 		table.insert(out, fold)
 	elseif expanded then
 		table.insert(out, fold)

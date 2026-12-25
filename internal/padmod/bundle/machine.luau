@@ -4,8 +4,8 @@
 
 -- The Mac's live status in the chat's bar (loadmon 🎯T99): the bars of
 -- Loadmon's menu-bar item, in its order and colours (CPU, GPU, memory, network,
--- disk I/O, and storage: wider, split, how full the internal drive is on
--- the left and the external volume on the right); a tap opens the last week of the machine's load, what is using
+-- disk I/O and storage, each wider and split: the internal drive on the left
+-- and the external one on the right); a tap opens the last week of the machine's load, what is using
 -- it, the open incidents and the free space with its horizon.
 --
 -- The facts are service-owned rows of the chat replica (machine.go). The pad
@@ -13,11 +13,14 @@
 -- open. A bar and the chart are display lists: no host draws either itself.
 --
 -- The chart is Loadmon's history graph with less detail: the x-axis is
--- log(age), from a week ago to a minute ago, the y-axis 0 to 100%.
+-- log(age), from a week ago to a minute ago, the y-axis 0 to 100%. Its legend
+-- is the Now list under it, made from the same series as the lines (series()),
+-- so a name with a key has a line, or says that it has none.
 
 local S = require("state")
 local theme = require("theme")
 local overlay = require("overlay")
+local intoview = require("intoview")
 local clock = require("clock")
 
 local M = {}
@@ -49,11 +52,13 @@ local AMBER = "#D97706"
 local RED = "#EF4444"
 local STALE_ALPHA = "80"
 
--- The history chart: its size in points (about the height of the Free space
--- and Now sections under it), and its axis. Loadmon's graph goes down to 5 s;
+-- The history chart: its size in points, and its axis. Loadmon's graph goes down to 5 s;
 -- here a minute is the finest step held.
 local CHART_HEIGHT = 190
-local LEGEND_HEIGHT = 18
+local PLOT_TOP = 6
+-- The panel's content width from which the legend is two columns: an unfolded
+-- Fold or a tablet, not a folded one.
+local TWO_COLUMNS_FROM = 520
 local AXIS_HEIGHT = 14
 local GUTTER = 24
 local RECENT = 60
@@ -91,8 +96,36 @@ local BARS = {
 	{ metric = "net", name = "Net", colour = "#3DB899" },
 	{ metric = "disk_io", name = "Disk I/O", colour = "#E0A33B" },
 }
--- The chart's lines are the same measures, in the same order.
-local LINES = BARS
+-- The bars drawn plain; disk I/O and storage follow as split bars.
+local PLAIN = { BARS[1], BARS[2], BARS[3], BARS[4] }
+-- Disk I/O is split as storage is: internal left, external right. The colours
+-- are Loadmon's two I/O lines (Palette.internalDiskIO, externalDiskIO). The
+-- service publishes disk_io_external as -1 when no external disk is mounted,
+-- and -2 when its Loadmon predates the split: then disk I/O is one bar.
+local DISK_IO = {
+	{ metric = "disk_io", name = "Disk I/O, internal", said = "internal", colour = "#E0A33B" },
+	{ metric = "disk_io_external", name = "Disk I/O, external", said = "external", colour = "#994D21" },
+}
+
+-- What the chart draws and its legend names, in one list: metric is a column of
+-- machine_sample and a metric of machine_metric. An external disk I/O line only
+-- where Loadmon splits disk I/O.
+local function series(split_io: boolean): { any }
+	local out: { any } = {}
+	for _, bar in BARS do
+		if bar.metric == "disk_io" and split_io then
+			for _, disk in DISK_IO do
+				table.insert(out, disk)
+			end
+		else
+			table.insert(out, bar)
+		end
+	end
+	for _, drive in STORAGE do
+		table.insert(out, drive)
+	end
+	return out
+end
 
 local U: any = { open = false, chat = nil }
 local snap: any = nil
@@ -209,9 +242,12 @@ function M.meter(): any?
 		return nil
 	end
 	local m = if (screen_width() or NARROW_BELOW) < NARROW_BELOW then NARROW else ROOMY
-	-- The chart's measures are the bars too, and storage after them.
+	-- Four plain bars, then the two split bars: disk I/O, storage. A Loadmon
+	-- that does not split disk I/O leaves it one plain bar.
 	local wide = m.bar * STORAGE_WIDER
-	local bars = #LINES * (m.bar + m.gap) + wide
+	local external_io = snap.metrics.disk_io_external
+	local split_io = external_io ~= nil and external_io >= -1
+	local bars = #PLAIN * (m.bar + m.gap) + (if split_io then wide else m.bar) + m.gap + wide
 	local width = math.max(bars, CAPTION_WIDTH) + 2 * EDGE
 	local x = (width - bars) / 2
 	local from = x
@@ -225,7 +261,7 @@ function M.meter(): any?
 	local function paint(colour: string): string
 		return if old then colour .. STALE_ALPHA else colour
 	end
-	for _, bar in LINES do
+	local function plain(bar: any)
 		table.insert(ops, { op = "rect", x = x, y = BAR_TOP, w = m.bar, h = BAR_HEIGHT, r = 1.5, fill = TRACK })
 		local v = snap.metrics[bar.metric]
 		local h = height_of(v)
@@ -235,22 +271,35 @@ function M.meter(): any?
 		table.insert(said, bar.name .. " " .. percent(v))
 		x += m.bar + m.gap
 	end
-	-- Storage: one bar in two halves, no line between them. A half with no
-	-- reading (no external volume mounted) is only a faint track.
-	local half = wide / 2
-	local drives: { string } = {}
-	for side, drive in STORAGE do
-		local v = snap.metrics[drive.metric]
-		local at = x + (side - 1) * half
-		local there = v ~= nil and v >= 0
-		table.insert(ops, half_op(side, at, BAR_TOP, half, BAR_HEIGHT, if there then TRACK else TRACK_ABSENT))
-		local h = height_of(v)
-		if h then
-			table.insert(ops, half_op(side, at, BAR_TOP + BAR_HEIGHT - h, half, h, paint(drive.colour)))
+	-- One bar in two halves, no line between them. A half with no reading (no
+	-- external volume or disk mounted) is only a faint track. Returns what is
+	-- said of it: "84% internal, none external".
+	local function split(drives: { any }): string
+		local half = wide / 2
+		local told: { string } = {}
+		for side, drive in drives do
+			local v = snap.metrics[drive.metric]
+			local at = x + (side - 1) * half
+			local there = v ~= nil and v >= 0
+			table.insert(ops, half_op(side, at, BAR_TOP, half, BAR_HEIGHT, if there then TRACK else TRACK_ABSENT))
+			local h = height_of(v)
+			if h then
+				table.insert(ops, half_op(side, at, BAR_TOP + BAR_HEIGHT - h, half, h, paint(drive.colour)))
+			end
+			table.insert(told, (if there then percent(v) else "none") .. " " .. drive.said)
 		end
-		table.insert(drives, (if there then percent(v) else "none") .. " " .. drive.said)
+		x += wide + m.gap
+		return table.concat(told, ", ")
 	end
-	table.insert(said, "Storage " .. table.concat(drives, ", "))
+	for _, bar in PLAIN do
+		plain(bar)
+	end
+	if split_io then
+		table.insert(said, "Disk I/O " .. split(DISK_IO))
+	else
+		plain(BARS[5])
+	end
+	table.insert(said, "Storage " .. split(STORAGE))
 	-- As the menu bar does when its daemon is silent: a slash across the bars.
 	if snap.problem ~= "" then
 		table.insert(ops, { op = "line", x1 = from, y1 = BAR_TOP + BAR_HEIGHT, x2 = from + bars, y2 = BAR_TOP, stroke = INK, width = 1.5 })
@@ -275,8 +324,12 @@ end
 -- finer one before it does not reach. nil when the service holds no history
 -- table (a service from before the chart).
 local function samples(): { any }?
-	local rows = query([[SELECT start, seconds, cpu, gpu, net, disk_io, mem FROM machine_sample
-		WHERE machine = ? ORDER BY seconds, start]], { snap.machine })
+	-- A service from before storage was kept answers only the second query: the
+	-- legend then says which series have no line.
+	local rows = query([[SELECT start, seconds, cpu, gpu, net, disk_io, mem, disk_io_external, storage_internal, storage_external
+		FROM machine_sample WHERE machine = ? ORDER BY seconds, start]], { snap.machine })
+		or query([[SELECT start, seconds, cpu, gpu, net, disk_io, mem FROM machine_sample
+			WHERE machine = ? ORDER BY seconds, start]], { snap.machine })
 	if not rows then
 		return nil
 	end
@@ -316,14 +369,19 @@ local function fraction(age: number): number
 	return 1 - math.log(a / RECENT) / math.log(DISTANT / RECENT)
 end
 
--- The points of the lines, one per column of the plot that holds anything, in
--- runs broken where an interval is missing (the Mac asleep, say).
-local function runs(list: { any }, now: number, columns: number): { { any } }
+-- The points of one line, one per column of the plot that holds anything, in
+-- runs broken where an interval is missing (the Mac asleep, say, or a drive
+-- away, -1).
+local function runs(list: { any }, now: number, columns: number, metric: string): { { any } }
 	local out: { { any } } = {}
 	local run: { any } = {}
 	local point: any = nil
 	local last: any = nil
 	for _, s in list do
+		local v = s[metric]
+		if type(v) ~= "number" or v < 0 then
+			continue
+		end
 		local x = fraction(now - (s.start + s.seconds / 2))
 		local column = math.min(columns - 1, math.floor(x * columns))
 		if last and s.start - (last.start + last.seconds) > math.max(s.seconds, last.seconds) / 2 then
@@ -331,30 +389,30 @@ local function runs(list: { any }, now: number, columns: number): { { any } }
 			run, point = {}, nil
 		end
 		if not point or point.column ~= column then
-			point = { column = column, weight = 0, x = 0, cpu = 0, gpu = 0, net = 0, disk_io = 0, mem = 0 }
+			point = { column = column, weight = 0, x = 0, value = 0 }
 			table.insert(run, point)
 		end
 		point.weight += s.seconds
 		point.x += x * s.seconds
-		for _, line in LINES do
-			point[line.metric] += s[line.metric] * s.seconds
-		end
+		point.value += v * s.seconds
 		last = s
 	end
-	table.insert(out, run)
+	if #run > 0 then
+		table.insert(out, run)
+	end
 	return out
 end
 
 -- A line's height at each point of a run, eased with its neighbours (as
 -- Loadmon smooths its graph): at this size every single column's swing would
 -- only be noise.
-local function eased(run: { any }, metric: string): { number }
+local function eased(run: { any }): { number }
 	local out: { number } = {}
 	for k, p in run do
-		local sum, weight = 2 * p[metric] / p.weight, 2
+		local sum, weight = 2 * p.value / p.weight, 2
 		for _, near in { run[k - 1] or false, run[k + 1] or false } do
 			if near then
-				sum += near[metric] / near.weight
+				sum += near.value / near.weight
 				weight += 1
 			end
 		end
@@ -363,24 +421,12 @@ local function eased(run: { any }, metric: string): { number }
 	return out
 end
 
-local function draw_chart(list: { any }, width: number, now: number): any
+-- The chart, and the metrics it has a line for.
+local function draw_chart(list: { any }, lines: { any }, width: number, now: number): (any, { [string]: boolean })
 	local ops: { any } = {}
 	local said: { string } = {}
-	local x = 0
-	for _, line in LINES do
-		local wide = (utf8.len(line.name) or #line.name) * 11 * 0.56
-		if host.measure_text then
-			local m = host.measure_text(line.name, { size = 11, font = theme.text_font })
-			if type(m) == "table" and type(m.width) == "number" then
-				wide = m.width
-			end
-		end
-		table.insert(ops, { op = "rect", x = x, y = LEGEND_HEIGHT / 2 - 4, w = 8, h = 8, r = 2, fill = line.colour })
-		table.insert(ops, { op = "text", text = line.name, x = x + 12, y = 0, w = wide + 4, h = LEGEND_HEIGHT, size = 11, font = theme.text_font, color = INK, align = "left", valign = "center" })
-		x += 12 + wide + 14
-		table.insert(said, line.name)
-	end
-	local left, top = GUTTER, LEGEND_HEIGHT + 4
+	local drawn: { [string]: boolean } = {}
+	local left, top = GUTTER, PLOT_TOP
 	local w, h = width - GUTTER - 2, CHART_HEIGHT - top - AXIS_HEIGHT
 	for _, mark in { 0, 50, 100 } do
 		local y = top + h - h * mark / 100
@@ -396,13 +442,24 @@ local function draw_chart(list: { any }, width: number, now: number): any
 	if #list == 0 then
 		table.insert(ops, { op = "text", text = "No history yet", x = left, y = top, w = w, h = h, size = 12, font = theme.text_font, color = MUTED, align = "center", valign = "center" })
 	end
-	local found = runs(list, now, math.max(1, math.floor(w / COLUMN_POINTS)))
-	-- Back to front, so CPU ends on top.
-	for i = #LINES, 1, -1 do
-		local line = LINES[i]
-		for _, run in found do
+	local columns = math.max(1, math.floor(w / COLUMN_POINTS))
+	-- The activity lines back to front, so CPU ends on top of them; then the
+	-- slow storage lines, wider, over those, where nothing hides them.
+	local order: { any } = {}
+	for i = #lines, 1, -1 do
+		if not lines[i].free then
+			table.insert(order, lines[i])
+		end
+	end
+	for _, line in lines do
+		if line.free then
+			table.insert(order, line)
+		end
+	end
+	for _, line in order do
+		for _, run in runs(list, now, columns, line.metric) do
 			local d: { any } = {}
-			local values = eased(run, line.metric)
+			local values = eased(run)
 			for k, p in run do
 				local px = left + w * p.x / p.weight
 				local py = top + h - h * values[k] / 100
@@ -416,25 +473,37 @@ local function draw_chart(list: { any }, width: number, now: number): any
 				end
 			end
 			if #d >= 6 then
-				table.insert(ops, { op = "path", d = d, stroke = line.colour, width = 1.3, join = "round", cap = "round" })
+				table.insert(ops, { op = "path", d = d, stroke = line.colour, width = if line.free then 1.3 * STORAGE_WIDER else 1.3, join = "round", cap = "round" })
+				drawn[line.metric] = true
 			end
 		end
 	end
+	for _, line in lines do
+		if drawn[line.metric] then
+			table.insert(said, line.name)
+		end
+	end
 	return { type = "drawing", id = "machine.history", width = width, height = CHART_HEIGHT, ops = ops,
-		label = "The Mac's last week: " .. table.concat(said, ", ") }
+		label = "The Mac's last week: " .. table.concat(said, ", ") }, drawn
 end
 
 local chart_cache: any = {}
 
 -- Drawn again when the rows move on or the clock moves a minute, not at
--- every build.
-local function chart(width: number): any?
-	local key = snap.machine .. "|" .. tostring(snap.revision) .. "|" .. tostring(width) .. "|" .. tostring(math.floor(clock.wall() / 60))
+-- every build. The second result is the metrics with a line, nil while there
+-- is no history at all (the chart then says so itself).
+local function chart(width: number, lines: { any }): (any?, { [string]: boolean }?)
+	local key = snap.machine .. "|" .. tostring(snap.revision) .. "|" .. tostring(width) .. "|" .. tostring(#lines) .. "|" .. tostring(math.floor(clock.wall() / 60))
 	if chart_cache.key ~= key then
 		local list = samples()
-		chart_cache = { key = key, value = if list then draw_chart(list, width, axis_now(list)) else nil }
+		local value: any, drawn: any = nil, nil
+		if list then
+			local made, has = draw_chart(list, lines, width, axis_now(list))
+			value, drawn = made, if #list > 0 then has else nil
+		end
+		chart_cache = { key = key, value = value, drawn = drawn }
 	end
-	return chart_cache.value
+	return chart_cache.value, chart_cache.drawn
 end
 
 -- MARK: The panel
@@ -443,8 +512,23 @@ local function text(value: string, font: string?, colour: string?, id: string?):
 	return { type = "text", id = id, text = value, font = font or "subheadline", color = colour or INK, align = "leading", max_width = "infinity" }
 end
 
+-- The panel's scroll, to intoview.luau, and the headings a link can name
+-- (`mac/top-cpu`): each by a short key, its id and its words.
+local SCROLL = "machine"
+local TOP = "machine.top"
+local MARK = "#2563EB26"
+local PARTS = {
+	{ key = "now", id = "machine.now", title = "Now" },
+	{ key = "top-cpu", id = "machine.cpuTitle", title = "Top CPU" },
+	{ key = "top-disk-writes", id = "machine.writeTitle", title = "Top disk writes" },
+	{ key = "incidents", id = "machine.incidents", title = "Open incidents" },
+}
+
+-- A heading a link named is tinted for a moment.
 local function heading(value: string, id: string): any
-	return { type = "text", id = id, text = value, font = "headline", color = INK, align = "leading", max_width = "infinity", padding = { 8, 0, 0, 0 } }
+	local lit = intoview.lit(SCROLL, id)
+	return { type = "text", id = id, text = value, font = "headline", color = INK, align = "leading", max_width = "infinity",
+		padding = if lit then { 8, 8, 4, 8 } else { 8, 0, 0, 0 }, background = if lit then MARK else nil, corner = if lit then 8 else nil }
 end
 
 -- A name that wraps as far as it needs, and its amount beside it.
@@ -552,36 +636,75 @@ local function keyed(id: string, metric: string, colour: string, name: string, a
 	}
 end
 
-local function panel_rows(width: number): { any }
+-- A series' name in the legend and what it reads now.
+local function reading(line: any): (string, string)
 	local m = snap.metrics
+	local v = m[line.metric]
+	if line.free then
+		local free = m[line.free]
+		if line.metric == "storage_external" and (v == nil or v < 0) then
+			return line.name, "not mounted"
+		end
+		return line.name, (if free and free >= 0 then tostring(math.floor(free)) .. " GiB free · " else "") .. percent(if v and v >= 0 then v else nil)
+	end
+	if line.metric == "mem" then
+		local pressure = m.mem_pressure or 1
+		return "Memory, pressure " .. (if pressure >= 4 then "critical" elseif pressure >= 2 then "high" else "normal"), percent(v)
+	elseif line.metric == "disk_io_external" and (v == nil or v < 0) then
+		return line.name, "not mounted"
+	end
+	return line.name, percent(v)
+end
+
+-- The legend: every series of the chart with its key and reading, two to a
+-- row where the panel is wide enough.
+local function legend(add: (any) -> (), lines: { any }, drawn: { [string]: boolean }?, width: number)
+	local across = if width >= TWO_COLUMNS_FROM then 2 else 1
+	local held: { any } = {}
+	local about_internal = false
+	for i, line in lines do
+		local name, amount = reading(line)
+		local id = (if line.free then "machine." else "machine.bar.") .. line.metric
+		local entry = keyed(id, line.metric, line.colour, name, amount)
+		if drawn and not drawn[line.metric] then
+			entry = { type = "vstack", id = id .. ".entry", spacing = 0, align = "leading", max_width = "infinity",
+				children = { entry, text("No line: no history for it.", "caption", MUTED, id .. ".noline") } }
+		end
+		table.insert(held, entry)
+		about_internal = about_internal or line.metric == "storage_internal"
+		if #held == across or i == #lines then
+			if across == 1 then
+				add(entry)
+			else
+				if #held < across then
+					table.insert(held, { type = "vstack", max_width = "infinity", children = {} })
+				end
+				add({ type = "hstack", id = "machine.legend." .. line.metric, spacing = 24, align = "top", max_width = "infinity", children = held })
+			end
+			held = {}
+			-- Filling is said under the drive it is about; not filling is no news.
+			local hours = snap.metrics.disk_hours_to_full
+			if about_internal and hours and hours >= 0 then
+				add(text("Internal " .. horizon(hours) .. ".", "caption", MUTED, "machine.horizon"))
+			end
+			about_internal = false
+		end
+	end
+end
+
+local function panel_rows(width: number): { any }
 	local rows: { any } = {}
 	local function add(node: any)
 		table.insert(rows, node)
 	end
-	local history = chart(width)
+	local ext = snap.metrics.disk_io_external
+	local lines = series(ext ~= nil and ext >= -1)
+	local history, drawn = chart(width, lines)
 	if history then
 		add(history)
 	end
 	add(heading("Now", "machine.now"))
-	local pressure = m.mem_pressure or 1
-	for _, bar in BARS do
-		local name = bar.name
-		if bar.metric == "mem" then
-			name = "Memory, pressure " .. (if pressure >= 4 then "critical" elseif pressure >= 2 then "high" else "normal")
-		end
-		add(keyed("machine.bar." .. bar.metric, bar.metric, bar.colour, name, percent(m[bar.metric])))
-	end
-	for _, drive in STORAGE do
-		local used, free = m[drive.metric], m[drive.free]
-		local amount = if drive.metric == "storage_external" and (used == nil or used < 0) then "not mounted"
-			else (if free and free >= 0 then tostring(math.floor(free)) .. " GiB free · " else "") .. percent(if used and used >= 0 then used else nil)
-		add(keyed("machine." .. drive.metric, drive.metric, drive.colour, drive.name, amount))
-		-- Filling is said under the drive it is about; not filling is no news.
-		local hours = m.disk_hours_to_full
-		if drive.metric == "storage_internal" and hours and hours >= 0 then
-			add(text("Internal " .. horizon(hours) .. ".", "caption", MUTED, "machine.horizon"))
-		end
-	end
+	legend(add, lines, drawn, width)
 	add(heading("Top CPU, last 10 min", "machine.cpuTitle"))
 	for _, node in top("cpu_cores", cores, "machine.cpu") do
 		add(node)
@@ -618,6 +741,12 @@ function M.overlay(sheet_width: number?): any?
 	local words, colour = standing()
 	local across = if sheet_width and sheet_width > 0 then sheet_width else screen_width()
 	local inner = if across then math.max(240, math.floor(across - 2 * SCRIM_MARGIN - 2 * CARD_PADDING)) else FALLBACK_WIDTH
+	-- The rows are the scroll's own, so that a heading can be scrolled to.
+	local rows = panel_rows(inner)
+	local reveal, token = intoview.reveal(SCROLL)
+	if reveal == TOP then
+		reveal = rows[1].id
+	end
 	return {
 		type = "zstack",
 		id = "machine.dismiss",
@@ -657,7 +786,11 @@ function M.overlay(sheet_width: number?): any?
 						spacing = 6,
 						max_width = "infinity",
 						max_height = "infinity",
-						children = { { type = "vstack", spacing = 6, max_width = "infinity", padding = { 0, 0, CARD_PADDING, 0 }, children = panel_rows(inner) } },
+						padding = { 0, 0, CARD_PADDING, 0 },
+						-- A link to the panel or to one of its headings (M.show).
+						reveal = reveal,
+						reveal_token = token,
+						children = rows,
 					},
 				},
 			},
@@ -676,6 +809,39 @@ function M.action(id: string): boolean
 	end
 	redraw()
 	return true
+end
+
+-- A link named the Mac's status (targets.luau): the panel comes up, from its
+-- top, or at one of its headings (a key of M.parts), which is scrolled to and
+-- tinted for a moment. False while the Mac has said nothing of itself, or
+-- for a heading there is none of.
+function M.show(part: string?): boolean
+	if snap == nil then
+		return false
+	end
+	local row = TOP
+	if part ~= nil then
+		row = ""
+		for _, p in PARTS do
+			if p.key == part then row = p.id end
+		end
+		if row == "" then
+			return false
+		end
+	end
+	U.open = true
+	intoview.ask(SCROLL, row, part == nil)
+	redraw()
+	return true
+end
+
+-- The headings a link can name: {key, title}.
+function M.parts(): { any }
+	return PARTS
+end
+
+function M.available(): boolean
+	return snap ~= nil
 end
 
 overlay.layer({

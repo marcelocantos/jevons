@@ -108,6 +108,8 @@ func (s *labStream) hear(pcm []byte) (voice.Result, error) {
 	}
 	if r.Changed {
 		r.FinalTokens = []voice.Token{{Text: r.Final}}
+		// Like Soniox, how much of the audio the final words cover: up to here.
+		r.FinalHeard = r.Heard
 	}
 	return r, nil
 }
@@ -217,7 +219,7 @@ func (l *session) RecordVoice(root, origin string) {
 	defer l.mu.Unlock()
 	h := &labHearing{dir: root}
 	l.hearing = h
-	l.live = &Server{registry: Registry{Root: root}, config: Config{Thread: labThread, Soniox: "lab", DailySeconds: 6000},
+	l.live = &Server{registry: Registry{Root: root}, config: Config{Thread: labThread, Soniox: "lab"},
 		recognizer: h, granter: labGranter{url: origin + "/lab/provider/record"}}
 	l.storeBrief()
 }

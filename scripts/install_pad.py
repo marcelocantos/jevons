@@ -40,16 +40,18 @@ import subprocess
 import sys
 import zipfile
 
-from install_service import wait_for_dictation
+from build_number import apple_version, build_number
+from install_service import InstallRefused, live_checkout, wait_for_dictation
 from datetime import datetime
 from pathlib import Path
 
 # URLs a build embeds that are not the service it talks to. The live location
 # family host is in the Android binary (LiveLocation.FAMILY_ORIGIN); it is
 # where sealed positions go, not the Jevons service the pad syncs with.
-# Play services embeds plus.google.com in the same binary.
+# Play services embeds plus.google.com in the same binary. The Firebase messaging client (closed-app wake,
+# docs/design/wake.md) embeds firebase.google.com and issuetracker.google.com in its error messages.
 VENDOR_HOSTS = ("schemas.android.com", "googleapis.com", "plus.google.com", "jetbrains.com", "example.com", "w3.org",
-                "share-relay.open-share-host.workers.dev")
+                "share-relay.open-share-host.workers.dev", "firebase.google.com", "issuetracker.google.com")
 ORIGIN_IN_BYTES = re.compile(
     rb"https://[A-Za-z0-9][A-Za-z0-9.-]*(?::[1-9][0-9]{0,4})?|http://127\.0\.0\.1:[1-9][0-9]{0,4}")
 PLIST = Path.home() / "Library/LaunchAgents/com.canticode.jevons-standalone.plist"
@@ -91,6 +93,12 @@ def baked_origin(path: Path) -> str:
         if not isinstance(origin, str) or not origin.startswith("https://") or "$(" in origin:
             raise SystemExit(f"{path.name} has no baked JevonsOrigin")
         found = [origin]
+        # The notification extension sends the pad's token to its own baked origin: it must be
+        # the app's, or the token would go somewhere else.
+        for appex in sorted((path / "PlugIns").glob("*.appex")):
+            other = plistlib.loads((appex / "Info.plist").read_bytes()).get("JevonsOrigin")
+            if other != origin:
+                raise SystemExit(f"{path.name}'s {appex.name} bakes {other!r}, not the app's {origin}")
     else:
         raise SystemExit(f"{path} is not an .apk file or an .app bundle")
     if len(found) != 1:
@@ -288,21 +296,19 @@ IOS_STAGE = Path.home() / ".jevons/builds/ios"
 IOS_STAGED = IOS_STAGE / "Jevons.app"
 
 
-def live_head():
-    """The full revision and first-parent count of a clean jevons/live checkout."""
+def live_head(expected=None):
+    """The full revision and build number of a clean checkout of jevons/live's head.
+
+    With `expected`, a commit someone decided to install: refused when it is not that one.
+    """
     root = Path(__file__).resolve().parents[1]
-
-    def git(*args):
-        return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
-
-    if git("branch", "--show-current") != "jevons/live" or git("status", "--porcelain"):
-        raise SystemExit("install only from a clean jevons/live checkout")
-    return git("rev-parse", "HEAD"), int(git("rev-list", "--first-parent", "--count", "HEAD"))
-
-
-def ios_build_number(count):
-    """CFBundleVersion as ios/project.yml derives it from the first-parent count."""
-    return f"{1 + count // 10000}.{count // 100 % 100}.{count % 100}"
+    try:
+        head = live_checkout(root)
+    except InstallRefused as refused:
+        raise SystemExit(f"install only from a clean jevons/live checkout: {refused}") from None
+    if expected and head != expected:
+        raise SystemExit(f"this checkout is at {head[:9]}, not {expected[:9]}, the commit to install")
+    return head, build_number(root)
 
 
 def require_live_build(build, head=None):
@@ -329,7 +335,7 @@ def require_live_build(build, head=None):
     if info.get("JevonsAppCommit") != head:
         raise SystemExit(f"{build.name} was built from {str(info.get('JevonsAppCommit'))[:9]}, "
                          f"not the live head {rev}")
-    version = ios_build_number(count)
+    version = apple_version(count)
     if info.get("CFBundleVersion") != version:
         raise SystemExit(f"{build.name} is version {info.get('CFBundleVersion')}, "
                          f"the live head is {version}")

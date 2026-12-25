@@ -71,6 +71,9 @@ class Upgrade:
     """What both platforms do, over the composer journey's way of driving each."""
 
     topic = "Lunch"
+    # The sync whose refusal shows the app has met the outage. A journey that writes no message
+    # in the outage has no chat sync to wait for, and names the device's instead.
+    gone = "/v1/pipe/chat"
 
     def replace_service(self, version):
         """The other version's lab in this one's place, with the pairing it had.
@@ -84,7 +87,7 @@ class Upgrade:
             made = json.load(reply)
         held, self.proxy.offline, before = self.proxy.offline, ("/v1/",), len(self.proxy.seen)
         self.until("the app finds the service gone", lambda: any(
-            path == "/v1/pipe/chat" and status == 503 for _, path, _, status in self.proxy.seen[before:]))
+            path.startswith(self.gone) and status == 503 for _, path, _, status in self.proxy.seen[before:]))
         self.lab.terminate()
         self.lab.wait()
         home = self.folder / "lab"

@@ -36,7 +36,7 @@ final class VoiceModel implements AutoCloseable {
     embedding = new Interpreter(asset(context, EMBEDDING), options);
   }
 
-  private static ByteBuffer asset(Context context, String name) throws IOException {
+  static ByteBuffer asset(Context context, String name) throws IOException {
     try (InputStream in = context.getAssets().open(name)) {
       ByteArrayOutputStream all = new ByteArrayOutputStream();
       byte[] chunk = new byte[65536];

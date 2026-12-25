@@ -13,13 +13,10 @@ def gitOutput = { List<String> args ->
 def gitCommit = (gitOutput(['rev-parse', '--short=9', 'HEAD']) ?: 'unknown') +
     (gitOutput(['status', '--porcelain', '--untracked-files=no']) ? '-dirty' : '')
 
-if (gitOutput(['rev-parse', '--is-shallow-repository']) != 'false')
-    throw new GradleException('A full Git checkout is required to derive the Jevons build number')
-// The first parent is the previous integration commit, including at a merge.
-def firstParentCount = gitOutput(['rev-list', '--first-parent', '--count', 'HEAD'])
-if (!firstParentCount.isInteger() || firstParentCount.toInteger() < 1 || firstParentCount.toInteger() > 2_100_000_000)
-    throw new GradleException('Cannot derive a valid Jevons versionCode from the first-parent history of HEAD')
-def buildNumber = firstParentCount.toInteger()
+// scripts/build_number.py is the one definition of the build number, for both platforms.
+def buildNumber = providers.exec {
+    commandLine '/usr/bin/python3', '-I', '-B', rootProject.file('../scripts/build_number.py').path
+}.standardOutput.asText.get().trim().toInteger()
 
 def labOrigin = providers.gradleProperty('labOrigin').orNull
 def lab = labOrigin != null
@@ -62,8 +59,41 @@ def mapsKey = tasks.register("mapsKey") {
     }
 }
 
+// Closed-app wake (SyncWake, docs/design/wake.md): the Firebase client's identity, from the
+// login Keychain, as generated string resources that Firebase's own start-up reads. Never in
+// the checkout. A shipping build needs it; a lab build has it only with -PlabWake, and any
+// other build has none, so SyncWake.available() is false and nothing registers.
+def firebaseRes = layout.buildDirectory.dir("generated/firebase/res")
+def labWake = lab && providers.gradleProperty('labWake').isPresent()
+def firebaseConfig = tasks.register("firebaseConfig") {
+    outputs.dir(firebaseRes)
+    outputs.upToDateWhen { false }
+    doLast {
+        def strings = ''
+        def testing = gradle.startParameter.taskNames.any { it.toLowerCase().contains("test") }
+        if (!testing && ((!lab && origin != 'https://verify.jevons.invalid') || labWake)) {
+            def read = new ProcessBuilder('/usr/bin/security', 'find-generic-password',
+                '-a', System.getenv('JEVONS_MAPS_ACCOUNT') ?: 'jevons', '-s', 'jevons-firebase-android', '-w').start()
+            def text = read.inputStream.text.trim()
+            if (read.waitFor() != 0 || text.isEmpty())
+                throw new GradleException('Firebase client config missing from the login Keychain (jevons-firebase-android)')
+            def c = new groovy.json.JsonSlurper().parseText(new String(text.decodeBase64(), 'UTF-8'))
+            if (!(c.app_id ==~ /1:[0-9]+:android:[0-9a-f]+/) || !(c.api_key ==~ /AIza[A-Za-z0-9_-]{35}/) ||
+                    !(c.sender_id ==~ /[0-9]+/) || !(c.project_id ==~ /[a-z][a-z0-9-]+/))
+                throw new GradleException('Firebase client config in the login Keychain is malformed')
+            def item = { name, value -> '<string name="' + name + '" translatable="false">' + value + '</string>' }
+            strings = item('google_app_id', c.app_id) + item('google_api_key', c.api_key) +
+                item('gcm_defaultSenderId', c.sender_id) + item('project_id', c.project_id)
+        }
+        def target = firebaseRes.get().file("values/firebase.xml").asFile
+        target.parentFile.mkdirs()
+        target.text = '<resources>' + strings + '</resources>'
+    }
+}
+
 android {
     sourceSets.main.res.srcDir mapsRes.get().asFile
+    sourceSets.main.res.srcDir firebaseRes.get().asFile
     // The signed app supplies the Luau pairing UI before the first authenticated sync.
     sourceSets.main.assets.srcDir '../../internal/padmod/bundle'
     namespace 'com.canticode.jevons'
@@ -101,12 +131,14 @@ android {
     }
 }
 
-tasks.named('preBuild').configure { dependsOn mapsKey }
+tasks.named('preBuild').configure { dependsOn mapsKey, firebaseConfig }
 
 dependencies {
     implementation 'com.google.android.gms:play-services-location:21.3.0'
     implementation 'com.google.android.gms:play-services-maps:20.1.0'
     implementation 'androidx.core:core:1.15.0'
+    // Closed-app wake only (SyncWake): a data message that says "sync".
+    implementation 'com.google.firebase:firebase-messaging:25.0.1'
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     // Fold posture and hinge bounds (host.screen().fold, 🎯T157).
     implementation 'androidx.window:window:1.3.0'

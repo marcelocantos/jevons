@@ -10,11 +10,12 @@ import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.*;
 
-/** One writer for pad-owned facts and diagnostics. The journal can retire a
- * line after a durable local commit, even if the daemon is offline. */
-final class DeviceSync implements AutoCloseable {
+/** One writer for pad-owned facts and diagnostics. A log line or an exit report is written here
+ * first, into pad_log (PadLog), and sqlpipe carries it to the daemon when it can: a line
+ * committed before the daemon is reached is not lost with the process. */
+final class DeviceSync implements AutoCloseable, HostLog.Sink {
   static { System.loadLibrary("jevons_sqlpipe"); }
-  private static final String DDL = """
+  static final String DDL = """
       CREATE TABLE IF NOT EXISTS pad_state (
         pk INTEGER PRIMARY KEY,
         pad_id TEXT NOT NULL,
@@ -23,22 +24,48 @@ final class DeviceSync implements AutoCloseable {
         at INTEGER NOT NULL,
         UNIQUE (pad_id, key)
       );
-
-      CREATE TABLE IF NOT EXISTS pad_log (
-        pk INTEGER PRIMARY KEY,
-        at INTEGER NOT NULL,
-        source TEXT NOT NULL,
-        line TEXT NOT NULL
-      );
-      """;
-  private static final int KEEP = 2000, MAX_LINE = 64 * 1024, MAX_ROUNDS = 24;
+      """ + PadLog.DDL;
+  private static final int MAX_ROUNDS = 24;
+  /** Rows waiting for the writer: past this the oldest ordinary ones are dropped and counted. */
+  private static final int MAX_QUEUE = 2000;
+  /** How long a log-only change waits to be synced, so a burst of lines is one round. */
+  private static final long LOG_SYNC_MS = 1000;
   /** A wait worth a line in the log: a tenth of what a module's handler may take. */
   private static final int SLOW_MS = 25;
   static native long open(String path, String ddl) throws IOException;
   static native long openReader(String path) throws IOException;
+  /** DeviceSchema's: tables[i] is what statements[i] declares. True when the database changed. */
+  static native boolean declare(long db, String[] tables, String[] statements) throws IOException;
   static native byte[] messages(long db, byte[] message) throws IOException;
+  static native byte[] watchSubscribe(long db, String sql, String scope) throws IOException;
+  static native void watchUnsubscribe(long db, long id) throws IOException;
+  static native byte[] watchNotify(long db) throws IOException;
 
-  private final ScheduledExecutorService writer = Executors.newSingleThreadScheduledExecutor();
+  /** What a watch is told: the rows its query gives now, or null and why it cannot be watched. */
+  interface Watcher { void rows(List<Map<String, Object>> rows, String why); }
+  /** A module's subscription (host.device_watch). id is sqlpipe's for it on the open database. */
+  private static final class Watch {
+    final String sql;
+    final Watcher watcher;
+    long id = -1;
+    Watch(String sql, Watcher watcher) { this.sql = sql; this.watcher = watcher; }
+  }
+  /** By the token the module holds. The writer thread's, like the database. */
+  private final Map<Long, Watch> watches = new LinkedHashMap<>();
+  private final java.util.concurrent.atomic.AtomicLong watchTokens = new java.util.concurrent.atomic.AtomicLong();
+  /** The database handle the watches are subscribed on: a reopened database has none of them. */
+  private long watchedDb;
+
+  private volatile Thread writerThread;
+  private final ScheduledExecutorService writer = Executors.newSingleThreadScheduledExecutor(r -> {
+    Thread t = new Thread(r, "device-db");
+    writerThread = t;
+    return t;
+  });
+  /** Rows accepted from any thread and not yet committed, in order; and the count lost since the last row written. */
+  private final ArrayDeque<PadLog.Row> queue = new ArrayDeque<>();
+  private int lostRows;
+  private ScheduledFuture<?> lazySync;
   private final ExecutorService net = Executors.newSingleThreadExecutor();
   private final PipeClient pipe;
   private final String install;
@@ -62,6 +89,7 @@ final class DeviceSync implements AutoCloseable {
     Map<String,Object> app = map("platform", "android", "installation", install);
     app.putAll(session.exits.app());
     state("app", app);
+    HostLog.attach(this);
   }
 
   private void ensureOpen() throws IOException {
@@ -75,6 +103,7 @@ final class DeviceSync implements AutoCloseable {
       live = false; // before the open, which can fail: the next master starts with no changes to tell
       SqlReplica.close(db);
       db = 0;
+      watchedDb = 0; // its subscriptions went with it, whatever address the next one is given
       db = open(path, DDL);
     }
     opened = true;
@@ -135,8 +164,10 @@ final class DeviceSync implements AutoCloseable {
     live = false;
     SqlReplica.close(db);
     db = 0;
+    watchedDb = 0; // its subscriptions went with it, whatever address the next one is given
     ensureOpen();
     schedule();
+    resubscribe();
     return true;
   }
 
@@ -145,14 +176,94 @@ final class DeviceSync implements AutoCloseable {
     return onWriter(() -> {
       ensureOpen();
       SqlReplica.scope(db, "w" + tables);
+      int n;
       try {
-        int n = SqlReplica.exec(db, sql, args);
+        n = SqlReplica.exec(db, sql, args);
         if (n > 0) schedule();
-        return n;
       } finally {
         SqlReplica.scope(db, null);
       }
+      // Before the write's caller goes on: what watches the rows hears of it next.
+      if (n > 0) told();
+      return n;
     });
+  }
+
+  // MARK: Watches (host.device_watch)
+
+  /**
+   * Subscribes a module to a query over its own tables: the watcher is given the rows soon after,
+   * and again whenever a write through this database changes them, whoever made it. Never waits
+   * for the writer. Returns the token unwatch takes.
+   */
+  long watch(String sql, Watcher watcher) {
+    long token = watchTokens.incrementAndGet();
+    if (closed) return token;
+    writer.execute(() -> {
+      Watch w = new Watch(sql, watcher);
+      watches.put(token, w);
+      try {
+        ensureOpen();
+        resubscribe();
+        if (w.id < 0) subscribe(w);
+      } catch (IOException | RuntimeException e) {
+        watches.remove(token);
+        watcher.rows(null, String.valueOf(e.getMessage()));
+      }
+    });
+    return token;
+  }
+
+  void unwatch(long token) {
+    if (closed) return;
+    writer.execute(() -> {
+      Watch w = watches.remove(token);
+      if (w == null || w.id < 0 || db == 0 || db != watchedDb) return;
+      try { watchUnsubscribe(db, w.id); }
+      catch (IOException | RuntimeException e) { fault(e); }
+    });
+  }
+
+  /** On the writer: one subscription on the open database, and its rows to its watcher. */
+  private void subscribe(Watch w) throws IOException {
+    WatchRows.Result first = WatchRows.result(watchSubscribe(db, w.sql, "r" + tables));
+    watchedDb = db;
+    w.id = first.id();
+    w.watcher.rows(first.rows(), null);
+  }
+
+  /** On the writer: a database opened again (a bundle's new table) holds no subscription, so each
+   * is made again and its watcher given the rows as they stand. */
+  private void resubscribe() {
+    if (db == 0 || db == watchedDb) return;
+    watchedDb = db;
+    for (Iterator<Map.Entry<Long, Watch>> it = watches.entrySet().iterator(); it.hasNext();) {
+      Watch w = it.next().getValue();
+      w.id = -1;
+      try {
+        subscribe(w);
+      } catch (IOException | RuntimeException e) {
+        it.remove();
+        w.watcher.rows(null, String.valueOf(e.getMessage()));
+      }
+    }
+  }
+
+  /** On the writer, after a write: the watchers whose rows it changed are given them. */
+  private void told() {
+    if (watches.isEmpty() || db == 0) return;
+    try {
+      resubscribe();
+      WatchRows.Told told = WatchRows.told(watchNotify(db));
+      for (WatchRows.Result r : told.results())
+        for (Watch w : watches.values())
+          if (w.id == r.id()) w.watcher.rows(r.rows(), null);
+      for (String why : told.failures())
+        HostLog.e("DeviceSync", "a watched query failed: " + why);
+    } catch (IOException | RuntimeException e) {
+      // Not silent: the module's reads still go to the rows, and the next write tells again.
+      HostLog.e("DeviceSync", "the watches could not be told of a write: " + e.getMessage());
+    }
   }
 
   List<Map<String, Object>> runningBundle(String padID) {
@@ -176,7 +287,7 @@ final class DeviceSync implements AutoCloseable {
     return query(sql, args, "r" + tables);
   }
 
-  private List<Map<String, Object>> query(String sql, Object[] args, String scope) {
+  List<Map<String, Object>> query(String sql, Object[] args, String scope) {
     if (closed)
       throw new IllegalStateException("device database closed");
     try {
@@ -215,8 +326,10 @@ final class DeviceSync implements AutoCloseable {
         SqlReplica.exec(db, "ROLLBACK", null);
         throw failure;
       }
-      if (n > 0)
+      if (n > 0) {
         schedule(false);
+        told();
+      }
       return n > 0;
     });
   }
@@ -237,53 +350,102 @@ final class DeviceSync implements AutoCloseable {
               """, new Object[]{pipe.session.padID, key, data, System.currentTimeMillis()});
         }
         schedule();
+        told();
       } catch (IOException e) { fault(e); }
     });
   }
 
+  /** A fact the pad reports about itself (an event): written to pad_log at the time it happened. */
   void log(String source, Object item) {
-    if (closed) return;
-    writer.execute(() -> {
-      try { append(source, List.of(item)); }
-      catch (IOException e) { fault(e); }
-    });
+    long at = System.currentTimeMillis();
+    accept(new PadLog.Row(source, json(HostLog.redactValue(item)), at), 0);
   }
 
-  // Called only from the existing journal and exit workers, never the UI.
-  boolean importBatch(String source, List<Object> rows) {
+  /**
+   * HostLog's rows, and the platform's exit records: queued for the writer, which commits
+   * everything queued in one transaction. Waits up to waitMs for that, except on the writer
+   * itself (it commits what it has before it returns to its caller).
+   */
+  @Override public boolean accept(PadLog.Row row, long waitMs) {
     if (closed) return false;
-    try {
-      writer.submit(() -> { append(source, rows); return true; }).get();
+    synchronized (queue) {
+      queue.add(row);
+      if (queue.size() > MAX_QUEUE)
+        for (Iterator<PadLog.Row> it = queue.iterator(); it.hasNext() && queue.size() > MAX_QUEUE;) {
+          PadLog.Row old = it.next();
+          if (old.key() == null && old.committed() == null) { // an exit report is kept: the platform does not wait
+            it.remove();
+            lostRows++;
+          }
+        }
+    }
+    return commit(waitMs);
+  }
+
+  @Override public void flush(long waitMs) {
+    if (!closed) commit(waitMs);
+  }
+
+  private boolean commit(long waitMs) {
+    if (Thread.currentThread() == writerThread) {
+      writeQueued();
       return true;
+    }
+    try {
+      Future<?> done = writer.submit(this::writeQueued);
+      if (waitMs > 0)
+        done.get(waitMs, TimeUnit.MILLISECONDS);
+      return true;
+    } catch (RejectedExecutionException shutDown) {
+      return false;
+    } catch (TimeoutException | ExecutionException late) {
+      return true; // queued: the writer commits it when it can
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
-    } catch (ExecutionException | RejectedExecutionException e) { fault(e); }
-    return false;
+      return true;
+    }
   }
 
-  private void append(String source, List<Object> rows) throws IOException {
-    ensureOpen();
-    SqlReplica.exec(db, "BEGIN IMMEDIATE", null);
-    try {
-      for (Object item : rows) {
-        byte[] line = json(HostLog.redactValue(item)).getBytes(StandardCharsets.UTF_8);
-        if (line.length > MAX_LINE) {
-          line = json(map("level","warn","tag","pad_log","message","oversized diagnostic omitted"))
-              .getBytes(StandardCharsets.UTF_8);
-          item = null;
-        }
-        // Pass bytes for true UTF-8 (JNI strings use modified UTF-8).
-        SqlReplica.exec(db, "INSERT INTO pad_log (at,source,line) VALUES (?,?,CAST(? AS TEXT))",
-            new Object[]{System.currentTimeMillis(),item == null ? "host" : source,line});
-      }
-      SqlReplica.exec(db, "DELETE FROM pad_log WHERE pk <= (SELECT MAX(pk) FROM pad_log) - ?",
-          new Object[]{KEEP});
-      SqlReplica.exec(db, "COMMIT", null);
-    } catch (IOException | RuntimeException e) {
-      SqlReplica.exec(db, "ROLLBACK", null);
-      throw e;
+  /** On the writer: one transaction for everything queued. A failure leaves it queued for the next try. */
+  private void writeQueued() {
+    List<PadLog.Row> batch;
+    int lost;
+    synchronized (queue) {
+      if (queue.isEmpty()) return;
+      batch = new ArrayList<>(queue);
+      queue.clear();
+      lost = lostRows;
+      lostRows = 0;
     }
-    schedule();
+    try {
+      ensureOpen();
+      if (lost > 0)
+        batch.add(0, new PadLog.Row(PadLog.HOST, PadLog.hostLine(System.currentTimeMillis(), HostLog.WARN, "pad_log",
+            lost + " lines were dropped because the device database would not take them", null),
+            System.currentTimeMillis()));
+      PadLog.append(db, batch);
+    } catch (IOException | RuntimeException e) {
+      synchronized (queue) {
+        lostRows += lost;
+        for (int i = batch.size() - 1; i >= 0; i--)
+          queue.addFirst(batch.get(i));
+      }
+      fault(e);
+      return;
+    }
+    for (PadLog.Row row : batch)
+      if (row.committed() != null) row.committed().run();
+    schedule(false, LOG_SYNC_MS);
+    told(); // (also empties the watch's record of the lines just written)
+  }
+
+  /** host.logs(...): the host's own lines from pad_log, oldest first, after the row number given. */
+  List<Object> hostLines(long after, int limit) {
+    return onWriter(() -> {
+      ensureOpen();
+      writeQueued();
+      return PadLog.hostLines(db, after, limit);
+    });
   }
 
   void reconnect() {
@@ -300,10 +462,22 @@ final class DeviceSync implements AutoCloseable {
   private boolean needsChat, pullAfterSync;
   private void schedule() { schedule(true); }
   private void schedule(boolean affectsChat) {
+    schedule(affectsChat, 0);
+  }
+  /**
+   * A change to send. A burst of log lines waits the given time to be one round; any other change
+   * ends that wait and goes now (the owner's own writes never stand behind a log).
+   */
+  private void schedule(boolean affectsChat, long delayMs) {
     needsChat |= affectsChat;
     dirty = true;
-    if (!scheduled && !closed) {
+    if (closed) return;
+    if (!scheduled) {
       scheduled = true;
+      if (delayMs > 0) lazySync = writer.schedule(this::sync, delayMs, TimeUnit.MILLISECONDS);
+      else writer.execute(this::sync);
+    } else if (delayMs == 0 && lazySync != null && lazySync.cancel(false)) {
+      lazySync = null;
       writer.execute(this::sync);
     }
   }
@@ -411,10 +585,15 @@ final class DeviceSync implements AutoCloseable {
     HostLog.d("DeviceSync", e.toString());
   }
   @Override public void close() {
+    HostLog.detach(this); // from here lines wait in HostLog for the next session's database
     closed = true;
     if (reader != 0) SqlReplica.close(reader);
     reader = 0;
-    writer.execute(() -> { if (db!=0) SqlReplica.close(db); db=0; });
+    writer.execute(() -> {
+      writeQueued(); // what was accepted before the close is committed before the database is
+      if (db!=0) SqlReplica.close(db);
+      db=0;
+    });
     if (retryTask != null) retryTask.cancel(false);
     writer.shutdown();
     net.shutdown();

@@ -31,17 +31,33 @@ final class ApkUpdate {
   private static final long RESULT_MS = 120_000;
   private static final long BOOT_GRACE_MS = 45_000;
   private static final long MAX_BACKOFF_MS = 300_000;
+  // How long Android's confirmation may stay up before it is taken as dismissed.
+  private static final long APPROVAL_MS = 600_000;
+  // Back in front with a confirmation still pending: this long for Android to
+  // report that Back dismissed it, before it is put in front of the owner again.
+  private static final long REASK_MS = 1_500;
+  // Back from Android's confirmation reports the abort and returns to Jevons
+  // within this long of each other, in either order. An abort that Jevons does
+  // not come back from in this time was an app switch.
+  private static final long RESUME_MS = 3_000;
+  // A confirmation dismissed while Jevons was in front is offered again after
+  // these waits, the last one repeating. One dismissed while Jevons was behind
+  // (an app switch took it away) is not a refusal and waits for nothing.
+  private static final long[] REOFFER_MS = {120_000, 600_000, 1_800_000};
   private final PadSession pad;
   private final PackageInstaller installer;
   private Build wanted;
   private Call transfer;
   private Intent approval;
-  private int staged = -1, failures;
-  private long retryAt, installedAt;
+  private int staged = -1, failures, dismissals;
+  private boolean inCar;
+  private long retryAt, installedAt, dismissedAway;
   private String last = "", action = "", problem = "";
-  private boolean committing, reported;
+  private boolean committing, reported, asking, reasking;
   private final Runnable retry = this::follow;
   private final Runnable timeout = () -> failed("Android did not finish installing the update");
+  private final Runnable lapsed = this::dismissed;
+  private final Runnable again = this::askAgain;
 
   ApkUpdate(PadSession pad) {
     this.pad = pad;
@@ -85,25 +101,32 @@ final class ApkUpdate {
   }
 
   Map<String, Object> info() {
-    return map("action", action, "reason", problem, "reopen", reopen, "share_stopped", shareStopped);
+    // behind: the build served is newer than the one running. About (jevons.luau) says so
+    // only while something waits on the owner, and the new build, once running, has nothing to say.
+    return map("action", action, "reason", problem, "reopen", reopen, "share_stopped", shareStopped,
+        "behind", wanted != null && wanted.version > BuildConfig.VERSION_CODE,
+        "offered", wanted == null ? 0 : wanted.version, "version", BuildConfig.VERSION_CODE,
+        "name", BuildConfig.VERSION_NAME, "rev", BuildConfig.GIT_COMMIT);
   }
 
   void act() {
     pad.main.post(() -> {
-      if (pad.closed || pad.requests.activity == null || committing)
+      if (pad.closed || pad.requests.activity == null || committing || StepUp.showing())
         return;
       try {
         if (action.equals("grant")) {
           pad.requests.activity.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
               Uri.fromParts("package", pad.context.getPackageName(), null)));
         } else if (action.equals("confirm") && approval != null) {
+          // The owner reasking: car mode and a wait after a dismissal do not apply.
           follow();
-          if (approval != null && ready()) {
-            prepare();
+          if (approval != null && !committing && ready()) {
+            prepare(true);
             pad.requests.activity.startActivity(approval);
           }
-        } else if (action.equals("retry")) {
+        } else if (action.equals("retry") || action.equals("again")) {
           retryAt = 0;
+          dismissals = 0;
           follow();
         }
       } catch (Exception e) {
@@ -134,13 +157,18 @@ final class ApkUpdate {
     wanted = null;
     last = "";
     failures = 0;
+    dismissals = 0;
+    dismissedAway = 0;
     retryAt = 0;
     show("", "");
   }
 
   private void failed(String why) {
     pad.main.removeCallbacks(timeout);
-    committing = false;
+    pad.main.removeCallbacks(lapsed);
+    pad.main.removeCallbacks(again);
+    committing = asking = reasking = false;
+    pad.busyState.updating(0);
     pad.liveLocation.clearHandoff();
     abandon();
     failures++;
@@ -160,8 +188,34 @@ final class ApkUpdate {
 
   /** Re-evaluate on sync and on a change to microphone or activity state. */
   void follow() {
-    if (pad.closed || committing || pad.chatReplica == null || !pad.secrets.has("pad-token"))
+    if (pad.closed)
       return;
+    if (committing) {
+      // Android's confirmation is up or was left behind by an app switch,
+      // and no word has come. Back in front, the owner is owed it again.
+      if (asking && inFront() && !inCar && !reasking) {
+        reasking = true;
+        pad.main.postDelayed(again, REASK_MS);
+      }
+      return;
+    }
+    if (pad.chatReplica == null || !pad.secrets.has("pad-token"))
+      return;
+    if (dismissedAway != 0 && inFront()) {
+      long since = SystemClock.elapsedRealtime() - dismissedAway;
+      long at = dismissedAway;
+      dismissedAway = 0;
+      if (since < RESUME_MS) {
+        // Straight back in front of Jevons: that was Back from the confirmation, not an app switch.
+        long wait = nextWait();
+        retryAt = at + wait;
+        note("confirmation dismissed; offering again in " + wait / 1000 + " s");
+        show("again", "");
+        pad.main.removeCallbacks(retry);
+        pad.main.postDelayed(retry, Math.max(0, retryAt - SystemClock.elapsedRealtime()));
+        return;
+      }
+    }
     if (!reported) {
       try {
         installedAt =
@@ -213,8 +267,12 @@ final class ApkUpdate {
       }
       if (action.equals("grant"))
         show("", "");
-      if (transfer != null || SystemClock.elapsedRealtime() < retryAt || approval != null)
+      if (transfer != null || SystemClock.elapsedRealtime() < retryAt)
         return;
+      if (approval != null) {
+        offer();
+        return;
+      }
       // On the Android 17 Fold emulator an immediate install after boot
       // returned CONFIRM_INSTALL even with the grant. At 45 s it was silent.
       if (SystemClock.uptimeMillis() < BOOT_GRACE_MS) {
@@ -226,7 +284,7 @@ final class ApkUpdate {
       if (staged == -1) {
         fetch(wanted);
       } else if (ready()) {
-        prepare();
+        prepare(false);
         try (var session = installer.openSession(staged)) {
           Intent result = new Intent(pad.context, InstallResult.class).setAction(InstallResult.ACTION);
           // Carry one bit in the existing installer callback, never in
@@ -280,18 +338,122 @@ final class ApkUpdate {
     return true;
   }
 
-  private void prepare() {
+  private void prepare(boolean asking) {
     committing = true;
     pad.liveLocation.handoff(wanted.version);
-    note("installing");
+    note(asking ? "asking Android to confirm" : "installing");
     show("", "");
-    pad.main.postDelayed(timeout, RESULT_MS);
+    // A silent install answers within moments. A confirmation waits for a person.
+    this.asking = asking;
+    reasking = false;
+    if (asking) {
+      pad.main.postDelayed(lapsed, APPROVAL_MS);
+    } else {
+      // Say so where Spyder looks, before the commit: its standing order for this build
+      // must not install it a second time while Android is doing it (🎯T1541).
+      pad.busyState.updating(wanted.version);
+      pad.main.postDelayed(timeout, RESULT_MS);
+    }
+  }
+
+  private boolean inFront() {
+    return PadSession.ACTIVE.equals(pad.lifecycle) && pad.requests.activity != null;
+  }
+
+  /**
+   * Show Android's confirmation, but only to someone looking at Jevons. A
+   * confirmation opened while Jevons is behind is lost to the next app
+   * switch, and Android reports that as an abort. The card and the shade
+   * notice (jevons.luau) carry the ask until the owner is back. Not in car
+   * mode, where nothing is read or tapped.
+   */
+  private void offer() {
+    // Not over an approval's screen (StepUp.showing): it is asked when Jevons is next in front.
+    if (committing || approval == null || !inFront() || inCar || !ready() || StepUp.showing())
+      return;
+    Intent confirm = approval;
+    prepare(true);
+    // Not inside the lifecycle callback that brought Jevons to the front.
+    pad.main.post(() -> {
+      var activity = pad.requests.activity;
+      // An approval that came up since offer was asked: the installer waits, as a confirmation
+      // left behind does (follow asks again once Jevons is in front with nothing over it).
+      if (pad.closed || activity == null || !committing || approval != confirm || StepUp.showing())
+        return;
+      try {
+        activity.startActivity(confirm);
+      } catch (RuntimeException refused) {
+        failed("Android could not open the installer");
+      }
+    });
+  }
+
+  private void askAgain() {
+    reasking = false;
+    var activity = pad.requests.activity;
+    // Not over an approval's screen (StepUp.showing): follow asks again later.
+    if (pad.closed || !committing || !asking || approval == null || activity == null || !inFront() || inCar || StepUp.showing())
+      return;
+    note("asking Android to confirm again");
+    try {
+      activity.startActivity(approval);
+    } catch (RuntimeException refused) {
+      failed("Android could not open the installer");
+    }
+  }
+
+  private long nextWait() {
+    return REOFFER_MS[Math.min(dismissals++, REOFFER_MS.length - 1)];
+  }
+
+  /** The car-mode state (car.luau). Leaving it is a chance to offer what waited. */
+  void car(boolean on) {
+    if (inCar == on)
+      return;
+    inCar = on;
+    if (!on)
+      pad.main.post(this::follow);
+  }
+
+  /**
+   * The confirmation went away unanswered: a swipe to another app, Back, or
+   * nobody there. That is not a refusal. The owner's intent is that updates
+   * install, so it is offered again the next time Jevons is in front, with
+   * a growing wait when it was dismissed while in front, so it cannot nag.
+   * Meanwhile the "again" card says it is waiting and offers it now.
+   */
+  private void dismissed() {
+    pad.main.removeCallbacks(timeout);
+    pad.main.removeCallbacks(lapsed);
+    pad.main.removeCallbacks(again);
+    committing = asking = reasking = false;
+    pad.busyState.updating(0);
+    pad.liveLocation.clearHandoff();
+    abandon();
+    long wait = RESUME_MS;
+    if (inFront()) {
+      wait = nextWait();
+      note("confirmation dismissed; offering again in " + wait / 1000 + " s");
+      // The wait is long. A dismissed update stays on the owner's card, with a way to bring it back now.
+      show("again", "");
+    } else {
+      dismissedAway = SystemClock.elapsedRealtime();
+      note("confirmation dismissed while away; offering again");
+    }
+    retryAt = SystemClock.elapsedRealtime() + wait;
+    if (!inFront())
+      show("", "");
+    pad.main.removeCallbacks(retry);
+    pad.main.postDelayed(retry, wait);
   }
 
   void result(Intent intent) {
     if (intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1) != staged || staged < 0)
       return;
     pad.main.removeCallbacks(timeout);
+    pad.main.removeCallbacks(lapsed);
+    pad.main.removeCallbacks(again);
+    asking = reasking = false;
     int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
     if (status == PackageInstaller.STATUS_SUCCESS)
       return;
@@ -299,19 +461,17 @@ final class ApkUpdate {
       approval = intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent.class);
       if (approval != null) {
         committing = false;
+        pad.busyState.updating(0);
         pad.liveLocation.clearHandoff();
         note("Android requires confirmation");
         show("confirm", "");
+        // In front of the owner, ask now; behind, the card and the shade carry it.
+        pad.main.post(this::follow);
         return;
       }
     }
     if (status == PackageInstaller.STATUS_FAILURE_ABORTED) {
-      committing = false;
-      pad.liveLocation.clearHandoff();
-      abandon();
-      retryAt = Long.MAX_VALUE;
-      note("installation cancelled");
-      show("retry", "Installation cancelled");
+      dismissed();
       return;
     }
     failed(switch (status) {

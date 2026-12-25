@@ -1,0 +1,17 @@
+<!-- Copyright 2026 Marcelo Cantos; SPDX-License-Identifier: Apache-2.0 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/group_cell" android:layout_width="22dp" android:layout_height="match_parent"
+    android:orientation="vertical" android:gravity="center_horizontal">
+    <!-- Bracket under the pair: the feet mark the first and last bar, the name sits in it. -->
+    <LinearLayout android:id="@+id/group_bracket" android:layout_width="match_parent"
+        android:layout_height="7dp" android:layout_marginHorizontal="3dp" android:orientation="horizontal">
+        <FrameLayout android:layout_width="2dp" android:layout_height="match_parent" android:background="#ffffff" />
+        <FrameLayout android:layout_width="0dp" android:layout_height="2dp" android:layout_weight="1"
+            android:layout_gravity="bottom" android:background="#ffffff" />
+        <FrameLayout android:layout_width="2dp" android:layout_height="match_parent" android:background="#ffffff" />
+    </LinearLayout>
+    <TextView android:id="@+id/group_label" android:layout_width="match_parent"
+        android:layout_height="wrap_content" android:gravity="center" android:textColor="#ffffff"
+        android:textSize="12sp" android:textStyle="bold" android:includeFontPadding="false"
+        android:maxLines="1" android:ellipsize="end" />
+</LinearLayout>

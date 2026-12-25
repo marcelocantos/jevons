@@ -112,6 +112,21 @@ public final class ConversationServiceTest {
     assertTrue(unavailable(false, MODE_NORMAL, List.of(mine), false, DICTATION, WAKE));
   }
 
+  // The microphone kept open through hands-free, replies included (Mic), is this app's own
+  // recorder: the barge-in watch before it, taken for another app's, paused the conversation and
+  // cut the reply it was listening through (2026-12-22, the Fold, a second into every reply).
+  @Test public void theAppsOwnMicrophoneIsNotAnotherAppRecording() {
+    var watch = recorder(OTHER, MIC);
+    assertTrue(unavailable(false, MODE_NORMAL, List.of(watch), false, DICTATION, WAKE));
+    Mic.session = OTHER;
+    try {
+      assertFalse(unavailable(false, MODE_NORMAL, List.of(watch), false, DICTATION, WAKE));
+      assertTrue(unavailable(false, MODE_NORMAL, List.of(watch, recorder(OTHER + 1, MIC)), false, DICTATION, WAKE));
+    } finally {
+      Mic.session = -1;
+    }
+  }
+
   @Test public void platformRecognitionMayAccountForOnlyOneRecorder() {
     var recognizer = recorder(DICTATION, VOICE_RECOGNITION);
     assertFalse(unavailable(false, MODE_NORMAL, List.of(recognizer), true, -1, -1));

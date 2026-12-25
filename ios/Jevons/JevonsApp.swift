@@ -7,7 +7,8 @@ import UIKit
 @main
 struct JevonsApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var model = SceneModel()
+    // The same model a background wake uses when no window is open (AppDelegate).
+    @StateObject private var model = SceneModel.shared
     @Environment(\.scenePhase) private var scenePhase
     @MainActor private static var launchCodeUsed = false
     /// A simulator proof of composer focus. It never starts the daemon.
@@ -390,17 +391,21 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         }
     }
 
-    /// A background push: the daemon takes down a notification
-    /// whose question no longer stands. Nothing is shown.
+    /// A closed-app wake (docs/design/wake.md): {"aps":{"content-available":1}} and nothing
+    /// else, so no words pass through Apple. The app syncs its chat replica and the bundle
+    /// raises or takes down its own notifications from the rows, as it does in front.
     func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any],
                      fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void) {
-        guard let id = userInfo["cancel"] as? String, !id.isEmpty else {
+        guard WakeHint.isSync(userInfo) else {
             completionHandler(.noData)
             return
         }
         Task { @MainActor in
-            NotificationRelay.shared.cancel(id)
-            completionHandler(.newData)
+            HostLog.i("wake", "background sync requested")
+            SceneModel.shared.wake { result in
+                HostLog.i("wake", "background sync ended: \(result == .failed ? "failed" : result == .newData ? "new data" : "no data")")
+                completionHandler(result)
+            }
         }
     }
 

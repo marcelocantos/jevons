@@ -36,6 +36,13 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sandbox  # noqa: E402
+
+# Set on the run this script starts inside the sandbox, so a sandbox that is not in force stops it
+# rather than starting it again.
+REEXEC = "JEVONS_MUTATIONS_IN_SANDBOX"
+
 PACKAGES = ["./service", "./voice"]
 
 # name, file under internal/, text to find (exactly once), replacement.
@@ -82,16 +89,22 @@ MUTATIONS = [
      '\tif !s.grants.take(dev.ID, "context") {',
      '\tif false {'),
     ("relay-unpaced", "service/voice.go",
-     "90 * time.Millisecond * time.Duration(n)", "0 * time.Millisecond * time.Duration(n)"),
+     "next = time.Now().Add(pace * time.Duration(n) / frameBytes)",
+     "next = time.Now().Add(0 * pace * time.Duration(n) / frameBytes)"),
     ("relay-skip-replay", "service/voice.go",
      "for _, pcm := range s.replay {", "for _, pcm := range s.replay[:0] {"),
     ("relay-append-replay", "service/voice.go",
-     's.text, s.tokens, s.replay = "", nil, nil', 's.tokens, s.replay = nil, nil'),
+     "s.text, s.tokens, s.replay, s.finalHeard, s.toldTokens = \"\", nil, nil, 0, 0",
+     "s.tokens, s.replay, s.finalHeard, s.toldTokens = nil, nil, 0, 0"),
     # The dictation allowance and the keys a device holds (rounds 5 and 6):
     # what a stolen pad token can take, whatever its host reports.
-    ("key-cap-removed", "service/credential.go",
-     "} else if live >= maxLiveKeys {",
-     "} else if false {"),
+    # Speech charges (voicebudget.go): a failure gives its charge back, and a
+    # raise first seen before the limit was reached is never taken.
+    ("speech-failure-kept", "service/voicebudget.go",
+     "\tif err == nil {\n\t\tc.s.noteSpeechMade()\n\t\treturn\n\t}\n\tc.s.unreserveAt",
+     "\tif true {\n\t\tc.s.noteSpeechMade()\n\t\treturn\n\t}\n\tc.s.unreserveAt"),
+    ("raise-seen-early", "service/voicebudget.go",
+     " || seen < reached {", " {"),
     ("key-cap-trusts-reports", "service/credential.go",
      "\t\tdelete(u.Grants, r.Grant)\n",
      "\t\tdelete(u.Grants, r.Grant)\n\t\tdelete(u.Keys, r.Grant)\n"),
@@ -113,8 +126,8 @@ MUTATIONS = [
     ("waiver-unrecorded", "service/server.go",
      "\t\t\tu.Waived[id] = waivedGrant{", "\t\t\t_ = waivedGrant{"),
     ("logged-before-save", "service/server.go",
-     "\tnotes := u.settle(now)\n\tif err := save(s.usagePath(), u); err != nil {",
-     "\tnotes := u.settle(now)\n\tfor _, n := range notes {\n\t\tlog.Print(n)\n\t}\n\tnotes = nil\n\tif err := save(s.usagePath(), u); err != nil {"),
+     "\tnotes = append(notes, s.markBudget(&u, now)...)\n\tif err := save(s.usagePath(), u); err != nil {",
+     "\tnotes = append(notes, s.markBudget(&u, now)...)\n\tfor _, n := range notes {\n\t\tlog.Print(n)\n\t}\n\tnotes = nil\n\tif err := save(s.usagePath(), u); err != nil {"),
     ("waivers-never-pruned", "service/server.go",
      "\t\tif now.Sub(w.Settled) >= waiverKept {", "\t\tif w.Settled.IsZero() {"),
     ("report-charges-no-hold", "service/credential.go",
@@ -129,284 +142,12 @@ MUTATIONS = [
      "\t\tif err != nil {\n"),
     # The old shape: the seconds left read, then the hold taken later.
     ("hold-unlocked", "service/credential.go",
-     "\tseconds = min(longest, s.config.DailySeconds-u.Samples/voice.SampleRate)\n",
-     "\tseconds = min(longest, s.config.DailySeconds-u.Samples/voice.SampleRate)\n"
+     "\tseconds = min(longest, s.budgetSeconds(&u))\n",
+     "\tseconds = min(longest, s.budgetSeconds(&u))\n"
      "\ts.meter.Unlock()\n\ttime.Sleep(50 * time.Millisecond)\n\ts.meter.Lock()\n\tu, _ = s.usageAt(time.Now())\n"),
     # What a provider is told: digit codes in a topic, secrets in a spoken reply.
     ("boring-digits", "voice/brief.go",
      "\tif digits >= maxBoringDigits {", "\tif false {"),
-    ("spoken-junk-pairs", "voice/words.go",
-     "if w != \"\" && !notWords[w] {", "if w != \"\" {"),
-    # The spoken allowlist, round 5 (2026-12-21): a whole-unit veto, the
-    # unit's character allowlist, HTML anywhere, and a scan of the whole
-    # reply's letters for secret stems. Each rule, view and table entry is
-    # removed alone; each stem is taken out of the list alone.
-    ('spoken-veto-bad-token', 'voice/spoken.go',
-     '\t\tcase bad:\n\t\t\treturn nil, "a word not on the list"\n', '\t\tcase bad:\n\t\t\tsaid[i] = ""\n\t\t\tcontinue\n'),
-    ('spoken-veto-two-numbers', 'voice/spoken.go',
-     'return nil, "two numbers side by side" // "492 817": two numbers are a code', 'lastNumber = false'),
-    ('spoken-veto-short-capitals', 'voice/spoken.go',
-     'return nil, "two short names in capitals side by side" // "OK AI": two short capitals are a code', 'lastCapital = false'),
-    ('spoken-veto-short-run', 'voice/spoken.go',
-     'if shortRun++; shortRun > maxShortRun {', 'if shortRun++; false {'),
-    ('spoken-veto-calendar-day', 'voice/spoken.go',
-     'return "", bad // "Feb 31, 2026"', 'return lead + said + trail, dateYear'),
-    ('spoken-veto-marks-alone', 'voice/spoken.go',
-     'if !any {', 'if !any && false {'),
-    ('spoken-numbers-four-digits', 'voice/spoken.go',
-     'const n3 = `(?:0|[1-9]\\d{0,2})`', 'const n3 = `(?:0|[1-9]\\d{0,3})`'),
-    ('spoken-long-decimals', 'voice/spoken.go',
-     'decimal.MatchString(core) && digitCount(core) <= 4', 'decimal.MatchString(core)'),
-    ('spoken-years-anywhere', 'voice/spoken.go',
-     'return core, yearLead[strings.ToLower(prev)] ||', 'return core, true ||'),
-    ('spoken-capitals-are-words', 'voice/spoken.go',
-     'if strings.ContainsAny(core[1:], "ABCDEFGHIJKLMNOPQRSTUVWXYZ") {', 'if false {'),
-    ('spoken-balance-off', 'voice/spoken.go',
-     'if !balanced(unit) {', 'if false {'),
-    ('spoken-unit-unicode-blank', 'voice/paragraph.go',
-     'return strings.Trim(line, " \\t\\r") == ""', 'return strings.TrimSpace(line) == ""'),
-    ('spoken-unit-ff-blank', 'voice/paragraph.go',
-     'return strings.Trim(line, " \\t\\r") == ""', 'return strings.Trim(line, " \\t\\r\\f\\v") == ""'),
-    ('spoken-unit-indented-code', 'voice/paragraph.go',
-     'if len(lines) == 0 && strings.HasPrefix(line, "    ") {', 'if false {'),
-    ('spoken-unit-list', 'voice/paragraph.go',
-     'if listLine.MatchString(trim) {', 'if false {'),
-    ('spoken-unit-first-line-only', 'voice/paragraph.go',
-     '\t\tlines = append(lines, trim)\n', '\t\tlines = append(lines, trim)\n\t\tbreak\n'),
-    ('spoken-unit-past-blank', 'voice/paragraph.go',
-     '\t\t\tif len(lines) > 0 {\n\t\t\t\tbreak\n\t\t\t}\n', '\t\t\tif len(lines) > 0 {\n\t\t\t\tcontinue\n\t\t\t}\n'),
-    ('spoken-chars-off', 'voice/spoken.go',
-     '\t\tcase strings.ContainsRune(unitMarks, r):\n\t\tdefault:\n\t\t\treturn false\n', '\t\tcase strings.ContainsRune(unitMarks, r):\n\t\tdefault:\n'),
-    ('spoken-chars-letters', 'voice/spoken.go',
-     "case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == ' ':", 'case unicode.IsLetter(r), unicode.IsDigit(r), unicode.IsSpace(r):'),
-    ('spoken-chars-emphasis', 'voice/spoken.go',
-     'const unitMarks = ".,;:!?\'\\"()-‘’“”–—"', 'const unitMarks = ".,;:!?\'\\"()-‘’“”–—*_"'),
-    ('spoken-chars-code', 'voice/spoken.go',
-     'const unitMarks = ".,;:!?\'\\"()-‘’“”–—"', 'const unitMarks = ".,;:!?\'\\"()-‘’“”–—`"'),
-    ('spoken-chars-links', 'voice/spoken.go',
-     'const unitMarks = ".,;:!?\'\\"()-‘’“”–—"', 'const unitMarks = ".,;:!?\'\\"()-‘’“”–—[]<>/"'),
-    ('spoken-chars-escapes', 'voice/spoken.go',
-     'const unitMarks = ".,;:!?\'\\"()-‘’“”–—"', 'const unitMarks = ".,;:!?\'\\"()-‘’“”–—\\\\&#|="'),
-    ('spoken-html-off', 'voice/spoken.go',
-     'if hiddenMarkup(reply) {', 'if false {'),
-    ('spoken-html-entities', 'voice/naming.go',
-     '|&(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);`', '`'),
-    ('spoken-naming-off', 'voice/spoken.go',
-     '\tif namesSecret(reply) {', '\tif namesSecret(reply) && false {'),
-    ('spoken-naming-no-leet', 'voice/naming.go',
-     '[]bool{false, true}', '[]bool{false}'),
-    ('spoken-naming-no-nfkc', 'voice/naming.go',
-     '\treply = folded(reply)\n', ''),
-    ('spoken-naming-confusables', 'voice/naming.go',
-     'if c, ok := confusables[r]; ok {', 'if c, ok := confusables[r]; ok && false {'),
-    ('spoken-naming-letter-symbols', 'voice/naming.go',
-     '[]rune{0x1F130, 0x1F150, 0x1F170, 0x1F1E6}', '[]rune{}'),
-    ('spoken-naming-wild-letters', 'voice/naming.go',
-     'if c == 0 && hasASCII {', 'if false {'),
-    ('spoken-naming-wild-symbols', 'voice/naming.go',
-     'if hasLetter && r >= 0x80 && (unicode.IsSymbol(r) || unicode.IsNumber(r)) {', 'if hasLetter && r >= 0x80 && unicode.IsNumber(r) {'),
-    ('spoken-naming-wild-windows', 'voice/naming.go',
-     'if wildMatch(s.letters[i:i+len(b)], b) {', 'if false {'),
-    ('spoken-naming-i-or-l', 'voice/naming.go',
-     " && !(c == iOrL && (stem[i] == 'i' || stem[i] == 'l'))", ''),
-    ('spoken-naming-digit-words', 'voice/naming.go',
-     "if leet && (r >= '0' && r <= '9' || ", 'if leet && ('),
-    ('spoken-naming-bang-anywhere', 'voice/naming.go',
-     'between(rs, i)))', 'between(rs, i) || true))'),
-    ('spoken-naming-accents-wild', 'voice/naming.go',
-     "\t\tif d >= 'a' && d <= 'z' {\n", '\t\tif false {\n'),
-    ('spoken-naming-cross-word', 'voice/naming.go',
-     'if s.tokOf[i+len(stem)-1] != t ||', 'if false ||'),
-    ('spoken-naming-excused-off', 'voice/naming.go',
-     'if len(word) <= maxExcused && excused[stem][string(word)] {', 'if false {'),
-    ('spoken-naming-excused-any', 'voice/naming.go',
-     'if len(word) <= maxExcused && excused[stem][string(word)] {', 'if true {'),
-    ('spoken-naming-ping-off', 'voice/naming.go',
-     'return stem == "pin" &&', 'return false &&'),
-    ('spoken-render-destination', 'voice/naming.go',
-     "\t\t\tb.WriteByte(']')\n\t\t\tb.WriteRune(foldMark)\n\t\t\ti = paren[i+1]\n\t\t\tcontinue\n", "\t\t\tb.WriteByte(']')\n"),
-    ('spoken-render-escape', 'voice/naming.go',
-     "\tparen = make([]int, len(s))\n\tvar ps []int\n\tfor i := 0; i < len(s); i++ {\n\t\tswitch s[i] {\n\t\tcase '\\\\':\n\t\t\ti++\n", "\tparen = make([]int, len(s))\n\tvar ps []int\n\tfor i := 0; i < len(s); i++ {\n\t\tswitch s[i] {\n\t\tcase '\\\\':\n"),
-    ('spoken-render-space', 'voice/naming.go',
-     '\t\t\tps = ps[:0]\n', ''),
-    ('spoken-render-nesting', 'voice/naming.go',
-     "\t\t\tps = append(ps, i)\n\t\tcase ')':\n\t\t\tif len(ps) > 0 {\n\t\t\t\tparen[ps[len(ps)-1]] = i\n\t\t\t\tps = ps[:len(ps)-1]\n\t\t\t}\n\t\tcase ' '", "\t\t\tps = append(ps[:0], i)\n\t\tcase ')':\n\t\t\tif len(ps) > 0 {\n\t\t\t\tparen[ps[len(ps)-1]] = i\n\t\t\t\tps = ps[:len(ps)-1]\n\t\t\t}\n\t\tcase ' '"),
-    ('spoken-quadratic', 'voice/naming.go',
-     'for i := max(next, w-len(b)+1); i <= w', 'for i := max(next-next, 0); i <= w'),
-    ('spoken-stem-pass', 'voice/naming.go',
-     '"pass", "pwd",', '"pwd",'),
-    ('spoken-stem-pwd', 'voice/naming.go',
-     '"pwd",', ''),
-    ('spoken-stem-pin', 'voice/naming.go',
-     '"pin",', ''),
-    ('spoken-stem-otp', 'voice/naming.go',
-     '"otp",', ''),
-    ('spoken-stem-mfa', 'voice/naming.go',
-     '"mfa",', ''),
-    ('spoken-stem-cvv', 'voice/naming.go',
-     '"cvv",', ''),
-    ('spoken-stem-cvc', 'voice/naming.go',
-     '"cvc",', ''),
-    ('spoken-stem-puk', 'voice/naming.go',
-     '"puk",', ''),
-    ('spoken-stem-key', 'voice/naming.go',
-     '"key",', ''),
-    ('spoken-stem-code', 'voice/naming.go',
-     '"code",', ''),
-    ('spoken-stem-token', 'voice/naming.go',
-     '"token",', ''),
-    ('spoken-stem-secret', 'voice/naming.go',
-     '"secret",', ''),
-    ('spoken-stem-credential', 'voice/naming.go',
-     '"credential",', ''),
-    ('spoken-stem-login', 'voice/naming.go',
-     '"login",', ''),
-    ('spoken-stem-signin', 'voice/naming.go',
-     '"signin",', ''),
-    ('spoken-stem-seed', 'voice/naming.go',
-     '"seed",', ''),
-    ('spoken-stem-mnemonic', 'voice/naming.go',
-     '"mnemonic",', ''),
-    ('spoken-stem-recovery', 'voice/naming.go',
-     '"recovery",', ''),
-    ('spoken-stem-backup', 'voice/naming.go',
-     '"backup",', ''),
-    ('spoken-stem-wallet', 'voice/naming.go',
-     '"wallet",', ''),
-    ('spoken-stem-vault', 'voice/naming.go',
-     '"vault",', ''),
-    ('spoken-stem-cookie', 'voice/naming.go',
-     '"cookie",', ''),
-    ('spoken-stem-bearer', 'voice/naming.go',
-     '"bearer",', ''),
-    ('spoken-stem-authoriz', 'voice/naming.go',
-     '"authoriz",', ''),
-    ('spoken-stem-authoris', 'voice/naming.go',
-     '"authoris",', ''),
-    ('spoken-stem-combination', 'voice/naming.go',
-     '"combination",', ''),
-    # Round 6 (2026-12-21), after Gemini's review of 2778a2b7d.
-    ('spoken-stem-creds', 'voice/naming.go',
-     '"creds",', ''),
-    ('spoken-stem-twofactor', 'voice/naming.go',
-     ' "twofactor",', ''),
-    ('spoken-2fa-off', 'voice/naming.go',
-     'if names2FA(view) {', 'if false {'),
-    ('spoken-2fa-factor', 'voice/naming.go',
-     'if bytes.HasPrefix(rest, []byte("2factor")) {', 'if false {'),
-    ('spoken-2fa-plural', 'voice/naming.go',
-     ' || len(rest) > 3 && rest[3] == \'s\' && end[i+3]', ''),
-    ('spoken-2fa-any-end', 'voice/naming.go',
-     '(end[i+2] ||', '(true ||'),
-    # Round 7: any non-letter, non-digit ends the word "2FA" stands in.
-    ('spoken-2fa-space-end', 'voice/naming.go',
-     "\t\t\tif len(end) > 0 {", "\t\t\tif len(end) > 0 && unicode.IsSpace(r) {"),
-    ('spoken-2fa-view-end', 'voice/naming.go',
-     "\n\tif len(end) > 0 {\n\t\tend[len(end)-1] = true\n\t}\n", "\n"),
-    ('spoken-naming-no-raw', 'voice/naming.go',
-     '[]string{reply, rendered(reply), stripped(reply, true), stripped(reply, false)}', '[]string{rendered(reply), stripped(reply, true), stripped(reply, false)}'),
-    ('spoken-naming-no-rendered', 'voice/naming.go',
-     '[]string{reply, rendered(reply), stripped(reply, true), stripped(reply, false)}', '[]string{reply, stripped(reply, true), stripped(reply, false)}'),
-    ('spoken-strip-alt-gone', 'voice/naming.go',
-     '[]string{reply, rendered(reply), stripped(reply, true), stripped(reply, false)}', '[]string{reply, rendered(reply), stripped(reply, false)}'),
-    ('spoken-strip-images-kept', 'voice/naming.go',
-     '[]string{reply, rendered(reply), stripped(reply, true), stripped(reply, false)}', '[]string{reply, rendered(reply), stripped(reply, true)}'),
-    ('spoken-strip-tail', 'voice/naming.go',
-     "case s[i] == '(' && paren[i] > 0 && after:", 'case false:'),
-    ('spoken-strip-label', 'voice/naming.go',
-     "(after || s[i+1] == '^' ||", "(s[i+1] == '^' ||"),
-    ('spoken-strip-footnote', 'voice/naming.go',
-     "(after || s[i+1] == '^' ||", '(after ||'),
-    ('spoken-strip-image', 'voice/naming.go',
-     " || !alt && i > 0 && s[i-1] == '!'):", '):'),
-    ('spoken-strip-angle', 'voice/naming.go',
-     "if last == '(' && !noClose {", "if last == '(' && !noClose && false {"),
-    ('spoken-quadratic-angle', 'voice/naming.go',
-     "if last == '(' && !noClose {", "if last == '(' && (noClose || !noClose) {"),
-    ('spoken-strip-escape', 'voice/naming.go',
-     "\t\tcase '\\\\':\n\t\t\ti++\n\t\tcase '<':", "\t\tcase '\\\\':\n\t\tcase '<':"),
-    ('spoken-strip-nesting', 'voice/naming.go',
-     "\t\t\tps = append(ps, i)\n\t\tcase ')':\n\t\t\tif len(ps) > 0 {\n\t\t\t\tparen[ps[len(ps)-1]] = i\n\t\t\t\tps = ps[:len(ps)-1]\n\t\t\t}\n\t\t}\n\t\tif i < len(s)", "\t\t\tps = append(ps[:0], i)\n\t\tcase ')':\n\t\t\tif len(ps) > 0 {\n\t\t\t\tparen[ps[len(ps)-1]] = i\n\t\t\t\tps = ps[:len(ps)-1]\n\t\t\t}\n\t\t}\n\t\tif i < len(s)"),
-    ('spoken-excused-impure', 'voice/naming.go',
-     ' || !s.pure[t] {', ' {'),
-    ('spoken-excused-bare-marks', 'voice/naming.go',
-     'const pureMarks = leadMarks + trailMarks + "*_`"', 'const pureMarks = leadMarks + trailMarks'),
-    ('spoken-excused-no-possessive', 'voice/naming.go',
-     'core = strings.TrimSuffix(strings.TrimSuffix(core, "\'s"), "’s")\n', ''),
-    ('spoken-excused-ping-nonword', 'voice/naming.go',
-     'return stem == "pin" && words()[string(word)] &&\n', 'return stem == "pin" &&\n'),
-    # Round 8 (2026-12-22): ordinary words and joined words. No phrase is
-    # excused, and an excuse fails towards silence on any mark or boundary.
-    ('spoken-joined-off', 'voice/naming.go',
-     '!s.joinedAt(stem, i)', 'true'),
-    ('spoken-joined-any-start', 'voice/naming.go',
-     ' || i == s.starts[first] {', ' {'),
-    ('spoken-joined-not-adjacent', 'voice/naming.go',
-     'if last != first+1 || ', 'if last == first || '),
-    ('spoken-joined-any-space', 'voice/naming.go',
-     '!s.spaced[last] || ', ''),
-    ('spoken-joined-marked-second', 'voice/naming.go',
-     '!bareWord(b) || ', ''),
-    ('spoken-joined-nonword-first', 'voice/naming.go',
-     '!words()[a] || ', ''),
-    ('spoken-joined-nonword-second', 'voice/naming.go',
-     ' || !words()[b] {', ' {'),
-    ('spoken-joined-any-in', 'voice/naming.go',
-     'return beforeIn[a]', 'return true'),
-    ('spoken-joined-ends-word', 'voice/naming.go',
-     '{"": true, "s": true,', '{"s": true,'),
-    ('spoken-joined-plural', 'voice/naming.go',
-     '{"": true, "s": true,', '{"": true,'),
-    ('spoken-fold-unmarked', 'voice/naming.go',
-     '(isAlnum(f) || f == \' \') {', 'false {'),
-    ('spoken-fold-space-unmarked', 'voice/naming.go',
-     '(isAlnum(f) || f == \' \') {', 'isAlnum(f) {'),
-    ('spoken-hidden-label-unmarked', 'voice/naming.go',
-     '\t\t\tb.WriteRune(foldMark)\n\t\t\ti = bracket[i]', '\t\t\ti = bracket[i]'),
-    ('spoken-excused-odd-capitals', 'voice/naming.go',
-     'return core[1:] == strings.ToLower(core[1:]) || core == strings.ToUpper(core)', 'return true'),
-    ('spoken-prefix-any', 'voice/words.go',
-     'return ok && prefixes[a] && ', 'return ok && listed(a) && '),
-    ('spoken-prefix-numbers', 'voice/words.go',
-     '!numberWords[strings.TrimSuffix(b, "s")] && ', ''),
-    ('spoken-prefix-short', 'voice/words.go',
-     'len(b) >= 3 && !numberWords', '!numberWords'),
-    ('spoken-more-short', 'voice/words.go',
-     'if len(w) < 6 || notWords[w] {', 'if notWords[w] {'),
-    ('spoken-more-anything', 'voice/words.go',
-     'return inflected(w) || inMore(w)', 'return true'),
-    ('spoken-inflected-any-end', 'voice/words.go',
-     "b[n-1] != 'e' ||", 'false ||'),
-    ('spoken-inflected-any-base', 'voice/words.go',
-     'return len(b) >= 4 && (words()[b] || extraWords[b])', 'return len(b) >= 1'),
-    ('spoken-naming-ligatures', 'voice/naming.go',
-     'if two, ok := ligatures[r]; ok {', 'if two, ok := ligatures[r]; ok && false {'),
-    ('spoken-naming-wild-numbers', 'voice/naming.go',
-     '(unicode.IsSymbol(r) || unicode.IsNumber(r))', 'unicode.IsSymbol(r)'),
-    ('spoken-naming-punct-lookalikes', 'voice/naming.go',
-     ' ¡i §s ¶p"', '"'),
-    ('spoken-leet-two', 'voice/naming.go',
-     "\tcase '2':\n\t\treturn 'z'\n", ''),
-    ('spoken-between-digits', 'voice/naming.go',
-     "ok || r >= '0' && r <= '9' || r == '!' || r == '|' {", "ok || r == '!' || r == '|' {"),
-    ('spoken-between-bangs', 'voice/naming.go',
-     "ok || r >= '0' && r <= '9' || r == '!' || r == '|' {", "ok || r >= '0' && r <= '9' {"),
-    ('spoken-between-look-past', 'voice/naming.go',
-     "if !(r == '*' || r == '_' || r == '~' || unicode.Is(unicode.Cf, r) || unicode.IsMark(r)) {", 'if true {'),
-    ('spoken-bold-off', 'voice/spoken.go',
-     'unit := unbold(raw)', 'unit := raw'),
-    ('spoken-bold-triple', 'voice/spoken.go',
-     "if at(i+1) != '*' || at(i+2) == '*' {", "if at(i+1) != '*' {"),
-    ('spoken-bold-open-midword', 'voice/spoken.go',
-     "if !(before == ' ' || strings.ContainsRune(leadMarks, before)) || after == ' ' {", "if after == ' ' {"),
-    ('spoken-bold-open-space', 'voice/spoken.go',
-     "|| strings.ContainsRune(leadMarks, before)) || after == ' ' {", "|| strings.ContainsRune(leadMarks, before)) {"),
-    ('spoken-bold-close-space', 'voice/spoken.go',
-     "} else if before == ' ' || !(after == ' ' ||", "} else if !(after == ' ' ||"),
-    ('spoken-bold-close-midword', 'voice/spoken.go',
-     "} else if before == ' ' || !(after == ' ' || strings.ContainsRune(trailMarks, after)) {", "} else if before == ' ' {"),
-    ('spoken-bold-left-open', 'voice/spoken.go',
-     '\tif open {\n\t\treturn unit\n\t}\n', ''),
     ("pass-whitespace", "voice/brief.go",
      r"\bpass\s*", r"\bpass[ \t]*"),
     ("secrets-pass-colon", "voice/brief.go",
@@ -419,12 +160,8 @@ MUTATIONS = [
      " || time.Until(k.grant.Expires) < minOpenLeft {", " {"),
     ("key-life-no-margin", "service/credential.go",
      "maxDictationSeconds*time.Second + keyLifeMargin", "maxDictationSeconds*time.Second"),
-    ("cap-logged-every-time", "service/credential.go",
-     "if s.told.once(\"cap \"+device, now, keyLife) {", "if true {"),
     ("key-handed-unlogged", "service/credential.go",
      "\t\t\t\tlog.Printf(\"voice: key %s handed to device %s (warm, %d s)\", id, device, seconds)\n", ""),
-    ("warm-at-cap", "service/warm.go",
-     "if s.liveKeys(device) < maxLiveKeys {", "if true {"),
     # Soniox refusing keys: quiet at the tap, a pause for warm keys, one log line per run.
     ("provider-refusal-loud", "service/credential.go",
      "return 502, quiet(err.Error())", "return 502, err.Error()"),
@@ -503,7 +240,7 @@ MUTATIONS = [
     ("corr-join-glossary", "service/recognition_learning.go",
      "if !known {", "if !known || join {"),
     ("corr-glossary-case", "service/recognition_learning.go",
-     "if strings.EqualFold(word, term) {", "if word == term {"),
+     "if strings.EqualFold(known, word) {", "if known == word {"),
     ("corr-plausible", "service/recognition_learning.go",
      "!plausibleName(term) || ", ""),
     ("corr-compound", "service/recognition_learning.go",
@@ -521,7 +258,7 @@ MUTATIONS = [
     ("corr-letter-run", "service/recognition_learning.go",
      " || letterRun(b)", ""),
     ("corr-password-list", "service/recognition_learning.go",
-     " || commonPasswords()[b]", ""),
+     "return uses >= minListedUses || !commonPasswords()", "return true || !commonPasswords()"),
     ("corr-term-cap", "service/recognition_learning.go",
      "minTermLetters, maxTermLetters = 3, 12",
      "minTermLetters, maxTermLetters = 3, 32"),
@@ -534,7 +271,8 @@ MUTATIONS = [
     ("corr-revet-pair", "service/recognition_learning.go",
      " && pairTeaches(heard, word) && ", " && (heard != nil || pairTeaches(heard, word)) && "),
     ("corr-revet-boring", "service/recognition_learning.go",
-     " && voice.Boring(word) {", " {"),
+     " && voice.Boring(word) && ",
+     " && "),
     ("corr-needs-two", "service/recognition_learning.go",
      "ORDER BY uses DESC, corrected_at DESC, folded`, minLearnedUses)",
      "ORDER BY uses DESC, corrected_at DESC, folded`, 1)"),
@@ -618,11 +356,18 @@ MUTATIONS = [
      'st.said_base, st.said_turn = st.said or "", id', 'st.said_base, st.said_turn = "", id'),
     # An emptied box has nothing said in it.
     ("pad-said-emptied", "padmod/bundle/turn.luau",
-     "\tst.note, st.handed, st.dictation = nil, nil, nil\n\tforget_said(st)\n",
-     "\tst.note, st.handed, st.dictation = nil, nil, nil\n"),
+     "\tc.began = nil\n\tlocal st = vstate(c)\n\tst.note, st.handed, st.dictation = nil, nil, nil\n\tforget_said(st)\nend\n",
+     "\tc.began = nil\n\tlocal st = vstate(c)\n\tst.note, st.handed, st.dictation = nil, nil, nil\nend\n"),
     # An edit of a message that was typed, or dictated elsewhere, is no evidence.
     ("pad-edit-dictated", "padmod/bundle/turn.luau",
      "\tif dictated ~= nil then\n", "\tif true then\n"),
+    ("corr-context-ignored", "padmod/bundle/voice.luau",
+     " or not in_context(when, lower, first, last) then", " then"),
+    ("corr-context-needs-a-side", "padmod/bundle/voice.luau",
+     "and (clause.after ~= nil or clause.before ~= nil)\n", "\n"),
+    ("corr-context-adjacent", "padmod/bundle/voice.luau",
+     '''	return string.match(string.sub(lower, 1, first - 1 - #gap), "(%S+)$")''',
+     '''	return (string.gsub(string.match(string.sub(lower, 1, first - 1 - #gap), "(%S+)$") or "", "[%.,;:!?]+$", ""))'''),
     ("pad-no-address", "padmod/bundle/chat.luau",
      "\tif string.find(heard, \"@\", 1, true) or string.find(written, \"@\", 1, true) then\n"
      "\t\treturn false\n"
@@ -642,10 +387,8 @@ MUTATIONS = [
      "\tfacts.when_ready(function()\n\t\tprune_or_report()\n",
      "\tfacts.when_ready(function()\n"),
     ("pad-prune-send", "padmod/bundle/chat.luau",
-     'turn.on("sent", function(_e: any)\n\tprune_or_report()\nend)\n\n'
-     'turn.on("post", function(e: any)\n\tprune_or_report()\n',
-     'turn.on("sent", function(_e: any)\nend)\n\n'
-     'turn.on("post", function(e: any)\n'),
+     "turn.on(\"sent\", function(_e: any)\n\tprune_or_report()\nend)\n",
+     "turn.on(\"sent\", function(_e: any)\nend)\n"),
     ("pad-prune-quiet", "padmod/bundle/chat.luau",
      'host.event("client.error", "could not drop old dictation corrections", {})', ''),
     ("pad-prune-age", "padmod/bundle/chat.luau",
@@ -836,9 +579,19 @@ MUTATIONS = [
 # purpose. Any other timeout is a slow run: the tests did not fail, so it
 # is run again alone, where a real failure still prints --- FAIL and a
 # passing run is a survivor. Counting every timeout as a catch would hide
-# a guard that merely ran past 90s on a busy machine.
+# a guard that merely ran past its limit on a busy machine.
 DEADLOCK = "brief-under-lock"
 PRINT_LOCK = threading.Lock()
+
+# The unmutated run gets this long. What it takes then sets each mutant's limit
+# (go_limit): a fixed 90s was passed by the unmutated tests alone on a loaded
+# machine, in the sandbox, so no mutant ever ran (cv 8916, 8920).
+BASELINE_LIMIT_S = 1800
+# A mutant runs beside the others, so its limit is several times the baseline,
+# and never less than the floor. Only a hang waits it out.
+LIMIT_PER_BASELINE = 3
+LIMIT_FLOOR_S = 300
+go_limit = BASELINE_LIMIT_S
 
 
 def worker_count():
@@ -887,11 +640,11 @@ def guard_tests(internal, rel):
 
 
 def run_go(internal, env, *flags):
-    # 90s is several times the unmutated run. A guard that takes the session
-    # lock deadlocks the caller that already holds it; the timeout is the
-    # failure, and a compile error still has neither this text nor a FAIL line.
+    # A guard that takes the session lock deadlocks the caller that already
+    # holds it; the timeout is the failure, and a compile error still has
+    # neither this text nor a FAIL line.
     result = subprocess.run(
-        ["go", "test", *PACKAGES, "-count=1", "-timeout", "90s", *flags],
+        ["go", "test", *PACKAGES, "-count=1", "-timeout", f"{go_limit}s", *flags],
         cwd=internal, env=env, capture_output=True, text=True)
     output = result.stdout + result.stderr
     return result.returncode == 0, failure_names(result.stdout), "test timed out" in output, output
@@ -902,6 +655,7 @@ def run_go(internal, env, *flags):
 PAD_SUITES = {
     "padmod/bundle/turn.luau": ["jevons_test.mjs", "voice_test.mjs"],
     "padmod/bundle/learned.luau": ["learned_test.mjs"],
+    "padmod/bundle/voice.luau": ["voice_test.mjs"],
 }
 ALL_PAD_SUITES = ["jevons_test.mjs", "voice_test.mjs", "learned_test.mjs"]
 
@@ -918,6 +672,10 @@ def run_pad(internal, rel=None):
             # node's own runner says "not ok N - name" or "✖ name".
             for line in (result.stdout + result.stderr).splitlines():
                 line = line.strip()
+                # An assertion thrown after its test ended is reported inside
+                # node's own "Error:" line, with every test counted as passed.
+                if "AssertionError" in line:
+                    line = line[line.index("AssertionError"):]
                 for mark in ("AssertionError", "not ok", "✖"):
                     if line.startswith(mark):
                         names.append(suite + ": " + line[len(mark):].strip(" -:[]")[:80].replace(" ", "_"))
@@ -1039,12 +797,33 @@ def assignments(slots, mutations):
 
 
 def main():
+    global go_limit
+    # A mutant is code broken on purpose: it runs only in the test sandbox (scripts/sandbox.py), where
+    # it can write its own copies and nothing else. On 2026-12-24 a mutant of the root helper's deny
+    # list, run unconfined, removed most of the owner's home folder.
+    # Measured: in a sandbox, with the checkout and the home folder's caches out of reach, and with the
+    # folder for the copies. A sandbox that lacks any of it is no place for a mutant: sandbox.py starts
+    # one that has it, or says why it cannot.
+    checkout = str(Path(__file__).resolve().parents[1])
+    scratch = os.environ.get(sandbox.SCRATCH_ENV, "")
+    if not (sandbox.active() and os.access(scratch, os.W_OK) and not sandbox.loose(checkout)):
+        if os.environ.get(REEXEC):
+            print("context_mutations: the strict test sandbox is not in force, so no mutant runs", file=sys.stderr, flush=True)
+            return 2
+        os.environ[REEXEC] = "1"
+        script = str(Path(__file__).resolve())
+        os.execv(sys.executable, [sys.executable, "-B", str(Path(script).with_name("sandbox.py")), "--scratch", "--strict", "--root", checkout, "--",
+                                  sys.executable, "-B", script, *sys.argv[1:]])
     repo = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True).stdout.strip()
-    root = subprocess.run(["scratch-root"], capture_output=True, text=True).stdout.strip() or tempfile.gettempdir()
+    # The sandbox's folder for this run under scratch-root (sandbox.py --scratch): with TMPDIR, the only places it may write.
+    root = scratch
     work = tempfile.mkdtemp(prefix="jevons-context-mutations-", dir=root)
+    # GOTMPDIR is the tests' temporary folder too (go test runs them with TMPDIR set to it), and the
+    # service refuses a home on /Volumes, where scratch-root usually is: it stays in the local TMPDIR
+    # (cv 7714 and 8909 failed every baseline service test with it under scratch-root).
     env = dict(os.environ, GOWORK="off",
                GOCACHE=os.path.join(work, "gocache"),
-               GOTMPDIR=os.path.join(work, "gotmp"))
+               GOTMPDIR=os.path.join(tempfile.gettempdir(), "gotmp"))
     os.makedirs(env["GOCACHE"], exist_ok=True)
     os.makedirs(env["GOTMPDIR"], exist_ok=True)
     started = time.monotonic()
@@ -1077,7 +856,9 @@ def main():
             print(output, flush=True)
             print("BASELINE: the unmutated tests fail", flush=True)
             return 1
-        print(f"baseline: pass in {time.monotonic() - baseline_started:.1f}s", flush=True)
+        took = time.monotonic() - baseline_started
+        go_limit = max(LIMIT_FLOOR_S, round(LIMIT_PER_BASELINE * took))
+        print(f"baseline: pass in {took:.1f}s; a mutant's tests get {go_limit}s", flush=True)
         by_name = {m[0]: m for m in MUTATIONS}
         slots = [make_slot(work, tree, i) for i in range(worker_count())]
         pairs = assignments(slots, MUTATIONS)

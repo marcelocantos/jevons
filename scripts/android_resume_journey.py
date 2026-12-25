@@ -34,6 +34,9 @@ PAIRING_EXTRA = "JEVONS_PAIRING_CODE"
 # accessibility tree can omit the composer for a while although it is drawn, so either proves it.
 CHAT_MARKERS = ("chatComposer", "chatTranscript")
 LAUNCHER_FLAGS = "0x10200000"  # NEW_TASK | RESET_TASK_IF_NEEDED: what a launcher icon sends
+REOPEN_FLAGS = "0x10000000"  # NEW_TASK: what ApkUpdate.replaced sends to reopen after an update
+CLEAR_TASK_FLAGS = "0x10008000"  # NEW_TASK | CLEAR_TASK: Android's package-update relaunch, which
+# finishes the window above while the next one is already starting
 MAX_BACKS = 8
 UI_TIMEOUT = 45.0
 PAIRING_TIMEOUT = 90.0
@@ -215,7 +218,39 @@ def scenario_back_twice():
         expect_chat(f"on turn {turn} (Back x{presses})")
 
 
+def dismiss_topic_card():
+    """The lab's topic card can open by itself over the chat, and what it covers takes no taps."""
+    card = with_description(nodes(), "Dismiss topic")
+    if card is not None:
+        shell("input", "tap", *map(str, center(card)))
+        time.sleep(1)
+
+
+def expect_answers_taps(after):
+    """Drawn is not working: a tap must reach the module and what it answers must be drawn."""
+    dismiss_topic_card()
+    gear = wait_for("the Settings button " + after, lambda f: with_description(f, "Settings"))
+    shell("input", "tap", *map(str, center(gear)))
+    wait_for("Settings opened by a tap " + after, lambda f: with_text(f, "Connections"))
+    shell("input", "keyevent", "KEYCODE_BACK")
+    time.sleep(1)
+
+
+def scenario_overlapping_windows():
+    """A foreground update reopens the app while Android relaunches it over a cleared task: the
+    first window ends after the second has started. On the Fold (2026-12-24) that late end left
+    the window in front drawing nothing new and the microphone refused, until a swipe away."""
+    time.sleep(SETTLE_SECONDS)
+    shell("am", "start", "-f", REOPEN_FLAGS, "-n", ACTIVITY)
+    shell("am", "start", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER",
+          "-f", CLEAR_TASK_FLAGS, "-n", ACTIVITY)
+    time.sleep(SETTLE_SECONDS)
+    expect_chat("after a window ended behind the one in front")
+    expect_answers_taps("after a window ended behind the one in front")
+
+
 SCENARIOS = [
+    scenario_overlapping_windows,
     scenario_back_then_front,
     scenario_home_then_front,
     scenario_process_death,
@@ -225,16 +260,16 @@ SCENARIOS = [
 ]
 
 
-def start_lab(binary, scratch, env=None):
+def start_lab(binary, scratch, env=None, flags=(), stderr=None):
     """A fresh lab backend on a free port, the port, and the code that pairs with it (a code works once)."""
     shutil.rmtree(scratch, ignore_errors=True)
-    os.makedirs(scratch)
+    os.makedirs(scratch, mode=0o700)
     code = "".join(secrets.choice(string.ascii_uppercase) for _ in range(CODE_LENGTH))
     proc_env = os.environ.copy()
     if env:
         proc_env.update(env)
-    lab = subprocess.Popen([binary, "lab", "--home", scratch, "--addr", "127.0.0.1:0"],
-                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=proc_env)
+    lab = subprocess.Popen([binary, "lab", "--home", scratch, "--addr", "127.0.0.1:0", *flags],
+                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True, env=proc_env)
     lab.stdin.write(code + "\n")
     lab.stdin.flush()
     ready = lab.stdout.readline()
@@ -258,7 +293,11 @@ def main():
     parser.add_argument("--apk", required=True)
     parser.add_argument("--port", type=int, required=True, help="the port the APK was built to reach")
     parser.add_argument("--lab", default=str(ROOT / "bin" / "jevons"))
+    parser.add_argument("--only", action="append", default=[], help="run only this scenario (repeatable)")
     args = parser.parse_args()
+    scenarios = [s for s in SCENARIOS if not args.only or s.__name__.removeprefix("scenario_") in args.only]
+    if not scenarios:
+        raise SystemExit("no scenario is named " + ", ".join(args.only))
     adb_serial = args.serial
     if not args.serial.startswith("emulator-"):
         raise SystemExit("Refusing to drive a device that is not an emulator")
@@ -281,7 +320,7 @@ def main():
                 lab.wait()
                 if attempt == PAIRING_ATTEMPTS:
                     raise SystemExit("Could not pair the lab build; the journey did not run")
-        for scenario in SCENARIOS:
+        for scenario in scenarios:
             name = scenario.__name__.removeprefix("scenario_")
             try:
                 restore_precondition()
@@ -297,7 +336,7 @@ def main():
         shutil.rmtree(scratch, ignore_errors=True)
     if failures:
         raise SystemExit("Resume journey failed: " + ", ".join(failures))
-    print("Resume journey passed:", len(SCENARIOS), "scenarios")
+    print("Resume journey passed:", len(scenarios), "scenarios")
 
 
 if __name__ == "__main__":

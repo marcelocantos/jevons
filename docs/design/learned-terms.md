@@ -97,8 +97,9 @@ and teaching Soniox the word "thinking" is useless. Three rules apply.
   Outside the built-in vocabulary, refuse two dictionary words of at
   least four letters each, or one such word beside a number (zero to
   ten or a multiple of ten through ninety). Refuse five letters in
-  alphabetic order or along a keyboard row, and the first 12,000
-  passwords in Dropbox's zxcvbn list (see common-passwords.NOTICE).
+  alphabetic order or along a keyboard row. A word on the first 12,000
+  passwords in Dropbox's zxcvbn list (see common-passwords.NOTICE) is not
+  refused but needs three messages (see "Astra, 22 December" below).
 - **It was corrected in two different messages.** One correction can be a
   typo (the history has one: "SQpipe", once). Two messages, counted once
   each however many devices saw them, is the owner's own "how common is
@@ -254,7 +255,8 @@ already holds the owner's messages.
    nearby password. This check also refuses secret-naming words
    (password, code, key, token, PIN, login, card and the rest), digit
    runs, addresses, paths, hosts, commands, six capitals in a row.
-5. Stored. Told only after two messages.
+5. Stored. Told only after two messages, three for a word on the
+   common-passwords list that the built-in vocabulary does not hold.
 6. On every read of the list: `pairTeaches` again, with what was heard
    for the word, and `Boring`, so a row written by an older rule (the
    joins above, stored by 1b506b996) or by hand is never told.
@@ -309,6 +311,42 @@ test to fail.
 - **A changed UNIQUE constraint stops the service starting.** sqlift
   refuses it as data-dependent. The evidence is in a new table and the old
   one's rows are moved at open (`TestTheFirstRulesDatabaseOpens`).
+
+## Astra, 22 December
+
+The owner dictated "Get Astra 6.3 to have a look at Kite Buggy", Soniox
+wrote "Astro", and the owner edited the sent message ("Astro" to "Astra",
+message 2016 in the replica). The learner kept nothing, for one reason:
+"astra" is on the zxcvbn list the check above refused outright. The edit
+reached the service as evidence of the right kind (a dictated word
+replaced in a sent message, the rest standing); the pad and the other
+checks were not at fault.
+
+The class was larger than Astra. The list is mostly ordinary words and
+names: 5,764 of its entries pass every other check and were refused for
+that alone (Gemini, Mythos, Galadriel, Achilles, Kenobi, Pikachu). A hit
+on a public list is weak evidence that a word is secret, since a public
+list protects little, so a hit now asks for one more message instead of
+refusing: stored from the first correction, told after three messages, not
+two. Passphrases, hexadecimal, secret-naming words and the nearby-secret
+vetting are unchanged. `TestAListedWordNeedsThreeMessages` holds the
+count; `TestTheOwnersAstroEditIsACandidate` is the owner's own edit.
+
+Two other things were done the same day:
+
+- **Soniox is told the name.** Astra, "GPT-6.3 Astra" and "Codex Astra"
+  are in the built-in glossary. Measured against Soniox with `say` clips
+  that were never played: without them it wrote "Codex Astor" and "Get
+  Astrid"; with them, Astra.
+- **A narrow correction on the pad** for audio that really sounds like
+  "Astro". The terms are a nudge: "Get Astro 6.3", "Get Astro to
+  produce" and the web framework stayed Astro under them, and a model
+  name said that way stays wrong. `recognition-replacements.json` can now
+  limit a correction to a context (`when`: the word before, the word
+  after, or both; "#" is a number, so "#.#" is a version). Astro becomes
+  Astra only after GPT, GPT-6.3 or Codex, before a version such as 6.3, or
+  between "get", "ask", "tell", "want" or "need" and "to". "Build it with
+  Astro", "Astro 5" and a bare "Astro" are left alone.
 
 ## Not in this slice
 

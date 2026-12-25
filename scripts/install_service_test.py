@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import patch
 
 import install_service as service
+import sandbox
 import schema_rollback
 
 
@@ -38,6 +39,11 @@ for _name in ("PLIST", "PROGRAM", "LOCK", "LOG"):
 service.ADDRESS = "127.0.0.1:1"
 for _name in ("run", "registered", "preflight", "HTTPConnection"):
     setattr(service, _name, _tripwire(_name))
+
+
+def setUpModule():
+    # The installer stops, replaces and restores a service.
+    sandbox.require()
 
 
 class ServiceInstallTest(unittest.TestCase):
@@ -439,6 +445,29 @@ class InstallGuardTest(unittest.TestCase):
         self.assertEqual(chat.read_bytes(), before)
         self.assertFalse((self.home / "schema-backups").exists())
 
+    def test_the_build_already_running_is_not_installed_again(self):
+        """2026-12-22 21:41:21: an install of the running build restarted the service anyway."""
+        service.install(self.candidate_for(self.later))
+        self.history.clear()
+        service.install(self.candidate_for(self.later))
+        self.assertEqual(self.history, [], "the same build restarted the service")
+        self.assertEqual(self.entries()[-1]["outcome"], "unchanged")
+
+    def test_a_second_build_of_the_live_commit_does_not_block_later_installs(self):
+        """2026-12-25 10:56: one commit published from two checkouts gave two sets of bytes, and
+        every later install refused the retained one as a rollback build."""
+        retained = self.program.with_suffix("." + self.live[:8])
+        retained.write_text(self.live + "\n")
+        service.install(self.candidate_for(self.later))
+        self.assertEqual(self.program.read_text(), self.later)
+        self.assertEqual(retained.read_text(), self.live + "\n", "a retained build was overwritten")
+
+    def test_a_retained_build_of_another_commit_is_refused(self):
+        self.program.with_suffix("." + self.live[:8]).write_text(self.other)
+        with self.assertRaisesRegex(ValueError, "rollback build"):
+            service.install(self.candidate_for(self.later))
+        self.assertEqual(self.history, [])
+
     def test_second_install_refuses_while_the_first_holds_the_lock(self):
         with service.hold(self.lock):
             with self.assertRaisesRegex(service.InstallRefused, "another install"):
@@ -493,6 +522,75 @@ class InstallGuardTest(unittest.TestCase):
         self.assertEqual(outcomes["winner"], "installed")
         self.assertIn(self.later[:8], outcomes["loser"])
         self.assertEqual(self.program.read_text(), self.later)
+
+
+class LiveCheckoutTest(unittest.TestCase):
+    """An install is from a clean jevons/live checkout, or says why with --override."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve() / "repo"
+        self.root.mkdir()
+        self.git("init", "-q", "-b", "master")
+        for name in ("x.go", ".gitignore"):
+            (self.root / name).write_text("ignored\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "first")
+        self.git("switch", "-qc", "jevons/live")
+
+    def git(self, *args, cwd=None):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")} | service.GIT_ENV
+        return subprocess.check_output(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+                                       cwd=cwd or self.root, env=env, text=True).strip()
+
+    def refused(self, *words, root=None):
+        with self.assertRaises(service.InstallRefused) as why:
+            service.live_checkout(root or self.root)
+        for word in words:
+            self.assertIn(word, str(why.exception))
+
+    def test_the_clean_live_head_installs_from_its_checkout_or_a_detached_one(self):
+        (self.root / "scripts/__pycache__").mkdir(parents=True)
+        for name in ("ignored", ".DS_Store", "go.work", "scripts/__pycache__/x.pyc"):
+            (self.root / name).write_text("not a build's")
+        head = self.git("rev-parse", "HEAD")
+        self.assertEqual(service.live_checkout(self.root), head)
+        export = self.root.parent / "export"
+        self.git("worktree", "add", "-q", "--detach", str(export), head)
+        self.assertEqual(service.live_checkout(export), head)
+        # jevons/live moves on: what was checked out before is no longer it.
+        self.git("commit", "-q", "--allow-empty", "-m", "second")
+        self.refused("jevons/live is at", root=export)
+
+    def test_another_commit_is_refused(self):
+        self.git("switch", "-qc", "worker/x")
+        self.git("commit", "-q", "--allow-empty", "-m", "side")
+        self.refused("jevons/live is at")
+
+    def test_changes_are_refused_however_git_is_told_to_hide_them(self):
+        (self.root / "x.go").write_text("changed")
+        self.refused("x.go")
+        for flag in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(flag=flag):
+                self.git("update-index", "--" + flag, "x.go")
+                self.assertEqual(self.git("status", "--porcelain"), "")
+                self.refused("x.go", "marked")
+                self.git("update-index", "--no-" + flag, "x.go")
+        (self.root / "x.go").write_text("ignored\n")
+        (self.root / "zz.go").write_text("extra")
+        self.git("config", "status.showUntrackedFiles", "no")
+        self.refused("zz.go")
+        (self.root / ".git/info/exclude").write_text("zz.go\n")
+        self.refused("zz.go")
+        with patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.worktree",
+                                     "GIT_CONFIG_VALUE_0": "/nonexistent", "GIT_INDEX_FILE": "/nonexistent/index"}):
+            self.refused("zz.go")
+
+    def test_the_installer_says_how_to_do_it_anyway(self):
+        with patch.object(service, "live_checkout", side_effect=service.InstallRefused("why")):
+            with self.assertRaisesRegex(service.InstallRefused, "--override.*why"):
+                service.require_live_checkout()
 
 
 if __name__ == "__main__":

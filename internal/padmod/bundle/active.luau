@@ -49,7 +49,6 @@ local STOP = "active.stop."
 local TOUCH = 48
 local STOP_WIDTH = 96
 local ICON = 22
-local ICON_GAP = 6
 local CARD_WIDTH = 420
 local MARGIN = 12
 local PADDING = 16
@@ -128,17 +127,13 @@ function M.close()
 end
 
 -- The heading and the icon's place beside it, for the bar.
-function M.heading(title: string): any
+-- sync: the quiet line under the title while the pad is out of step with
+-- the Mac ("Sync delayed", "Sync paused · 1 in Outbox"; chat.sync_line), or
+-- nil: a healthy heading is plain. It sits in the heading's own height.
+function M.heading(title: string, sync: string?): any
 	local on = #items > 0
 	local attention = on and items[1].attention == true
 	local dark = S.platform ~= "android" and S.appearance == "dark"
-	local icon: any
-	if on then
-		local colour = if attention then (if dark then ATTENTION_ON_DARK else ATTENTION) else (if dark then ACCENT_ON_DARK else theme.chrome.accent)
-		icon = icons.drawing(if attention then "warning" else "active", ICON, colour)
-	else
-		icon = { type = "drawing", width = ICON, height = ICON, artwork = "", ops = {} }
-	end
 	local said = title
 	if on then
 		local words: { string } = {}
@@ -147,18 +142,44 @@ function M.heading(title: string): any
 		end
 		said = title .. ". " .. (if attention then "Needs a look: " else "Active: ") .. table.concat(words, ", ")
 	end
+	local name: any = { type = "text", text = title, font = { size = 20, weight = "medium" }, color = if dark then "primary" else theme.chrome.ink, lines = 1 }
+	if sync then
+		said = said .. ". " .. sync
+		name = { type = "vstack", align = "leading", spacing = 0, children = {
+			name,
+			{ type = "text", id = "active.sync", text = sync, font = { size = 12, weight = "medium" }, color = if dark then ATTENTION_ON_DARK else ATTENTION, lines = 1 },
+		} }
+	end
 	return {
 		type = "hstack",
 		id = OPEN,
 		on_tap = if on then true else nil,
 		label = said,
-		spacing = ICON_GAP,
-		align = "center",
 		min_height = TOUCH,
-		children = {
-			{ type = "text", text = title, font = { size = 20, weight = "medium" }, color = if dark then "primary" else theme.chrome.ink, lines = 1 },
-			icon,
-		},
+		align = "center",
+		children = { name },
+	}
+end
+
+-- The mark that something is running out of the ordinary, or nil. It is the
+-- last thing in the bar's leading group, after the buttons that sit beside
+-- the heading, so its coming and going moves none of them.
+function M.signal(): any?
+	if #items == 0 then
+		return nil
+	end
+	local attention = items[1].attention == true
+	local dark = S.platform ~= "android" and S.appearance == "dark"
+	local colour = if attention then (if dark then ATTENTION_ON_DARK else ATTENTION) else (if dark then ACCENT_ON_DARK else theme.chrome.accent)
+	return {
+		type = "hstack",
+		id = OPEN .. ".signal",
+		on_tap = true,
+		label = if attention then "Needs a look" else "Active now",
+		min_height = TOUCH,
+		min_width = TOUCH,
+		align = "center",
+		children = { icons.drawing(if attention then "warning" else "active", ICON, colour) },
 	}
 end
 
@@ -260,7 +281,7 @@ end
 local ELSEWHERE = { ["usage.open"] = true, ["machine.open"] = true, ["jevons.settings"] = true }
 
 function M.action(id: string): boolean
-	if id == OPEN then
+	if id == OPEN or id == OPEN .. ".signal" then
 		-- (At rest the heading is only the heading.)
 		if #items > 0 then
 			open = not open

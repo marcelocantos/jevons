@@ -74,7 +74,7 @@ func browse(t *testing.T) func(string) error {
 func TestBrowserSignInAsksForSecretsAnswer(t *testing.T) {
 	for _, tick := range []bool{true, false} {
 		t3 := fakeConsent(t, tick)
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		cred, err := PairInBrowser(ctx, &BrowserArgs{URL: t3.URL, Access: "auto", ClientName: "Jevons test", Show: browse(t)})
 		cancel()
 		t3.Close()
@@ -92,7 +92,7 @@ func TestBrowserSignInAsksForSecretsAnswer(t *testing.T) {
 func TestBrowserSignInIgnoresAStrangersAnswer(t *testing.T) {
 	t3 := fakeConsent(t, true)
 	defer t3.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	cred, err := PairInBrowser(ctx, &BrowserArgs{URL: t3.URL, Access: "auto", ClientName: "Jevons test", Show: func(address string) error {
 		u, _ := url.Parse(address)

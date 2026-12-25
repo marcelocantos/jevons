@@ -1,0 +1,15 @@
+{
+  "about": "Which of the service's cards alert the owner, held by both sides of the rule: the pad (topicnotice.luau) and the closed-app wake (alertFacts, wake.go). Read by wake_cards_test.go and topicnotice_test.mjs.",
+  "cards": [
+    {"name": "an approval that waits for the fingerprint", "id": "context:stepup/A1", "purpose": "answer", "severity": "warning", "alerts": true},
+    {"name": "a change to the devices that approve", "id": "context:stepup/key-W1", "purpose": "warning", "severity": "warning", "alerts": true},
+    {"name": "a message that waits to be sent", "id": "context:outbound/m1", "purpose": "answer", "severity": "warning", "alerts": true},
+    {"name": "a private request", "id": "context:private/p1", "purpose": "entry", "severity": "", "alerts": true},
+    {"name": "a T3 request", "id": "context:t3/thread", "purpose": "answer", "severity": "", "alerts": true},
+    {"name": "a message that was sent", "id": "context:outbound/m2", "purpose": "result", "severity": "info", "alerts": false},
+    {"name": "a message being sent", "id": "context:outbound/m3", "purpose": "answer", "severity": "info", "alerts": false},
+    {"name": "a running applet", "id": "context:applet/timer", "purpose": "work", "severity": "", "alerts": false},
+    {"name": "a send that failed, said on the message itself", "id": "context:send/s1", "purpose": "warning", "severity": "", "alerts": false},
+    {"name": "a device's own condition, which waitnotice says after a grace", "id": "context:pad/d1/update", "purpose": "answer", "severity": "", "alerts": false}
+  ]
+}

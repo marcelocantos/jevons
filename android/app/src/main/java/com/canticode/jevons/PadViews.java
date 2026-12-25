@@ -4,6 +4,7 @@ package com.canticode.jevons;
 
 import static com.canticode.jevons.Values.*;
 
+import android.animation.ObjectAnimator;
 import android.animation.ValueAnimator;
 import android.app.*;
 import android.content.*;
@@ -84,6 +85,9 @@ final class PadViews implements PadSession.UI {
     final DisabledTap disabledTap = new DisabledTap();
     FieldEditText(Context context) {
       super(context);
+      // Nothing of the field is the platform's to save and put back (its text, its caret): the
+      // module's node says both, and a rebuilt window is given them from it.
+      setSaveEnabled(false);
     }
     @Override
     protected void onSelectionChanged(int start, int end) {
@@ -266,8 +270,22 @@ final class PadViews implements PadSession.UI {
    * the caret (replacing the selection), "replace" {start, end, text}; no command only reads.
    * Answers {text, start, end, unit = "utf8", focused}, or nil when no such field is on screen.
    * Offsets are UTF-8 byte offsets of the text, the unit of a module's own strings.
+   *
+   * <p>Selectable text (a node with selectable = true) is read the same way, and only read: what
+   * the owner has selected in it is {start, end}. A command does nothing to it. Only a selection
+   * the owner can see is one: text without focus draws no highlight and no handles, so a range
+   * left in it is answered as none (start = end), and nothing is quoted that was not shown.
    */
   Object fieldCommand(String id, Map<String, Object> command) {
+    if (!editors.containsKey(id) && identified.get(id) instanceof MessageText words && words.isAttachedToWindow()) {
+      CharSequence shown = words.getText();
+      int from = Math.max(0, Math.min(words.getSelectionStart(), words.getSelectionEnd())),
+          to = Math.max(0, Math.max(words.getSelectionStart(), words.getSelectionEnd()));
+      if (!words.isFocused())
+        to = from;
+      return map("text", shown.toString(), "start", (double) FieldEdit.bytes(shown, from),
+          "end", (double) FieldEdit.bytes(shown, to), "unit", FIELD_UNIT, "focused", words.isFocused());
+    }
     EditText editor = editors.get(id);
     // No field command reaches a secret field: a module neither moves focus onto one nor off
     // it, and what is in it is not the module's.
@@ -291,12 +309,23 @@ final class PadViews implements PadSession.UI {
           break;
         }
         focusWhenEnabled.remove(id);
-        editor.requestFocus();
+        asking = true;
+        try {
+          editor.requestFocus();
+        } finally {
+          asking = false;
+        }
+        reassertSelection(id, editor);
         if (keyboard != null)
           keyboard.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT);
         break;
       case "blur":
-        editor.clearFocus();
+        asking = true;
+        try {
+          editor.clearFocus();
+        } finally {
+          asking = false;
+        }
         if (keyboard != null)
           keyboard.hideSoftInputFromWindow(editor.getWindowToken(), 0);
         break;
@@ -329,12 +358,14 @@ final class PadViews implements PadSession.UI {
   static final String FIELD_UNIT = "utf8";
 
   /**
-   * A module changed a field's text. The caret is the field's: the change is made as
-   * the smallest edit, and the caret and selection move only as that edit moves them
-   * (FieldEdit), never to the start or the end because the text was written. The keyboard is
-   * told the text changed under it, so it does not go on composing a word that has moved.
+   * A module changed a field's text. The change is made as the smallest edit, and the caret goes
+   * where the node says (selection, in UTF-8 byte offsets of the text as written): the one
+   * place a module that is dictating into the field puts it. A node that says nothing leaves
+   * the caret to the field, which moves only as that edit moves it (FieldEdit), never to the
+   * start or the end because the text was written. The keyboard is told the text changed under
+   * it, so it does not go on composing a word that has moved.
    */
-  void writeField(EditText editor, String value) {
+  void writeField(EditText editor, String value, Object selection) {
     Editable text = editor.getText();
     String before = text.toString();
     if (before.equals(value))
@@ -344,22 +375,67 @@ final class PadViews implements PadSession.UI {
     FieldEditText field = editor instanceof FieldEditText ? (FieldEditText) editor : null;
     if (field != null)
       field.writing = true;
+    boolean placed;
     try {
       text.replace(edit.from, edit.to, edit.text);
       // A filter may have refused part of it: the caret is put only where there is text.
       int length = editor.length();
-      editor.setSelection(Math.min(length, edit.moved(start)), Math.min(length, edit.moved(end)));
+      placed = placeSelection(editor, selection);
+      if (!placed)
+        editor.setSelection(Math.min(length, edit.moved(start)), Math.min(length, edit.moved(end)));
     } finally {
       if (field != null)
         field.writing = false;
     }
     // Said once, where it came to rest, and only for the field on screen (not a copy built to
-    // be measured).
-    if (field != null && field.selection != null && !measuring
+    // be measured). A caret the module itself put is not said back to it: it knows.
+    if (!placed && field != null && field.selection != null && !measuring
         && (editor.getSelectionStart() != start || editor.getSelectionEnd() != end))
       field.selection.changed(editor.getSelectionStart(), editor.getSelectionEnd());
     if (editor.isFocused())
       activity.getSystemService(InputMethodManager.class).restartInput(editor);
+  }
+
+  /**
+   * Puts the caret where a node's selection ({start, end, unit = "utf8"}) says, clamped to the text
+   * there is, without telling the module. False when the node says nothing (or not in a unit
+   * this host knows): the caret is then the field's own.
+   */
+  private boolean placeSelection(EditText editor, Object selection) {
+    if (!(selection instanceof Map))
+      return false;
+    Map<String, Object> at = obj(selection);
+    if (!s(at, "unit").equals(FIELD_UNIT))
+      return false;
+    Editable text = editor.getText();
+    int from = FieldEdit.index(text, (int) n(at, "start", text.length()));
+    int to = FieldEdit.index(text, (int) n(at, "end", FieldEdit.bytes(text, from)));
+    boolean was = editor instanceof FieldEditText && ((FieldEditText) editor).writing;
+    if (editor instanceof FieldEditText)
+      ((FieldEditText) editor).writing = true;
+    try {
+      editor.setSelection(Math.min(from, to), Math.max(from, to));
+    } finally {
+      if (editor instanceof FieldEditText)
+        ((FieldEditText) editor).writing = was;
+    }
+    return true;
+  }
+
+  /**
+   * What each field's node last said of its caret (selection), by id: what a field built again
+   * is given, and given back after the platform has had the focus move it.
+   */
+  final Map<String, Object> declaredSelections = new HashMap<>();
+  /** The caret as the node last said it, put again: the platform may move it as it gives the focus. */
+  private void reassertSelection(String id, EditText editor) {
+    placeSelection(editor, declaredSelections.get(id));
+  }
+  private void declareSelection(String id, Object selection) {
+    if (selection instanceof Map)
+      declaredSelections.put(id, selection);
+    else
+      declaredSelections.remove(id);
   }
   // The content types each text field last declared (`accepts`), null for none.
   final Map<String, String[]> contentTypes = new HashMap<>();
@@ -472,12 +548,73 @@ final class PadViews implements PadSession.UI {
   }
   @Override
   public void changed() {
+    // Whatever this pass does to the window's views is the host's own doing: a field it takes
+    // out and puts back (regraft, a rebuilt sheet, a refilled scroll, the sheet laid out again
+    // for a new width) loses and regains the focus and has its caret moved, and none of that is
+    // the owner editing. One scope around every way a tree reaches the views, so no path of it
+    // is left to remember (hostRebuild).
+    String held = hostRebuild == 0 ? heldFieldEvents() : null;
+    hostRebuild++;
     try {
       changedTree();
     } finally {
+      hostRebuild--;
+      if (held != null && hostRebuild == 0)
+        heldFieldSettled(held);
       // Also when building fails part way, with a secret field already made.
       secureSweep();
     }
+  }
+
+  /**
+   * How many passes of the host building the views from the tree are under way (changed). While
+   * one is, a field's change of focus or caret is the host's, and a module is told of none of
+   * them: only the owner's touch, key or word is the owner editing. (The same rule as
+   * handingOver, for a window rebuilt in place: unfolding, a split screen, a keyboard.)
+   */
+  private int hostRebuild;
+  /** A module's own request for a field's focus is being made (applyPendingFocus): it hears it. */
+  private boolean asking;
+
+  /** The id of the field with the focus that the module hears of, or null. */
+  private String heldFieldEvents() {
+    View held = focused();
+    if (!(held instanceof EditText) || !held.isAttachedToWindow())
+      return null;
+    String id = str(held.getTag());
+    return id.isEmpty() || !fieldEvents.contains(id) ? null : id;
+  }
+
+  /**
+   * A pass of the host is over and the field the module believes has the focus: if it never got
+   * it back (it is gone from the window, or another has it) the module hears the caret left, as
+   * it does when a recreated window never gives it back (giveFocusBack).
+   */
+  private void heldFieldSettled(String id) {
+    EditText editor = editors.get(id);
+    if (editor == null || editor.hasFocus() || focusWhenEnabled.contains(id)
+        || find(session.tree, id) == null || restoring != null && restoring.id.equals(id))
+      return;
+    session.main.post(() -> session.action(id + ".blur", null));
+  }
+
+  /**
+   * Whether a field's change of focus is one the module is told of: the owner's, or what the
+   * module itself asked for. Never the host's own (a window being recreated or rebuilt, a field
+   * put back where it was).
+   */
+  static boolean focusReported(boolean handingOver, boolean rebuilding, boolean asked,
+      boolean restoringThis, boolean focused) {
+    if (handingOver)
+      return false;
+    if (focused && restoringThis)
+      return false;
+    return asked || !rebuilding;
+  }
+
+  /** Whether a move of a field's caret is the owner's: never one made while the host rebuilds. */
+  static boolean selectionReported(boolean handingOver, boolean rebuilding, boolean restoringThis) {
+    return !handingOver && !rebuilding && !restoringThis;
   }
 
   /**
@@ -726,7 +863,7 @@ final class PadViews implements PadSession.UI {
             // answers the dismissal with the same tree (the chat is the app and does not
             // close) must still have its sheet put back, or the app comes back blank.
             lastTree = "";
-            session.surface.sheet(null, "");
+            session.surface.sheetGone(opened);
             session.action(closed + ".dismiss", null);
           }
         });
@@ -785,8 +922,13 @@ final class PadViews implements PadSession.UI {
         bindExisting(content, previousWidgets);
       }
       timing.end(rebuild ? "apply.sheet_build" : "apply.sheet_bind", sheetStart);
-      if (!dialog.isShowing())
+      if (!dialog.isShowing()) {
+        // A sheet is a window over whatever is up. Over an approval's screen, before its
+        // prompt or under it, it would be the module's drawing over the host's: the approval
+        // ends (StepUp.covered).
+        StepUp.covered();
         dialog.show();
+      }
       // Selection handles are a system window above every view. Once a later
       // surface covers the selected text they no longer point at it, and they
       // hide whatever opened on top (the emoji picker).
@@ -880,6 +1022,10 @@ final class PadViews implements PadSession.UI {
       if (tries > 0)
         giveFocusBack(tries - 1);
       else {
+        // The field never came back: the module, which was told nothing of the rebuild,
+        // still has the caret in it. Now it hears the caret left.
+        if (restoring.events)
+          session.action(restoring.id + ".blur", null);
         focusWhenEnabled.remove(restoring.id);
         restoring = null;
       }
@@ -935,8 +1081,9 @@ final class PadViews implements PadSession.UI {
       if (entry.getValue() instanceof ScrollView && entry.getValue().isAttachedToWindow()) {
         ScrollView scroll = (ScrollView) entry.getValue();
         // One anchored to its end (the transcript) follows its end if the reader was there.
-        boolean following = endFollower(scroll) != null && !scroll.canScrollVertically(1);
-        if (!following && (scroll.getScrollY() > 0 || endFollower(scroll) != null))
+        EndFollower follower = endFollower(scroll);
+        boolean following = follower != null && follower.stand == Stand.AT_END;
+        if (!following && (scroll.getScrollY() > 0 || follower != null))
           scrolled.put(entry.getKey(), scroll.getScrollY());
       }
     session.keptScroll = scrolled;
@@ -946,8 +1093,32 @@ final class PadViews implements PadSession.UI {
       return;
     EditText editor = (EditText) held;
     WindowInsets insets = editor.getRootWindowInsets();
-    session.keptFocus = new PadSession.KeptFocus(str(editor.getTag()), editor.getSelectionStart(),
-        editor.getSelectionEnd(), keyboardWas(insets));
+    session.keptFocus = new PadSession.KeptFocus(str(editor.getTag()), keyboardWas(insets),
+        fieldEvents.contains(str(editor.getTag())));
+  }
+
+  /**
+   * The activity is being recreated for a configuration change. A field losing the focus as
+   * this window is taken apart, and the same field getting it back in the next (restoring), is
+   * the host rebuilding, not the owner moving the caret: neither is reported. A module told of
+   * them took a rotation for the owner reaching into the draft to edit it.
+   */
+  private boolean handingOver;
+  void handingOver() {
+    handingOver = true;
+  }
+  /** Whether a field's change of focus is one the module is told of (handingOver). */
+  private boolean focusIsOwners(String id, boolean focused) {
+    return focusReported(handingOver, hostRebuild > 0, asking, restoring != null && restoring.id.equals(id), focused);
+  }
+  /**
+   * Whether a move of a field's caret is one the module is told of. The platform moves it as the
+   * window is taken apart and as the field in the next is given the focus (to the end of its text):
+   * not the owner putting it anywhere, and not what the module said it should be (it is put back
+   * from the node, placeSelection).
+   */
+  private boolean selectionIsOwners(String id) {
+    return selectionReported(handingOver, hostRebuild > 0, restoring != null && restoring.id.equals(id));
   }
 
   void applyPendingFocus() {
@@ -964,12 +1135,17 @@ final class PadViews implements PadSession.UI {
       if (editor == null || !editor.isEnabled() || !editor.isAttachedToWindow())
         continue;
       focusWhenEnabled.remove(id);
-      editor.requestFocus();
+      asking = true;
+      try {
+        editor.requestFocus();
+      } finally {
+        asking = false;
+      }
+      reassertSelection(id, editor);
       boolean show = true;
       if (restoring != null && restoring.id.equals(id)) {
-        int length = editor.length();
-        if (restoring.start >= 0 && restoring.end >= 0)
-          editor.setSelection(Math.min(restoring.start, length), Math.min(restoring.end, length));
+        // The caret is not given back from here: the rebuilt field has the one its node says
+        // (writeField), the same as before the window was taken apart.
         show = restoring.keyboard;
         restoring = null;
       }
@@ -1205,11 +1381,19 @@ final class PadViews implements PadSession.UI {
     }
   }
 
+  /** Takes an open menu down: its window is going (MainActivity.onDestroy). */
+  void closeMenu() {
+    if (menu != null) {
+      AlertDialog closing = menu;
+      menu = null;
+      closing.dismiss();
+    }
+  }
   void dismiss() {
     if (dialog != null) {
       Dialog closing = dialog;
       dialog = null;
-      session.surface.sheet(null, "");
+      session.surface.sheetGone(closing);
       closing.dismiss();
     }
     sheetID = "";
@@ -1293,7 +1477,9 @@ final class PadViews implements PadSession.UI {
 
   /** The keys of any node that are set on its view in place (bindExisting), never structure. */
   static final Set<String> IN_PLACE_KEYS =
-      Set.of("value", "disabled", "ops", "text", "animate_key", "placeholder", "pan_x", "pan_ease", "back_guard");
+      Set.of("value", "selection", "disabled", "ops", "text", "animate_key", "placeholder", "pan_x", "pan_ease",
+          "back_guard", "reveal", "reveal_token", "on_end", "to_end_token", "end_row", "end_row_pulls", "on_end_token",
+          "on_place", "place");
 
   /**
    * Whether a node's key decides which views it is built from. The one statement of it:
@@ -1606,8 +1792,11 @@ final class PadViews implements PadSession.UI {
         // the rows go: from here until then nothing the refill does to the offset (the focus
         // passing to another row) is taken for the reader's own scrolling.
         EndFollower follower = endFollower(scroll);
-        if (follower != null)
+        if (follower != null) {
+          follower.bindEnd(node);
+          follower.bindPlace(node);
           follower.settleBeforeDraw(offset);
+        }
         group.removeAllViews();
         fillScroll(scroll, group, node, 0, kept, previous);
         if (!focusedID.isEmpty()) {
@@ -1619,7 +1808,17 @@ final class PadViews implements PadSession.UI {
         // frame later: that showed the transcript at the top, then jumped it back.
         if (follower == null && offset > 0)
           settleScroll(scroll, group, offset);
+        revealRow(scroll, group, node);
+        easeToEnd(scroll, group, node);
         return;
+      }
+      if (widget instanceof ScrollView && s(node, "type").equals("scroll")) {
+        if (endFollower((ScrollView) widget) != null) {
+          endFollower((ScrollView) widget).bindEnd(node);
+          endFollower((ScrollView) widget).bindPlace(node);
+        }
+        revealRow((ScrollView) widget, (LinearLayout) ((ScrollView) widget).getChildAt(0), node);
+        easeToEnd((ScrollView) widget, (LinearLayout) ((ScrollView) widget).getChildAt(0), node);
       }
       if (yes(node.get("animate_children")) && widget instanceof LinearLayout
           && draggingID.isEmpty() && !json(filled(node)).equals(scrolled.get(id))) {
@@ -1630,7 +1829,8 @@ final class PadViews implements PadSession.UI {
         // A secret field's text is the owner's alone: its node has no value, and writing that
         // back wiped what they had typed at every redraw.
         if (!secretIds.contains(id) && !unsent.containsKey(id) && !session.typed.ahead(id))
-          writeField((EditText) widget, s(node, "value"));
+          writeField((EditText) widget, s(node, "value"), node.get("selection"));
+        declareSelection(id, node.get("selection"));
       } else if (widget instanceof TextView && s(node, "type").equals("text")) {
         // Words that grow in place move the end of a transcript down: EndFollower sees the
         // content change and follows it if the reader was at the end.
@@ -1667,6 +1867,91 @@ final class PadViews implements PadSession.UI {
       applyPadding(widget, node);
     else
       widget.setPadding(0, 0, 0, 0);
+  }
+
+  /** The reveal_token each identified scroll last showed, by id: a new one asks for a scroll. */
+  final Map<String, Long> revealed = new HashMap<>();
+
+  /** How long the scroll to a revealed row takes. */
+  static final int REVEAL_MILLIS = 300;
+
+  /**
+   * The offset that puts a row at the top of a scroll view, or as near as the content allows
+   * (never past its end, so a short list goes to the bottom instead).
+   */
+  static int revealOffset(int rowTop, int contentHeight, int room) {
+    return Math.max(0, Math.min(rowTop, contentHeight - room));
+  }
+
+  /**
+   * A scroll node may ask for one of its rows to be brought into view (reveal = the row's id,
+   * reveal_token = a number that changes with each ask): the topic strip, when the snoozed
+   * topics are listed below its last visible row. The view is animated there before the
+   * frame is drawn with the new content laid out. A token met for the first time is taken as
+   * shown already, so a rebuilt screen does not scroll again.
+   */
+  void revealRow(ScrollView scroll, LinearLayout group, Map<String, Object> node) {
+    String id = s(node, "id");
+    if (id.isEmpty() || !node.containsKey("reveal_token") || scroll == null || group == null)
+      return;
+    long token = (long) n(node, "reveal_token", 0);
+    Long seen = revealed.put(id, token);
+    String target = s(node, "reveal");
+    if (seen == null || seen == token || target.isEmpty())
+      return;
+    scroll.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+      @Override
+      public boolean onPreDraw() {
+        scroll.getViewTreeObserver().removeOnPreDrawListener(this);
+        for (int i = 0; i < group.getChildCount(); i++) {
+          View row = group.getChildAt(i);
+          if (!target.equals(str(row.getTag())))
+            continue;
+          int room = scrollRoom(scroll.getHeight(), scroll.getPaddingTop(), scroll.getPaddingBottom());
+          int to = revealOffset(row.getTop(), group.getHeight(), room);
+          if (to != scroll.getScrollY())
+            ObjectAnimator.ofInt(scroll, "scrollY", scroll.getScrollY(), to).setDuration(REVEAL_MILLIS).start();
+          break;
+        }
+        return true;
+      }
+    });
+  }
+
+  /** The to_end_token each scroll last showed, by id. */
+  final Map<String, Long> eased = new HashMap<>();
+
+  /**
+   * A scroll anchored to its bottom is asked to go to the end of its content by a change of
+   * to_end_token (the chat's scroll-to-bottom button): the bottom of the last row, not where
+   * end_row stops the follower. It eases there, and the end is read again at every step, so a
+   * reply that grows on the way is still reached. A token met for the first time is taken as
+   * shown already, so a rebuilt screen does not scroll again.
+   */
+  void easeToEnd(ScrollView scroll, LinearLayout group, Map<String, Object> node) {
+    String id = s(node, "id");
+    if (id.isEmpty() || !node.containsKey("to_end_token") || scroll == null || group == null)
+      return;
+    long token = (long) n(node, "to_end_token", 0);
+    Long seen = eased.put(id, token);
+    if (seen == null || seen == token)
+      return;
+    scroll.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+      @Override
+      public boolean onPreDraw() {
+        scroll.getViewTreeObserver().removeOnPreDrawListener(this);
+        int from = scroll.getScrollY();
+        ValueAnimator easing = ValueAnimator.ofFloat(0, 1);
+        easing.setDuration(REVEAL_MILLIS);
+        easing.addUpdateListener(a -> {
+          int room = scrollRoom(scroll.getHeight(), scroll.getPaddingTop(), scroll.getPaddingBottom());
+          int bottom = Math.max(0, group.getHeight() - room);
+          scroll.scrollTo(0, from + Math.round((bottom - from) * (Float) a.getAnimatedValue()));
+        });
+        easing.start();
+        return true;
+      }
+    });
   }
 
   /** A scroll offset kept across a refill, held within the new content's height. */
@@ -1812,8 +2097,13 @@ final class PadViews implements PadSession.UI {
    * message and the spacer after it.
    */
   static final int TAIL_ROWS = 2;
-  /** How near its end, in dp, a view anchored to its bottom counts as being at the end. */
+  /** How near its end, in dp, a view anchored to its bottom counts as following the end. */
   static final int FOLLOW_WITHIN_DP = 24;
+  /**
+   * How much of the content, in dp, may be below the view before the module is told that its
+   * bottom is not in view (on_end's at_end): no more than the blank room after the last row.
+   */
+  static final int BOTTOM_SHOWN_WITHIN_DP = 10;
   /** A scroll view's room for its content: its height less the padding it keeps clear. */
   static int scrollRoom(int height, int paddingTop, int paddingBottom) {
     return Math.max(0, height - paddingTop - paddingBottom);
@@ -1862,7 +2152,16 @@ final class PadViews implements PadSession.UI {
       scrolled.put(id, json(filled(n)));
     }
     if (s(n, "anchor").equals("bottom") && endFollower(scroll) == null) {
-      scroll.setTag(R.id.end_follower, new EndFollower(scroll, group));
+      EndFollower follower = new EndFollower(scroll, group);
+      follower.gap = gap;
+      follower.bindEnd(n);
+      if (!id.isEmpty() && !follower.endRow.isEmpty() && follower.endRow.equals(readThrough.get(id)))
+        follower.stand = Stand.AT_BOTTOM;
+      follower.resume(reading.get(id));
+      // on_end: the module is told, as <id>.end {at_end, following}, whenever either changes.
+      follower.reportAs = yes(n.get("on_end")) && !id.isEmpty() ? id + ".end" : null;
+      follower.bindPlace(n);
+      scroll.setTag(R.id.end_follower, follower);
       if (scroll instanceof PanScrollView)
         ((PanScrollView) scroll).holdsPlace = true;
     }
@@ -1907,16 +2206,70 @@ final class PadViews implements PadSession.UI {
   static final long READER_CAUSED_MS = 1000;
 
   /**
+   * Where a reader stands in a bottom-anchored scroll view. Its end, for following, is where the
+   * newest message (end_row) is at the bottom of the view, or where that message's top is at the
+   * top of the view when it is taller than the view.
+   */
+  enum Stand {
+    /** At the end: what comes next is followed. */
+    AT_END,
+    /** At the bottom of a newest message taller than the view, read past its top: followed too. */
+    AT_BOTTOM,
+    /** Part way down that message, reading it. */
+    WITHIN,
+    /** Scrolled up, above the end. */
+    AWAY;
+
+    boolean follows() {
+      return this == AT_END || this == AT_BOTTOM;
+    }
+  }
+
+  /**
+   * The end, as an offset: the bottom of the content, held back so that the newest message's top
+   * (endRowTop, negative when there is none) never goes off the top of the view. gap is the
+   * blank room kept above it.
+   */
+  static int endOffset(int content, int viewport, int endRowTop, int gap) {
+    int bottom = Math.max(0, content - viewport);
+    return endRowTop < 0 ? bottom : Math.max(0, Math.min(bottom, endRowTop - gap));
+  }
+
+  /**
+   * The offset that puts a row's top (rowTop, in the content) below pixels below the top of the
+   * view (negative: part way down the row), or as near as the content allows.
+   */
+  static int placeOffset(int rowTop, int below, int bottom) {
+    return Math.max(0, Math.min(rowTop - below, bottom));
+  }
+
+  /** How long a reader's place must stay as it is before the module is told of it (on_place). */
+  static final long PLACE_SETTLE_MS = 500;
+
+  /** Where a reader at scrollY stands, given the end, the content's bottom and how near counts. */
+  static Stand standAt(int scrollY, int end, int bottom, int threshold) {
+    int toEnd = Math.abs(scrollY - end), toBottom = Math.max(0, bottom - scrollY);
+    if (Math.min(toEnd, toBottom) < threshold)
+      return end == bottom || toEnd <= toBottom ? Stand.AT_END : Stand.AT_BOTTOM;
+    return scrollY > end ? Stand.WITHIN : Stand.AWAY;
+  }
+
+  /**
    * The one rule for where a bottom-anchored scroll view (a transcript) stands after any change
    * of its content or its own height: a message arriving, words growing, a reply folding, the
    * oldest message trimmed, the keyboard, the status line or the dictation bar coming or going,
    * a fold of the device, a bundle reload.
    *
    * <ul>
-   *   <li>A reader at the end stays at the end, whatever changed and wherever it changed.
-   *   <li>A reader who has scrolled away keeps what they were reading: the row at the top of
-   *       their view (anchorTop, where it is now; anchorOffset, how far below the view's top it
-   *       was) stays where it was on screen, even when rows above it grow, fold or go.
+   *   <li>A reader at the end stays at the end (endOffset), whatever changed and wherever it
+   *       changed: a reply that grows past the view's height stops with its top in view.
+   *   <li>A reader who went on to the bottom of a message taller than the view stays at the
+   *       bottom, until another message is the newest (newRow): then the end is that one's.
+   *   <li>A reader who has scrolled away, or is part way down that message, keeps what they were
+   *       reading: the row at the top of their view (anchorTop, where it is now; anchorOffset,
+   *       how far below the view's top it was) stays where it was on screen, even when rows
+   *       above it grow, fold or go. Part way down the newest message, though, one that pulls
+   *       (end_row_pulls: the reader's own) is followed.
    *   <li>One exception to the first: a change the reader made themselves (a fold they opened
    *       in an earlier reply, readerCaused) that leaves the end as it was (aboveEndOnly) keeps
    *       the row they touched in place, so what they opened is not scrolled away under them.
@@ -1924,20 +2277,47 @@ final class PadViews implements PadSession.UI {
    *
    * anchorTop is negative when the row is gone; the offset is then held as it was.
    */
-  static int settleTarget(boolean wasAtEnd, boolean readerCaused, boolean aboveEndOnly,
-      int content, int viewport, int scrollY, int anchorTop, int anchorOffset) {
-    int end = Math.max(0, content - viewport);
-    if (wasAtEnd && !(readerCaused && aboveEndOnly))
-      return end;
-    if (anchorTop >= 0)
-      return Math.max(0, Math.min(anchorTop - anchorOffset, end));
-    return restoredOffset(scrollY, content, viewport);
+  static int settleTarget(Stand stand, boolean newRow, boolean pulls, boolean readerCaused,
+      boolean aboveEndOnly, int end, int bottom, int scrollY, int anchorTop, int anchorOffset) {
+    boolean follow = stand.follows() || (stand == Stand.WITHIN && newRow && pulls);
+    if (follow && !(readerCaused && aboveEndOnly))
+      return stand == Stand.AT_BOTTOM && !newRow ? bottom : end;
+    return Math.max(0, Math.min(anchorTop >= 0 ? anchorTop - anchorOffset : scrollY, bottom));
+  }
+
+  /**
+   * The newest message each scroll was last read to the bottom of, by the scroll's id, when that
+   * message is taller than the view: a transcript the host builds again (the device unfolded)
+   * goes back to its bottom, not to its top.
+   */
+  final Map<String, String> readThrough = new HashMap<>();
+
+  /** Where a reader away from the end stands: the row at the top of their view, and how far below it. */
+  static final class Reading {
+    final String row;
+    final int offset;
+    Reading(String row, int offset) {
+      this.row = row;
+      this.offset = offset;
+    }
+  }
+
+  /**
+   * The place of each scroll whose reader is away from the end, by the scroll's id. A transcript
+   * built again (the structure around it changed) opens there, never at its end: nothing but the
+   * reader's own act takes them to the end.
+   */
+  final Map<String, Reading> reading = new HashMap<>();
+
+  /** Where a reader who stands so is to be put if the view is built again; null: at the end. */
+  static Reading readingAt(Stand stand, String row, int offset) {
+    return stand.follows() || row.isEmpty() ? null : new Reading(row, offset);
   }
 
   /**
    * The one mechanism that holds a transcript at its end. The invariant: if the reader was at
    * the end (within FOLLOW_WITHIN_DP) before a layout change, they are at the end after it.
-   * wasAtEnd is recorded from the last settled state, updated by the reader's own scrolling
+   * stand is recorded from the last settled state, updated by the reader's own scrolling
    * and after each settle: by the time a change is seen the view has been laid out, and the
    * scroll view may have clamped its offset to the new size, so the present offset says
    * nothing about where the reader was. The scroll view's layout listener sees the viewport
@@ -1946,7 +2326,12 @@ final class PadViews implements PadSession.UI {
   final class EndFollower implements View.OnLayoutChangeListener {
     final ScrollView scroll;
     final LinearLayout group;
-    boolean wasAtEnd = true;
+    Stand stand = Stand.AT_END;
+    /** The newest message's row, by id (end_row), whether it pulls (end_row_pulls), and the row at the last settle. */
+    String endRow = "", settledRow = "";
+    boolean endRowPulls;
+    /** The blank room kept above that row when it is taller than the view: the rows' spacing. */
+    int gap;
     int contentHeight, viewportHeight;
     boolean pending;
     /** The rows as of the last settled layout: how many, and the heights of the last few. */
@@ -1957,6 +2342,146 @@ final class PadViews implements PadSession.UI {
     int anchorOffset;
     /** The offset before a refill that is still to be settled, or -1. */
     int heldOffset = -1;
+    /** The action to tell the module where the reader is (on_end), or null; and what it was last told. */
+    String reportAs;
+    Map<String, Object> reported;
+
+    /** The last on_end_token: a new one is a module that has not been told (a bundle that took over). */
+    Object toldToken;
+    /** The action to tell the module the reader's place (on_place), or null; and what it was last told. */
+    String placeAs;
+    Map<String, Object> placeSaid;
+    /** The place the module asked for (place) that is still to be carried out, or null. */
+    Map<String, Object> asked;
+    final Runnable placeDue = () -> sayPlace(false);
+
+    void bindEnd(Map<String, Object> node) {
+      endRow = s(node, "end_row");
+      endRowPulls = yes(node.get("end_row_pulls"));
+      Object token = node.get("on_end_token");
+      if (reported != null && !java.util.Objects.equals(token, toldToken)) {
+        reported = null;
+        placeSaid = null;
+        if (!pending) {
+          scroll.post(this::reportEnd);
+          scroll.post(() -> notePlace(true));
+        }
+      }
+      toldToken = token;
+    }
+
+    /**
+     * on_place: the module is told, as &lt;id&gt;.place, where the reader stands once it has stayed so
+     * for PLACE_SETTLE_MS: {row: the first identified row still in view, offset: dp from the top
+     * of the view down to that row's top}, or {at_end: true}, at once, where what comes next is
+     * followed from the end. Never at every frame of a scroll.
+     *
+     * <p>place = {row, offset, token}: an ask to put that row there, carried out once for each
+     * token (PadSession.placed, so a rebuilt screen does not scroll again) when the rows are next
+     * laid out, the first time included: a transcript built with an ask opens at the place, not
+     * at its end. The host only scrolls: with no such row nothing moves. Either way the module
+     * is then told where the reader stands.
+     */
+    void bindPlace(Map<String, Object> node) {
+      String id = s(node, "id");
+      placeAs = yes(node.get("on_place")) && !id.isEmpty() ? id + ".place" : null;
+      if (id.isEmpty() || !(node.get("place") instanceof Map))
+        return;
+      Map<String, Object> ask = obj(node.get("place"));
+      if (!ask.containsKey("token"))
+        return;
+      long token = (long) n(ask, "token", 0);
+      Long done = session.placed.get(id);
+      if ((done != null && done == token) || (asked != null && (long) n(asked, "token", 0) == token))
+        return;
+      asked = ask;
+      // (A scroll still being built is settled by its first layout.)
+      if (scroll.isAttachedToWindow()) {
+        settleBeforeDraw(-1);
+        scroll.invalidate();
+      }
+    }
+
+    /** Asks for the reader's place to be said: now, or once it has stayed as it is. */
+    void notePlace(boolean now) {
+      if (placeAs == null)
+        return;
+      scroll.removeCallbacks(placeDue);
+      if (now || stand == Stand.AT_END)
+        sayPlace(now);
+      else
+        scroll.postDelayed(placeDue, PLACE_SETTLE_MS);
+    }
+
+    /** Says where the reader stands, when it is not what was last said (or always: again). */
+    void sayPlace(boolean again) {
+      if (placeAs == null || (stand != Stand.AT_END && anchorTag.isEmpty()))
+        return;
+      Map<String, Object> now = stand == Stand.AT_END ? map("at_end", true)
+          : map("row", anchorTag, "offset", (double) Math.round(anchorOffset / density()));
+      if (!again && now.equals(placeSaid))
+        return;
+      placeSaid = now;
+      session.action(placeAs, now);
+    }
+
+    int bottom() {
+      return Math.max(0, group.getHeight() - viewport());
+    }
+
+    int end() {
+      return endOffset(group.getHeight(), viewport(), topOf(endRow), gap);
+    }
+
+    /** Takes up the place of the view this one replaces, to be settled at its first layout. */
+    void resume(Reading kept) {
+      if (kept == null)
+        return;
+      stand = Stand.AWAY;
+      anchorTag = kept.row;
+      anchorOffset = kept.offset;
+      resumed = true;
+    }
+
+    /** Whether the place was taken up from a view before this one and not yet settled. */
+    boolean resumed;
+
+    /** Keeps the reader's place for the view that may replace this one. */
+    void keepReading() {
+      String id = str(scroll.getTag());
+      Reading now = readingAt(stand, anchorTag, anchorOffset);
+      if (now == null)
+        reading.remove(id);
+      else
+        reading.put(id, now);
+    }
+
+    /** Notes where the reader stands now. */
+    void noteStand() {
+      stand = standAt(scroll.getScrollY(), end(), bottom(), dp(FOLLOW_WITHIN_DP));
+      String id = str(scroll.getTag());
+      if (stand == Stand.AT_BOTTOM)
+        readThrough.put(id, endRow);
+      else
+        readThrough.remove(id);
+    }
+
+    /**
+     * Tells the module, when either changes, whether the bottom of the content is in view
+     * (at_end) and whether what comes next is followed (following). Stopped at the top of a
+     * message taller than the view, the second holds and the first does not.
+     */
+    void reportEnd() {
+      if (reportAs == null)
+        return;
+      Map<String, Object> now = map("at_end",
+          nearBottom(group.getHeight(), viewport(), scroll.getScrollY(), dp(BOTTOM_SHOWN_WITHIN_DP)),
+          "following", stand.follows());
+      if (now.equals(reported))
+        return;
+      reported = now;
+      session.action(reportAs, now);
+    }
 
     EndFollower(ScrollView scroll, LinearLayout group) {
       this.scroll = scroll;
@@ -1967,8 +2492,11 @@ final class PadViews implements PadSession.UI {
         // Only the reader's own scrolling, not a clamp that comes with a layout change.
         if (pending || changed() || (x == oldX && y == oldY))
           return;
-        wasAtEnd = atEnd();
+        noteStand();
         noteAnchor();
+        keepReading();
+        reportEnd();
+        notePlace(false);
         Object tag = scroll.getTag();
         if (tag instanceof String && !((String) tag).isEmpty())
           session.surface.reportScroll((String) tag);
@@ -1989,11 +2517,6 @@ final class PadViews implements PadSession.UI {
       return group.getHeight() != contentHeight || viewport() != viewportHeight;
     }
 
-    boolean atEnd() {
-      return nearBottom(group.getHeight(), viewport(), scroll.getScrollY(),
-          dp(FOLLOW_WITHIN_DP));
-    }
-
     /** Notes the first identified row still in view and how far it is below the view's top. */
     void noteAnchor() {
       int y = scroll.getScrollY();
@@ -2009,12 +2532,12 @@ final class PadViews implements PadSession.UI {
       anchorTag = "";
     }
 
-    /** Where the noted anchor row is now, or -1 when it is gone. */
-    int anchorTop() {
-      if (anchorTag.isEmpty())
+    /** Where a row is now, by its id, or -1 when it is not there. */
+    int topOf(String id) {
+      if (id.isEmpty())
         return -1;
       for (int i = 0; i < group.getChildCount(); i++)
-        if (anchorTag.equals(str(group.getChildAt(i).getTag())))
+        if (id.equals(str(group.getChildAt(i).getTag())))
           return group.getChildAt(i).getTop();
       return -1;
     }
@@ -2084,10 +2607,25 @@ final class PadViews implements PadSession.UI {
           // content coming in").
           boolean aboveEnd = viewport() == viewportHeight && rowCount == group.getChildCount()
               && tailUnchanged();
-          int target = settleTarget(wasAtEnd, readerCaused(), aboveEnd, group.getHeight(),
-              viewport(), heldOffset >= 0 ? heldOffset : scroll.getScrollY(), anchorTop(),
-              anchorOffset);
+          // A row that was being read and is not in the view built again: the end.
+          if (resumed && topOf(anchorTag) < 0)
+            stand = Stand.AT_END;
+          resumed = false;
+          int target = settleTarget(stand, !endRow.equals(settledRow), endRowPulls,
+              readerCaused(), aboveEnd, end(), bottom(),
+              heldOffset >= 0 ? heldOffset : scroll.getScrollY(), topOf(anchorTag), anchorOffset);
+          settledRow = endRow;
           heldOffset = -1;
+          // An ask for a place (place) is carried out here, with the rows laid out: instead of
+          // the rule above, once. Where the reader then stands is read from where it landed.
+          boolean placed = asked != null;
+          if (placed) {
+            int top = topOf(s(asked, "row"));
+            if (top >= 0)
+              target = placeOffset(top, dp(n(asked, "offset", 0)), bottom());
+            session.placed.put(str(scroll.getTag()), (long) n(asked, "token", 0));
+            asked = null;
+          }
           // scrollTo, not fullScroll: fullScroll also moves the focus into the scroll view,
           // which took it from the chat's draft at every change and lost what was typed next.
           if (target != scroll.getScrollY())
@@ -2096,8 +2634,11 @@ final class PadViews implements PadSession.UI {
           viewportHeight = viewport();
           remember();
           pending = false;
-          wasAtEnd = atEnd();
+          noteStand();
           noteAnchor();
+          keepReading();
+          reportEnd();
+          notePlace(placed);
           return true;
         }
       });
@@ -2317,6 +2858,15 @@ final class PadViews implements PadSession.UI {
     View view;
     List<Object> children = list(n.get("children"));
     switch (type) {
+      case "level_meter": {
+        float side = (float) Math.max(1, n(n, "width", 48));
+        view = new LevelMeterView(activity, session.loudness, (int) n(n, "bars", 7),
+            color(n.get("tint"), ACCENT), n(n, "over", 1.5), n(n, "full", 0.45),
+            (float) n(n, "inner", 12) / side, (float) n(n, "dot", 4) / side,
+            (float) n(n, "reach", 11.5) / side, Math.round(n(n, "period", 3) * 1000),
+            yes(n.get("counting")));
+        break;
+      }
       case "drawing": {
         // Start a staged picture's fetch when the node is built. A drawing that
         // has not been through onDraw yet would otherwise stay blank.
@@ -2474,6 +3024,21 @@ final class PadViews implements PadSession.UI {
         }
         if (yes(n.get("animate_children")) && !id.isEmpty())
           scrolled.put(id, json(filled(n)));
+        // A fast sideways swipe over the whole of it, as the module defines one: the report is
+        // the stack's own action "<id>.swipe", {dir, dx, dy, ms} (points, ms). The decision of
+        // what it means, and of how it looks, is the module's.
+        Map<String, Object> swipe = obj(n.get("on_swipe"));
+        if (!swipe.isEmpty() && group instanceof Stack && !id.isEmpty()) {
+          String allowed = s(swipe, "dir");
+          SwipeWatch watch = new SwipeWatch((float) (n(swipe, "min_dx", 200) * density()),
+              (long) n(swipe, "max_ms", 300), (float) n(swipe, "ratio", 3),
+              !allowed.equals("right"), !allowed.equals("left"));
+          ((Stack) group).swipe = watch;
+          ((Stack) group).swiped = verdict -> session.action(id + ".swipe",
+              map("dir", verdict == SwipeWatch.Verdict.LEFT ? "left" : "right",
+                  "dx", (double) Math.abs(watch.dx) / density(), "dy", (double) Math.abs(watch.dy) / density(),
+                  "ms", (double) watch.ms));
+        }
         view = group;
         break;
       }
@@ -2531,6 +3096,9 @@ final class PadViews implements PadSession.UI {
         scroll.setVerticalScrollBarEnabled(!yes(n.get("hide_indicators")));
         scroll.addView(group);
         fillScroll(scroll, group, n, depth);
+        // A token met first is taken as shown: recorded, no scroll.
+        revealRow(scroll, group, n);
+        easeToEnd(scroll, group, n);
         view = scroll;
         break;
       }
@@ -2567,14 +3135,14 @@ final class PadViews implements PadSession.UI {
           // The full event set, for a field whose node asks for it (events = true): focus,
           // blur, selection, and a hardware key in the field, which the module may take.
           editor.setOnFocusChangeListener((v, focused) -> {
-            if (fieldEvents.contains(key))
+            if (fieldEvents.contains(key) && focusIsOwners(key, focused))
               session.main.post(() -> session.action(key + (focused ? ".focus" : ".blur"), null));
           });
           // Every move is reported, a module's own write included, with the offsets as they
           // are in the text as it stands: a module that follows the caret by these is never
           // left with where it was before the write.
           field.selection = (start, end) -> {
-            if (!fieldEvents.contains(key) || measuring)
+            if (!fieldEvents.contains(key) || measuring || !selectionIsOwners(key))
               return;
             Editable now = field.getText();
             double from = FieldEdit.bytes(now, start), to = FieldEdit.bytes(now, end);
@@ -2701,7 +3269,9 @@ final class PadViews implements PadSession.UI {
         else
           fieldEvents.remove(id);
         if (!unsent.containsKey(id) && !session.typed.ahead(id))
-          writeField(editor, s(n, "value"));
+          writeField(editor, s(n, "value"), n.get("selection"));
+        if (!measuring)
+          declareSelection(id, n.get("selection"));
         editor.setHint(s(n, "placeholder"));
         if (editor instanceof FieldEditText) {
           final String key = id;
@@ -2831,11 +3401,21 @@ final class PadViews implements PadSession.UI {
           button = text;
         }
         button.setSelected(selected);
+        boolean approval = yes(n.get("fingerprint"));
         button.setOnClickListener(v -> {
-          if (type.equals("menu"))
-            menu(n, id);
-          else
-            session.button(id);
+          // The owner's tap on an approval button, which alone lets an approval begin, and only
+          // by what this click runs (StepUp.clicked).
+          if (approval)
+            StepUp.clicked();
+          try {
+            if (type.equals("menu"))
+              menu(n, id);
+            else
+              session.button(id);
+          } finally {
+            if (approval)
+              StepUp.clickDone();
+          }
         });
         if (yes(n.get("on_long_press")))
           button.setOnLongClickListener(v -> {
@@ -3056,6 +3636,12 @@ final class PadViews implements PadSession.UI {
               HostLog.w("PadViews", "No app opens " + url);
             }
           });
+        // Held, the module's link menu (linkmenu.luau).
+        if (yes(n.get("on_long_press")))
+          link.setOnLongClickListener(v -> {
+            session.button(id + ".long_press");
+            return true;
+          });
         view = link;
         break;
       }
@@ -3205,6 +3791,13 @@ final class PadViews implements PadSession.UI {
       view.setRotation((float) Math.toDegrees(n(n, "rotate", 0)));
     if (n.containsKey("on_tap"))
       view.setOnClickListener(v -> session.action(id, null));
+    // `on_long_press = true` on a node that is not a button or a link (they have their own
+    // above): a hold on it fires "<id>.long_press", and the lift that ends it is no tap.
+    if (yes(n.get("on_long_press")) && !id.isEmpty() && !type.matches("button|menu|link|text"))
+      view.setOnLongClickListener(v -> {
+        session.button(id + ".long_press");
+        return true;
+      });
     return view;
   }
   /**
@@ -3399,6 +3992,9 @@ final class PadViews implements PadSession.UI {
    * The selected text is under something else in this window. End the
    * selection so its handles leave the screen. A strip beside the text does
    * not cover it, and the selection stays.
+   *
+   * <p>Judged at the middle of the part of the text that is on screen: the middle of a
+   * paragraph taller than the transcript is out of view, under the composer or off the screen.
    */
   void releaseCoveredSelection() {
     if (dialog == null || !dialog.isShowing() || dialog.getWindow() == null)
@@ -3406,18 +4002,31 @@ final class PadViews implements PadSession.UI {
     View focus = dialog.getCurrentFocus();
     if (!(focus instanceof TextView text) || !text.hasSelection() || !text.isShown())
       return;
-    int[] at = new int[2];
-    text.getLocationOnScreen(at);
-    int x = at[0] + text.getWidth() / 2;
-    int y = at[1] + text.getHeight() / 2;
-    View hit = hitAt(dialog.getWindow().getDecorView(), x, y);
+    View decor = dialog.getWindow().getDecorView();
+    android.graphics.Rect seen = new android.graphics.Rect();
+    if (!text.getGlobalVisibleRect(seen))
+      return;
+    int[] window = new int[2];
+    decor.getLocationOnScreen(window);
+    View hit = coveringAt(decor, window[0] + seen.centerX(), window[1] + seen.centerY());
     if (hit == null || hit == text || descendant(text, hit))
       return;
     endTextSelection();
   }
 
-  /** The deepest visible view at a screen point, or null when none contains it. */
-  static View hitAt(View view, int x, int y) {
+  /**
+   * What is on top at a screen point: the deepest visible view there that draws something of
+   * its own or takes the touch, or null when none contains it.
+   *
+   * <p>The rule: a layout that draws nothing and takes no touch covers nothing, only what it
+   * holds can. A bundle keeps such layers in the tree, as large as what they sit over, so
+   * their contents can come and go without a rebuild (the scroll-to-bottom button's slot, the
+   * topic card's scrim slot). On 24 Dec the slot was made as large as the transcript: every
+   * reply was then "covered" by the empty slot, and each selection a long press started was
+   * ended on the next frame, under the emoji rail (the owner: "it tries to activate it, but
+   * something turns it off immediately").
+   */
+  static View coveringAt(View view, int x, int y) {
     if (view.getVisibility() != View.VISIBLE || view.getAlpha() == 0f)
       return null;
     int[] at = new int[2];
@@ -3425,13 +4034,29 @@ final class PadViews implements PadSession.UI {
     int w = view.getWidth(), h = view.getHeight();
     if (w <= 0 || h <= 0 || x < at[0] || y < at[1] || x >= at[0] + w || y >= at[1] + h)
       return null;
-    if (view instanceof ViewGroup group)
+    if (view instanceof ViewGroup group) {
       for (int i = group.getChildCount() - 1; i >= 0; i--) {
-        View found = hitAt(group.getChildAt(i), x, y);
+        View found = coveringAt(group.getChildAt(i), x, y);
         if (found != null)
           return found;
       }
+      if (!drawsItself(group) && !HostSurface.takesTouches(group))
+        return null;
+    }
     return view;
+  }
+
+  /** Whether a view paints anything of its own: a background or foreground that is not clear. */
+  static boolean drawsItself(View view) {
+    return paints(view.getBackground()) || paints(view.getForeground());
+  }
+
+  private static boolean paints(android.graphics.drawable.Drawable d) {
+    if (d == null)
+      return false;
+    if (d instanceof android.graphics.drawable.ColorDrawable color)
+      return Color.alpha(color.getColor()) != 0 && color.getAlpha() != 0;
+    return d.getAlpha() != 0;
   }
 
   static boolean descendant(View parent, View child) {
@@ -3476,14 +4101,31 @@ final class PadViews implements PadSession.UI {
       imm.hideSoftInputFromWindow(token.getWindowToken(), 0);
   }
 
-  /** Hides the keyboard when the focus is not a text field, and clears that focus. */
+  /**
+   * Hides the keyboard when the focus is not a text field, and clears that focus, unless it is
+   * text that holds a selection.
+   *
+   * <p>The rule: a selection keeps its focus, whoever is tidying up. This runs when another
+   * text's selection ends (MessageText.onSelectionChanged, and again a moment later), and by then
+   * the focus may be a different text, with a selection the owner has just made: a long press
+   * on one reply while another still had words selected. Clearing that focus hid the new
+   * selection as it began, with the emoji rail open beside it, and the next long press on the
+   * same reply selected nothing either (the owner, 24 Dec: "Long pressing a word mostly works,
+   * the exception is small messages": the ones pressed second). Without focus Android draws
+   * neither the highlight nor the handles.
+   */
   void hideImeUnlessEditing() {
     View focus = focused();
     if (focus instanceof EditText)
       return;
     hideSoftInput();
-    if (focus != null)
+    if (focus != null && !holdsSelection(focus))
       focus.clearFocus();
+  }
+
+  /** Whether the view is text with words selected in it. */
+  static boolean holdsSelection(View view) {
+    return view instanceof TextView text && text.hasSelection();
   }
 
   /** Who hears a link in Markdown text tapped (hold false) or held (hold true). */
@@ -3684,8 +4326,60 @@ final class PadViews implements PadSession.UI {
    * its top-level paragraphs and squeezed the tables, lists and code under its headings into it.
    */
   static final class Stack extends LinearLayout {
+    /** What a node's {@code on_swipe} asks for, and who hears of one (null when it asks for none). */
+    SwipeWatch swipe;
+    java.util.function.Consumer<SwipeWatch.Verdict> swiped;
+    /** Set from the move that completed a swipe until the finger lifts: the rest of that touch is the swipe's. */
+    private boolean swiping;
+
     Stack(android.content.Context context) {
       super(context);
+    }
+
+    /**
+     * Watches every touch on this stack and what it holds, taking none of it until a swipe is
+     * complete: the one that completes it cancels whatever the finger was on (a field that had
+     * begun to place its caret), says so, and keeps the rest of that touch to itself.
+     */
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+      if (swipe == null)
+        return super.dispatchTouchEvent(ev);
+      switch (ev.getActionMasked()) {
+        case MotionEvent.ACTION_DOWN:
+          swiping = false;
+          swipe.down(ev.getRawX(), ev.getRawY());
+          break;
+        case MotionEvent.ACTION_POINTER_DOWN:
+          swipe.abandon();
+          break;
+        case MotionEvent.ACTION_MOVE:
+          if (swiping)
+            return true;
+          SwipeWatch.Verdict verdict = swipe.move(ev.getRawX(), ev.getRawY(), ev.getEventTime() - ev.getDownTime());
+          if (verdict == SwipeWatch.Verdict.LEFT || verdict == SwipeWatch.Verdict.RIGHT) {
+            swiping = true;
+            MotionEvent cancel = MotionEvent.obtain(ev);
+            cancel.setAction(MotionEvent.ACTION_CANCEL);
+            super.dispatchTouchEvent(cancel);
+            cancel.recycle();
+            if (swiped != null)
+              swiped.accept(verdict);
+            return true;
+          }
+          break;
+        case MotionEvent.ACTION_UP:
+        case MotionEvent.ACTION_CANCEL:
+          if (swiping) {
+            swiping = false;
+            return true;
+          }
+          swipe.abandon();
+          break;
+        default:
+          break;
+      }
+      return super.dispatchTouchEvent(ev);
     }
     @Override
     protected void onMeasure(int widthSpec, int heightSpec) {
@@ -3788,6 +4482,12 @@ final class PadViews implements PadSession.UI {
   }
   /** Sets a view's padding from a node's: a number, [vertical, horizontal], [t, h, b, l...] or a map. */
   void applyPadding(View view, Map<String, Object> n) {
+    // A group clips what it draws to its padding, and a shadow is drawn by the group that holds the
+    // view casting it: a button at the corner of a padded stack had its shadow cut off square at
+    // the button's own edge. Only a group that scrolls needs the clip.
+    if (n.containsKey("padding") && view instanceof android.view.ViewGroup && !(view instanceof ScrollView)
+        && !(view instanceof HorizontalScrollView) && !(view instanceof AbsListView))
+      ((android.view.ViewGroup) view).setClipToPadding(false);
     if (n.get("padding") instanceof Number) {
       int p = dp(num(n.get("padding"), 0));
       view.setPadding(p, p, p, p);
@@ -3893,9 +4593,22 @@ final class PadViews implements PadSession.UI {
     String[] titles = new String[options.size()];
     for (int i = 0; i < titles.length; i++)
       titles[i] = str(obj(options.get(i)).getOrDefault("title", obj(options.get(i)).get("label")));
-    new AlertDialog.Builder(activity)
+    // Not over an approval's screen (StepUp.showing).
+    if (StepUp.showing())
+      return;
+    if (menu != null)
+      menu.dismiss();
+    AlertDialog shown = new AlertDialog.Builder(activity)
         .setTitle(s(node, "title"))
         .setItems(titles, (d, index) -> session.action(id, obj(options.get(index)).get("id")))
-        .show();
+        .create();
+    shown.setOnDismissListener(d -> {
+      if (menu == d)
+        menu = null;
+    });
+    menu = shown;
+    shown.show();
   }
+  /** The open menu, while it is up: taken down with the window (dismiss), not left to leak. */
+  private AlertDialog menu;
 }

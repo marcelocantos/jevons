@@ -134,10 +134,11 @@ func TestServiceGrantRecoveryAndReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	chat := clientLink(t, chatDDL, false)
-	dev := clientLink(t, deviceDDL, true)
+	dev := clientLink(t, topicDeviceDDL(t), true)
 	dev.write(t, "INSERT INTO pad_state(pad_id,key,value,at) VALUES('scratch','running_bundle',?,CAST(unixepoch('subsec')*1000 AS INTEGER))", `{"hash":"feedfeedfeedfeed","loaded_at":1800000000000}`)
-	dev.write(t, "INSERT INTO pad_state(pad_id,key,value,at) VALUES('scratch','request/a',?,CAST(unixepoch('subsec')*1000 AS INTEGER))", `{"method":"POST","path":"/v1/thread/send","body":{"key":"id","thread":"scratch","text":"Keep the routes."}}`)
-	dev.write(t, "INSERT INTO pad_state(pad_id,key,value,at) VALUES('scratch','request/b',?,CAST(unixepoch('subsec')*1000 AS INTEGER))", `{"method":"POST","path":"/v1/voice/settings","body":{"setting":"recognition","value":"hosted"}}`)
+	// The owner's message and their voice choice, as rows of the pad's own.
+	dev.write(t, "INSERT INTO owner_message(id,thread_id,text,written_at) VALUES('id','scratch','Keep the routes.',?)", time.Now().UnixMilli())
+	dev.write(t, "INSERT INTO setting(name,value,at) VALUES('jevonsVoiceRecognition','\"hosted\"',?)", time.Now().UnixMilli())
 	for i := range 2 {
 		if i > 0 {
 			httpServer.Close()
@@ -152,16 +153,16 @@ func TestServiceGrantRecoveryAndReplay(t *testing.T) {
 		}
 		waitUntil(t, "watcher published conversation and settings", func() bool {
 			c.sync("chat", chat)
-			return strings.Contains(strings.Join(chat.column(t, "SELECT value FROM conversation"), ""), "hosted")
+			return strings.Contains(chatPage(t, chat), "hosted")
 		})
-		body := chat.scalar(t, "SELECT value FROM conversation")
+		body := chatPage(t, chat)
 		if !strings.Contains(body, "A short answer.") || strings.Contains(body, "Hidden background") || !strings.Contains(body, "hosted") {
 			t.Fatal("bad conversation or lost setting")
 		}
-		if !strings.Contains(chat.scalar(t, "SELECT result FROM ack WHERE id='a'"), "synthetic-receipt") {
+		if !strings.Contains(chat.scalar(t, "SELECT t3_message_id FROM landing WHERE owner_message='id'"), "synthetic-receipt") {
 			t.Fatal("missing receipt")
 		}
-		if !strings.Contains(chat.scalar(t, "SELECT topic_json FROM topics"), "Lunch") {
+		if !strings.Contains(chat.scalar(t, "SELECT title FROM topic"), "Lunch") {
 			t.Fatal("missing topic")
 		}
 	}
@@ -189,7 +190,7 @@ func TestServiceGrantRecoveryAndReplay(t *testing.T) {
 	}
 	peer := clientLink(t, chatDDL, false)
 	second.sync("chat", peer)
-	page := peer.scalar(t, "SELECT value FROM conversation")
+	page := chatPage(t, peer)
 	if strings.Count(page, "Keep the routes.") != 1 || strings.Contains(page, "Internal envelope") || strings.Contains(page, "Hidden background") || !strings.Contains(page, "hosted") {
 		t.Fatal("wrong shared conversation or missing shared voice choice")
 	}
@@ -247,7 +248,7 @@ func TestHostedStreamAndLimit(t *testing.T) {
 	if err := os.Chmod(root, 0700); err != nil {
 		t.Fatal(err)
 	}
-	cfg := Config{Thread: "scratch", Soniox: "synthetic", DailySeconds: 1, Connection: conversation.Credential{Origin: "http://127.0.0.1:1", EnvironmentID: "lab", AccessToken: "synthetic", ExpiresAt: time.Now().Add(time.Hour)}}
+	cfg := Config{Thread: "scratch", Soniox: "synthetic", Connection: conversation.Credential{Origin: "http://127.0.0.1:1", EnvironmentID: "lab", AccessToken: "synthetic", ExpiresAt: time.Now().Add(time.Hour)}}
 	if err := save(filepath.Join(root, "jevons.json"), cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -279,7 +280,7 @@ func TestHostedStreamAndLimit(t *testing.T) {
 	c.sync("mic", mic)
 	waitWords := func(want string) {
 		t.Helper()
-		deadline := time.Now().Add(3 * time.Second)
+		deadline := time.Now().Add(patience)
 		for {
 			c.sync("words", words)
 			text := words.scalar(t, "SELECT COALESCE(group_concat(value),'') FROM words")
@@ -297,6 +298,12 @@ func TestHostedStreamAndLimit(t *testing.T) {
 	if !strings.Contains(words.scalar(t, "SELECT group_concat(value) FROM words"), `"doubts":["test"]`) {
 		t.Fatal("the unsure provisional word was not reported")
 	}
+	// The relay reserved the stream's first second; then the month's
+	// Soniox budget runs out.
+	if got := heardToday(t, s); got != 1 {
+		t.Fatalf("the relay reserved %d s, want 1", got)
+	}
+	leaveSeconds(t, s, 0)
 	mic.write(t, "INSERT INTO mic(pk,value) VALUES(3,?)", `{"type":"stop"}`)
 	c.sync("mic", mic)
 	waitWords(`"reason":"stopped"`)
@@ -315,7 +322,7 @@ func TestHostedStreamAndLimit(t *testing.T) {
 	retry := &listen{backend: s}
 	var refused unavailable
 	if err := retry.begin(); !errors.As(err, &refused) || provider.opened.Load() != 1 {
-		t.Fatal("opened provider after daily cap")
+		t.Fatal("opened provider past the month's budget")
 	}
 	// The relay's dictation ends with the service's reason, as a direct grant's refusal says it.
 	if string(refused) != status["reason"] {
@@ -401,6 +408,25 @@ func ackOf(t *testing.T, chat *link, id string) (string, string) {
 	return "", ""
 }
 
+// landingOf says what became of an owner_message row, as the request path
+// once did: "200" and the T3 message id when it landed, "409" and the reason
+// when refused, "" while undecided.
+func landingOf(t *testing.T, chat *link, id string) (string, string) {
+	t.Helper()
+	for row := range chat.db.Rows("SELECT t3_message_id, refused FROM landing WHERE owner_message=?", id) {
+		if err := row.Err(); err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case row.Text(0) != "":
+			return "200", row.Text(0)
+		case row.Text(1) != "":
+			return "409", row.Text(1)
+		}
+	}
+	return "", ""
+}
+
 func column(t *testing.T, chat *link, q string) string {
 	t.Helper()
 	var out string
@@ -413,20 +439,7 @@ func column(t *testing.T, chat *link, q string) string {
 	return out
 }
 
-func journalOf[T any](t *testing.T, home, pattern string, read func(string) (T, error)) T {
-	t.Helper()
-	matches, err := filepath.Glob(filepath.Join(home, pattern))
-	if err != nil || len(matches) != 1 {
-		t.Fatalf("%s files: %v %v", pattern, matches, err)
-	}
-	got, err := read(matches[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	return got
-}
-
-func TestSharedTopicAcknowledgements(t *testing.T) {
+func TestSharedTopicAnswers(t *testing.T) {
 	var sends atomic.Int32
 	backend := scriptedThread(t, &sends)
 	defer backend.Close()
@@ -476,64 +489,40 @@ func TestSharedTopicAcknowledgements(t *testing.T) {
 	pippa, pippaID := pair("Pippa", "pippa")
 	fold, foldID := pair("Fold", "fold")
 	pippaChat, foldChat := clientLink(t, chatDDL, false), clientLink(t, chatDDL, false)
-	pippaDev, foldDev := clientLink(t, deviceDDL, true), clientLink(t, deviceDDL, true)
+	pippaDev, foldDev := clientLink(t, topicDeviceDDL(t), true), clientLink(t, topicDeviceDDL(t), true)
 	pippa.sync("chat", pippaChat)
 	fold.sync("chat", foldChat)
-	if !strings.Contains(column(t, pippaChat, "SELECT topic_json FROM topics"), "Which iPad?") || !strings.Contains(column(t, foldChat, "SELECT topic_json FROM topics"), "Keep both?") {
+	if !strings.Contains(column(t, pippaChat, "SELECT ask || options FROM topic"), "Which iPad?") || !strings.Contains(column(t, foldChat, "SELECT ask || options FROM topic"), "Keep both?") {
 		t.Fatal("both clients should see both questions")
 	}
-	submit := func(c client, dev, chat *link, id, body string) (string, string) {
+	// A choice is an owner_message row naming the topic and the question it
+	// answers; what became of it is the landing the service writes.
+	submit := func(c client, dev, chat *link, key, topic, hash, text string) (string, string) {
 		t.Helper()
-		dev.write(t, "INSERT INTO pad_state(pad_id,key,value,at) VALUES('pad',?,?,CAST(unixepoch('subsec')*1000 AS INTEGER))", "request/"+id, body)
+		dev.write(t, "INSERT INTO owner_message(id,thread_id,text,written_at,topic_id,ask_hash) VALUES(?,'scratch',?,?,?,?)", key, text, time.Now().UnixMilli(), topic, hash)
 		c.sync("device", dev)
 		c.sync("chat", chat)
-		return ackOf(t, chat, id)
+		return landingOf(t, chat, key)
 	}
-	choice := func(id, hash, text, key string) string {
-		return encoded(record{"method": "POST", "path": "/v1/thread/send", "body": record{"key": key, "thread": "scratch", "text": text, "topic": record{"id": id, "title": "Jevons", "ask_hash": hash}}})
-	}
-	status, result := submit(pippa, pippaDev, pippaChat, "answer", encoded(record{"method": "POST", "path": "/v1/topics/answer", "body": record{"id": "connect-pippa", "ask_hash": connectHash}}))
-	if status != "200" || result == "" {
-		t.Fatal("answer was not acknowledged", status, result)
-	}
-	fold.sync("chat", foldChat)
-	pippa.sync("chat", pippaChat)
-	for _, page := range []string{column(t, foldChat, "SELECT topic_json FROM topics"), column(t, pippaChat, "SELECT topic_json FROM topics")} {
-		if strings.Contains(page, "Which iPad?") || !strings.Contains(page, "Keep both?") || !strings.Contains(page, `"answered":true`) {
-			t.Fatal("acknowledgement did not reach both feeds", page)
-		}
-	}
-	if sends.Load() != 0 {
-		t.Fatal("an acknowledgement delivered a message")
-	}
+	var status, result string
 	// The choice belongs to the conversation. Neither pad needs a private copy.
 	if err := save(filepath.Join(home, "topics.json"), record{"topics": []record{routes}}); err != nil {
 		t.Fatal(err)
 	}
-	status, result = submit(fold, foldDev, foldChat, "late", choice("connect-pippa", connectHash, "Connect Pippa", "late"))
+	status, result = submit(fold, foldDev, foldChat, "late", "connect-pippa", connectHash, "Connect Pippa")
 	if status != "409" || !strings.Contains(result, "no longer available") || sends.Load() != 0 {
 		t.Fatal("retired choice was delivered", status, result, sends.Load())
 	}
-	kept := server.answered(questionID{Topic: "connect-pippa", Hash: connectHash})
-	if !kept.Settled || kept.ID != "" {
-		t.Fatal("missing acknowledgement", kept)
-	}
-	status, result = submit(pippa, pippaDev, pippaChat, "routes", choice("routes", routesHash, "Keep the routes.", "routes"))
+	status, result = submit(pippa, pippaDev, pippaChat, "routes", "routes", routesHash, "Keep the routes.")
 	if status != "200" || sends.Load() != 1 {
 		t.Fatal("first delivery did not send", status, sends.Load())
 	}
-	var first struct {
-		MessageID string `json:"message_id"`
-	}
-	if json.Unmarshal([]byte(result), &first) != nil || !strings.Contains(first.MessageID, pippaID) {
+	first := struct{ MessageID string }{result}
+	if !strings.Contains(first.MessageID, pippaID) {
 		t.Fatal("first delivery not bound to the sending device", result)
 	}
-	status, again := submit(fold, foldDev, foldChat, "same", choice("routes", routesHash, "Keep the routes.", "same"))
-	var shared struct {
-		MessageID string `json:"message_id"`
-		Delivery  string `json:"delivery"`
-	}
-	if status != "200" || json.Unmarshal([]byte(again), &shared) != nil || shared.MessageID != first.MessageID || shared.Delivery != "shared" || sends.Load() != 1 {
+	status, again := submit(fold, foldDev, foldChat, "same", "routes", routesHash, "Keep the routes.")
+	if status != "200" || again != first.MessageID || sends.Load() != 1 {
 		t.Fatal("second device delivered the choice again", status, again, sends.Load())
 	}
 	if c := server.answered(questionID{Topic: "routes", Hash: routesHash}); c.ID != first.MessageID || c.Device != pippaID {
@@ -547,39 +536,38 @@ func TestSharedTopicAcknowledgements(t *testing.T) {
 	fold.sync("chat", foldChat)
 	pippa.sync("device", pippaDev)
 	pippa.sync("chat", pippaChat)
-	if strings.Contains(column(t, foldChat, "SELECT coalesce(group_concat(topic_json),'') FROM topics"), "Which iPad?") {
+	if strings.Contains(column(t, foldChat, "SELECT coalesce(group_concat(ask || options),'') FROM topic"), "Which iPad?") {
 		t.Fatal("restart left the retired choice on the pad")
 	}
-	replayStatus, replayResult := ackOf(t, foldChat, "same")
+	replayStatus, replayResult := landingOf(t, foldChat, "same")
 	if replayStatus != "200" || !strings.Contains(replayResult, first.MessageID) || sends.Load() != 1 {
 		t.Fatal("reconnect delivered again", replayStatus, replayResult, sends.Load())
 	}
 	if err := save(filepath.Join(home, "topics.json"), record{"topics": []record{}}); err != nil {
 		t.Fatal(err)
 	}
-	status, result = submit(fold, foldDev, foldChat, "resurfaced", choice("routes", routesHash, "Keep the routes.", "resurfaced"))
+	status, result = submit(fold, foldDev, foldChat, "resurfaced", "routes", routesHash, "Keep the routes.")
 	if status != "200" || !strings.Contains(result, first.MessageID) || strings.Contains(result, "started") || sends.Load() != 1 {
 		t.Fatal("retired choice resurfaced as a new message", status, result, sends.Load())
 	}
-	if strings.Contains(column(t, foldChat, "SELECT coalesce(group_concat(topic_json),'') FROM topics"), "routes") {
+	if strings.Contains(column(t, foldChat, "SELECT coalesce(group_concat(ask || options),'') FROM topic"), "routes") {
 		t.Fatal("retired topic still in the feed")
 	}
-	status, _ = submit(fold, foldDev, foldChat, "note", `{"method":"POST","path":"/v1/thread/send","body":{"key":"note","thread":"scratch","text":"A separate note."}}`)
+	status, _ = submit(fold, foldDev, foldChat, "note", "", "", "A separate note.")
 	if status != "200" || sends.Load() != 2 {
 		t.Fatal("ordinary message was blocked", status, sends.Load())
 	}
 	note, err := server.words.read("note")
-	if err != nil || note.what.T3 == "" || note.text != "A separate note." || server.byID[first.MessageID].Body != "Keep the routes." || len(server.answers.facts) != 2 {
+	if err != nil || note.what.T3 == "" || note.text != "A separate note." || server.byID[first.MessageID].Body != "Keep the routes." || len(server.answers.facts) != 1 {
 		t.Fatal("message or answer history changed", err)
 	}
-	foldDev.write(t, "DELETE FROM pad_state WHERE key='request/note'")
-	fold.sync("device", foldDev)
-	foldDev.write(t, "INSERT INTO pad_state(pad_id,key,value,at) VALUES('pad',?,?,CAST(unixepoch('subsec')*1000 AS INTEGER))", "request/note", `{"method":"POST","path":"/v1/thread/send","body":{"key":"note","thread":"scratch","text":"A separate note."}}`)
+	// The pad drops the row and writes it again: the same message, not a new one.
+	foldDev.write(t, "DELETE FROM owner_message WHERE id='note'")
 	fold.sync("device", foldDev)
 	fold.sync("chat", foldChat)
-	noteStatus, noteResult := ackOf(t, foldChat, "note")
-	if sends.Load() != 2 || noteStatus != "200" || !strings.Contains(noteResult, "note") {
-		t.Fatal("replay after the acknowledgement was dropped delivered again", sends.Load(), noteStatus, noteResult)
+	noteStatus, noteResult := submit(fold, foldDev, foldChat, "note", "", "", "A separate note.")
+	if sends.Load() != 2 || noteStatus != "200" || noteResult != note.what.T3 {
+		t.Fatal("the same row written again delivered again", sends.Load(), noteStatus, noteResult)
 	}
 	if pippaID == foldID {
 		t.Fatal("clients share an id")
@@ -634,10 +622,10 @@ func TestAFinishedPromptRetiresWithoutDone(t *testing.T) {
 	}
 	fold, pippa := pair("Fold", "fold"), pair("Pippa", "pippa")
 	foldChat, pippaChat := clientLink(t, chatDDL, false), clientLink(t, chatDDL, false)
-	foldDev := clientLink(t, deviceDDL, true)
+	foldDev := clientLink(t, topicDeviceDDL(t), true)
 	fold.sync("chat", foldChat)
 	pippa.sync("chat", pippaChat)
-	if !strings.Contains(column(t, foldChat, "SELECT topic_json FROM topics"), "Which iPad?") || !strings.Contains(column(t, pippaChat, "SELECT topic_json FROM topics"), "Done") {
+	if !strings.Contains(column(t, foldChat, "SELECT ask || options FROM topic"), "Which iPad?") || !strings.Contains(column(t, pippaChat, "SELECT ask || options FROM topic"), "Done") {
 		t.Fatal("the prompt was not served")
 	}
 	// The work is done. The ask text is still in the file. Nobody presses Done.
@@ -651,16 +639,15 @@ func TestAFinishedPromptRetiresWithoutDone(t *testing.T) {
 		return !strings.Contains(column(t, foldChat, "SELECT ask FROM topic")+column(t, pippaChat, "SELECT ask FROM topic"), "Which iPad?")
 	})
 	for _, who := range []*link{foldChat, pippaChat} {
-		page := column(t, who, "SELECT topic_json FROM topics")
+		page := column(t, who, "SELECT ask || options FROM topic")
 		if strings.Contains(page, "Which iPad?") || strings.Contains(page, "Done") || !strings.Contains(page, "Keep both?") {
 			t.Fatal("finished prompt still served", page)
 		}
 	}
-	choice := encoded(record{"method": "POST", "path": "/v1/thread/send", "body": record{"key": "late", "thread": "scratch", "text": "Connect Pippa", "topic": record{"id": "connect-pippa", "title": "Jevons", "ask_hash": connectHash}}})
-	foldDev.write(t, "INSERT INTO pad_state(pad_id,key,value,at) VALUES('pad',?,?,CAST(unixepoch('subsec')*1000 AS INTEGER))", "request/late", choice)
+	foldDev.write(t, "INSERT INTO owner_message(id,thread_id,text,written_at,topic_id,ask_hash) VALUES('late','scratch','Connect Pippa',?,'connect-pippa',?)", time.Now().UnixMilli(), connectHash)
 	fold.sync("device", foldDev)
 	fold.sync("chat", foldChat)
-	status, result := ackOf(t, foldChat, "late")
+	status, result := landingOf(t, foldChat, "late")
 	if status != "409" || !strings.Contains(result, "no longer available") || sends.Load() != 0 {
 		t.Fatal("a missed Done delivered the finished prompt", status, result, sends.Load())
 	}
@@ -670,10 +657,10 @@ func TestAFinishedPromptRetiresWithoutDone(t *testing.T) {
 	fold.url, pippa.url = httpServer.URL, httpServer.URL
 	fold.sync("chat", foldChat)
 	pippa.sync("chat", pippaChat)
-	if strings.Contains(column(t, foldChat, "SELECT coalesce(group_concat(topic_json),'') FROM topics"), "Which iPad?") {
+	if strings.Contains(column(t, foldChat, "SELECT coalesce(group_concat(ask || options),'') FROM topic"), "Which iPad?") {
 		t.Fatal("restart served the finished prompt")
 	}
-	replayStatus, replayResult := ackOf(t, foldChat, "late")
+	replayStatus, replayResult := landingOf(t, foldChat, "late")
 	if replayStatus != "409" || sends.Load() != 0 || !strings.Contains(replayResult, "no longer available") {
 		t.Fatal("reconnect delivered the finished prompt", replayStatus, replayResult, sends.Load())
 	}
@@ -685,7 +672,7 @@ func TestAFinishedPromptRetiresWithoutDone(t *testing.T) {
 		fold.sync("chat", foldChat)
 		return strings.Contains(column(t, foldChat, "SELECT ask FROM topic"), "Keep both routes?")
 	})
-	page := column(t, foldChat, "SELECT topic_json FROM topics")
+	page := column(t, foldChat, "SELECT ask || options FROM topic")
 	if strings.Contains(page, "Which iPad?") || !strings.Contains(page, "Keep both routes?") {
 		t.Fatal("a new question did not replace the finished prompt", page)
 	}

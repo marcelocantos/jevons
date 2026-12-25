@@ -16,6 +16,19 @@ func (p topicPad) say(id, text, replaces string) {
 	p.both()
 }
 
+// given up is a message past the age it goes out by itself, as an exchange
+// then leaves it: unconfirmed, with Send again its owner's choice.
+func givenUp(t *testing.T, s *Server, id string) {
+	t.Helper()
+	if err := s.words.db.Exec("UPDATE owner_words SET accepted_at=accepted_at-?, refused=?, trying_since=0 WHERE id=?",
+		(deliverWithin + time.Hour).Milliseconds(), unconfirmedMessage, id); err != nil {
+		t.Fatal(err)
+	}
+	s.words.mu.Lock()
+	s.words.version++
+	s.words.mu.Unlock()
+}
+
 func TestLostSubmissionAcrossPairings(t *testing.T) {
 	t.Parallel()
 	f := isolatedT3(t)
@@ -95,30 +108,21 @@ func TestConversationHasOneOrder(t *testing.T) {
 	t.Parallel()
 	f := isolatedT3(t)
 	a, b := pairPad(t, &f, "Fold"), pairPad(t, &f, "iPad")
-	// Model the Fold mid-exchange, before it forwards its first words.
-	// A bare keep leaves pairing's two-second absence timer in charge:
-	// it can refuse "one" before the iPad speaks, legitimately freeing "two".
-	f.server.mu.Lock()
-	fold := f.server.sessions[a.id]
-	f.server.mu.Unlock()
-	fold.mu.Lock()
-	err := fold.keepEdits(nil) // advances lastDevice, as consume does
-	fold.mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := f.server.words.keep(Device{ID: a.id}, []ownerWord{{id: "one", thread: "scratch", text: "First.", writtenAt: time.Now().UnixMilli()}}); err != nil {
+	// The Fold's first words have reached the service and no exchange of
+	// its own has sent them yet. The iPad speaks: nothing waits for the
+	// Fold, and the service sends what was written first, first.
+	if err := f.server.words.keep(Device{ID: a.id, Name: "Fold"}, []ownerWord{{id: "one", thread: "scratch", text: "First.", writtenAt: time.Now().UnixMilli()}}); err != nil {
 		t.Fatal(err)
 	}
 	f.mode.Store("up")
 	b.say("two", "Second.", "")
-	if f.landed.Load() != 0 {
-		t.Fatalf("unexpected delivery while the first send was unresolved: %q", <-f.messages)
+	if f.landed.Load() != 2 || !strings.Contains(<-f.messages, "First.") || !strings.Contains(<-f.messages, "Second.") {
+		t.Fatal("second did not follow the first")
 	}
 	a.say("one", "First.", "")
 	b.both()
-	if f.landed.Load() != 2 || !strings.Contains(<-f.messages, "First.") || !strings.Contains(<-f.messages, "Second.") {
-		t.Fatal("second did not follow the first decision")
+	if n := f.landed.Load(); n != 2 {
+		t.Fatalf("T3 has %d messages, want each once", n)
 	}
 }
 
@@ -205,13 +209,15 @@ func TestChangingCueLeavesPauseAlone(t *testing.T) {
 	t.Parallel()
 	f := isolatedT3(t)
 	a, b := pairPad(t, &f, "Fold"), pairPad(t, &f, "iPad")
-	change := func(p topicPad, key string, value any) {
-		p.dev.write(t, "INSERT INTO pad_state(pad_id,key,value,at) VALUES('pad',?,?,?)", "request/"+key, encoded(record{"method": "POST", "path": "/v1/voice/settings", "body": record{"setting": key, "value": value}}), time.Now().UnixMilli())
+	// A choice is the pad's setting row, named by its preference.
+	change := func(p topicPad, name, value string) {
+		p.dev.write(t, "INSERT INTO setting(name,value,at) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value, at=excluded.at", name, value, time.Now().UnixMilli())
 		p.both()
+		time.Sleep(2 * time.Millisecond)
 	}
-	change(a, "pause", 1.5)
-	change(b, "pause", 4)
-	change(a, "cue", "off")
+	change(a, "jevonsVoicePause", "6")
+	change(b, "jevonsVoicePause", "4")
+	change(a, "jevonsVoiceCue", "false")
 	const query = "SELECT json_extract(value,'$.pause') FROM voice_settings"
 	pairPad(t, &f, "Fold").check(query, "4")
 	a.both()
@@ -314,8 +320,7 @@ func TestReplacementChecksEarlierAttempts(t *testing.T) {
 	a := pairPad(t, &f, "Fold")
 	f.mode.Store("lost")
 	a.say("one", "Once.", "")
-	a.both()
-	a.check("SELECT refused!='' FROM owner_words WHERE id='one'", "1")
+	givenUp(t, f.server, "one")
 	f.mode.Store("unreadable")
 	a.say("two", "Once.", "one")
 	a.check("SELECT refused!='' FROM owner_words WHERE id='two'", "1")
@@ -359,7 +364,10 @@ func TestSendAgainInALongConversation(t *testing.T) {
 	f.thread.Unlock()
 	f.mode.Store("down")
 	a.say("one", "Once.", "")
-	a.both()
+	// Unconfirmed, and still recent, so the look goes back only that far.
+	if err := f.server.words.db.Exec("UPDATE owner_words SET refused=?, trying_since=0 WHERE id='one'", unconfirmedMessage); err != nil {
+		t.Fatal(err)
+	}
 	f.mode.Store("up")
 	a.say("two", "Once.", "one")
 	if f.landed.Load() != 1 {
@@ -373,8 +381,8 @@ func TestSendAgainInALongConversation(t *testing.T) {
 	}
 }
 
-// Words left undecided by an exchange that never finished, or no longer on
-// the pad that wrote them, must not hold the other pad's words for good.
+// Words an exchange never finished with, or no longer on the pad that wrote
+// them, go by themselves and then let the other pad's words through.
 func TestAbandonedSubmissionLetsLaterOnesThrough(t *testing.T) {
 	t.Parallel()
 	f := isolatedT3(t)
@@ -382,15 +390,11 @@ func TestAbandonedSubmissionLetsLaterOnesThrough(t *testing.T) {
 	if err := f.server.words.keep(Device{ID: a.id}, []ownerWord{{id: "gone", thread: "scratch", text: "First.", writtenAt: time.Now().UnixMilli()}}); err != nil {
 		t.Fatal(err)
 	}
-	a.dev.write(t, "INSERT INTO topic_selection(topic_id,selected_at) VALUES('any',1)")
-	a.both()
-	waitUntil(t, "the abandoned words are decided", func() bool {
-		m, err := f.server.words.read("gone")
-		return err == nil && m.what.Refused != ""
-	})
+	f.mode.Store("up")
+	f.server.deliverPending(t.Context(), time.Now().Add(liveFirst))
 	b.say("next", "Second.", "")
-	if f.landed.Load() != 1 {
-		t.Fatal("still held")
+	if f.landed.Load() != 2 || !strings.Contains(<-f.messages, "First.") || !strings.Contains(<-f.messages, "Second.") {
+		t.Fatal("still held, or out of order")
 	}
 }
 

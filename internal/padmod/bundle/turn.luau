@@ -21,7 +21,7 @@
 --     writing it (c.turn), which loses it at once to any edit;
 --   the listening state of that turn, how it began (a tap, a held key,
 --     hands-free) and how it is ending: on a final the recogniser confirmed,
---     or uncertainly (a failure, a deadline, a final nobody confirmed);
+--     or broken off (a failure, a deadline, a final nobody confirmed);
 --   which conversation's draft that is (c.draft_of), at which revision of
 --     its row (c.draft_rev). The rows are the truth of what is written and
 --     what is sent (compose.luau): the machine keeps the draft's row at
@@ -43,11 +43,22 @@
 --     note that tells the thread, which is one more entry of the outbox,
 --     with a name of its own, never a bubble and never taken for a message.
 --
--- The rules it keeps, which internal/webpad/luau/turn_property_test.mjs
--- checks after every step of long random runs of events:
+-- The rules it keeps. voice_rules_test.mjs checks the first and the fourth
+-- (nothing is sent but what the owner sent, and once) after every event of
+-- long seeded random runs, with the hands-free rules; composer_rules_test.mjs
+-- holds the second against a kill at every host call; the rest are scripted
+-- cases (chat_test.mjs, jevons_test.mjs, edit_presentation_test.mjs,
+-- voice_test.mjs). There was never a turn_property_test.mjs:
 --   nothing is sent that the owner did not intend: an explicit send, or a
 --     confirmed final in a turn they began and still control;
 --   nothing they wrote is lost;
+--   a dictation is whole or it is not sent, and says nothing of it: the
+--     host keeps the audio until its words are in and makes its link again
+--     (MendedLink), so a drop makes it late. One that is broken off all the
+--     same (the app was killed, no link for minutes) leaves its words in the
+--     box, and the next listen parks them and starts clean: no warning, and
+--     nothing to tap (the owner, 2026-12-25: "it shouldn't even be part of
+--     the system");
 --   a typed send is never refused because of sends before it;
 --   a message is posted once and has one bubble;
 --   a send posts all the images staged with it or none of them, and an
@@ -60,16 +71,6 @@
 --     as not sent for as long as it is not, and neither holds up a send nor
 --     is taken for one.
 --
--- A note to the agent about the chosen topic (🎯T156: "selected topic" and
--- "cleared topic", topics.luau decides which is owed) is a send of the
--- machine's too, but not the owner's words: it has no bubble, and it is
--- never in the journal (the daemon's record of the chosen topic is what a
--- pad starting again compares itself with). One note is held at a time
--- (note). It is never posted while a draft turn is in flight (a voice turn
--- writing the draft, or any send not yet settled): it waits, and its owner
--- asks again. The same note again (its kind, topic and thread) goes under
--- the same name, so T3 posts it once however often it is tried.
---
 -- Every timer carries the generation it was set under (the turn's id, the
 -- attempt's number, the press's number), and one that fires after its
 -- generation has moved on does nothing.
@@ -78,15 +79,25 @@ local clock = require("clock")
 local compose = require("compose")
 local S = require("state")
 local crop = require("crop")
+local phrase = require("phrase")
 
 local doubts = require("doubts")
 local liveloc = require("liveloc")
+local acknowledge = require("acknowledge")
+local park = require("park")
 
 local M = {}
 
 -- The note the status line shows when the owner has not let the app use the
 -- microphone (voice.luau makes a tap on it open the app's settings).
 M.MIC_DENIED = "Microphone access is off. Tap here to open Settings and allow it."
+-- What a tap is told when the microphone could not be opened for it (another
+-- app has it): the next tap tries again, and nothing else is turned off.
+M.MIC_BUSY = "The microphone is busy. Tap to try again."
+-- What hands-free waits for after the same (M.waiting), and how long before
+-- it tries the microphone again.
+local MIC_WAIT = "waiting for the microphone"
+local MIC_RETRY = 5
 
 -- How long after the last new word a spoken turn is taken as finished and
 -- sent, in seconds, unless the owner has chosen otherwise in the voice
@@ -98,30 +109,14 @@ M.MIC_DENIED = "Microphone access is off. Tap here to open Settings and allow it
 local AUTO_SEND_QUIET = 3
 -- How often a turn's clocks are counted, in seconds.
 local TICK = 0.25
--- Hands-free, where the screen may be in a pocket: the pause is counted
--- aloud in this many even beats. Each beat but the last asks for a soft
--- tick (the "countdown" effect; voice.luau makes the sound) and the last is
--- the stop. New words start the count again, so the ticks stop while the
--- owner speaks.
-local COUNT_BEATS = 4
--- The ticks sound beside an open microphone. Should a recogniser ever write
--- one down as a word, the pause would start again at every tick and the turn
--- never end. So a count that starts again having gained at most FAINT_WORDS
--- words since the last one began is faint, and after FAINT_RUNS faint counts
--- in a row the rest of the turn is counted in silence: it then ends one
--- pause later, whatever was heard.
-local FAINT_WORDS = 2
-local FAINT_RUNS = 3
--- Beats are counted in whole TICKs: this keeps a sum of them from landing
--- a hair past a beat.
-local COUNT_SLACK = 1e-6
 -- How long the host has to answer a stop with its last words before the
 -- turn ends without them; the same for the hosted recogniser, whose last
 -- words come from the network.
 local STOP_GRACE = 1.5
 -- Android drains the recorder for up to 1.5 s, then allows the link
--- another 8 s. Leave two ticks for delivery of its terminal event.
-local HOSTED_STOP_GRACE = 1.5 + 8 + 2 * TICK
+-- 8 s, and 27 s for a recording to be heard again (HostedSpeech.stopLink).
+-- It answers in every case: this is for a host that does not.
+local HOSTED_STOP_GRACE = 1.5 + 8 + 27 + 2 * TICK
 -- A continuation is a new connection. Its first partial may arrive
 -- later than the whole pause (3.84 s on the Fold, 22 December).
 local FIRST_WORD_WAIT = 6
@@ -143,57 +138,37 @@ local QUIET_ROOM = 30
 local TALK_KEY = "volume_down"
 local TALK_KEY_STEP = -1
 local TALK_HOLD = 0.4
--- How long a send may go unanswered before its bubble says so.
-local SEND_PATIENCE = 45
--- How long a note to the agent may go unanswered before it is taken as
--- not delivered (it is then tried again, under its name).
-local NOTE_PATIENCE = 30
 -- The largest number a name's chance part takes.
 local RANDOM_MAX = 2147483647
--- How many sends that failed keep their names, so that sending the same
--- words again is the same message to T3. Past this the oldest gives its
--- name up: a new send is never refused to keep an old name.
-local MAX_KEPT = 32
 -- A revision of the words before it keeps its beginning and does not
 -- shrink to less than this share; anything else is a new passage.
 local SHRUNK = 0.5
 local SAME_START = 3
 
 M.AUTO_SEND_QUIET = AUTO_SEND_QUIET
-M.COUNT_BEATS = COUNT_BEATS
 M.TICK = TICK
 M.TALK_KEY = TALK_KEY
-M.SEND_PATIENCE = SEND_PATIENCE
 
-local NOT_CONFIRMED = "Not sent: the last words did not arrive. Check the message, then send it."
-local NOTHING_ARRIVED = "Not sent: no words arrived from the recogniser. Say it again."
-local INTERRUPTED = "Not sent: listening was interrupted. Check the message, then send it."
--- The recognition link dropped while words were still unconfirmed. Shown
--- only for that cause. A later final does not clear it or the send lock:
--- that final is another segment, not the audio the drop took.
-local LINK_LOST = "Dictation lost its connection. Some words may be missing. Check the draft, then tap Send."
 local ECHOED = "Not sent: it sounded like the reply being read out. Send it if you said it."
-local STAGED = "Not sent: an image is attached. Check the message, then send it."
-local RECOVERED = "Recovered after the app restarted. Not sent."
 local NOT_KEPT = "Not sent: this device could not save the message. Your words are still here; send again."
+-- The box is not yet this conversation's draft (its row could not be read
+-- from the device database, or the conversation changed under it). A send
+-- does not wait for it (send_box); an edit does, since saving one puts back
+-- what the draft set aside.
+local NO_DRAFT = "Not saved: this conversation's draft is not ready on this device. Your words are still here; save again in a moment."
+-- No conversation to send to, or no device database to write the message in:
+-- the only sends of words that are refused.
+local NO_CHAT = "Not sent: this chat has no conversation to send to yet. Your words are still here."
 local EDITING = "Not saved: you are editing an earlier message. Check it, then save it."
 local EDIT_EMPTY = "An edited message cannot be empty. Cancel to leave it as it was."
 local EDIT_OPEN = "Save or cancel the edit you have open first."
 local EDIT_ON_ITS_WAY = "That message's last edit is still on its way. Try again in a moment."
--- An edit whose note did not get through is sent again by itself, after
--- these waits in turn, in seconds; the last repeats. (The note has one
--- name, so T3 posts it once however often it is sent.)
-local EDIT_RETRY = { 5, 15, 60 }
--- How long a send that got no answer waits before it is asked again.
-local SEND_RETRY = { 2, 5, 15, 30 }
--- How soon an edit that was on its way under the bundle before is sent again.
-local EDIT_RESUME = 1
--- The daemon's answers that mean an edit will never be taken as it is: bad
--- words (400), a pad without the chat (403), a daemon from before edits
--- (404, 405), another thread now (409), words too long (413). It stays,
--- not sent and saying so, until the owner changes or discards it, or the
--- chat shows the other conversation (abandon).
-local EDIT_REFUSED = { [422] = true, [400] = true, [403] = true, [404] = true, [405] = true, [409] = true, [413] = true }
+-- An edit's note is a row of the device's database (exchange.edit): it is
+-- posted once and stays until the service lands it in the thread or refuses
+-- it. Nothing on the pad times it out or sends it again; the service bounds
+-- an unanswered one itself. A refused edit stays, not sent and saying so,
+-- until the owner changes or discards it, or the chat shows the other
+-- conversation (abandon).
 -- How many refused edits are kept waiting for the owner; past this the
 -- oldest goes.
 local MAX_REFUSED = 16
@@ -211,13 +186,11 @@ local MAX_REFUSED = 16
 --                       same: the same words again go under the same name
 --              waiting  its bubble still shows as on its way
 --            An edit's note is one of these too, told apart by `edit`:
---            {name, thread, text, edit = {ref, was}, gen, tries, failed,
---             waiting, refused, status, why}:
+--            {name, thread, text, edit = {ref, was}, gen, waiting, refused,
+--             status, why}:
 --              text     what the message now reads
 --              ref      the message edited: T3's message id, or its item id
 --              was      what the thread has it as
---              failed   not through yet: it is sent again by itself (tries
---                       counts them) or at a tap
 --              refused  the daemon will not take it as it is: it waits for
 --                       the owner to change or discard it
 --            An entry that took the composer's words carries the revision of
@@ -236,10 +209,7 @@ local MAX_REFUSED = 16
 --   ready    it can send
 --   can_talk the talk key would open the microphone now
 --   captured the host was last asked for the talk key
---   note     the note to the agent not yet settled (🎯T156), or nil:
---            {name, thread, kind ("select" or "clear"), id, why, guard,
---             order, gen, waiting, failed}
-local Z: any = { outbox = {}, legacy = {}, under = {}, answered = {}, seq = 0, turns = 0, epoch = 0, presses = 0, visible = false, ready = false, can_talk = false, captured = false }
+local Z: any = { outbox = {}, legacy = {}, under = {}, seq = 0, turns = 0, epoch = 0, presses = 0, visible = false, ready = false, can_talk = false, captured = false }
 M.state = Z
 
 -- What the reducer may ask about the world: answers only, no acts. voice
@@ -272,6 +242,12 @@ local env: any = {
 	can_listen = function(): boolean
 		return false
 	end,
+	-- Whether the recogniser to listen with is not yet known: the owner's
+	-- hosted one has not said whether it is there (the app or bundle just
+	-- started) and the device's may not stand in. A wait, not a failure.
+	recogniser_unknown = function(): boolean
+		return false
+	end,
 	keys = function(): boolean
 		return false
 	end,
@@ -284,8 +260,25 @@ local env: any = {
 	echo = function(_c: any, _text: string): boolean
 		return false
 	end,
-	dictated = function(_c: any, _text: string): boolean
+	-- Whether the words are a voice command, and taking one (voicecmd.luau,
+	-- set by the app).
+	command = function(_text: string): boolean
 		return false
+	end,
+	take_command = function(_text: string): boolean
+		return false
+	end,
+	-- keep: only asks, leaving the hand-over for the send that follows.
+	dictated = function(_c: any, _text: string, _keep: boolean?): boolean
+		return false
+	end,
+	-- Where the transcript stands as the owner begins composing: the highest
+	-- position on the page and the run then going ("" when none), or nil
+	-- when it is not known (voice.luau). Kept with the draft, and with the
+	-- message it becomes, so the replies that land while they compose are
+	-- told from those they could already have heard.
+	began = function(_c: any): (number?, string)
+		return nil, ""
 	end,
 	-- Whether the reply to this send will be spoken here: true, false, or nil
 	-- when it is not known (voice.luau). Kept on the message.
@@ -298,6 +291,12 @@ local env: any = {
 	device_ok = function(): boolean
 		return true
 	end,
+	-- Whether the soft keyboard is up: nil when the host does not say.
+	keyboard = function(): boolean?
+		return nil
+	end,
+	-- Whether a message can be written for this chat now: it shows a
+	-- conversation and the device database is open (the row is the send).
 	can_send = function(_c: any): boolean
 		return false
 	end,
@@ -313,16 +312,17 @@ local env: any = {
 	can_edit = function(_c: any): boolean
 		return false
 	end,
+	-- What an earlier bundle kept on the device (chat.luau), taken up once
+	-- into the rows and then deleted: {seq, outbox}, or nil.
+	journal = function(): any?
+		return nil
+	end,
+	retire_journal = function() end,
 	random = function(): number
 		-- (At most the largest 32-bit integer: a Luau built for 32-bit
 		-- integers, as the asm build in T3 Code's plugin frame is, refuses a
 		-- larger bound, and the send with it.)
 		return math.random(1, RANDOM_MAX)
-	end,
-	-- The journal as the host has kept it (chat.luau): {seq, outbox,
-	-- answered}, or nil when there is none.
-	journal = function(): any?
-		return nil
 	end,
 }
 M.env = env
@@ -331,13 +331,30 @@ local function trim(s: string): string
 	return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
 end
 
+-- Words put after words. What the owner typed is never altered to make
+-- room for them: a space goes between only where there is no white space
+-- already, so words said after a return start the new line.
 local function join(prefix: string, heard: string): string
 	if prefix == "" then
 		return heard
 	elseif heard == "" then
 		return prefix
+	elseif string.find(prefix, "%s$") or string.find(heard, "^%s") then
+		return prefix .. heard
 	end
 	return prefix .. " " .. heard
+end
+
+-- Words put into text, between what stands before the place and what stands
+-- after it, both exactly as they are (punctuation after stays against them).
+local function splice(before: string, words: string, after: string): string
+	local text = join(before, words)
+	if after == "" then
+		return text
+	elseif text == "" or string.find(after, "^[%.,;:!%?%)%]]") then
+		return text .. after
+	end
+	return join(text, after)
 end
 
 local function first_word(s: string): string
@@ -352,6 +369,14 @@ end
 -- Whether a result begins a new passage and does not revise the last.
 local function new_passage(earlier: string, text: string): boolean
 	return not same_start(first_word(earlier), first_word(text)) or #text < #earlier * SHRUNK
+end
+
+-- Whether a failure of a hosted listen is the microphone's: the host could
+-- not open it, as when another app has it. That says nothing of the hosted
+-- recogniser, so it is never a reason to turn voice off.
+function M.mic_failure(err: string): boolean
+	local e = string.lower(err)
+	return e == "unavailable" or e == "audio_failed" or string.find(e, "microphone", 1, true) ~= nil
 end
 
 -- Whether a recogniser failure is one no retry will cure.
@@ -373,14 +398,30 @@ end
 -- all of them (chat.luau, dictation_correction). A turn's words take the
 -- place of its own earlier ones, so a turn handed over twice is there once.
 -- Past MAX_SAID nothing is kept: a part would call the rest typed.
+-- parts: the dictations those words came from, in the order heard, each
+-- {id, from, to}: the dictation's own id (voice.luau, the listen's) and
+-- where its words sit in said, in bytes (-1: not found there). They go
+-- with the message as rows of their own (dictation_message).
 local MAX_SAID = 4000
+local MAX_PARTS = 64
 local function say(st: any, t: any, heard: string)
 	local id = if type(t) == "table" then t.id else nil
 	if id == nil or st.said_turn ~= id then
 		st.said_base, st.said_turn = st.said or "", id
+		st.parts_base = st.parts
 	end
 	local all = join(st.said_base or "", heard)
 	st.said = if #all <= MAX_SAID then all else nil
+	local parts: { any } = if type(st.parts_base) == "table" then table.clone(st.parts_base) else {}
+	local from = #all - #heard + 1
+	for _, p in (if type(t) == "table" and type(t.parts) == "table" then t.parts else {}) :: { any } do
+		local a, b = string.find(all, p.words, from, true)
+		if a and b then
+			from = b + 1
+		end
+		table.insert(parts, { id = p.id, from = if a then a - 1 else -1, to = if b then b else -1 })
+	end
+	st.parts = if st.said ~= nil and #parts > 0 and #parts <= MAX_PARTS then parts else nil
 end
 local function hand(st: any, t: any, heard: string)
 	st.handed = heard
@@ -388,6 +429,7 @@ local function hand(st: any, t: any, heard: string)
 end
 local function forget_said(st: any)
 	st.said, st.said_base, st.said_turn = nil, nil, nil
+	st.parts, st.parts_base = nil, nil
 end
 
 -- The words dictated into each message this pad sent, by its name, in
@@ -546,14 +588,18 @@ local function turn_words(t: any): string
 		return t.original
 	end
 	-- (prefix: a turn carried across from a bundle before the caret.)
-	local text = join(t.before or t.prefix or "", heard)
-	local after: string = t.after or ""
-	if after == "" then
-		return text
-	elseif text == "" or string.find(after, "^[%.,;:!%?%)%]]") then
-		return text .. after
-	end
-	return text .. " " .. after
+	return splice(t.before or t.prefix or "", heard, t.after or "")
+end
+
+-- Where the caret goes with the draft as a turn that the owner moved the caret
+-- in left it, or as it is written now: before the words it has not moved; at
+-- or after them it has moved with the text (as the host moves its own).
+local function moved_caret(c: any, t: any): any
+	local moved = t.moved
+	local draft: string = c.draft or ""
+	local shift = if moved.a >= #(t.before or "") then #draft - moved.len else 0
+	local a, b = boundary(draft, moved.a + shift), boundary(draft, moved.b + shift)
+	return if a >= #draft then nil else { a, b }
 end
 
 -- Where the caret is left by a turn that ended with its words in the
@@ -563,15 +609,10 @@ local function leave_caret(c: any, t: any)
 	if c.draft ~= t.expect then
 		return
 	end
-	local moved = t.moved
-	if type(moved) == "table" then
+	if type(t.moved) == "table" then
 		-- The owner moved the caret while the turn listened: it is where
-		-- they put it. Before the words, it has not moved; at or after
-		-- them, it has moved with the text (as the host moves its own).
-		local draft: string = c.draft or ""
-		local shift = if moved.a >= #(t.before or "") then #draft - moved.len else 0
-		local a, b = boundary(draft, moved.a + shift), boundary(draft, moved.b + shift)
-		c.caret = if a >= #draft then nil else { a, b }
+		-- they put it.
+		c.caret = moved_caret(c, t)
 		return
 	end
 	if heard == "" then
@@ -603,22 +644,6 @@ end
 -- each with what it is cropped to (crop.luau), in the order they go).
 local function attachments_of(c: any): { any }
 	return if type(c.attachments) == "table" then c.attachments else {}
-end
-
--- A send's images reached the thread: the daemon has posted them and
--- forgotten them, so a copy put back on the composer meanwhile (the send
--- was given up on, and arrived after all) goes.
-local function delivered_images(c: any?, entry: any)
-	if not c or type(entry.attachments) ~= "table" or #entry.attachments == 0 or type(c.attachments) ~= "table" then
-		return
-	end
-	local list: { any } = {}
-	for _, h in c.attachments do
-		if not table.find(entry.attachments, h) then
-			table.insert(list, h)
-		end
-	end
-	c.attachments = if #list > 0 then list else nil
 end
 
 local function find_send(name: any): (any?, number?)
@@ -720,28 +745,229 @@ local function log(out: { any }, what: string, detail: any?)
 	fx(out, { type = "log", what = what, detail = detail })
 end
 
+-- Tidying (phrase.tidy): a dictation's words are tidied once, as they
+-- settle in the draft, and never while they are still coming. What it
+-- changed is kept on the box (st.tidied) as {was, now}: the least of the
+-- words that holds every change, with a few words either side to find it
+-- by. That is the whole of the undo, and what a command is read from: the
+-- words as they were heard (untidied), so tidying can never make a
+-- command of what was not one, nor unmake one.
+local TIDY_CONTEXT = 3
+local MAX_TIDIED = 8
+local function narrowed(was: string, now: string): (string, string)
+	local limit = math.min(#was, #now)
+	local p = 0
+	while p < limit and string.byte(was, p + 1) == string.byte(now, p + 1) do
+		p += 1
+	end
+	local q = 0
+	while q < limit - p and string.byte(was, #was - q) == string.byte(now, #now - q) do
+		q += 1
+	end
+	-- Out to whole words, and TIDY_CONTEXT more of them, on both sides.
+	for _ = 0, TIDY_CONTEXT do
+		while p > 0 and not string.find(string.sub(was, p, p), "%s") do p -= 1 end
+		while p > 0 and string.find(string.sub(was, p, p), "%s") do p -= 1 end
+	end
+	while p > 0 and not string.find(string.sub(was, p, p), "%s") do p -= 1 end
+	for _ = 0, TIDY_CONTEXT do
+		while q > 0 and not string.find(string.sub(was, #was - q + 1, #was - q + 1), "%s") do q -= 1 end
+		while q > 0 and string.find(string.sub(was, #was - q + 1, #was - q + 1), "%s") do q -= 1 end
+	end
+	while q > 0 and not string.find(string.sub(was, #was - q + 1, #was - q + 1), "%s") do q -= 1 end
+	return string.sub(was, p + 1, #was - q), string.sub(now, p + 1, #now - q)
+end
+
+-- Where a tidied passage still stands in the text as tidying left it: its
+-- last place there, or nil once the owner has changed it.
+local function tidied_at(text: string, now: string): (number?, number?)
+	local first, last = nil, nil
+	local from = 1
+	while now ~= "" do
+		local a, b = string.find(text, now, from, true)
+		if not a then break end
+		first, last = a, b
+		from = a + 1
+	end
+	return first, last
+end
+
+-- The text with every tidied passage that still stands put back as it was
+-- heard, the newest first.
+local function untidied(st: any, text: string): string
+	local list = st.tidied
+	if type(list) ~= "table" then
+		return text
+	end
+	for i = #list, 1, -1 do
+		local a, b = tidied_at(text, list[i].now)
+		if a and b then
+			text = string.sub(text, 1, a - 1) .. list[i].was .. string.sub(text, b + 1)
+		end
+	end
+	return text
+end
+
+-- The words a listen leaves in the draft: tidied, unless the owner has
+-- typed over them (as_is). listen is the dictation's own id,
+-- which the words are kept against as they stood (voice.luau, composed)
+-- and which the message they go in will name (say, parts).
+local function settled(c: any, out: { any }, t: any, words: string, listen: any): string
+	local now = words
+	if not t.as_is and words ~= "" then
+		local tidy, changes = phrase.tidy(words)
+		if changes then
+			now = tidy
+			local st = vstate(c)
+			local was, left = narrowed(words, now)
+			local list: { any } = if type(st.tidied) == "table" then st.tidied else {}
+			table.insert(list, { was = was, now = left, changes = changes })
+			while #list > MAX_TIDIED do
+				table.remove(list, 1)
+			end
+			st.tidied = list
+			-- (How many places, never the words.)
+			log(out, "dictation tidied", { changes = #changes, rules = phrase.TIDY })
+		end
+	end
+	if type(listen) == "string" and listen ~= "" and trim(now) ~= "" then
+		t.parts = t.parts or {}
+		local last = t.parts[#t.parts]
+		if last and last.id == listen then
+			last.words = now
+		else
+			table.insert(t.parts, { id = listen, words = now })
+		end
+		fx(out, { type = "composed", listen = listen, text = now, tidy = if t.as_is then 0 else phrase.TIDY })
+	end
+	return now
+end
+
+-- A send the owner asked for that cannot begin: said on the sheet and in the
+-- pad log, never swallowed (2026-12-24: a Send on the Fold did nothing, with
+-- no row written and no word why).
+local function refuse_send(c: any, out: { any }, why: string, detail: string): boolean
+	if c ~= nil and c.mirror then
+		c.error = why
+	end
+	log(out, "send refused: " .. detail, { thread = if c then c.thread_id else nil, draft_of = if c then c.draft_of else nil })
+	return false
+end
+
+-- Hands-free and its held draft are this device's facts: a setting row
+-- in the device database (facts.luau, sqlpipe), so a hot swap, an app
+-- restart or an update finds them as they were (voice simplification step
+-- 6). Written on every change, read once when a module starts without
+-- them (present). A host without the device database keeps them for the
+-- run only.
+local HANDS_FREE_FACT = "jevonsHandsFree"
+local function remember(st: any)
+	local ok, facts = pcall(require, "facts")
+	if ok and facts.ready() then
+		pcall(facts.set_setting, HANDS_FREE_FACT, if not st.sticky then "off" elseif st.held then "held" else "on")
+	end
+end
+local function recalled(): any
+	local ok, facts = pcall(require, "facts")
+	if not ok or not facts.ready() then return nil end
+	-- "off", "on", or "held" (on, with the owner's draft held).
+	-- (pcall: a host whose database has no setting table, and no prefs, as
+	-- the chat's own tests run, has nothing to say.)
+	local read, v = pcall(facts.setting, HANDS_FREE_FACT, HANDS_FREE_FACT)
+	if not read then return nil end
+	return if v == "off" or v == "on" or v == "held" then v else nil
+end
+
 -- The selection belongs to the pad. Only the toggle and the owner's
 -- silence limit change it. A covered chat or a failed listen merely waits.
-local function hands_free(st: any, out: { any }, on: boolean, why: string?, tone: string?)
+local function hands_free(st: any, out: { any }, on: boolean, why: string?, tone: string?, quiet: boolean?)
 	st.sticky, Z.hands_free = on, on
 	-- (tone: the last sound of a background session, played as it is let go.)
 	fx(out, { type = "session", on = on, tone = tone })
-	st.paused, st.editing_draft, st.retry_at, st.failures = nil, nil, nil, nil
-	st.ended = if on then nil else "Hands-free off" .. (if why then ": " .. why else "")
-	log(out, if on then "hands-free on" else st.ended)
-	if not on then fx(out, { type = "cue", off = true }) end
+	st.held, st.draft_focused, st.keyboard_at, st.retry_at, st.retry_why, st.failures = nil, nil, nil, nil, nil, nil
+	-- st.ended is read by the owner (the status line, the lock screen, the
+	-- car): what they did themselves is logged and not told back to them.
+	local told = if why and string.sub(why, 1, 10) ~= "the owner " then why else nil
+	st.ended = if on then nil else "Hands-free off" .. (if told then ": " .. told else "")
+	remember(st)
+	log(out, if on then "hands-free on" else "Hands-free off" .. (if why then ": " .. why else ""))
+	-- (quiet: a tap alone, where the device has one.)
+	if not on then fx(out, { type = "cue", off = true, quiet = quiet }) end
 end
 
-local PAUSE_NOTICE = 4
+-- How long after the draft becomes the owner's the hands-free cue says so.
+local HELD_NOTICE = 4
+-- What hands-free says while the draft is held (M.waiting).
+local HELD = "the draft is yours, tap the microphone to go on"
+-- What hands-free says while the Mac takes dictation (S.mac_dictating).
+local MAC_DICTATION = "Mac dictation"
 local MAX_BACKOFF_STEPS = 4
 
-local function pause(st: any, out: { any }, why: string)
-	if not st.sticky or st.paused == why then return end
-	if not st.paused then
-		fx(out, { type = "timer", name = "paused", delay = PAUSE_NOTICE, event = { type = "pause_notice" } })
+-- Whether the owner is editing the draft, by what the host says, never by a
+-- memory of it: the caret is in the draft (focus, until its blur) and the
+-- keyboard has been up for FOCUS_CLAIM seconds. A touch alone is nothing:
+-- the host reports a finger going down on the box, which a scroll of the
+-- transcript, a cheek or a pocket gives as readily as a reach to edit, and
+-- each one ended a hands-free listen (2026-12-22, 20:58, 21:00 and 21:03,
+-- after the tap was made to lapse). Words the owner types end it at once
+-- (an edit). A host that does not say whether the keyboard is up has focus
+-- alone count.
+local FOCUS_CLAIM = 3
+
+local function editing_draft(st: any): boolean
+	local keyboard = env.keyboard()
+	if not st.draft_focused or keyboard == false then
+		st.keyboard_at = nil
+		return false
 	end
-	st.paused = why
+	st.keyboard_at = st.keyboard_at or env.now()
+	return env.now() - st.keyboard_at >= FOCUS_CLAIM
+end
+
+-- Hands-free has one pause that is kept: st.held = "draft", the draft is
+-- the owner's (they edited it, or it holds words only they can send). It
+-- is set once, on the edge, and only the owner clears it: the toggle, a
+-- tap on the microphone, a send, or an empty draft. Everything else that
+-- keeps the microphone shut is worked out on each beat (M.waiting) and
+-- never stored, so no two reasons can take turns being "the" pause (21:13,
+-- 21:49 and 22:24 on 2026-12-22) and none outlives its cause.
+local function hold(st: any, out: { any }, why: string)
+	st.adopt = nil
+	if not st.sticky or st.held then return end
+	st.held = "draft"
+	remember(st)
+	fx(out, { type = "timer", name = "paused", delay = HELD_NOTICE, event = { type = "pause_notice" } })
 	log(out, "hands-free paused (" .. why .. ")")
+end
+
+-- The owner cleared the held draft.
+local function release(st: any)
+	if st.held then
+		st.held = nil
+		remember(st)
+	end
+end
+
+-- Why hands-free is not listening, worked out now; nil when nothing
+-- stands in its way (or it is off). The ring, the status line, the lock
+-- screen and the car read this, never a stored reason.
+function M.waiting(c: any): string?
+	if not c then return nil end
+	local st = c.voice
+	if not st or not st.sticky then return nil end
+	if st.held then return HELD end
+	if not Z.visible then return "the chat is not in front" end
+	if S.mac_dictating() then return MAC_DICTATION end
+	if S.mic_elsewhere or S.audio_interrupted then return "another app is using the microphone" end
+	if not front() and not S.background_audio then return "the app is in the background" end
+	if S.background_audio and S.mac_away() then return "the Mac is unreachable" end
+	if not env.can_listen() or env.recogniser_unknown() then
+		return "waiting for recognition"
+	end
+	if env.now() < (st.retry_at or 0) then
+		return st.retry_why or "waiting for recognition"
+	end
+	return nil
 end
 
 -- Words or attachments wait in the draft, and only the owner can send
@@ -756,15 +982,17 @@ local function wait_for_owner(st: any, out: { any }, why: string)
 	if S.background_audio and not front() and not S.audio_interrupted then
 		hands_free(st, out, false, why, "prop_nack")
 	else
-		pause(st, out, why)
+		hold(st, out, why)
 	end
 end
 
-local function failed(st: any, out: { any })
+-- A listen that failed: the next is tried after a backoff (st.retry_at),
+-- which M.waiting reads. Nothing is stored as a pause.
+local function failed(st: any, _out: { any })
 	if not st.sticky then return end
 	st.failures = math.min((st.failures or 0) + 1, MAX_BACKOFF_STEPS)
 	st.retry_at = env.now() + RETRY_DELAY * 2 ^ (st.failures - 1)
-	pause(st, out, "waiting for the microphone")
+	st.retry_why = nil
 end
 
 -- Whether the talk key would open the microphone, and so whether the host
@@ -790,14 +1018,61 @@ end
 -- will ever come of those words, so they are kept as heard. (Left as words
 -- still being revised, the next listen's first words would be taken for a
 -- revision of them whenever they began alike, and written over them.)
--- A session that ended without making its words final (it failed, its
--- link dropped, it gave up on a silence) leaves those words unconfirmed:
--- they are kept, and the turn can no longer send itself (interrupted).
-local function keep_unconfirmed(t: any)
+-- Words still provisional that no final will be taken for (a redial, an
+-- audio cut, a new passage): they are settled here, tidied, and the draft
+-- is written with them, so that a Send from any of those states carries
+-- the same words a tap on the draft would leave. A draft the owner has
+-- changed is not touched.
+local function settle_heard(c: any, out: { any }, t: any)
+	local words: string = t.heard or ""
+	if words == "" then
+		return
+	end
+	local ours = c.draft == t.expect
+	t.done = join(t.done or "", if ours then settled(c, out, t, words, t.listen) else words)
+	t.heard = ""
+	if ours then
+		c.draft = turn_words(t)
+		t.expect = c.draft
+	end
+end
+
+-- A session that ended without making its words final, in a host that does
+-- not hear the audio again (the device's own recogniser failing, an app from
+-- before MendedLink, a bundle swapped under a listen): what is known of them
+-- is kept, and the turn is broken: it does not send itself.
+local function keep_unconfirmed(c: any, out: { any }, t: any)
 	if (t.heard or "") ~= "" then
-		t.done = join(t.done or "", t.heard)
-		t.heard = ""
-		t.uncertain, t.interrupted = true, true
+		settle_heard(c, out, t)
+		t.broken = true
+	end
+end
+
+local put_words_away: (c: any, out: { any }, why: string) -> ()
+
+-- A dictation was broken off: its words are in the box, unsent. If the owner
+-- does nothing with them they are not theirs to deal with (clear_broken).
+local function leave_broken(c: any, t: any)
+	if t.fresh ~= false and not c.editing and trim(c.draft or "") ~= "" then
+		vstate(c).broken = c.draft
+	end
+end
+
+-- The owner speaks again, or hands-free is about to listen: words a broken
+-- dictation left, and nobody has touched, are parked, so what is said now is
+-- a message of its own and goes by itself. (Hands-free turned on over them
+-- by the owner is their word that they are wanted: st.adopt.)
+local function clear_broken(c: any, out: { any })
+	local st = vstate(c)
+	local words = st.broken
+	if words == nil then return end
+	st.broken = nil
+	if c.turn or c.editing or st.adopt or c.draft ~= words or #attachments_of(c) > 0
+		or type(c.thread_id) ~= "string" or c.thread_id == "" then
+		return
+	end
+	if park.put(c.thread_id, trim(words), "", "") then
+		put_words_away(c, out, "words of a dictation that was broken off were parked")
 	end
 end
 
@@ -810,23 +1085,39 @@ local finish: (c: any, out: { any }, certain: boolean) -> ()
 local function voice_off(c: any, out: { any }, why: string)
 	local t = c.turn
 	local st = vstate(c)
-	keep_unconfirmed(t)
+	settle_heard(c, out, t)
 	c.draft = turn_words(t)
 	t.expect = c.draft
-	t.cancel = true
-	if t.link_lost then st.note = LINK_LOST end
 	t.reason = why
 	failed(st, out)
-	finish(c, out, true)
+	finish(c, out, false)
 	fx(out, { type = "stop_listening" })
 end
 
 -- Starts the listen now: hosted when it can be, else the device's own,
 -- which only listens where the owner allows it (env.device_ok). This is
 -- the one place a turn asks the host to listen.
+local close_turn: (c: any, out: { any }, reason: string) -> ()
+
+-- The microphone of the listen before is shut, and the next has yet to say
+-- it is open ({started}): what shows the microphone goes by this
+-- (voice.luau), never by a listen having been asked for.
+local function shut(t: any)
+	if t.open then t.open, t.shut_at = nil, env.now() end
+end
+
 local function listen_now(c: any, out: { any })
 	local t = c.turn
 	t.hosting = env.hosted()
+	t.mending = nil
+	shut(t)
+	if not t.hosting and env.recogniser_unknown() and vstate(c).sticky then
+		-- (A hands-free turn carried into a module that has yet to hear from
+		-- the Mac: it waits, paused once, and the first beat after the
+		-- answer opens again. Not a failure with its backoff.)
+		close_turn(c, out, "waiting for recognition")
+		return
+	end
 	if not t.hosting and not env.device_ok() then
 		voice_off(c, out, "voice is off: hosted recognition cannot be used")
 		return
@@ -835,12 +1126,13 @@ local function listen_now(c: any, out: { any })
 	-- wait: a hands-free turn nobody has spoken in yet. The host listens
 	-- for a voice itself and sends nothing until there is one (🎯T1519).
 	-- After words it streams as ever: the pause is counted from them.
-	fx(out, { type = "hear", hosted = t.hosting, wait = t.how == "free" and not t.first })
+	fx(out, { type = "hear", hosted = t.hosting, wait = t.how == "free" and not t.first, carry = t.continuation == true })
 end
 
 local function hear(c: any, out: { any }, delay: number?)
 	local t = c.turn
-	keep_unconfirmed(t)
+	keep_unconfirmed(c, out, t)
+	shut(t)
 	t.hears = (t.hears or 0) + 1
 	if delay then
 		fx(out, { type = "timer", name = "hear", delay = delay, event = { type = "hear", turn = t.id, n = t.hears } })
@@ -851,8 +1143,26 @@ end
 
 local function start_turn(c: any, out: { any }, how: string)
 	local st = vstate(c)
-	st.paused, st.ended, st.retry_at = nil, nil, nil
-	fx(out, { type = "hush" })
+	clear_broken(c, out)
+	release(st)
+	st.ended, st.retry_at, st.retry_why = nil, nil, nil
+	-- A turn the owner starts outranks the caret left in the draft: the
+	-- claim to be editing comes back only with a new focus or an edit
+	-- (2026-12-22 21:44:55: four taps on the microphone after an edit each
+	-- ended within a quarter second as "editing the draft").
+	st.draft_focused, st.keyboard_at = nil, nil
+	-- adopt: the owner turned hands-free on over words in the draft. The
+	-- turn writes after them, and sends them with what is said.
+	-- ("keep": the words are ones this pad stopped listening over and may
+	-- not all be meant for Jevons; the turn writes after them and never
+	-- sends itself.)
+	local kept = st.adopt == "keep"
+	local adopt = st.adopt ~= nil and st.adopt ~= false
+	st.adopt = nil
+	if adopt then c.caret = nil end
+	-- unheard: a reply of which nothing has sounded yet is not stopped by
+	-- this, only put off until the turn is over (voice.luau, hush).
+	fx(out, { type = "hush", unheard = true })
 	Z.turns += 1
 	local draft: string = c.draft or ""
 	local from, to = caret_range(c)
@@ -870,15 +1180,16 @@ local function start_turn(c: any, out: { any }, how: string)
 		-- Whether the turn began on an empty box. Only such a turn sends
 		-- itself: words said into a draft that already holds something are
 		-- an edit of it, and an edit goes when the owner sends it.
-		fresh = trim(draft) == "",
-		before = trim(string.sub(draft, 1, from)),
-		after = trim(string.sub(draft, to + 1)),
+		fresh = not kept and (adopt or trim(draft) == ""),
+		before = string.sub(draft, 1, from),
+		after = string.sub(draft, to + 1),
 		done = "",
 		heard = "",
 		expect = c.draft,
 		held = how == "key",
-		uncertain = false,
-		link_lost = false,
+		-- broken: some of what was said may not be in it (a host that could
+		-- not hear it again): it is not sent.
+		broken = false,
 		cancel = false,
 		silent = 0,
 		waited = 0,
@@ -905,10 +1216,25 @@ end
 -- Closes the microphone at once, sending nothing: the turn is over and what
 -- the host says from now on is nobody's. The words it heard stay in the
 -- draft, and are remembered as dictated.
-local function close_turn(c: any, out: { any }, reason: string)
+function close_turn(c: any, out: { any }, reason: string)
 	local t = c.turn
 	if not t then
 		return
+	end
+	if (t.heard or "") ~= "" then
+		-- No final will be taken for these words: they settle as they are
+		-- now, tidied while the draft is still the turn's to write. Once the
+		-- owner has changed it (they typed), the words stand as they were
+		-- last written there, and are kept as that (composed) all the same.
+		local ours = c.draft == t.expect
+		if not ours then t.as_is = true end
+		local now = settled(c, out, t, t.heard, t.listen)
+		if ours then
+			t.done = join(t.done or "", now)
+			t.heard = ""
+			c.draft = turn_words(t)
+			t.expect = c.draft
+		end
 	end
 	if trim(heard_words(t)) ~= "" then
 		hand(vstate(c), t, heard_words(t))
@@ -919,8 +1245,29 @@ local function close_turn(c: any, out: { any }, reason: string)
 	fx(out, { type = "untimer", name = "tick" })
 	fx(out, { type = "untimer", name = "hear" })
 	fx(out, { type = "phase", phase = "idle" })
-	fx(out, { type = "stop_listening" })
+	-- Nothing is sent, so nothing of the microphone's tail is wanted: it
+	-- shuts now (now = true), not after the half second a send keeps for
+	-- the last word. Usually a sound is about to start (a reply), and the
+	-- microphone must not still be recording under it.
+	fx(out, { type = "stop_listening", now = true })
 	log(out, "listening ended: " .. reason .. ", not sent", { reason = reason, sent = false })
+end
+
+-- The pad stops a listen for a reason of its own (a voice about to speak,
+-- the Mac's dictation, the link gone): that is not the owner reaching for
+-- the draft, so it never holds hands-free as an edit does. Words this turn
+-- was writing after stay in the box, and the next listen writes after them.
+-- contaminated: they may not all be meant for Jevons, so that listen never
+-- sends itself.
+local function interrupt_turn(c: any, out: { any }, reason: string, contaminated: boolean?)
+	local t = c.turn
+	if not t then return end
+	local st = vstate(c)
+	local ours = c.draft == t.expect
+	close_turn(c, out, reason)
+	if ours and st.sticky and not st.held and trim(c.draft or "") ~= "" then
+		st.adopt = if t.fresh == true and not contaminated then true else "keep"
+	end
 end
 
 -- The audio went elsewhere (a call, another app recording, a duck or a
@@ -928,7 +1275,7 @@ end
 -- once and the turn stays, words, fresh and all, so that what the owner
 -- says after it appends and the turn can still send itself. Closing it
 -- would leave words the owner cannot send from a locked phone and nothing
--- that ever listens again. Words not yet final are kept as heard: only the
+-- that ever listens again. Words not yet final are settled (tidied): only the
 -- audio at the instant of the cut is lost.
 local function suspend(c: any, out: { any }, why: string)
 	local t = c.turn
@@ -941,10 +1288,7 @@ local function suspend(c: any, out: { any }, why: string)
 		fx(out, { type = "stop_listening" })
 		return
 	end
-	if (t.heard or "") ~= "" then
-		t.done = join(t.done or "", t.heard)
-		t.heard = ""
-	end
+	settle_heard(c, out, t)
 	c.draft = turn_words(t)
 	t.expect = c.draft
 	t.phase, t.held, t.resuming = "suspended", false, nil
@@ -959,17 +1303,15 @@ end
 -- Listening stops at once, the draft keeps everything heard so far,
 -- hands-free waits, and from there
 -- it is an ordinary message that goes only when the owner sends it.
-local function take_over(c: any, out: { any }, reason: string, tapped: boolean?)
+local function take_over(c: any, out: { any }, reason: string, owners: boolean?)
 	local st = vstate(c)
 	Z.epoch += 1
-	if tapped and st.sticky then st.editing_draft = true end
-	pause(st, out, if st.editing_draft then "editing the draft" else reason)
+	-- (owners false: the turn ends for a reason that is not an edit, the
+	-- chat covered or the draft sent; the draft is not held for it.)
+	if owners ~= false then hold(st, out, reason) end
 	if not c.turn then
 		return
 	end
-	-- (A tap needs nothing more: the caret is where the finger put it, and
-	-- the field is the host's.)
-	local _ = tapped
 	close_turn(c, out, reason)
 	fx(out, { type = "consider" })
 end
@@ -1031,10 +1373,8 @@ local function record_of(c: any): any
 		text = text,
 		editing = if ed then { ref = ed.ref, was = ed.was, stash = ed.stash, note = ed.note,
 			attachments = if type(ed.attachments) == "table" then table.clone(ed.attachments) else nil } else nil,
-		-- Being dictated, or dictated and left unsent with a line saying so.
-		-- The connection-loss line is not kept: a reload must not repeat it
-		-- or call the draft a restart. The words themselves stay.
-		voice = t ~= nil or (st.note ~= nil and st.note ~= LINK_LOST and heard ~= ""),
+		-- Being dictated, or left by a dictation that was broken off.
+		voice = t ~= nil or (st.broken ~= nil and st.broken == text),
 		heard = heard,
 		attachments = if #attachments_of(c) > 0 then table.clone(attachments_of(c)) else nil,
 	}
@@ -1056,14 +1396,16 @@ local BLANK = { text = "", voice = false, heard = "" }
 -- Empties the box: its words are in a message, or put away in their row.
 local function empty_box(c: any)
 	c.draft, c.caret, c.attachments, c.editing = "", nil, nil, nil
+	c.began = nil
 	local st = vstate(c)
 	st.note, st.handed, st.dictation = nil, nil, nil
+	st.tidied = nil
 	forget_said(st)
 end
 
 -- Puts a record in the box. Words that were being dictated come back as
--- words, unsent, with a line that says so: nothing listens again and nothing
--- is sent until the owner does it.
+-- words, unsent: nothing listens again and nothing is sent until the owner
+-- does it, and if they speak instead, those words are parked (clear_broken).
 local function fill_box(c: any, out: { any }, r: any)
 	empty_box(c)
 	local st = vstate(c)
@@ -1075,7 +1417,9 @@ local function fill_box(c: any, out: { any }, r: any)
 		-- (The row keeps the last turn's words; earlier turns went with the app.)
 		st.said = st.handed
 		if r.voice then
-			st.note = RECOVERED
+			-- Only a box that is all dictation. Said into words the owner had
+			-- typed, it is their draft, and stays where it is.
+			st.broken = if not c.editing and trim(r.text) == trim(r.heard) then r.text else nil
 			log(out, "a dictation the app was restarted over came back as an unsent draft", { chars = #r.text })
 		end
 	end
@@ -1088,7 +1432,28 @@ local function keep(c: any): boolean
 		return false
 	end
 	local record = record_of(c)
-	if c.kept and same_words(c.kept, record) and c.kept.voice == record.voice and c.kept.heard == record.heard then
+	if is_blank(record) then
+		c.began = nil
+	else
+		-- Composing began when the box went from empty to words, and that
+		-- moment stands for as long as there are words (a restart finds it
+		-- in the row).
+		local b = c.began
+		local was = c.kept
+		if b == nil and was and not is_blank(was) and was.began_over ~= nil then
+			b = { over = was.began_over, run = was.began_run or "" }
+		end
+		if b == nil then
+			local over, run = env.began(c)
+			if over ~= nil then
+				b = { over = over, run = run }
+			end
+		end
+		c.began = b
+		record.began_over, record.began_run = if b then b.over else nil, if b then b.run else ""
+	end
+	if c.kept and same_words(c.kept, record) and c.kept.voice == record.voice and c.kept.heard == record.heard
+		and c.kept.began_over == record.began_over then
 		return true
 	end
 	-- Until the write is known to have been made, what the row holds is not.
@@ -1107,6 +1472,76 @@ local function keep(c: any): boolean
 		c.draft_rev = row.rev
 	end
 	return false
+end
+
+-- The words in the box with nothing left in it but the owner's images: what
+-- parking and clearing do, which are not a send. A dictation under way ends
+-- first and its words are kept, the owner's now (a draft is never left
+-- listening after it was put away). The box holds an earlier message's words
+-- while one is being edited: that is not the owner's draft to park or clear
+-- (they have Cancel and Discard), so nothing is done then.
+function put_words_away(c: any, out: { any }, why: string)
+	local st = vstate(c)
+	c.draft, c.caret, c.began = "", nil, nil
+	st.note, st.handed, st.dictation = nil, nil, nil
+	forget_said(st)
+	-- An empty box holds nothing: hands-free listens again, as after a send.
+	release(st)
+	keep(c)
+	log(out, why, {})
+end
+
+-- Parks the draft: its words are written down as a parked draft first, and only
+-- then does the box give them up, so they are never in neither place. about and
+-- about_name are the card selected, as the chat knows it. Whether it parked.
+local function park_box(c: any, out: { any }, ev: any): boolean
+	if c.editing or type(c.thread_id) ~= "string" or c.thread_id == "" then
+		return false
+	end
+	if c.turn then
+		take_over(c, out, "the owner parked the draft", false)
+	end
+	local words = trim(c.draft or "")
+	if words == "" then
+		return false
+	end
+	if not park.put(c.thread_id, words, tostring(ev.about or ""), tostring(ev.about_name or "")) then
+		return false
+	end
+	put_words_away(c, out, "the draft was parked")
+	return true
+end
+
+-- Brings a parked draft back to the box. When the box holds words, they are
+-- parked in its place (with the card ev.about, ev.about_name that was
+-- selected for them), so that neither is lost: the two trade places. The
+-- chat selects the parked draft's card again (chat.luau). The parked draft
+-- that came back, or nil.
+local function unpark_box(c: any, out: { any }, id: string, ev: any): any?
+	if c.editing or type(c.thread_id) ~= "string" or c.thread_id == "" then
+		return nil
+	end
+	local back = park.find(c.thread_id, id)
+	if not back then
+		return nil
+	end
+	if c.turn then
+		take_over(c, out, "the owner brought back a parked draft", false)
+	end
+	local now = trim(c.draft or "")
+	if now ~= "" and not park.put(c.thread_id, now, tostring(ev.about or ""), tostring(ev.about_name or "")) then
+		return nil
+	end
+	if not park.release(back) then
+		return nil
+	end
+	local st = vstate(c)
+	c.draft, c.caret, c.began = back.text, nil, nil
+	st.note, st.handed, st.dictation = nil, nil, nil
+	forget_said(st)
+	keep(c)
+	log(out, "a parked draft was brought back", { chars = #back.text, traded = now ~= "" })
+	return back
 end
 
 -- A conversation's draft as its row and the sends say: the row, whether that
@@ -1154,11 +1589,11 @@ local function adopt(out: { any }, thread: string, old_state: any): (boolean, bo
 			return false, had
 		end
 		table.remove(Z.legacy, 1)
-		fx(out, { type = "journal" })
 	end
 	if legacy then
 		host.legacy_composer("retire")
 	end
+	env.retire_journal()
 	return true, had
 end
 
@@ -1246,13 +1681,35 @@ end
 -- of the draft it is. Nothing is sent, and nothing leaves the box, unless
 -- that row is there.
 local function send_box(c: any, out: { any }, words: string, by_voice: boolean): boolean
-	if not keep(c) then
-		c.error = NOT_KEPT
+	-- The box is kept as its draft's next revision when it is that draft, so
+	-- the message can name (and so spend) it. When it is not yet (the row
+	-- could not be read, or the conversation changed under it), the message
+	-- is still written: it names no revision, and a draft holding these same
+	-- words is spent by it (compose.draft). Nothing about the draft is a
+	-- reason to write nothing (🎯T1540).
+	local linked = c.draft_of == c.thread_id and keep(c)
+	if not linked then
+		log(out, "send without the draft's revision", { thread = c.thread_id, draft_of = c.draft_of })
+	end
+	local pictures = attachments_of(c)
+	-- The same words and pictures already on their way in this conversation
+	-- (written here or on another pad, the thread does not have them yet, or
+	-- whether it does is unknown): nothing is written on this Send.
+	local same = compose.on_its_way_same(c.thread_id, words, pictures)
+	if same and c.same_ok ~= words then
+		-- The words stay where the owner wrote them: a retyped message can be
+		-- meant. They are shown the one on its way, and a second Send of the
+		-- same words is the owner choosing a new message of its own.
+		c.same_ok = words
+		log(out, "send held: the same words are already on their way", { id = same.id, delivery = compose.delivery(same) })
+		fx(out, { type = "already_sent", name = same.id, delivery = compose.delivery(same) })
 		return false
 	end
+	c.same_ok = nil
 	local st = vstate(c)
 	local handed, dictation = st.handed, st.dictation
 	local said: any = st.said
+	local parts: any = st.parts
 	local spoken = by_voice or env.dictated(c, words)
 	local topic = env.topic(c)
 	-- The words are about a card only if the owner chose it (opened it by hand,
@@ -1262,13 +1719,19 @@ local function send_box(c: any, out: { any }, words: string, by_voice: boolean):
 	-- From here until the box is emptied, an interruption leaves the rows to
 	-- say whether this went (reconcile).
 	c.unsure = true
-	if compose.send(name, c.thread_id, c.draft_rev, words, spoken, if topic and topic.chosen == true then { id = topic.id, name = topic.name or topic.title } else nil, env.speaker(c, spoken)) ~= true then
+	local began: any = if linked and type(c.kept) == "table" and c.kept.began_over ~= nil then { over = c.kept.began_over, run = c.kept.began_run }
+		elseif c.began then c.began else nil
+	if compose.send(name, c.thread_id, if linked then c.draft_rev else -1, words, spoken,
+		if topic and topic.chosen == true then { id = topic.id, name = topic.name or topic.title } else nil, env.speaker(c, spoken), pictures, began, c.binding) ~= true then
 		st.handed = handed
-		c.error = NOT_KEPT
-		return false
+		c.unsure = nil
+		return refuse_send(c, out, NOT_KEPT, "the message row could not be written")
 	end
-	st.editing_draft = nil
-	if env.sent then env.sent(c, spoken) end
+	st.draft_focused, st.keyboard_at = nil, nil
+	if env.sent then
+		local began = c.kept
+		env.sent(c, spoken, if type(began) == "table" then began.began_over else nil, if type(began) == "table" then began.began_run else nil)
+	end
 	-- The picture rows can still show this draft until the next sync.
 	for _, h in attachments_of(c) do
 		c.dropped = c.dropped or {}
@@ -1284,6 +1747,11 @@ local function send_box(c: any, out: { any }, words: string, by_voice: boolean):
 		fx(out, { type = "dictation_correction", id = name, heard = said, written = words, said = said })
 	end
 	keep_said(name, said)
+	if type(parts) == "table" then
+		-- Which dictations these words came from, changed or not: what the
+		-- recogniser wrote for each is kept against the message (voice.luau).
+		fx(out, { type = "dictation_message", message = name, parts = parts })
+	end
 	if spoken and type(dictation) == "table" then
 		-- The doubted words of what was dictated go with the message, in
 		-- memory on this device only (doubts.luau).
@@ -1298,7 +1766,7 @@ end
 -- place.
 local function send_again(c: any, out: { any }, refused: any)
 	local name = new_name(c, WORDS_LETTER)
-	if compose.resend(name, c.thread_id, refused.text, refused.spoken, refused.id, env.speaker(c, refused.spoken), refused) == true then
+	if compose.resend(name, c.thread_id, refused.text, refused.spoken, refused.id, env.speaker(c, refused.spoken), refused, c.binding) == true then
 		local kept = doubts.of(refused.id)
 		if kept then
 			doubts.keep(name, kept.doubts)
@@ -1310,87 +1778,6 @@ local function send_again(c: any, out: { any }, refused: any)
 		c.error = "Not sent: this device could not save the message. Try again."
 	end
 	fx(out, { type = "rows" })
-end
-
--- What makes two requests one message, so that sending it again (after a
--- failure, or after the app started again) is the same message to T3,
--- which posts it once. A message with images: its words and images, in its
--- thread. A topic's answer: the topic, the question it answered
--- (ask_hash), the option and its words. Two answers to two questions are
--- two messages whatever their words, and so are the same words typed under
--- two topics.
--- The questions an answer of this pad's has reached the thread for, by
--- topic and ask_hash (newest last; journalled). A question is answered once:
--- another tap on it, whatever the panel shows by then, sends nothing.
--- The list is this pad's history of those questions. It is kept in full,
--- so an older choice is not sent again merely because later ones arrived.
-local function question_of(ans: any): string?
-	if type(ans) ~= "table" or type(ans.topic) ~= "table" or type(ans.topic.id) ~= "string" then
-		return nil
-	end
-	-- The question is the topic and the ask. A later timestamp of the same
-	-- ask is the same question, so it is not sent again.
-	return ans.topic.id .. "|" .. tostring(ans.topic.ask_hash or "") .. "|" .. tostring(ans.topic.answer_key or "")
-end
-local function was_answered(ans: any): boolean
-	local q = question_of(ans)
-	return q ~= nil and table.find(Z.answered, q) ~= nil
-end
-local function note_answered(ans: any)
-	local q = question_of(ans)
-	if q == nil or table.find(Z.answered, q) then
-		return
-	end
-	table.insert(Z.answered, q)
-end
-
-local function same_message(e: any, thread: any, words: string, handles: { any }, _topic_id: string, ans: any?): boolean
-	if e.thread ~= thread or e.text ~= words then
-		return false
-	end
-	if ans ~= nil then
-		local a = e.answer
-		return type(a) == "table" and type(a.topic) == "table" and a.topic.id == ans.topic.id
-			and a.topic.ask_hash == ans.topic.ask_hash and a.topic.answer_key == ans.topic.answer_key and a.index == ans.index
-	end
-	-- Typed or dictated words name no topic to the daemon (🎯T156), so the
-	-- topic open when they were sent is not part of what they are: the same
-	-- words again, after a failure, are the same message whatever is open.
-	return e.answer == nil and same_list(e.attachments, handles)
-end
-
--- No answer says nothing about the message: the service restarting, the
--- network, a reply that took too long. Every other status is the
--- service's word on it.
-local function unanswered(status: number): boolean
-	return status == 0 or status == 502 or status == 503 or status == 504
-end
-
--- A request that got no answer is still the owner's and still on its way: it
--- is asked again, under the same name, until the service has it or
--- refuses it. The service lands one name once, so asking again never
--- makes a second message. Silence never makes a message "not sent"
--- (🎯T1465: two messages that had landed showed red for minutes).
-local function retry_send(out: { any }, entry: any, delay: number?)
-	entry.waiting, entry.failed, entry.slow = false, nil, true
-	entry.tries = (entry.tries or 0) + 1
-	local wait = delay or SEND_RETRY[math.min(entry.tries, #SEND_RETRY)]
-	fx(out, { type = "untimer", name = "patience:" .. entry.name })
-	fx(out, { type = "timer", name = "retry:" .. entry.name, delay = wait, event = { type = "send_retry", name = entry.name, gen = entry.gen } })
-	fx(out, { type = "journal" })
-	fx(out, { type = "slow", name = entry.name, send = entry })
-end
-
--- Puts a send on its way: its one bubble, the request, the patience.
-local function launch(out: { any }, entry: any)
-	entry.waiting = true
-	Z.last = entry.name
-	-- Kept safe before the request goes: if the app dies now, the send is
-	-- still known, by its name, when it starts again.
-	fx(out, { type = "journal" })
-	fx(out, { type = "bubble", send = entry })
-	fx(out, { type = "post", send = entry, gen = entry.gen })
-	fx(out, { type = "timer", name = "patience:" .. entry.name, delay = SEND_PATIENCE, event = { type = "patience", name = entry.name, gen = entry.gen } })
 end
 
 -- An edit of a message already sent (🎯T162). The message opens in the
@@ -1406,6 +1793,8 @@ local function ref_of(m: any): string?
 		return m.message_id
 	elseif type(m.id) == "string" and m.id ~= "" then
 		return m.id
+	elseif type(m.edit_ref) == "string" and m.edit_ref ~= "" then
+		return m.edit_ref
 	end
 	return nil
 end
@@ -1413,7 +1802,7 @@ end
 -- The edit of a message that the thread does not have yet, if there is one.
 local function edit_of(thread: any, m: any): (any?, number?)
 	for i, e in Z.outbox do
-		if e.edit and e.thread == thread and (e.edit.ref == m.message_id or e.edit.ref == m.id) then
+		if e.edit and e.thread == thread and (e.edit.ref == m.message_id or e.edit.ref == m.id or e.edit.ref == m.edit_ref) then
 			return e, i
 		end
 	end
@@ -1421,13 +1810,13 @@ local function edit_of(thread: any, m: any): (any?, number?)
 end
 
 -- What the sheet shows of a message's edit that is not settled, or nil:
--- {text, state = "sending" | "unsent" | "refused", name}.
+-- {text, state = "sending" | "refused", name}.
 function M.edit_of(c: any, m: any): any?
 	local e = edit_of(c.thread_id, m)
 	if not e then
 		return nil
 	end
-	return { text = e.text, name = e.name, state = if e.refused then "refused" elseif e.waiting then "sending" else "unsent" }
+	return { text = e.text, name = e.name, state = if e.refused then "refused" else "sending" }
 end
 
 -- Whether a message can be opened for editing: the owner's own, in the
@@ -1437,52 +1826,27 @@ end
 function M.editable(c: any, m: any): boolean
 	return c.mirror == true and m.from == "owner" and not m.pending and not m.failed and not m.truncated
 		and not M.from_pad(m)
-		and ref_of(m) ~= nil and env.can_send(c) and env.can_edit(c)
+		and ref_of(m) ~= nil and env.can_send(c) and c.draft_of == c.thread_id and env.can_edit(c)
 end
 
 local function drop_edit(out: { any }, at: number)
-	local e = table.remove(Z.outbox, at)
-	fx(out, { type = "untimer", name = "patience:" .. e.name })
-	fx(out, { type = "untimer", name = "retry:" .. e.name })
-	fx(out, { type = "journal" })
+	table.remove(Z.outbox, at)
 end
 
--- Sends an edit's note: its first time, or again.
+-- Puts an edit's note on its way: writes its row, or (the row being
+-- there already, under one name) asks again for the answer to it.
 local function post_edit(out: { any }, e: any)
-	e.failed, e.refused, e.status, e.why = nil, nil, nil, nil
+	e.refused, e.status, e.why = nil, nil, nil
 	e.waiting = true
-	fx(out, { type = "untimer", name = "retry:" .. e.name })
-	-- Kept safe before the request goes, as a send is: an app that dies
-	-- now still has the edit to send when it starts again.
-	fx(out, { type = "journal" })
 	fx(out, { type = "post", send = e, gen = e.gen })
-	fx(out, { type = "timer", name = "patience:" .. e.name, delay = SEND_PATIENCE, event = { type = "patience", name = e.name, gen = e.gen } })
 end
 
--- An edit's note did not get through: it is sent again by itself.
-local function retry_edit(out: { any }, e: any, delay: number?)
-	e.waiting, e.failed = false, true
-	e.tries = (e.tries or 0) + 1
-	local wait = delay or EDIT_RETRY[math.min(e.tries, #EDIT_RETRY)]
-	fx(out, { type = "timer", name = "retry:" .. e.name, delay = wait, event = { type = "edit_retry", name = e.name, gen = e.gen } })
-	fx(out, { type = "journal" })
-end
-
--- Every edit that is not through, is not refused and is not open in the
--- composer is on a timer to be sent again. Called wherever the timers
--- were lost or held back (a new bundle, an app started again, the sheet
--- closed), so that no edit is ever left unsent with nothing to send it.
--- idle_only: one on its way now is left to its own answer.
-local function rearm_edits(c: any?, out: { any }, delay: number?, idle_only: boolean?)
+-- The answer to every edit still on its way went with the bundle before
+-- (a new bundle, an app started again): each asks for it again.
+local function reattach_edits(out: { any })
 	for _, e in Z.outbox do
-		if e.edit and not e.refused and not (idle_only and e.waiting) then
-			local open = c ~= nil and c.editing ~= nil and c.editing.ref == e.edit.ref and e.thread == c.thread_id
-			if not open then
-				e.tries = 0
-				retry_edit(out, e, delay)
-			else
-				e.waiting, e.failed = false, true
-			end
+		if e.edit and not e.refused then
+			post_edit(out, e)
 		end
 	end
 end
@@ -1568,10 +1932,6 @@ local function begin_edit(c: any, out: { any }, key: any)
 	st.handed = nil
 	forget_said(st)
 	c.error = nil
-	if unsettled then
-		-- It is not sent again by itself while the owner has it open.
-		fx(out, { type = "untimer", name = "retry:" .. unsettled.name })
-	end
 	-- The caret at the end of the words (the field moves it there when the
 	-- whole text is written anew), and the keyboard up.
 	c.caret = nil
@@ -1592,15 +1952,10 @@ local function cancel_edit(c: any, out: { any }, discard: boolean)
 		take_over(c, out, "the owner closed the edit")
 	end
 	end_edit(c)
-	if unsettled and at and not unsettled.waiting then
-		if discard then
-			-- The owner gives the unsent edit up: the message is as the thread has it.
-			drop_edit(out, at)
-			fx(out, { type = "edit_dropped", name = unsettled.name })
-		elseif unsettled.failed then
-			unsettled.tries = 0
-			retry_edit(out, unsettled)
-		end
+	if unsettled and at and not unsettled.waiting and discard then
+		-- The owner gives the refused edit up: the message is as the thread has it.
+		drop_edit(out, at)
+		fx(out, { type = "edit_dropped", name = unsettled.name })
 	end
 end
 
@@ -1610,8 +1965,10 @@ end
 local function save_edit(c: any, out: { any }): boolean
 	local ed = c.editing
 	local words = trim(c.draft or "")
-	if not env.can_send(c) then
-		return false
+	if not env.can_send(c) or c.draft_of ~= c.thread_id then
+		-- (Saving puts back what the draft set aside: the draft must be this
+		-- conversation's. Said, never swallowed.)
+		return refuse_send(c, out, NO_DRAFT, "an edit cannot be saved before the draft is this conversation's")
 	end
 	if words == "" then
 		c.error = EDIT_EMPTY
@@ -1631,6 +1988,7 @@ local function save_edit(c: any, out: { any }): boolean
 	end
 	-- The words dictated into the message, and into this edit of it.
 	local into_edit = vstate(c).said
+	local into_parts: any = vstate(c).parts
 	local dictated: any = if type(ed.dictated) == "string" then join(ed.dictated, if type(into_edit) == "string" then into_edit else "") else nil
 	end_edit(c)
 	if words == trim(ed.was or "") then
@@ -1643,7 +2001,6 @@ local function save_edit(c: any, out: { any }): boolean
 		text = words,
 		edit = { ref = ed.ref, was = ed.was },
 		gen = 1,
-		tries = 0,
 		-- The composer's words went into this: a draft still at this revision
 		-- is not an edit still being made (taken).
 		rev = c.draft_rev,
@@ -1655,8 +2012,11 @@ local function save_edit(c: any, out: { any }): boolean
 		fx(out, { type = "dictation_correction", id = entry.name, message = ed.name, heard = trim(ed.was or ""), written = words, said = dictated })
 		keep_said(ed.name, dictated)
 	end
+	if type(into_parts) == "table" then
+		fx(out, { type = "dictation_message", message = entry.name, parts = into_parts })
+	end
 	-- Room is made by the oldest edit the daemon refused, never by one that
-	-- is still being tried.
+	-- is still on its way.
 	local refused = 0
 	for i = #Z.outbox, 1, -1 do
 		if Z.outbox[i].edit and Z.outbox[i].refused then
@@ -1676,218 +2036,74 @@ local function settle_edit(out: { any }, entry: any, at: number, message_id: any
 	fx(out, { type = "edit_delivered", name = entry.name, send = entry, message_id = message_id, read = read })
 end
 
+-- The service refused an edit's note, or the device could not keep it: the
+-- row path has no answer that means "try again".
 local function edit_failed(out: { any }, entry: any, ev: any)
-	fx(out, { type = "untimer", name = "patience:" .. entry.name })
 	local status = tonumber(ev.status) or 0
-	if EDIT_REFUSED[status] then
-		entry.waiting, entry.failed, entry.refused = false, nil, true
-		entry.status, entry.why = status, ev.res
-		fx(out, { type = "journal" })
-	else
-		retry_edit(out, entry)
-	end
-	fx(out, { type = "edit_undelivered", name = entry.name, send = entry, status = status, res = ev.res, timed_out = ev.timed_out, refused = entry.refused == true })
+	entry.waiting, entry.refused = false, true
+	entry.status, entry.why = status, ev.res
+	fx(out, { type = "edit_undelivered", name = entry.name, send = entry, status = status, res = ev.res, refused = true })
 end
 
--- Puts words on their way to the thread: the draft (text nil), or a topic's
--- answer (ans: {topic = snapshot, index, label, words, print}; the draft is
--- left alone). One path for every send there is. False when nothing was
--- sent; why is on the sheet.
-local function send(c: any, out: { any }, text: string?, by_voice: boolean, ans: any?): boolean
+-- Puts the draft on its way to the thread: one statement writes the message
+-- as a row of the device's database (send_box), and the service takes it from
+-- there. False when nothing was sent; why is on the sheet.
+local function send(c: any, out: { any }, by_voice: boolean): boolean
 	if not env.can_send(c) then
-		return false
+		return refuse_send(c, out, NO_CHAT, "this chat cannot write a message (no conversation, or no device database)")
 	end
-	if ans ~= nil and was_answered(ans) then
-		-- This question has had its answer from this pad already.
-		return false
-	end
-	local of_draft = text == nil
-	if of_draft and c.editing then
+	if c.editing then
 		-- The composer holds an earlier message: sending it saves the edit.
 		return save_edit(c, out)
 	end
-	if of_draft then
-		for _, h in M.shared_handles(c) do
-			if not crop.find(attachments_of(c), h) and #attachments_of(c) < 8 then
-				c.attachments = c.attachments or {}
-				table.insert(c.attachments, h)
-			end
+	for _, h in M.shared_handles(c) do
+		if not crop.find(attachments_of(c), h) and #attachments_of(c) < 8 then
+			c.attachments = c.attachments or {}
+			table.insert(c.attachments, h)
 		end
 	end
-	local words = trim(if text ~= nil then text else (c.draft or ""))
-	local handles: { any } = if of_draft and type(c.attachments) == "table" then c.attachments else {}
+	local words = trim(c.draft or "")
+	local handles: { any } = if type(c.attachments) == "table" then c.attachments else {}
 	if words == "" and #handles == 0 then
 		return false
 	end
-	-- A live-location or near-home phrase is not a message to the agent.
-	if of_draft and #handles == 0 and ((host.region_watch and require("practice").take(words)) or liveloc.take(words) or require("nearhome").take(words)) then
+	-- A live-location or near-home phrase is not a message to the agent, nor
+	-- is a voice command (a template of voicecmd.luau: "Show topic ...", "Press ...", close,
+	-- back, stop...), which is taken only from words that were
+	-- spoken: typed, the same words are a message. Said and answered in the
+	-- conversation, like any other: the words stay as the owner's message
+	-- and Jevons replies under them (acknowledge.luau).
+	-- (Read from the words as they were heard: tidying makes no command.)
+	local asked = trim(untidied(vstate(c), words))
+	if #handles == 0 and (acknowledge.absorb(words, "Done.", function()
+		return (host.region_watch and require("practice").take(asked)) or liveloc.take(asked) or require("nearhome").take(asked)
+			or ((by_voice or env.dictated(c, words, true)) and env.take_command(asked))
+	end)) then
 		empty_box(c)
 		return false
 	end
-	if of_draft and c.mirror and c.draft_of ~= c.thread_id then
-		return false
-	end
-	if of_draft then
-		local why = env.refuse(c)
-		if why then
-			-- Refused before it began: the draft and what is staged stay as
-			-- they were.
-			c.error = why
-			return false
-		end
+	local why = env.refuse(c)
+	if why then
+		-- Refused before it began: the draft and what is staged stay as
+		-- they were.
+		return refuse_send(c, out, why, "refused: " .. why)
 	end
 	c.error, c.notice = nil, nil
-	if not c.mirror then
-		if of_draft then
-			c.draft = ""
-		end
-		fx(out, { type = "legacy_send", text = words })
-		return true
-	end
-	if of_draft then
-		return send_box(c, out, words, by_voice)
-	end
-	-- An answer goes under its own topic, as it stood when it was tapped;
-	-- typed words under the topic chosen now.
-	local topic = if ans ~= nil then ans.topic else env.topic(c)
-	local topic_id = if topic then topic.id else ""
-	-- A send that failed may have reached T3 all the same (the answer was
-	-- lost), so the same message goes again under the same name, and T3
-	-- posts it once. Only a send that failed is taken up again: a message
-	-- sent twice on purpose, the second before the first is answered, is
-	-- two messages. One still going again by itself (no answer yet,
-	-- retry_send) is taken up too: typing it again is asking again.
-	local entry: any = nil
-	for _, e in Z.outbox do
-		-- A refusal that stays in the outbox kept its name (422): the same
-		-- words again are that message. One the daemon will never take is
-		-- already gone from here.
-		if not e.edit and (e.failed or e.slow) and not e.waiting and same_message(e, c.thread_id, words, handles, topic_id, ans) then
-			entry = e
-			break
-		end
-	end
-	if entry then
-		entry.failed = nil
-		entry.gen = (entry.gen or 0) + 1
-		if entry.topic == nil and entry.topic_id ~= nil and entry.topic_id ~= "" then
-			-- (From a bundle that kept only the topic's id: what the topic
-			-- asked then is not known, so its arrival answers nothing.)
-			entry.topic = { id = entry.topic_id, chosen = false }
-		end
-	else
-		-- A bubble on the screen that says this very message was not sent
-		-- is that message too, though its send is no longer held (it was
-		-- refused, or settled after the state the app started from was
-		-- saved): it goes again under its name, so that if it did arrive,
-		-- T3 still has it once.
-		local before: any = nil
-		for _, m in c.messages do
-			local under = if type(m.sent_under) == "table" and type(m.sent_under.id) == "string" then m.sent_under.id else ""
-			-- (Never a name the outbox still holds: that send is another
-			-- message, for another thread or topic, and a name is never used
-			-- for two.)
-			-- (Its images are part of it: the same words with other images are
-			-- another message.)
-			local had: { any } = if type(m.handles) == "table" then m.handles else {}
-			if m.failed and not m.id and type(m.name) == "string" and find_send(m.name) == nil and m.text == words and (ans == nil or under == topic_id)
-				and same_message({ thread = c.thread_id, text = m.text, answer = m.answer, topic_id = under, attachments = had }, c.thread_id, words, handles, topic_id, ans) then
-				before = m
-				break
-			end
-		end
-		if before and ans == nil then
-			topic = if type(before.sent_under) == "table" then before.sent_under else nil
-		end
-		entry = {
-			-- (Its first letter is its kind: M.from_pad.)
-			name = if before then before.name else new_name(c, if ans ~= nil then ANSWER_LETTER else WORDS_LETTER),
-			thread = c.thread_id,
-			text = words,
-			topic_id = topic_id,
-			attachments = table.clone(handles),
-			topic = topic,
-			answer = ans,
-			-- (Not a first attempt, when it takes a bubble's name up.)
-			gen = if before then 2 else 1,
-		}
-		table.insert(Z.outbox, entry)
-		-- Room is made by the oldest that failed, never by refusing this one.
-		local i = 1
-		while #Z.outbox > MAX_KEPT and i <= #Z.outbox do
-			-- (Never an edit: one that is not through is tried again, not dropped.)
-			if Z.outbox[i].failed and not Z.outbox[i].waiting and not Z.outbox[i].edit then
-				table.remove(Z.outbox, i)
-			else
-				i += 1
-			end
-		end
-	end
-	-- A topic's answer leaves the topic chosen; the draft's send spends it.
-	entry.keep_topic = not of_draft
-	-- Dictated: sent by the voice turn, or dictated and then taken over.
-	entry.spoken = by_voice or (of_draft and env.dictated(c, words))
-	if of_draft then
-		local kept = vstate(c).dictation
-		if entry.spoken and type(kept) == "table" then
-			doubts.keep(entry.name, kept.doubts)
-		end
-		-- The box's words and images are this request's now: a draft still at
-		-- this revision is spent (draft_row).
-		entry.rev = c.draft_rev
-		empty_box(c)
-	end
-	launch(out, entry)
-	return true
+	return send_box(c, out, words, by_voice)
 end
 
--- The owner asked for a message that was not sent to go again (a tap on
--- its bubble): the same message, by its name, under its own topic. A
--- bubble whose send is no longer held (it was refused, or the app started
--- again since) is sent again from the bubble.
+-- The owner asked for a message the service refused to go again (a tap on
+-- its bubble): a message of its own that takes its place (send_again).
 local function retry(c: any, out: { any }, name: any)
 	if not env.can_send(c) or not c.mirror then
 		return
 	end
 	for _, m in compose.sent(c.thread_id) do
 		if m.id == name then
-			if m.refused ~= "" and not m.replaced then
+			-- (Only a refusal: an unknown outcome may be in the thread.)
+			if compose.delivery(m) == "refused" and not m.replaced then
 				send_again(c, out, m)
 			end
-			return
-		end
-	end
-	local entry = find_send(name)
-	if entry then
-		if entry.waiting or entry.thread ~= c.thread_id then
-			return
-		end
-		entry.failed, entry.refused, entry.tries = nil, nil, 0
-		fx(out, { type = "untimer", name = "retry:" .. entry.name })
-		entry.gen = (entry.gen or 0) + 1
-		c.error, c.notice = nil, nil
-		launch(out, entry)
-		return
-	end
-	for _, m in c.messages do
-		if m.name == name and m.failed and not m.id then
-			local topic = if type(m.sent_under) == "table" then m.sent_under else nil
-			entry = {
-				name = m.name,
-				thread = c.thread_id,
-				text = m.text,
-				topic_id = if topic then topic.id else "",
-				-- (The images it carried go again with it; one the daemon no
-				-- longer has is refused, and the sheet says so.)
-				attachments = if type(m.handles) == "table" then table.clone(m.handles) else {},
-				topic = topic,
-				answer = m.answer,
-				keep_topic = m.answer ~= nil,
-				gen = 2,
-			}
-			table.insert(Z.outbox, entry)
-			c.error, c.notice = nil, nil
-			launch(out, entry)
 			return
 		end
 	end
@@ -1899,6 +2115,8 @@ end
 function finish(c: any, out: { any }, certain: boolean)
 	local t = c.turn
 	local st = vstate(c)
+	-- (A stop whose final never came: what was heard settles here.)
+	settle_heard(c, out, t)
 	local same = t.thread == c.thread_id
 	local owned = c.draft == t.expect
 	local heard = heard_words(t)
@@ -1910,17 +2128,17 @@ function finish(c: any, out: { any }, certain: boolean)
 	end
 	-- What sounds like the agent's own reply, heard from a device speaking
 	-- it in the room, is not sent either; it stays in the draft.
-	local echoed = same and owned and not t.cancel and not nothing and heard ~= "" and env.echo(c, heard)
-	local lost = not certain or t.uncertain == true
-	-- (An image still on its way to the daemon is attached too: env.refuse.)
-	local staged = #attachments_of(c) > 0 or env.refuse(c) ~= nil
+	-- A voice command is the owner's, however much of a reply it shares
+	-- ("expand the topic bar" after "what can I say?" listed it).
+	local echoed = same and owned and not t.cancel and not nothing and heard ~= "" and not env.command(untidied(st, heard)) and env.echo(c, heard)
+	local lost = not certain or t.broken == true
 	-- Words dictated into an earlier message being edited are the owner's
 	-- to check: the edit is saved by them, never by the turn.
 	local editing = c.editing ~= nil
 	local seen = may_dictate(t.how)
 	-- (fresh: nil on a turn carried across from a bundle before the rule.)
 	local fresh = if t.fresh ~= nil then t.fresh == true else trim(t.original or t.prefix or "") == ""
-	local go = same and owned and fresh and not lost and not staged and not editing and seen and heard ~= "" and not nothing and not echoed and not t.cancel
+	local go = same and owned and fresh and not lost and not editing and seen and heard ~= "" and not nothing and not echoed and not t.cancel
 		and trim(c.draft or "") ~= "" and env.can_send(c)
 	local reason = if not same then "the conversation changed"
 		elseif not owned then "the owner changed the draft"
@@ -1928,7 +2146,6 @@ function finish(c: any, out: { any }, certain: boolean)
 		elseif nothing then "only noise was heard"
 		elseif heard == "" then (t.reason or "the recogniser stopped") .. " (nothing heard in this turn)"
 		elseif lost then (t.reason or "the recogniser stopped") .. " (the last words did not arrive)"
-		elseif staged then (t.reason or "the recogniser stopped") .. " (an image is attached)"
 		elseif editing then (t.reason or "the recogniser stopped") .. " (an earlier message is being edited)"
 		elseif not fresh then (t.reason or "the recogniser stopped") .. " (said into a draft: the owner's to send)"
 		else (t.reason or "the recogniser stopped")
@@ -1943,7 +2160,10 @@ function finish(c: any, out: { any }, certain: boolean)
 		-- (Sent by the turn itself: its words are dictated too.)
 		say(st, t, heard)
 	end
-	local sent = go and send(c, out, nil, true)
+	-- (For the log: a send empties the box, and "sent, 0 chars" read as a
+	-- message with nothing in it: 2026-12-24.)
+	local chars = #(c.draft or "")
+	local sent = go and send(c, out, true)
 	if same and not sent and not nothing and heard ~= "" and trim(c.draft or "") ~= "" then
 		-- It ends unsent and leaves its words for the owner to send by hand:
 		-- still theirs as dictated.
@@ -1951,35 +2171,31 @@ function finish(c: any, out: { any }, certain: boolean)
 		st.dictation = dictation_of(t)
 	end
 	if same and owned and not sent and not nothing and not t.cancel then
-		-- Unsent, and not by the owner's choice: the sheet says so, for as
-		-- long as the words wait.
+		-- Unsent, and not by the owner's choice: the sheet says why, where
+		-- it is the owner's to settle. A dictation that broke off is not.
+		if lost then leave_broken(c, t) end
 		st.note = if echoed then ECHOED
-			elseif lost and heard == "" then NOTHING_ARRIVED
-			elseif lost and t.link_lost then LINK_LOST
-			elseif lost and t.interrupted then INTERRUPTED
-			elseif lost then NOT_CONFIRMED
-			elseif staged and heard ~= "" then STAGED
+			elseif lost then nil
 			elseif editing and heard ~= "" then EDITING
 			else st.note
 	end
 	log(out, "listening ended: " .. reason .. (if sent then ", sent" else ", not sent"),
-		{ chars = #(c.draft or ""), reason = reason, sent = sent, how = t.how, engine = t.engine,
-			-- (How often the pause was counted aloud and how many ticks that
-			-- took: one count of COUNT_BEATS - 1 ticks is a pause no tick disturbed.)
-			counts = t.counts, ticks = t.ticks })
+		{ chars = if sent then chars else #(c.draft or ""), reason = reason, sent = sent, how = t.how, engine = t.engine })
 	-- A reply that arrived while the owner was talking was held back: it
 	-- is said now, never over an open microphone.
 	fx(out, { type = "consider" })
 	if sent then
 		fx(out, { type = "cue", sent = true })
-		-- Only a gate on reopening the hands-free microphone. Each
-		-- reply is owed independently on its owner_message row.
-		st.mic_wait = true
-		-- (When, so voice.luau can bound it: the agent's own pace is not the
-		-- owner's to wait for.)
-		st.mic_wait_at = env.now()
+		-- Hands-free listens again at once, however busy the agent is: the
+		-- owner's next words are not held back by a reply still being made
+		-- (2026-12-22: "I wasn't able to say anything the whole time the
+		-- working indicator was up"). Only a voice speaking, or a dictation
+		-- still being sent, shuts the microphone; a reply that arrives while
+		-- the owner talks waits for them (voice.luau, QUIET_BEFORE_SPEECH),
+		-- and what they send overtakes it: the newest message wins.
+		if st.sticky then fx(out, { type = "reopen" }) end
 	elseif st.sticky then
-		if not owned or trim(c.draft or "") ~= "" then
+		if not owned or (trim(c.draft or "") ~= "" and st.broken ~= c.draft) then
 			wait_for_owner(st, out, "words are waiting in the draft")
 		else
 			fx(out, { type = "reopen" })
@@ -2012,7 +2228,7 @@ local function stop_turn(c: any, out: { any }, cancel: boolean, reason: string, 
 	if t.phase ~= "stopping" then
 		t.phase = "stopping"
 		t.waited = 0
-		fx(out, { type = "stop_listening" })
+		fx(out, { type = "stop_listening", hold = by_pause == true and t.hosting == true })
 	end
 end
 
@@ -2026,27 +2242,16 @@ local function confirmed(ev: any): boolean
 	return ev.confirmed == true
 end
 
--- After the final rescued a pause, never send the earlier segment on
--- its own if the next connection failed. Keep the draft for review.
-local function recover_tail(c: any, out: { any }): boolean
-	local t = c.turn
-	if not t.continuation or t.recovered or not t.paused or t.cancel
-		or c.draft ~= t.expect or not may_dictate(t.how) or S.mic_elsewhere or not env.can_listen() then return false end
-	keep_unconfirmed(t)
-	t.recovered, t.uncertain, t.interrupted = true, true, true
-	t.phase, t.paused, t.waited, t.reason = "listening", nil, 0, nil
-	t.left = math.max(FIRST_WORD_WAIT, env.pause())
-	fx(out, { type = "cue", off = true, failure = true })
-	hear(c, out, RETRY_DELAY)
-	return true
-end
-
 local function on_speech(c: any, out: { any }, ev: any)
 	local t = c.turn
 	if not t or type(ev) ~= "table" then
 		if not t and type(ev) == "table" and type(ev.error) == "string"
 			and string.find(ev.error, "could not be transcribed", 1, true) then
-			vstate(c).note = "Some words may be missing. Check the draft and repeat them."
+			-- A late end of a listen whose words were heard and lost: the
+			-- service says so only then (a silent one ends as a stop), in
+			-- words the owner can act on. Shown as said, not a fixed warning
+			-- that read as stale under an empty draft (2026-12-22).
+			vstate(c).note = (string.gsub(ev.error, "^hosted: ", ""))
 			fx(out, { type = "cue", off = true })
 		end
 		return
@@ -2062,27 +2267,47 @@ local function on_speech(c: any, out: { any }, ev: any)
 	if ev.started == true then
 		-- The host has the microphone open: only now is it listening.
 		if not t.started and t.how == "free" then fx(out, { type = "listening" }) end
-		t.started = true
+		t.started, t.open = true, true
+		return
+	end
+	if ev.mending ~= nil then
+		-- The relay to the Mac went under this listen (the service restarting)
+		-- and the host keeps the audio while it dials again (MendedLink), or
+		-- it is back. Words cannot come meanwhile, so neither the pause nor a
+		-- stop's wait is counted; back, both start afresh.
+		local on = ev.mending == true
+		if on ~= (t.mending ~= nil) then
+			-- (Since when, for the line that says words are waited for.)
+			t.mending = if on then env.now() else nil
+			if not on then
+				t.waited = 0
+				if t.left ~= nil then t.left = env.pause() end
+			end
+			log(out, if on then "the relay went: the host keeps the audio and dials again" else "the relay is back: listening goes on")
+		end
 		return
 	end
 	collect(t, ev)
 	if ev.error then
 		local err = tostring(ev.error)
-		if S.background_audio and (t.hosting or hopeless(err)) then
+		local mic_busy = t.hosting and M.mic_failure(err)
+		-- (A busy microphone is another app's doing, not a failure to sound.)
+		if S.background_audio and (t.hosting or hopeless(err)) and not mic_busy then
 			fx(out, { type = "cue", off = true, failure = true })
 		end
-		if stopping and err ~= "denied" and recover_tail(c, out) then return end
-		if t.hosting and err == HOSTED_UNREACHED and ((t.heard or "") ~= "" or t.uncertain == true) then
-			-- Words are on the draft and the link is gone. This sticks for
-			-- the turn. A later final, even a confirmed one, is a new
-			-- segment and does not prove the earlier audio arrived whole.
-			t.link_lost = true
+		if t.hosting and t.first and not mic_busy and err ~= "denied" then
+			-- Words were heard this turn and the listen failed, with whatever
+			-- was said into it since the last of them, though the host kept
+			-- the audio and tried for minutes (or cannot do that). This
+			-- sticks: a later final, even a confirmed one, is a new segment
+			-- and does not prove the earlier audio arrived whole.
+			t.broken = true
 		end
 		if t.hosting and err == HOSTED_UNREACHED and not stopping and t.redials < HOSTED_REDIALS then
 			-- The link to the Mac dropped under a hosted listen: dial again,
 			-- keeping what was heard, and give the pause a fresh start.
 			t.redials += 1
-			keep_unconfirmed(t)
+			keep_unconfirmed(c, out, t)
 			c.draft = turn_words(t)
 			t.expect = c.draft
 			if t.left ~= nil then
@@ -2090,6 +2315,30 @@ local function on_speech(c: any, out: { any }, ev: any)
 			end
 			log(out, "hosted recognition lost its link: dialling again (" .. tostring(t.redials) .. ")", { redials = t.redials })
 			hear(c, out, HOSTED_REDIAL_DELAY)
+		elseif mic_busy and not stopping then
+			-- The host could not open the microphone for the hosted listen:
+			-- another app has it. Recognition is not at fault, so voice is not
+			-- turned off and the device's recogniser does not stand in. What
+			-- was heard stays. Hands-free waits for the microphone and tries
+			-- again by itself; a tap is told, and the next tap tries it.
+			log(out, "the microphone is busy: " .. err, { sticky = st.sticky == true, words = word_count(heard_words(t)) })
+			if st.sticky then
+				st.retry_at, st.retry_why = env.now() + MIC_RETRY, MIC_WAIT
+				if trim(heard_words(t)) ~= "" then
+					suspend(c, out, "the microphone is busy")
+				else
+					close_turn(c, out, "the microphone is busy")
+				end
+			else
+				settle_heard(c, out, t)
+				c.draft = turn_words(t)
+				t.expect = c.draft
+				t.cancel = true
+				t.reason = "the microphone is busy"
+				finish(c, out, true)
+				fx(out, { type = "stop_listening" })
+				st.note = M.MIC_BUSY
+			end
 		elseif t.hosting and err ~= "denied" then
 			-- The hosted recogniser cannot be used just now: the device's own
 			-- takes over, and the owner is told why (voice.luau).
@@ -2102,7 +2351,8 @@ local function on_speech(c: any, out: { any }, ev: any)
 			else
 				t.hosting = false
 				t.heard_at = env.now()
-				keep_unconfirmed(t)
+				keep_unconfirmed(c, out, t)
+				shut(t)
 				fx(out, { type = "hear", hosted = false })
 			end
 		elseif err == "unavailable" and not stopping and env.relocale() then
@@ -2148,38 +2398,51 @@ local function on_speech(c: any, out: { any }, ev: any)
 	if ev.engine ~= nil then
 		t.engine = ev.engine
 	end
+	if type(ev.listen) == "string" then
+		t.listen = ev.listen
+	end
 	local text = trim(tostring(ev.text or ""))
-	if stopping and ev.final and t.continuation and text == "" and recover_tail(c, out) then return end
 	if text ~= "" and not t.first then
 		t.first = true
 		st.failures = nil
 		log(out, "first words", { ms = math.floor((env.now() - (t.tapped or env.now())) * 1000), engine = t.engine })
 	end
-	if text ~= "" and text ~= t.heard then
-		-- New words: the pause starts again.
-		t.extended, t.floor, t.loud = nil, nil, nil
+	if text ~= "" and phrase.counted(text) ~= phrase.counted(t.heard or "") then
+		-- New words: the pause starts again. Only words do: not a change of
+		-- punctuation or capitals, not a sound written as a noise word
+		-- (phrase.luau), and never the loudness of the room.
 		t.retries = 0
 		t.left = if env.pause() > 0 then env.pause() else nil
+		t.word_at = env.now()
 	end
-	-- A recogniser may, after a pause inside one listen, begin again with
-	-- only the new words and no final for the old ones. Words already heard
-	-- are then kept, not written over. (The hosted recogniser's words only
-	-- ever grow or are revised at their tail.)
+	-- A device recogniser may, after a pause inside one listen, begin again
+	-- with only the new words and no final for the old ones. Words already
+	-- heard are then kept, not written over.
+	-- A hosted transcript is the whole listen each time, so the newest one
+	-- replaces the last, even when it is empty: the owner filter can leave
+	-- words out as another voice and take them back a moment later, and
+	-- words kept here as well were written twice ("The card The card",
+	-- 2026-12-24). Only a final with no words keeps what was heard.
 	local earlier = t.heard or ""
-	if earlier ~= "" and (text == "" or (not t.hosting and new_passage(earlier, text))) then
-		t.done = join(t.done or "", earlier)
+	local restarted = not t.hosting and (text == "" or new_passage(earlier, text))
+	if earlier ~= "" and (restarted or (text == "" and ev.final == true)) then
+		t.done = join(t.done or "", if c.draft == t.expect then settled(c, out, t, earlier, t.listen) else earlier)
 		t.heard = ""
 		if text ~= "" then
 			log(out, "recogniser began a new passage: kept the earlier words", { kept = #earlier, new = #text, final = ev.final == true })
 		end
 	end
+	-- (Counted before tidying, which takes words out: the pause's stop is
+	-- taken back for words the owner said, as the recogniser wrote them.)
+	local spoke_again = ev.final and stopping and t.paused ~= nil and word_count(join(t.done or "", text)) > t.paused
 	if ev.final then
-		t.done = join(t.done or "", text)
+		t.done = join(t.done or "", settled(c, out, t, text, t.listen))
 		t.heard = ""
 		if not confirmed(ev) then
-			-- Words nobody confirmed are in the turn now: it does not send
-			-- itself, however it ends.
-			t.uncertain = true
+			-- (The host's word that the recogniser itself finished, having
+			-- heard all it was sent. An Android host asks again until it has
+			-- that, so this is a host that cannot.)
+			t.broken = true
 		end
 	else
 		t.heard = text
@@ -2187,14 +2450,13 @@ local function on_speech(c: any, out: { any }, ev: any)
 	c.draft = turn_words(t)
 	t.expect = c.draft
 	if ev.final then
-		if stopping and t.paused ~= nil and word_count(heard_words(t)) > t.paused then
+		if spoke_again then
 			-- The quiet ran out and the stop was asked for, and the final
 			-- brings words that were not there then: the owner was speaking
 			-- again. The turn is not over. Listening goes on, after these
 			-- words, and the quiet is counted afresh.
 			t.phase, t.paused, t.reason, t.waited = "listening", nil, nil, 0
 			t.continuation = t.hosting
-			t.floor, t.loud, t.extended = nil, nil, nil
 			t.left = if env.pause() > 0 then math.max(env.pause(), if t.hosting then FIRST_WORD_WAIT else 0) else nil
 			log(out, "the owner spoke again as the pause ran out: still listening")
 			hear(c, out)
@@ -2207,26 +2469,6 @@ local function on_speech(c: any, out: { any }, ev: any)
 	end
 end
 
--- A beat of the pause has passed with `beats` still to go: the tick for it,
--- unless this turn's counts have been faint (FAINT_RUNS).
-local function count_aloud(t: any, out: { any }, beats: number)
-	if beats == COUNT_BEATS - 1 then
-		-- A count begins: how many words the turn has gained since the last.
-		local words = word_count(heard_words(t))
-		if t.count_words ~= nil then
-			t.faint = if words - t.count_words <= FAINT_WORDS then (t.faint or 0) + 1 else 0
-			if t.faint == FAINT_RUNS then
-				log(out, "the pause started again " .. tostring(FAINT_RUNS) .. " times with hardly a word: counted in silence from here", { ticks = t.ticks })
-			end
-		end
-		t.count_words = words
-		t.counts = (t.counts or 0) + 1
-	end
-	if (t.faint or 0) >= FAINT_RUNS then return end
-	t.ticks = (t.ticks or 0) + 1
-	fx(out, { type = "countdown", left = beats, of = COUNT_BEATS })
-end
-
 local function on_tick(c: any, out: { any }, ev: any)
 	local t = c.turn
 	if not t or t.id ~= ev.turn or t.phase == "suspended" then
@@ -2236,13 +2478,16 @@ local function on_tick(c: any, out: { any }, ev: any)
 	if c.draft ~= t.expect then
 		take_over(c, out, "the owner typed in the draft")
 		return
+	elseif t.phase ~= "stopping" and editing_draft(st) then
+		take_over(c, out, "the owner is editing the draft")
+		return
+	elseif t.mending then
+		-- The relay is being mended (on_speech): nothing is counted.
+		fx(out, { type = "timer", name = "tick", delay = TICK, event = ev })
+		return
 	elseif t.phase == "stopping" then
 		t.waited += TICK
 		if t.waited >= (if t.hosting then HOSTED_STOP_GRACE else STOP_GRACE) then
-			if recover_tail(c, out) then
-				fx(out, { type = "timer", name = "tick", delay = TICK, event = ev })
-				return
-			end
 			t.reason = (t.reason or "") .. " (the host did not answer the stop)"
 			finish(c, out, false)
 			return
@@ -2268,14 +2513,9 @@ local function on_tick(c: any, out: { any }, ev: any)
 	elseif t.left and not t.held then
 		-- (While the key that opened the microphone is held, a pause does
 		-- not end the turn: letting go does.)
-		local beat = env.pause() / COUNT_BEATS
-		local was = math.ceil(t.left / beat - COUNT_SLACK)
 		t.left -= TICK
-		local beats = math.ceil(t.left / beat - COUNT_SLACK)
 		if t.left <= 0 then
 			stop_turn(c, out, false, "pause of " .. tostring(env.pause()) .. " s", true)
-		elseif st.sticky and beats < was and beats < COUNT_BEATS then
-			count_aloud(t, out, beats)
 		end
 	end
 	fx(out, { type = "timer", name = "tick", delay = TICK, event = { type = "tick", turn = t.id } })
@@ -2346,428 +2586,70 @@ local function on_hold(c: any?, out: { any }, ev: any)
 end
 
 -- The daemon answered a send, or did not.
-local function on_ack(c: any?, out: { any }, ev: any)
+local function on_ack(_c: any?, out: { any }, ev: any)
 	local entry, at = find_send(ev.name)
 	local delivered = ev.ok == true and type(ev.res) == "table"
-	if not entry then
-		-- Settled already (a read brought the message back). An answer that
-		-- says it arrived still mends a bubble that said it had not.
-		if delivered then
-			fx(out, { type = "delivered", name = ev.name, message_id = ev.res.message_id })
-		end
-		return
-	end
-	if entry.edit then
-		if delivered then
-			settle_edit(out, entry, at :: number, ev.res.message_id, false)
-		elseif ev.gen == entry.gen and entry.waiting then
-			edit_failed(out, entry, ev)
-		end
+	-- Only an edit's note is posted. One settled already (a read brought the
+	-- message back) has no entry.
+	if not entry or not entry.edit then
 		return
 	end
 	if delivered then
-		table.remove(Z.outbox, at)
-		delivered_images(c, entry)
-		fx(out, { type = "journal" })
-		fx(out, { type = "untimer", name = "patience:" .. entry.name })
-		note_answered(entry.answer)
-		fx(out, { type = "delivered", name = entry.name, message_id = ev.res.message_id, send = entry })
-		fx(out, { type = "done", name = entry.name, accepted = true })
-		return
+		settle_edit(out, entry, at :: number, ev.res.message_id, false)
+	elseif ev.gen == entry.gen and entry.waiting then
+		edit_failed(out, entry, ev)
 	end
-	if ev.gen ~= entry.gen then
-		return -- an earlier attempt's failure: this one is still on its way
-	end
-	local status = tonumber(ev.status) or 0
-	if unanswered(status) then
-		retry_send(out, entry)
-		return
-	end
-	entry.waiting = false
-	entry.refused = true
-	fx(out, { type = "untimer", name = "patience:" .. entry.name })
-	-- Refused for good (another thread now, words the daemon will never
-	-- take, an image it no longer has): it is not to be sent again. But
-	-- only a first attempt's refusal says the message never arrived: when
-	-- an earlier attempt went unanswered it may be in the thread already,
-	-- so the name is kept, and the same words sent again (once the chat
-	-- shows that thread again) are still that message, not a second one.
-	local first = (entry.gen or 1) <= 1
-	local never = status == 410 or ((status == 409 or status == 400) and first)
-	if never then
-		table.remove(Z.outbox, at)
-	else
-		entry.failed = true
-	end
-	fx(out, { type = "journal" })
-	fx(out, { type = "undelivered", name = entry.name, status = status, res = ev.res, send = entry, never = never })
-	fx(out, { type = "done", name = entry.name, accepted = false })
-	-- Nothing goes back to the composer: the message, its words and its
-	-- images, stays on its bubble, which says it was not sent and sends it
-	-- again with a tap (retry) as the same message. The draft is the
-	-- owner's alone, and a second way to send the same images would be a
-	-- second message.
 end
 
--- No answer in all this time: not delivered as far as the owner can tell.
-local function on_patience(_c: any?, out: { any }, ev: any)
-	local entry = find_send(ev.name)
-	if not entry or entry.gen ~= ev.gen or not entry.waiting then
-		return
-	end
-	if entry.edit then
-		edit_failed(out, entry, { timed_out = true })
-		return
-	end
-	-- Slow, not lost: asked again (retry_send). Any answer to the earlier
-	-- ask that says it landed still settles it.
-	retry_send(out, entry)
-end
-
--- A thread read brought a send's message back: it arrived, whatever the
+-- A thread read brought an edit's message back: it arrived, whatever the
 -- answer to the request said or will say.
-local function on_seen(c: any?, out: { any }, ev: any)
+local function on_seen(_c: any?, out: { any }, ev: any)
 	local entry, at = find_send(ev.name)
-	if not entry then
+	if not entry or not entry.edit then
 		return
 	end
-	if entry.edit then
-		settle_edit(out, entry, at :: number, ev.message_id, true)
-		return
-	end
-	table.remove(Z.outbox, at)
-	delivered_images(c, entry)
-	fx(out, { type = "journal" })
-	fx(out, { type = "untimer", name = "patience:" .. entry.name })
-	note_answered(entry.answer)
-	fx(out, { type = "delivered", name = entry.name, message_id = ev.message_id, send = entry, read = true })
-	fx(out, { type = "done", name = entry.name, accepted = true })
+	settle_edit(out, entry, at :: number, ev.message_id, true)
 end
 
--- Whether a draft turn is in flight: a voice turn is writing the draft, or
--- a send has not yet landed or been answered. A note to the agent waits for it.
-local function draft_in_flight(c: any?): boolean
-	if (c and c.turn ~= nil) or compose.on_its_way() ~= nil then
-		return true
-	end
-	for _, e in Z.outbox do
-		if e.waiting then
-			return true
-		end
-	end
-	return false
-end
-
--- Notes to the agent (🎯T156). Z.note is the one note this pad owes and
--- has not settled; Z.next_note the one wanted after it, when it is on its
--- way already. A note is posted only when no draft turn is in flight; until
--- then it is held, and it goes by itself the moment that ends
--- (release_note, after every event), even if the sheet has been put away by
--- then.
-
--- Takes up the note wanted: the one that failed or is held, if it is the
--- same (its kind, topic and thread: then by the same name), or a new one
--- in place of it.
--- The names of notes that may have reached the thread though nobody knows
--- (one went unanswered, or failed in a way that does not say), by what they
--- say: {[thread|kind|id] = name}. The same note asked for again goes under
--- that name, so T3 posts it once even if the first did land. A name is let
--- go once its note is known to have arrived, or once a note saying the
--- opposite of it is put on its way (after that, the same words are news
--- again).
-local MAX_UNSURE = 16
-local function note_identity(thread: any, kind: any, id: any): string
-	return tostring(thread) .. "|" .. tostring(kind) .. "|" .. tostring(id)
-end
-local function unsure_forget(note: any)
-	local u = Z.unsure
-	if type(u) ~= "table" then
-		return
-	end
-	u[note_identity(note.thread, note.kind, note.id)] = nil
-	local other = if note.kind == "select" then "clear" else "select"
-	u[note_identity(note.thread, other, note.id)] = nil
-end
-local function unsure_keep(note: any)
-	Z.unsure = if type(Z.unsure) == "table" then Z.unsure else {}
-	local count = 0
-	for _ in Z.unsure do
-		count += 1
-	end
-	if count >= MAX_UNSURE then
-		Z.unsure = {}
-	end
-	Z.unsure[note_identity(note.thread, note.kind, note.id)] = note.name
-	-- This note may land, so the opposite one kept before it is news again
-	-- once asked for: reusing its name would let T3 swallow it (posted once
-	-- already, before this) while the daemon records it afresh, and the
-	-- agent's picture and the daemon's would part.
-	local other = if note.kind == "select" then "clear" else "select"
-	Z.unsure[note_identity(note.thread, other, note.id)] = nil
-end
-
-local function take_note(thread: any, n: any): any
-	local cur = Z.note
-	if cur ~= nil and cur.thread == thread and cur.kind == n.kind and cur.id == n.id then
-		cur.why, cur.guard = n.why, n.guard
-		return cur
-	end
-	local unsure = if type(Z.unsure) == "table" then Z.unsure[note_identity(thread, n.kind, n.id)] else nil
-	Z.seq += 1
-	cur = {
-		-- No "-", which ends the daemon's own part of the note's id.
-		name = if type(unsure) == "string" then unsure else "s" .. tostring(Z.seq) .. "r" .. tostring(env.random()),
-		thread = thread,
-		kind = n.kind,
-		id = n.id,
-		why = n.why,
-		guard = n.guard,
-		-- When it was first made, kept by every retry: the daemon applies
-		-- nothing made before a note it has applied already, so a retry that
-		-- lands after a later note changes nothing.
-		order = env.now(),
-		gen = 0,
-	}
-	Z.note = cur
-	return cur
-end
-
-local function launch_note(out: { any }, cur: any)
-	-- From now until it is known to have arrived, it may have.
-	unsure_keep(cur)
-	cur.gen = (cur.gen or 0) + 1
-	cur.held, cur.failed, cur.waiting = nil, nil, true
-	fx(out, { type = "note_post", note = cur, gen = cur.gen })
-	fx(out, { type = "timer", name = "note_patience", delay = NOTE_PATIENCE, event = { type = "note_patience", name = cur.name, gen = cur.gen } })
-end
-
--- Puts a note to the agent on its way: {kind = "select" or "clear", id,
--- why?, guard?}. What became of it, as a word: "sent" (on its way now),
--- "same" (that very note is on its way already), "queued" (another note
--- is on its way: this one goes when it settles), "held" (a draft turn is in
--- flight: it goes when that ends), "unready" (the chat cannot send),
--- "invalid".
-local function on_note(c: any?, out: { any }, ev: any): string
-	local n = ev.note
-	if type(n) ~= "table" or (n.kind ~= "select" and n.kind ~= "clear") or type(n.id) ~= "string" or n.id == "" then
-		return "invalid"
-	end
-	if not c or not c.mirror or not env.can_send(c) then
-		return "unready"
-	end
-	local cur = Z.note
-	if cur and cur.waiting then
-		if cur.thread == c.thread_id and cur.kind == n.kind and cur.id == n.id then
-			Z.next_note = nil
-			return "same"
-		end
-		Z.next_note = { thread = c.thread_id, kind = n.kind, id = n.id, why = n.why, guard = n.guard }
-		return "queued"
-	end
-	Z.next_note = nil
-	cur = take_note(c.thread_id, n)
-	if draft_in_flight(c) then
-		cur.held = true
-		return "held"
-	end
-	launch_note(out, cur)
-	return "sent"
-end
-
--- No note is owed after all (what is chosen is what the agent knows): one
--- held or failed, or wanted next, is dropped. One on its way is not called
--- back.
-local function on_note_cancel(_c: any?, _out: { any }, _ev: any)
-	Z.next_note = nil
-	if Z.note and not Z.note.waiting then
-		Z.note = nil
-	end
-end
-
--- After every event: a held note goes once no draft turn is in flight, and
--- the note wanted next once the one before it has settled.
-local function release_note(c: any?, out: { any })
-	if Z.note and Z.note.waiting then
-		return
-	end
-	if Z.next_note then
-		local n = Z.next_note
-		Z.next_note = nil
-		take_note(n.thread, n).held = true
-	end
-	if Z.note and Z.note.held and not draft_in_flight(c) then
-		launch_note(out, Z.note)
-	end
-end
-
--- The daemon answered a note, or did not. A refusal that says the note
--- can never go (another thread now, a topic no longer on the list, a body
--- it will not take) lets the name go; any other failure keeps it, so the
--- note tried again is the same note.
-local function on_note_ack(_c: any?, out: { any }, ev: any)
-	local cur = Z.note
-	if not cur or cur.name ~= ev.name then
-		-- A note given up on (it went unanswered, and was dropped or replaced
-		-- since) that arrived after all: what the agent knows has changed,
-		-- and whoever asked must hear it, or it tells the agent again.
-		if ev.ok == true and type(ev.note) == "table" then
-			unsure_forget(ev.note)
-			fx(out, { type = "noted", note = ev.note, ok = true, res = ev.res, late = true })
-		end
-		return
-	end
-	if ev.ok == true then
-		unsure_forget(cur)
-		Z.note = nil
-		fx(out, { type = "untimer", name = "note_patience" })
-		fx(out, { type = "noted", note = cur, ok = true, res = ev.res })
-		return
-	end
-	if ev.gen ~= cur.gen then
-		return -- an earlier attempt's failure: this one is still on its way
-	end
-	fx(out, { type = "untimer", name = "note_patience" })
-	local status = tonumber(ev.status) or 0
-	cur.waiting = false
-	local never = status == 400 or status == 404 or status == 409 or status == 410
-	if never then
-		-- (Refused before anything was posted: the name need not be kept.)
-		local u = Z.unsure
-		if type(u) == "table" and u[note_identity(cur.thread, cur.kind, cur.id)] == cur.name then
-			u[note_identity(cur.thread, cur.kind, cur.id)] = nil
-		end
-		Z.note = nil
-	else
-		cur.failed = true
-	end
-	fx(out, { type = "noted", note = cur, ok = false, status = status, never = never })
-end
-
-local function on_note_patience(_c: any?, out: { any }, ev: any)
-	local cur = Z.note
-	if not cur or cur.name ~= ev.name or cur.gen ~= ev.gen or not cur.waiting then
-		return
-	end
-	cur.waiting, cur.failed = false, true
-	fx(out, { type = "noted", note = cur, ok = false, timed_out = true })
-end
-
--- A new bundle has the chat an older one carried across, or (an older app)
--- the app has started again and has the state it last saved. No callback or
--- timer from before will ever run here. The box has been settled with the
--- rows already (settle), so what is here of it stands.
 local function on_restored(c: any?, out: { any })
 	-- (The host forgot which keys it was asked for. A chat carried across
 	-- open is taken to be in front until the screen, built next, says.)
 	Z.press, Z.captured, Z.can_talk, Z.visible, Z.ready = nil, false, false, c ~= nil, false
 	Z.epoch += 1
-	-- A send the last bundle had in flight will never be answered here. It
-	-- may have reached T3 all the same, so sending the same words again
-	-- reuses its name; and its bubble is given the patience it would have
-	-- had, which a read that brings the message back cuts short.
-	local pending: { [any]: boolean } = {}
-	local shown: { [any]: boolean } = {}
-	-- (Shown once the state this bundle starts from is settled, below: a
-	-- state from another conversation shows none of them.)
-	local to_show: { any } = {}
-	if c then
-		for _, m in c.messages do
-			if m.name ~= nil then
-				shown[m.name] = true
-				if m.pending then
-					pending[m.name] = true
-				end
-			end
-		end
-	end
-	-- (A send whose message the transcript already holds has arrived.)
+	-- (An edit whose message the transcript already holds has arrived.)
 	for i = #Z.outbox, 1, -1 do
 		local name = Z.outbox[i].name
-		if c and not shown[name] then
+		if c then
 			for _, m in c.messages do
 				if M.names(m.message_id, name) then
 					-- Settled: the same rule as a read that finds it.
 					local e = table.remove(Z.outbox, i)
-					if e.edit then
-						fx(out, { type = "edit_delivered", name = name, send = e, message_id = m.message_id, read = true })
-					else
-						delivered_images(c, e)
-						note_answered(e.answer)
-						fx(out, { type = "delivered", name = name, message_id = m.message_id, send = e, read = true })
-					end
+					fx(out, { type = "edit_delivered", name = name, send = e, message_id = m.message_id, read = true })
 					break
 				end
 			end
 		end
 	end
+	-- (An edit's note is nobody's bubble; its answer went with the old
+	-- bundle, and it is taken up below.)
 	for _, e in Z.outbox do
 		e.gen = (e.gen or 0) + 1
-		if e.edit then
-			-- (An edit's note is nobody's bubble; it is taken up below.)
-			continue
-		end
-		if c and not shown[e.name] and e.thread == c.thread_id then
-			-- A send the saved state knows nothing of (it began after the
-			-- state was saved): its words are the owner's and are shown, as
-			-- on their way, until the service has it.
-			pending[e.name] = true
-			table.insert(to_show, e)
-		end
-		if e.refused then
-			e.waiting, e.failed = false, true
-		else
-			-- Its answer went with the old bundle: it is asked again, under
-			-- its own name, which lands it once (retry_send). A send an
-			-- older bundle had given up on is the same: no answer is not a
-			-- refusal.
-			e.tries = 0
-			retry_send(out, e, 1)
-		end
 	end
-	-- An edit's note that was on its way, or waiting to be sent again, is
-	-- sent again shortly: it has one name, so it is posted once. One the
-	-- daemon refused waits for the owner, as it did; so does one the owner
-	-- has open in the composer.
-	rearm_edits(c, out, EDIT_RESUME)
-	fx(out, { type = "journal" })
+	-- An edit's note still on its way asks for its answer again: its row
+	-- has one name, so it is written once. One the service refused waits
+	-- for the owner, as it did.
+	reattach_edits(out)
 	if not c then
 		return
 	end
-	-- A bubble that says its words are on their way, or were not sent, and
-	-- whose send is no longer held: it was settled after this state was
-	-- saved, and the state does not say how. The thread does: its latest
-	-- page is read again (a message that arrived is matched to its bubble by
-	-- name), and what is still shown as on its way after that was not sent
-	-- (thread_read).
-	local held: { [any]: boolean } = {}
-	for _, e in Z.outbox do
-		held[e.name] = true
-	end
-	-- Whatever this state shows, the first read puts back the bubble of any
-	-- send of the thread it turns out to show (thread_read).
-	Z.reconstruct = true
 	-- (Where the caret was is not known to a bundle that has just begun:
 	-- the field may be a new one. It is at the end until the host says.)
 	c.caret = nil
 	if c.turn then
 		c.turn.moved = nil
 	end
-	c.orphans = nil
-	for _, m in c.messages do
-		if m.name ~= nil and not m.id and not held[m.name] and (m.pending or m.failed) then
-			c.orphans = true
-			c.next = nil
-		end
-	end
 	local st = vstate(c)
-	if st.note ~= RECOVERED and st.note ~= LINK_LOST and st.note ~= NOT_CONFIRMED then
-		st.note = nil
-	end
-	for _, e in to_show do
-		if e.thread == c.thread_id then
-			fx(out, { type = "bubble", send = e })
-		end
-	end
+	st.note = nil
 	local t = c.turn
 	-- (A bundle from before this machine kept the turn on c.voice.)
 	local legacy = t == nil and st.phase == "listening"
@@ -2790,13 +2672,13 @@ local function on_restored(c: any?, out: { any })
 		return
 	end
 	local resume = t ~= nil and t.phase == "listening" and t.how ~= "key" and c.draft == t.expect
-		and t.thread == c.thread_id and env.can_listen() and may_dictate(t.how) and not S.mic_elsewhere
+		and t.thread == c.thread_id and env.can_listen() and may_dictate(t.how) and not S.mic_held()
 	if resume then
 		Z.turns += 1
 		t.id = Z.turns
 		-- (The session the bundle before had going ended with it: what it had
 		-- not made final is kept, and unconfirmed.)
-		keep_unconfirmed(t)
+		keep_unconfirmed(c, out, t)
 		t.held = false
 		-- Until this bundle's own listen starts, what the host says is the
 		-- old session's last words, which are in the draft already.
@@ -2812,9 +2694,7 @@ local function on_restored(c: any?, out: { any })
 	if trim(heard) ~= "" then
 		hand(st, t, heard)
 		st.dictation = if t then dictation_of(t) else nil
-		st.note = if t and t.link_lost then LINK_LOST
-			elseif t and t.phase == "stopping" then NOT_CONFIRMED
-			else INTERRUPTED
+		if t then leave_broken(c, t) end
 	end
 	log(out, "listening ended: a new bundle took over a turn it cannot go on with, not sent", { how = t and t.how, phase = t and t.phase })
 end
@@ -2825,42 +2705,8 @@ local function reduce(c: any?, ev: any, out: { any }): any
 	local kind = ev.type
 	if kind == "ack" then
 		on_ack(c, out, ev)
-	elseif kind == "note" then
-		return on_note(c, out, ev)
-	elseif kind == "note_cancel" then
-		on_note_cancel(c, out, ev)
-	elseif kind == "note_ack" then
-		on_note_ack(c, out, ev)
-	elseif kind == "note_patience" then
-		on_note_patience(c, out, ev)
-	elseif kind == "patience" then
-		on_patience(c, out, ev)
 	elseif kind == "seen" then
 		on_seen(c, out, ev)
-	elseif kind == "send_retry" then
-		-- A send that got no answer is asked again (retry_send).
-		local entry = find_send(ev.name)
-		if entry and not entry.edit and not entry.waiting and not entry.refused and ev.gen == entry.gen then
-			entry.gen = (entry.gen or 0) + 1
-			entry.waiting = true
-			fx(out, { type = "journal" })
-			fx(out, { type = "post", send = entry, gen = entry.gen })
-			fx(out, { type = "timer", name = "patience:" .. entry.name, delay = SEND_PATIENCE, event = { type = "patience", name = entry.name, gen = entry.gen } })
-		end
-	elseif kind == "edit_retry" then
-		-- An edit's note goes again: its timer (which names the attempt it
-		-- was set under), or the owner's tap on the message. Not while the
-		-- owner has that message open in the composer.
-		local entry = find_send(ev.name)
-		local open = c ~= nil and c.editing ~= nil and entry ~= nil and entry.edit ~= nil
-			and c.editing.ref == entry.edit.ref and entry.thread == c.thread_id
-		if entry and entry.edit and entry.failed and not entry.refused and not entry.waiting and not open and (ev.gen == nil or ev.gen == entry.gen) then
-			if ev.gen == nil then
-				entry.tries = 0
-			end
-			entry.gen = (entry.gen or 0) + 1
-			post_edit(out, entry)
-		end
 	elseif kind == "key" then
 		on_key(c, out, ev.ev)
 	elseif kind == "hold" then
@@ -2878,34 +2724,43 @@ local function reduce(c: any?, ev: any, out: { any }): any
 		fx(out, { type = "phase", phase = "idle" })
 		fx(out, { type = "stop_listening" })
 		recapture(out)
-		-- An edit not through that the owner had open in the composer was
-		-- held back for them. The composer is gone: it is sent again by
-		-- itself, like any other.
-		rearm_edits(nil, out, nil, true)
 	elseif kind == "resumed" then
 		-- The app started with no saved state and took its sends up from
-		-- the journal (M.resume): the edits among them are sent again.
-		rearm_edits(c, out, EDIT_RESUME, true)
+		-- an earlier bundle's saved state (M.resume): the edits among them ask
+		-- for their answers again.
+		reattach_edits(out)
 	elseif kind == "present" then
 		-- Which sheet is in front, said on every build of the screen.
 		Z.visible = ev.visible == true and c ~= nil
 		Z.ready = ev.ready == true
-		if c and Z.hands_free and not vstate(c).sticky then hands_free(vstate(c), out, true) end
+		-- A module that starts without the selection (the app started, or
+		-- was updated) takes it from the device's facts.
+		local held = nil
+		if c and Z.hands_free == nil then
+			local fact = recalled()
+			if fact then
+				Z.hands_free = fact ~= "off"
+				held = if fact == "held" then "draft" else nil
+			end
+		end
+		if c and Z.hands_free and not vstate(c).sticky then
+			hands_free(vstate(c), out, true)
+			if held then
+				vstate(c).held = held
+				remember(vstate(c))
+			end
+		end
 		if c and not Z.visible then
 			-- The chat is under another sheet: nothing listens where the
 			-- owner cannot see it.
-			if c.turn or (vstate(c).sticky and not vstate(c).paused) then
-				take_over(c, out, "the chat is not in front")
+			if c.turn then
+				take_over(c, out, "the chat is not in front", false)
 			end
 		end
 		recapture(out)
 	elseif kind == "lifecycle" then
 		Z.front = ev.state == "active"
 		if Z.front and c and vstate(c).sticky then fx(out, { type = "session", on = true }) end
-	elseif kind == "updated" then
-		-- Only the successful, unexpired installer callback can restore
-		-- the selection. Wait for the chat and the usual foreground checks.
-		if Z.hands_free == nil then hands_free(if c then vstate(c) else {}, out, true) end
 	elseif kind == "update_imminent" then
 		-- Advisory only. The installer rechecks recording after the notice.
 		-- Never turn a pending install into a request to stop dictation.
@@ -2916,10 +2771,6 @@ local function reduce(c: any?, ev: any, out: { any }): any
 		if Z.press and Z.press.timer then
 			Z.press.timer = false
 			fx(out, { type = "untimer", name = "hold" })
-		end
-		if c then
-			Z.updating = env.now() + 2
-			pause(vstate(c), out, "the app is updating")
 		end
 	end
 	if not c then
@@ -2936,13 +2787,54 @@ local function reduce(c: any?, ev: any, out: { any }): any
 		if changed then
 			take_over(c, out, "the owner typed in the draft")
 			-- The caret is where they left it: after what they changed.
-			c.caret = edit_caret(old, text)
+			c.caret, c.caret_put = edit_caret(old, text), nil
 			if trim(text) == "" then
 				st.note = nil
 				st.handed = nil
 				forget_said(st)
+				-- An empty draft holds nothing: hands-free listens again.
+				release(st)
 			end
 		end
+	elseif kind == "insert" then
+		-- Words the owner put in the draft by a control of the pad's (a reply
+		-- quoted from the emoji rail), at the caret and over the selection, as
+		-- a paste would: the owner's edit, so the draft is theirs at once.
+		-- lines = true: the words are lines of their own, with the caret on
+		-- a fresh line after a blank one (a "> " quote that the next words
+		-- did not join), and anything after the caret on a line of its own.
+		-- trail = true (with spaced): at the end of the draft a space follows
+		-- them, so that what is typed next does not join them (a link).
+		local old: string = c.draft or ""
+		local a, b = caret_range(c)
+		local before, after = string.sub(old, 1, a), string.sub(old, b + 1)
+		local words = tostring(ev.text or "")
+		local at: number
+		if ev.spaced == true then
+			-- Said, not pasted: they join the text as dictated words do.
+			if ev.trail == true and after == "" then
+				words ..= " "
+			end
+			at = #join(before, words)
+			c.draft = splice(before, words, after)
+		elseif ev.lines == true then
+			if before ~= "" and string.sub(before, -1) ~= "\n" then
+				words = "\n" .. words
+			end
+			words ..= "\n\n"
+			at = #before + #words
+			if after ~= "" and string.sub(after, 1, 1) ~= "\n" then
+				words ..= "\n"
+			end
+			c.draft = before .. words .. after
+		else
+			at = #before + #words
+			c.draft = before .. words .. after
+		end
+		take_over(c, out, tostring(ev.why or "the owner put words in the draft"))
+		-- The caret is said to the host even at the end: the field's own
+		-- caret was not where these words went in (turn.selection).
+		c.caret, c.caret_put = { at, at }, true
 	elseif kind == "selection" then
 		-- The host's field says where the caret or the selection is: the
 		-- owner put it there. (Offsets in UTF-16 units, as Android counts,
@@ -2955,7 +2847,7 @@ local function reduce(c: any?, ev: any, out: { any }): any
 				a, b = from_units(draft, a), from_units(draft, b)
 			end
 			a, b = boundary(draft, math.min(a, b)), boundary(draft, math.max(a, b))
-			c.caret = if a >= #draft then nil else { a, b }
+			c.caret, c.caret_put = if a >= #draft then nil else { a, b }, nil
 			if c.turn then
 				-- (Remembered against the draft as it reads now: the turn
 				-- goes on writing, and leaves the caret where this puts it.)
@@ -3006,68 +2898,64 @@ local function reduce(c: any?, ev: any, out: { any }): any
 			table.insert(list, ev.ref)
 		end
 		c.attachments = if #list > 0 then list else nil
-	elseif kind == "thread_read" then
-		if Z.reconstruct and c.thread_id ~= nil then
-			-- The first read since the chat opened (or the app started
-			-- again) has settled every send it brought back. A send of this
-			-- thread still held, with no bubble here, is shown: as on its
-			-- way if it is, and otherwise as not sent, which a tap sends
-			-- again under its own name.
-			Z.reconstruct = false
-			local shown: { [any]: boolean } = {}
-			for _, m in c.messages do
-				if m.name ~= nil then
-					shown[m.name] = true
-				end
-			end
-			for _, e in Z.outbox do
-				-- (An edit's note is nobody's bubble: its message shows it.)
-				if not e.edit and e.thread == c.thread_id and not shown[e.name] then
-					fx(out, { type = "bubble", send = e })
-					if not e.waiting then
-						e.failed = true
-						fx(out, { type = "undelivered", name = e.name, orphan = true, send = e })
-					end
-				end
-			end
-		end
-		-- The thread was read: a send it does not hold, and nobody does any
-		-- more, was not sent.
-		if c.orphans then
-			c.orphans = nil
-			for _, m in c.messages do
-				if m.name ~= nil and not m.id and m.pending and not find_send(m.name) then
-					m.pending, m.failed = nil, true
-				end
-			end
-		end
-	elseif kind == "opened" then
-		-- The chat was opened afresh. The requests not yet settled are still
-		-- the owner's: their bubbles are put back once the first read has
-		-- said which thread this is (thread_read), and so is the draft of
-		-- that conversation (settle).
-		Z.reconstruct = true
+	elseif kind == "thread_read" or kind == "opened" then
+		-- Nothing is owed to the thread's rows by this machine: a message is
+		-- a row, and its bubble is the transcript's.
 	elseif kind == "edit_begin" then
 		begin_edit(c, out, ev.key)
 	elseif kind == "edit_cancel" then
 		cancel_edit(c, out, ev.discard == true)
 	elseif kind == "draft_tap" then
-		take_over(c, out, "the owner tapped the draft", true)
+		-- A finger on the message box. In hands-free it is not an edit:
+		-- listening goes on, and only typing or the keyboard held up
+		-- (editing_draft) makes the draft the owner's. (Said in the log, to
+		-- tell touches from edits.) A turn the owner opened by hand, phone
+		-- in hand and watching, is theirs to take over with a tap.
+		if st.sticky then
+			if c.turn then log(out, "the draft was touched: listening goes on") end
+		else
+			take_over(c, out, "the owner tapped the draft")
+		end
+	elseif kind == "untidy" then
+		-- The owner took the tidying back: every tidied passage that still
+		-- stands reads as it was heard again, and the draft is theirs.
+		local old: string = c.draft or ""
+		local text = untidied(st, old)
+		st.tidied = nil
+		if text ~= old then
+			c.draft = text
+			take_over(c, out, "the owner undid the tidying")
+			c.caret, c.caret_put = edit_caret(old, text), nil
+			log(out, "the owner undid the tidying")
+		end
+	elseif kind == "park" then
+		return park_box(c, out, ev)
+	elseif kind == "unpark" then
+		return unpark_box(c, out, tostring(ev.id or ""), ev)
+	elseif kind == "clear_draft" then
+		if c.editing then
+			return false
+		end
+		if c.turn then
+			take_over(c, out, "the owner cleared the draft", false)
+		end
+		if trim(c.draft or "") == "" then
+			return false
+		end
+		put_words_away(c, out, "the draft was cleared")
+		return true
 	elseif kind == "send" then
-		-- The owner sends the draft. A turn still writing it ends first:
-		-- the words on the screen are the ones that go.
+		-- The owner sends the draft. A turn still writing it ends first, and
+		-- words still coming settle as they would on a tap on the draft,
+		-- tidied (the owner usually sends while it still listens). There is
+		-- no undo once sent; the words as heard are on the dictation's row.
 		local was = c.turn ~= nil
 		if was and trim(c.draft or "") ~= "" and env.can_send(c) then
-			take_over(c, out, "the owner sent the draft")
+			take_over(c, out, "the owner sent the draft", false)
 		end
-		return send(c, out, nil, false)
-	elseif kind == "answer" then
-		-- A topic's answer, by a tap: the name it goes under, or nil.
-		local ans = ev.answer
-		if type(ans) ~= "table" or type(ans.topic) ~= "table" or type(ans.topic.id) ~= "string" then
-			return nil
-		end
-		return if send(c, out, tostring(ans.words or ""), false, ans) then Z.last else nil
+		-- A send is the owner's: what held hands-free is theirs no longer.
+		release(st)
+		return send(c, out, false)
 	elseif kind == "retry" then
 		retry(c, out, ev.name)
 	elseif kind == "talk" then
@@ -3083,6 +2971,9 @@ local function reduce(c: any?, ev: any, out: { any }): any
 			-- They are the turn's first words: on an empty box they go with
 			-- it after the pause, as if the microphone had heard them.
 			local said = if type(ev.said) == "string" then trim(ev.said) else ""
+			-- A tap with hands-free paused over the owner's draft is the owner
+			-- turning it back on: the words go after theirs, as on the toggle.
+			if st.sticky and st.held and trim(c.draft or "") ~= "" and not c.editing then st.adopt = true end
 			start_turn(c, out, if said ~= "" or ev.voiced then "voice" else "tap")
 			local t = c.turn
 			if t and said ~= "" then
@@ -3095,8 +2986,13 @@ local function reduce(c: any?, ev: any, out: { any }): any
 		elseif type(ev.said) == "string" and trim(ev.said) ~= "" then
 			-- Nothing can listen here (the chat is covered): the words are
 			-- kept in the draft, to send by hand. Never dropped.
-			c.draft = join(trim(c.draft or ""), trim(ev.said))
-			hand(st, nil, trim(ev.said))
+			local draft: string = c.draft or ""
+			local from, to = caret_range(c)
+			local before, words = string.sub(draft, 1, from), trim(ev.said)
+			c.draft = splice(before, words, string.sub(draft, to + 1))
+			local at = #join(before, words)
+			c.caret = if at < #c.draft then { at, at } else nil
+			hand(st, nil, words)
 		end
 	elseif kind == "end_session" and st.sticky then
 		Z.epoch += 1
@@ -3104,6 +3000,35 @@ local function reduce(c: any?, ev: any, out: { any }): any
 		fx(out, { type = "hush" })
 		-- (tone: the session's last sound, when nobody asked for the end.)
 		hands_free(st, out, false, ev.reason, ev.tone)
+	elseif kind == "mic_off" then
+		-- "Jevons, mic off" (ears.luau): wherever the app is, the microphone
+		-- goes off at once. The listen ends and its words stay in the draft,
+		-- unsent: ev.kept is what the owner said before the phrase (the
+		-- phrase itself, and anything after it, are not the draft's). Late
+		-- words from the recogniser find no turn and are dropped. Hands-free
+		-- goes off, as a long press puts it, and what is being said stops.
+		local t = c.turn
+		local live = t ~= nil or st.sticky or ev.hushed == true
+		Z.epoch += 1
+		if t then
+			if c.draft == t.expect then
+				-- (Nothing kept leaves the draft as it was before the listen
+				-- began: what the owner typed stays.)
+				t.done, t.heard = if type(ev.kept) == "string" then trim(ev.kept) else "", ""
+				c.draft = turn_words(t)
+				t.expect = c.draft
+			else
+				-- The owner has the draft: none of the listen's words are in it.
+				t.done, t.heard = "", ""
+			end
+			close_turn(c, out, "the owner said mic off")
+		end
+		fx(out, { type = "hush" })
+		if st.sticky then
+			hands_free(st, out, false, "the owner said “mic off”", nil, true)
+		elseif live then
+			fx(out, { type = "cue", off = true, quiet = true })
+		end
 	elseif kind == "hands_free" then
 		if not Z.visible or not front() or (not st.sticky and not env.can_listen()) then return nil end
 		st.note = nil
@@ -3111,6 +3036,10 @@ local function reduce(c: any?, ev: any, out: { any }): any
 			return reduce(c, { type = "end_session" }, out)
 		end
 		hands_free(st, out, not st.sticky)
+		-- Turned on by the owner over words in the draft (an edit they made
+		-- with hands-free paused): those words are the start of the next
+		-- turn, not a reason to pause again.
+		if st.sticky and trim(c.draft or "") ~= "" and not c.editing then st.adopt = true end
 		if not st.sticky and c.turn then
 			stop_turn(c, out, false, "hands-free turned off")
 		elseif st.sticky and ev.idle then
@@ -3127,30 +3056,44 @@ local function reduce(c: any?, ev: any, out: { any }): any
 		-- says live, and the first beat with the link back opens again.
 		local t = c.turn
 		if t and not t.first and t.how == "free" and t.phase ~= "suspended" then
-			close_turn(c, out, "the Mac is unreachable")
-		end
-		if not c.turn or c.turn.phase == "suspended" then
-			pause(st, out, "the Mac is unreachable")
+			interrupt_turn(c, out, "the Mac is unreachable")
 		end
 	elseif kind == "mic_elsewhere" and st.sticky then
 		-- (A turn with nothing in it yet closes: the next open is the same.)
 		if c.turn and trim(heard_words(c.turn)) ~= "" then
 			suspend(c, out, "another app is using the microphone")
 		else
-			close_turn(c, out, "another app is using the microphone")
+			interrupt_turn(c, out, "another app is using the microphone")
 		end
-		pause(st, out, "another app is using the microphone")
+	elseif kind == "mac_dictation" then
+		-- Any open listen, a tap's as much as hands-free's (the owner, 2026-12-24:
+		-- Wispr Flow started while a tap listen was open and Jevons heard it too).
+		-- The Mac's microphone is taken by another app (S.mac_dictating). What
+		-- this listen heard may be that dictation, or the owner's words to
+		-- Jevons, and nothing says which: it is not sent. A listen with
+		-- nothing in it closes, and the next open waits (M.waiting), going on
+		-- by itself when the Mac stops. One with words keeps them in the
+		-- draft, the owner's to send or clear: nothing meant for Jevons is
+		-- lost, and nothing meant for the Mac is sent. Stopping is not an
+		-- edit: hands-free listens again by itself when the Mac stops
+		-- (2026-12-24: "it ... treated it as if I'd edited the text").
+		local t = c.turn
+		if t then
+			-- (What this listen heard may be the Mac's: never sent by itself.)
+			interrupt_turn(c, out, "the Mac is taking dictation", trim(heard_words(t)) ~= "")
+		end
 	elseif kind == "resume_turn" then
 		-- The audio is back after an interruption: the same turn hears
 		-- again, after its words, and the pause is counted afresh.
 		local t = c.turn
-		if not st.sticky or not t or t.phase ~= "suspended" or S.mic_elsewhere
-			or not may_dictate(t.how) or not env.can_listen() then return nil end
+		if not st.sticky or not t or t.phase ~= "suspended" or S.mic_held()
+			or not may_dictate(t.how) or not env.can_listen()
+			or (st.retry_why ~= nil and env.now() < (st.retry_at or 0)) then return nil end
 		if c.draft ~= t.expect or t.thread ~= c.thread_id then
 			close_turn(c, out, "the draft changed while the audio was elsewhere")
 			return reduce(c, { type = "open", epoch = Z.epoch }, out)
 		end
-		st.paused = nil
+		if st.held then return nil end
 		t.phase, t.waited, t.paused = "listening", 0, nil
 		t.left = if env.pause() > 0 then math.max(FIRST_WORD_WAIT, env.pause()) else nil
 		Z.turns += 1
@@ -3162,36 +3105,47 @@ local function reduce(c: any?, ev: any, out: { any }): any
 		hear(c, out, RETRY_DELAY)
 		fx(out, { type = "timer", name = "tick", delay = TICK, event = { type = "tick", turn = t.id } })
 	elseif kind == "pause_notice" then
-		if st.sticky and st.paused and M.audio_available() and not c.turn then
+		if st.sticky and st.held and M.audio_available() and not c.turn then
 			fx(out, { type = "cue", off = true, failure = true })
 		end
+	elseif kind == "draft_focus" then
+		-- The host has put the caret in the draft: editing, once the keyboard
+		-- has been up for FOCUS_CLAIM seconds (editing_draft).
+		st.draft_focused, st.keyboard_at = true, env.now()
 	elseif kind == "draft_blur" then
-		st.editing_draft = nil
+		st.draft_focused, st.keyboard_at = nil, nil
 		if ev.idle then return reduce(c, { type = "open", epoch = Z.epoch }, out) end
 	elseif kind == "open" or kind == "interrupt" then
-		if not st.sticky or c.turn or not may_dictate("free") or (ev.epoch and ev.epoch ~= Z.epoch) then return nil end
-		if S.background_audio and S.mac_unreachable then
-			pause(st, out, "the Mac is unreachable")
-		elseif st.editing_draft or c.editing then
-			pause(st, out, "editing the draft")
-		elseif trim(c.draft or "") ~= "" or #attachments_of(c) > 0 then
-			wait_for_owner(st, out, "words or attachments are waiting in the draft")
-		elseif S.mic_elsewhere then
-			pause(st, out, "another app is using the microphone")
-		elseif env.now() < (Z.updating or 0) then
-			pause(st, out, "the app is updating")
-		elseif not env.can_listen() or env.now() < (st.retry_at or 0) then
-			pause(st, out, "waiting for recognition")
-		elseif not st.mic_wait or kind == "interrupt" then
-			start_turn(c, out, "free")
+		-- tap: a tapped microphone that was closed for a reply it had heard
+		-- nothing before (voice.luau, tap_over) listens again as the tap did.
+		local tap = ev.tap == true and not st.sticky
+		if not (st.sticky or tap) or c.turn or not may_dictate(if tap then "tap" else "free") or (ev.epoch and ev.epoch ~= Z.epoch) then return nil end
+		if st.sticky and M.waiting(c) == nil then clear_broken(c, out) end
+		-- The owner's draft is held, on its edge. Anything else that keeps
+		-- the microphone shut is M.waiting's, worked out now and not kept
+		-- (a recogniser not yet known: one wait, not a listen failing every
+		-- beat; 22:24:10-14 and 21:41:40-57 on the Fold).
+		if editing_draft(st) or c.editing then
+			hold(st, out, "editing the draft")
+		elseif trim(c.draft or "") ~= "" and not st.adopt then
+			wait_for_owner(st, out, "words are waiting in the draft")
+		end
+		local why = M.waiting(c)
+		if why ~= Z.waiting then
+			Z.waiting = why
+			if why and not st.held then log(out, "hands-free waits (" .. why .. ")") end
+		end
+		if (st.sticky or tap) and why == nil then
+			start_turn(c, out, if tap then "tap" else "free")
 		end
 	elseif kind == "cancel" then
 		stop_turn(c, out, true, tostring(ev.reason or "cancelled on the status line"))
 	elseif kind == "close" then
 		-- Something else needs the microphone shut (a voice about to speak,
 		-- the recognition source changed): nothing is sent.
-		if c.turn and (ev.hosted_only ~= true or (c.turn.hosting and c.turn.phase ~= "stopping")) then
-			close_turn(c, out, tostring(ev.reason or "closed"))
+		local t = c.turn
+		if t and (ev.hosted_only ~= true or (t.hosting and t.phase ~= "stopping")) then
+			interrupt_turn(c, out, tostring(ev.reason or "closed"))
 		end
 	elseif kind == "speech" then
 		on_speech(c, out, ev.ev)
@@ -3202,7 +3156,7 @@ local function reduce(c: any?, ev: any, out: { any }): any
 		if t and t.id == ev.turn and t.hears == ev.n and t.phase == "listening" then
 			-- (Words the last listen gave while this one was waited for are
 			-- all that will come of it: kept as heard, as in hear.)
-			keep_unconfirmed(t)
+			keep_unconfirmed(c, out, t)
 			t.resuming = nil
 			listen_now(c, out)
 		end
@@ -3217,11 +3171,8 @@ local function reduce(c: any?, ev: any, out: { any }): any
 		-- owner did not stop it.)
 		fx(out, { type = "hush", keep = true })
 		st.done, st.heard, st.prefix = "", "", ""
-		st.editing_draft, st.mic_wait, st.thread = nil, nil, nil
-		st.queued, st.unanswered = nil, nil
-		-- The conversation now shown may have sends of its own still held:
-		-- the next read puts their bubbles back.
-		Z.reconstruct = true
+		st.draft_focused, st.keyboard_at, st.thread = nil, nil, nil
+		st.queued = nil
 		-- (What was being written went with it: settle.) The edits of its
 		-- messages not through yet go: the daemon would refuse them for good.
 		-- The sheet is told how many (chat.luau says so in its notice).
@@ -3239,9 +3190,8 @@ local function reduce(c: any?, ev: any, out: { any }): any
 		local held = st.sticky and S.background_audio and c.turn ~= nil and c.turn.phase == "suspended"
 		if ev.state ~= "active" and not held and not (st.sticky and may_dictate(if c.turn then c.turn.how else "free")) then
 			Z.epoch += 1
-			-- The voice module keeps the conversation's reply obligations.
-			pause(st, out, "the app is in the background")
-			st.editing_draft = nil
+			-- The replies owed are the conversation's facts (voice.luau).
+			st.draft_focused, st.keyboard_at = nil, nil
 			close_turn(c, out, "the app left the foreground")
 			-- (A reply it cuts off stays owed: the owner did not stop it.)
 			fx(out, { type = "hush", keep = true })
@@ -3315,7 +3265,6 @@ function M.dispatch(ev: any): any
 				settle(S.chat, out)
 			end
 			local r = reduce(S.chat, e, out)
-			release_note(S.chat, out)
 			if e == ev then
 				result = r
 			end
@@ -3348,6 +3297,79 @@ end
 -- Whether hands-free has its microphone open and has heard nothing: it only
 -- waits for the owner to begin, with no words, no draft and no reply pending.
 -- (Nor a voice that has begun and has no word yet: env.voice_heard.)
+-- Where the draft's caret is, said to the host with the draft (the field's
+-- "selection"). This is the one place the caret is decided while words are
+-- being dictated, and it is a function of the dictation's own state, so
+-- whatever changed the words (a partial, a final, a rewrite, words dropped or
+-- put back, a turn set aside and taken up, a bundle reloaded, the window
+-- rebuilt) leaves it where it belongs: at the end of what has been said, with
+-- what follows it, if anything, after. The host puts the caret there whenever
+-- it writes the draft or builds the field, and keeps none of its own.
+-- Unless the owner moved the caret in the box meanwhile, which is then where
+-- it goes (moved_caret). With no dictation, the caret is the owner's: where
+-- the host last said it was (c.caret), and none when that is the end, which
+-- the host leaves to the field (a keyboard's own editing is never overridden).
+-- Byte offsets, as a node's own text is counted.
+function M.selection(c: any): any?
+	local t = c.turn
+	if t ~= nil and c.draft == t.expect then
+		if type(t.moved) == "table" then
+			local at = moved_caret(c, t)
+			local len = #(c.draft or "")
+			return { start = if at then at[1] else len, ["end"] = if at then at[2] else len, unit = "utf8" }
+		end
+		if heard_words(t) ~= "" and c.draft == turn_words(t) then
+			local at = #join(t.before or t.prefix or "", heard_words(t))
+			return { start = at, ["end"] = at, unit = "utf8" }
+		end
+	end
+	if type(c.caret) == "table" then
+		local a, b = caret_range(c)
+		if a < #(c.draft or "") or c.caret_put == true then
+			return { start = a, ["end"] = b, unit = "utf8" }
+		end
+	end
+	return nil
+end
+
+-- What tidying changed in the draft and can still be put back: every
+-- change, in the order written, of the passages that stand as tidying left
+-- them; nil when there is none, or while a dictation is still writing.
+function M.tidied(c: any): { any }?
+	local list = if c then vstate(c).tidied else nil
+	if type(list) ~= "table" or c.turn ~= nil then
+		return nil
+	end
+	local out: { any } = {}
+	for _, passage in list do
+		if tidied_at(c.draft or "", passage.now) then
+			for _, change in passage.changes do
+				table.insert(out, change)
+			end
+		end
+	end
+	return if #out > 0 then out else nil
+end
+
+-- What the dictation under way has heard so far, the words alone (not
+-- what the owner typed around them); "" when none is.
+function M.heard(): string
+	local c = S.chat
+	local t = c and c.turn
+	return if t then heard_words(t) else ""
+end
+
+-- Whether the owner is composing by voice, for the other pad (voice.luau,
+-- report_dictation): anything but hands-free waiting in silence. Words left
+-- in the box count for over seconds of it, no longer.
+function M.composing(over: number): boolean
+	local c = S.chat
+	local t = if c then c.turn else nil
+	if t == nil then return false end
+	if t.how ~= "free" or t.phase ~= "listening" or trim(heard_words(t)) ~= "" or env.voice_heard() then return true end
+	return trim((c :: any).draft or "") ~= "" and (t.silent or 0) < over
+end
+
 function M.waiting_to_hear(): boolean
 	local c = S.chat
 	local t = if c then c.turn else nil
@@ -3370,8 +3392,10 @@ function M.interrupt()
 		if c.turn then
 			-- The host already fenced audio. Keep the words and caret without
 			-- replaying any effects from the failed handler.
+			local t = c.turn
 			close_turn(c, {}, "interrupted")
-			st.note = if trim(c.draft or "") ~= "" then INTERRUPTED else "Voice stopped. Tap Talk to retry."
+			leave_broken(c, t)
+			st.note = if trim(c.draft or "") ~= "" then nil else "Voice stopped. Tap Talk to retry."
 		end
 	end
 	for _, name in { "tick", "hear", "hold" } do
@@ -3394,17 +3418,7 @@ end
 
 -- What a hot swap carries: the sends not settled and the counters.
 function M.export(): any
-	return { hands_free = Z.hands_free, doubts = doubts.export(), outbox = Z.outbox, legacy = Z.legacy, under = Z.under, seq = Z.seq, turns = Z.turns, note = Z.note, next_note = Z.next_note, unsure = Z.unsure }
-end
-
--- What the journal holds: the requests not settled (plain data; the host
--- keeps it as it is given), and the questions answered.
-function M.journal(): any
-	local outbox = table.clone(Z.outbox)
-	for _, e in Z.legacy do
-		table.insert(outbox, e)
-	end
-	return { seq = Z.seq, outbox = outbox, answered = Z.answered }
+	return { hands_free = Z.hands_free, doubts = doubts.export(), outbox = Z.outbox, legacy = Z.legacy, under = Z.under, seq = Z.seq, turns = Z.turns }
 end
 
 -- The topic a plain message was sent under, once: nil when it is not one
@@ -3415,10 +3429,13 @@ function M.landed(name: string): any
 	return topic
 end
 
--- Takes up a saved state (its outbox and counters), beside the journal the
--- host kept. The journal is never older than a saved state, so where there
--- is one, its outbox is the one that stands.
+-- Takes up a saved state (its outbox and counters). Nothing is kept on the
+-- device outside its database: an edit's note is a row once it is posted
+-- (exchange.edit), and a plain message never waits here.
 function M.import(outbox: any, saved: any)
+	-- An earlier bundle's journal on the device is never older than a saved
+	-- state: where there is one, its outbox stands. It is deleted once what
+	-- it held is in the rows (adopt, M.resume).
 	local journal = env.journal()
 	local kept: any = if type(journal) == "table" then journal else {}
 	if type(kept.outbox) == "table" then
@@ -3434,12 +3451,16 @@ function M.import(outbox: any, saved: any)
 				-- A plain message is a row. One here is from an earlier bundle.
 				local plain = not e.edit and e.answer == nil
 				local to = if plain then Z.legacy else Z.outbox
-				local known = false
-				for _, have in to do
-					known = known or have.name == e.name
-				end
-				if not known then
-					table.insert(to, e)
+				-- (An answer from an earlier bundle was a request: it is not
+				-- taken up, and the card asks again.)
+				if e.edit or plain then
+					local known = false
+					for _, have in to do
+						known = known or have.name == e.name
+					end
+					if not known then
+						table.insert(to, e)
+					end
 				end
 			end
 		end
@@ -3451,32 +3472,11 @@ function M.import(outbox: any, saved: any)
 	Z.seq = math.max(Z.seq, tonumber(s.seq) or 0, #Z.outbox)
 	Z.turns = math.max(Z.turns, tonumber(s.turns) or 0)
 	Z.seq = math.max(Z.seq, tonumber(kept.seq) or 0)
-	if type(kept.answered) == "table" then
-		for _, q in kept.answered do
-			if type(q) == "string" and not table.find(Z.answered, q) then
-				table.insert(Z.answered, q)
-			end
-		end
-	end
-	-- A note that was on its way when the bundle changed: its answer goes to
-	-- the bundle that asked, so here it is one that failed, and is tried
-	-- again under its name.
-	if Z.note == nil and type(s.note) == "table" and type(s.note.name) == "string" then
-		Z.note = s.note
-		Z.note.waiting = false
-		Z.note.failed = Z.note.held ~= true
-	end
-	if Z.next_note == nil and type(s.next_note) == "table" and type(s.next_note.id) == "string" then
-		Z.next_note = s.next_note
-	end
-	if Z.unsure == nil and type(s.unsure) == "table" then
-		Z.unsure = s.unsure
-	end
 end
 
--- Takes the journal up at the start (a bundle that begins with no saved
--- state: the app was killed with the chat shut, or never saved one), so
--- that what was on its way is still known and no count goes back.
+-- Takes up what an earlier bundle kept at the start (a bundle that begins
+-- with no saved state: the app was killed with the chat shut, or never
+-- saved one), so that no count goes back.
 function M.resume()
 	local journal = env.journal()
 	local legacy = if host.legacy_composer then host.legacy_composer() else nil
@@ -3489,16 +3489,11 @@ function M.resume()
 		e.gen = (e.gen or 0) + 1
 		e.failed, e.waiting = not e.refused, false
 	end
-end
-
--- The note to the agent not yet settled, as {kind, id, thread, waiting,
--- failed}, or nil.
-function M.note(): any?
-	local n = Z.note
-	if not n then
-		return nil
+	-- Nothing plain to give back: what the journal held is all in memory
+	-- and its edits are posted as rows as the chat opens.
+	if #Z.legacy == 0 then
+		env.retire_journal()
 	end
-	return { kind = n.kind, id = n.id, thread = n.thread, waiting = n.waiting == true, held = n.held == true, failed = n.failed == true }
 end
 
 -- The epoch a scheduled reopening was made under (voice.luau).

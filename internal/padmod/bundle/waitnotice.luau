@@ -25,6 +25,7 @@
 -- owner's to set.
 
 local clock = require("clock")
+local held = require("held")
 local S = require("state")
 
 local M = {}
@@ -65,12 +66,18 @@ end
 -- action, so only this pad's own is read.
 local function snoozed_until(action: string?): number
 	if not action or not host.chat_query then return 0 end
-	local ok, rows = pcall(host.chat_query, "SELECT snoozed_until FROM topic WHERE action = ?", { action })
+	local ok, rows = pcall(host.chat_query, "SELECT id, snoozed_until FROM topic WHERE action = ?", { action })
 	if not ok or type(rows) ~= "table" then return 0 end
 	local latest = 0
+	local holds = held.holds(clock.wall_ms())
 	for _, row in rows do
 		if type(row.snoozed_until) == "number" and row.snoozed_until > latest then
 			latest = row.snoozed_until
+		end
+		-- Held by the service: asleep until the hold's deadline, or with
+		-- none, until a change of the replica says otherwise.
+		for _, hold in holds[row.id] or {} do
+			latest = math.max(latest, if hold.ends > 0 then hold.ends else math.huge)
 		end
 	end
 	return latest

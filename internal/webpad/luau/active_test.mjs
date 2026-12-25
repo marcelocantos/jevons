@@ -30,7 +30,7 @@ end)
 active.source("two", function() return {} end)
 local app = {}
 function app.set(list, broke) running, broken = list, broke == true end
-function app.look() active.refresh() return icons.resolve({ type = "vstack", children = { active.heading("Jevons"), active.overlay(390) } }).children end
+function app.look() active.refresh() return icons.resolve({ type = "vstack", children = { active.heading("Jevons"), active.signal() or { type = "spacer" }, active.overlay(390) } }).children end
 function app.act(id) return active.action(id) end
 function app.stopped() return stopped end
 function app.back() return require("overlay").back("chat") end
@@ -39,20 +39,24 @@ const logs = []
 const api = { now: () => 1, log: (m) => { logs.push(m) }, invalidate: () => null, after: () => 1 }
 const vm = await createVM({ hostNames: Object.keys(api), host: (name, args) => api[name](...args) })
 vm.load(modules, 'probe')
-const look = () => { const [heading, sheet] = vm.call('look'); return { heading, icon: heading.children[1], sheet } }
+// The mark is a node of its own after the heading (nothing at rest: a spacer stands in), so its coming and going moves nothing before it.
+const look = () => { const [heading, mark, sheet] = vm.call('look'); return { heading, icon: mark.type === 'hstack' ? mark.children[0] : undefined, mark, sheet } }
 const texts = (n) => [n.text, ...Object.values(n.children ?? {}).flatMap(texts)].filter(Boolean)
 
 const rest = look()
 assert.equal(rest.heading.on_tap, undefined)
-assert.equal(Object.keys(rest.icon.ops ?? {}).length, 0)
+assert.equal(rest.icon, undefined, 'at rest there is no mark')
+assert.equal(rest.heading.children.length, 1, 'the heading is only its name')
 vm.call('act', 'active.open')
 assert.equal(look().sheet, undefined, 'at rest there is nothing to open')
 
 vm.call('set', ['a', 'b', 'bad'])
 const on = look()
-assert.equal(on.heading.children.length, rest.heading.children.length, 'three running: still one icon')
+assert.equal(on.heading.children.length, rest.heading.children.length, 'three running: the heading is unchanged')
 assert.match(on.icon.artwork, /^warning/)
-assert.deepEqual([on.icon.width, on.icon.height, on.heading.min_height], [rest.icon.width, rest.icon.height, rest.heading.min_height])
+assert.equal(on.heading.min_height, rest.heading.min_height)
+assert.equal(on.mark.id, 'active.open.signal')
+assert.ok(on.mark.on_tap && on.mark.min_width >= 48 && on.mark.min_height >= 48, 'the mark opens the list and is a thumb\'s size')
 assert.ok(on.heading.min_height >= 48)
 vm.call('act', 'active.open')
 let { sheet } = look()

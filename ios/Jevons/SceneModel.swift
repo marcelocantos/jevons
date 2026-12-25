@@ -10,6 +10,10 @@ import Combine
 
 @MainActor
 final class SceneModel: ObservableObject {
+    /// One model per process: a background wake may launch the app with no window, and the
+    /// window that opens later adopts the same replica and connection.
+    static let shared = SceneModel()
+
     /// True once the pad has given up reaching the public service.
     @Published private(set) var connectionFailed = false
     /// Screen size and safe-area insets, for modules laying out (host.screen).
@@ -64,6 +68,7 @@ final class SceneModel: ObservableObject {
         client = DaemonClient(PadToken.load())
         var capabilities = DeviceCapabilities.current()
         capabilities["chat_replica"] = true
+        capabilities["device_watch"] = true
         #if targetEnvironment(macCatalyst)
         let platform = "mac" // 🎯T105: a mouse, a trackpad and a keyboard
         let deviceName = "Mac"
@@ -95,12 +100,51 @@ final class SceneModel: ObservableObject {
         started = true
         startDevices()
         NotificationRelay.shared.onRemoteToken = { [weak self] token in
-            self?.runtime.deviceSync?.state("push", ["platform": "ios", "token": token])
+            // The environment the build is signed for, so the service sends the token to the
+            // gateway that issued it (docs/design/wake.md).
+            var row: [String: Any] = ["platform": "ios", "token": token]
+            if let env = ApsEnvironment.current { row["env"] = env }
+            self?.runtime.deviceSync?.state("push", row)
         }
         NotificationRelay.shared.onRegistrationFailure = { [weak self] in
             self?.runtime.deviceSync?.state("push", ["platform": "ios", "error": "registration_failed"])
         }
         retryConnection()
+    }
+
+    /// Background-fetch completions of closed-app wakes still waiting for a sync.
+    private var wakes: [UUID: (UIBackgroundFetchResult) -> Void] = [:]
+    /// Apple allows a background fetch 30 seconds; leave room to post and suspend.
+    private static let wakeSeconds = 25
+
+    /// A closed-app wake: sync the chat replica once, let the bundle see it, then finish.
+    /// With no window this connects without starting the devices (start() does that when a
+    /// window opens). A wake never prompts for anything.
+    func wake(_ done: @escaping (UIBackgroundFetchResult) -> Void) {
+        guard client.padToken != nil, !Self.isHostingUnitTests else { done(.noData); return }
+        let id = UUID()
+        wakes[id] = done
+        Task {
+            try? await Task.sleep(for: .seconds(Self.wakeSeconds))
+            if let late = wakes.removeValue(forKey: id) {
+                HostLog.w("wake", "background sync did not settle in \(Self.wakeSeconds) s")
+                late(.failed)
+            }
+        }
+        if !started { client.background = true }
+        // A held read may sit on a connection the radio dropped while suspended: start afresh.
+        retryConnection()
+    }
+
+    /// The sync a wake waited for has reached the bundle: finish once its posts are in.
+    private func settleWakes(_ changed: Bool) {
+        guard !wakes.isEmpty else { return }
+        let waiting = wakes
+        wakes = [:]
+        Task {
+            await NotificationRelay.shared.idle()
+            for done in waiting.values { done(changed ? .newData : .noData) }
+        }
     }
 
     func retryConnection() {
@@ -116,7 +160,10 @@ final class SceneModel: ObservableObject {
     func chatBackground(_ background: Bool) {
         guard client.background != background else { return }
         client.background = background
-        if !background && started { retryConnection() }
+        // Leaving the front ends the held read too, as ChatSync.background() does on Android:
+        // a suspended app cannot read it, and while it stays open the service counts this pad
+        // as watching and sends no closed-app wake.
+        if started { retryConnection() }
     }
 
     private func connect() async {
@@ -211,11 +258,12 @@ final class SceneModel: ObservableObject {
                     let changed = try await client.pull(chat, kind: .chat, session: chat.session)
                     chatRefusals = 0
                     chatQuiet = 1
-                    if changed || runtime.chatReplica == nil {
+                    if changed || runtime.chatReplica == nil || !wakes.isEmpty {
                         runtime.chatReplica = chat
                         runtime.chatReplicaRefused = false
                         runtime.deliver("on_chat", [["state": chat.state.name, "seq": chat.seq]])
                     }
+                    settleWakes(changed)
                     followServedBundle()
                 } catch {
                     guard !Task.isCancelled else { return }

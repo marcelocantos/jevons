@@ -14,6 +14,7 @@ import (
 	"log"
 	"net/http"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -35,10 +36,12 @@ import (
 // network. The pad's Luau, its logs and sqlpipe never hold it
 // (LocalWifi.java). A refusal is {"problem": words the owner can act on}.
 //
-// What a stolen pad token can take is the passphrase while it is kept (the
-// host checks are only what a request says of itself), so it is kept only
-// while a setup is expected, and each answer is logged with the device that
-// asked. An expired one is removed when it is asked for, shown, at the
+// Both answers go only to a device named in wifi_devices in jevons.json (by
+// pairing ID, as terminal_devices is): a stolen pad token is not enough. Past
+// that, what a stolen token of a named device can take is the passphrase
+// while it is kept (the host checks are only what a request says of itself),
+// so it is kept only while a setup is expected, and each answer is logged
+// with the device that asked. An expired one is removed when it is asked for, shown, at the
 // service's start and hourly while it runs.
 
 const wifiService, wifiAccount = "com.canticode.jevons.wifi", "home"
@@ -272,6 +275,8 @@ func wifiHost(r *http.Request) bool {
 	return json.NewDecoder(io.LimitReader(r.Body, 256)).Decode(&said) == nil && said.LocalWifi >= wifiHostVersion
 }
 
+const wifiDeviceProblem = "The Mac does not give this device the home Wi-Fi. Ask the Overseer to allow it."
+
 const wifiHostProblem = "This app cannot set up the inverters’ Wi-Fi. Update it."
 
 func (s *Server) wifiAnswer(w http.ResponseWriter, r *http.Request, key bool) {
@@ -282,6 +287,13 @@ func (s *Server) wifiAnswer(w http.ResponseWriter, r *http.Request, key bool) {
 	}
 	if !dev.Chat {
 		w.WriteHeader(403)
+		return
+	}
+	// Only a device the owner named has the home network, whatever it says
+	// of its host: a pad token alone is not enough (wifi_devices).
+	if !slices.Contains(s.config.WifiDevices, dev.ID) {
+		log.Printf("home wifi: refused device %s: not in wifi_devices", dev.ID)
+		sendProblem(w, 403, wifiDeviceProblem)
 		return
 	}
 	if !wifiHost(r) {

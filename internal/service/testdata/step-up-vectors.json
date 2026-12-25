@@ -1,0 +1,372 @@
+[
+ {
+  "name": "publish",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": true,
+  "action": "publish",
+  "summary": "Publish app at abc1234: 2 sensitive-term matches",
+  "detail": "d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229"
+ },
+ {
+  "name": "run on mac",
+  "challenge": "jevons-step-up/1\naction=run-on-mac\nsubject=a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\nsummary=Run on the Mac: make gate (and 2 more lines)\ndetail=4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\nnonce=m0123456789abcdef0123456789abcdef\nexpires=1800000060000\n",
+  "valid": true,
+  "action": "run-on-mac",
+  "summary": "Run on the Mac: make gate (and 2 more lines)",
+  "detail": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+ },
+ {
+  "name": "non-ASCII summary, shortest nonce",
+  "challenge": "jevons-step-up/1\naction=enrol-key\nsubject=device=y4;key=00ff\nsummary=Trust a new fingerprint key for Marcelo’s Fold — é\ndetail=4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\nnonce=x\nexpires=1\n",
+  "valid": true,
+  "action": "enrol-key",
+  "summary": "Trust a new fingerprint key for Marcelo’s Fold — é",
+  "detail": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+ },
+ {
+  "name": "summary with an equals sign",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: a=b\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": true,
+  "action": "publish",
+  "summary": "Publish app at abc1234: a=b",
+  "detail": "d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229"
+ },
+ {
+  "name": "dismiss a warning",
+  "challenge": "jevons-step-up/1\naction=dismiss-warning\nsubject=warning=W1abc;key=00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff;kind=enrolled\nsummary=Dismiss the warning that Fold can now approve with key 00ff00ff00ff00ff\ndetail=4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\nnonce=w0123456789abcdef0123456789abcdef\nexpires=1800000090000\n",
+  "valid": true,
+  "action": "dismiss-warning",
+  "summary": "Dismiss the warning that Fold can now approve with key 00ff00ff00ff00ff",
+  "detail": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+ },
+ {
+  "name": "pair a device",
+  "challenge": "jevons-step-up/1\naction=pair-device\nsubject=device=b2c3d4e5f6g7;cred=abababababababababababababababababababababababababababababababab;node=none\nsummary=Give iPad chat with your agents\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000900000\n",
+  "valid": true,
+  "action": "pair-device",
+  "summary": "Give iPad chat with your agents",
+  "detail": "d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229"
+ },
+ {
+  "name": "forget a key",
+  "challenge": "jevons-step-up/1\naction=forget-key\nsubject=device=a2b3c4d5e6f7;key=00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff\nsummary=Forget Fold's fingerprint key 00ff00ff00ff00ff\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000900000\n",
+  "valid": true,
+  "action": "forget-key",
+  "summary": "Forget Fold's fingerprint key 00ff00ff00ff00ff",
+  "detail": "d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229"
+ },
+ {
+  "name": "send-message",
+  "challenge": "jevons-step-up/1\naction=send-message\nsubject=signal;to=00000000-0000-0000-0000-000000000002;key=e6f8301a47ca439ed02af6266f7e652fb98fdc4674134d95a30b2f9349a69578;body=424aba89fab87d4d3632eb945525352c4a815199326a6a3f23188567326cd25d;file=a6ce7eb7fd904189a9001deac7eb92b82e32a684135a5cc117eb209a3a0f1980\nsummary=Send Imogen Example a Signal message of 27 bytes with the file briefing.md (19 bytes)\ndetail=50ed079eb8261a732d15d34fe23f8a4db43314e89271ba6d8067666c6a0cc407\nnonce=o0123456789abcdef\nexpires=1800000090000\n",
+  "valid": true,
+  "action": "send-message",
+  "summary": "Send Imogen Example a Signal message of 27 bytes with the file briefing.md (19 bytes)",
+  "detail": "50ed079eb8261a732d15d34fe23f8a4db43314e89271ba6d8067666c6a0cc407"
+ },
+ {
+  "name": "verify-contact",
+  "challenge": "jevons-step-up/1\naction=verify-contact\nsubject=signal;to=00000000-0000-0000-0000-000000000002;key=e6f8301a47ca439ed02af6266f7e652fb98fdc4674134d95a30b2f9349a69578;name=32299ce5eb604dca1cd1d006555657af0b29b6c74e6e4c6e9217a395a01d9890\nsummary=Trust Imogen Example on Signal with safety number 12345 67890 12345 67890 12345 67890 12345 67890 12345 67890 12345 67890\ndetail=33e3f564eda6e80d8c2d2f0078096af7e16c1fdace87e9d2b2bf686cc120984b\nnonce=o0123456789abcdef\nexpires=1800000090000\n",
+  "valid": true,
+  "action": "verify-contact",
+  "summary": "Trust Imogen Example on Signal with safety number 12345 67890 12345 67890 12345 67890 12345 67890 12345 67890 12345 67890",
+  "detail": "33e3f564eda6e80d8c2d2f0078096af7e16c1fdace87e9d2b2bf686cc120984b"
+ },
+ {
+  "name": "signal-approvers",
+  "challenge": "jevons-step-up/1\naction=signal-approvers\nsubject=signal-approvers;keys=0081413c7858ebb89a1532afb7aedea444f2d39ab85c461bf13b5382d1cd2236\nsummary=Let 2 devices approve Signal messages\ndetail=f011f428d4f2cd38f871b6a83d7c84f661ebbed8a252495697fbef680de7747b\nnonce=o0123456789abcdef\nexpires=1800000090000\n",
+  "valid": true,
+  "action": "signal-approvers",
+  "summary": "Let 2 devices approve Signal messages",
+  "detail": "f011f428d4f2cd38f871b6a83d7c84f661ebbed8a252495697fbef680de7747b"
+ },
+ {
+  "name": "empty",
+  "challenge": "",
+  "valid": false
+ },
+ {
+  "name": "another version",
+  "challenge": "jevons-step-up/2\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "no magic",
+  "challenge": "action=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "no final line feed",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000",
+  "valid": false
+ },
+ {
+  "name": "a line after the last",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\nmore=1\n",
+  "valid": false
+ },
+ {
+  "name": "a blank line after the last",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n\n",
+  "valid": false
+ },
+ {
+  "name": "carriage returns",
+  "challenge": "jevons-step-up/1\r\naction=publish\r\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\r\nsummary=Publish app at abc1234: 2 sensitive-term matches\r\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\r\nnonce=N0nce_-1234567890abcd\r\nexpires=1800000600000\r\n",
+  "valid": false
+ },
+ {
+  "name": "fields out of order",
+  "challenge": "jevons-step-up/1\nsubject=s\naction=publish\nsummary=x\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=abc\nexpires=5\n",
+  "valid": false
+ },
+ {
+  "name": "a field missing",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "a field twice",
+  "challenge": "jevons-step-up/1\naction=publish\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "an upper-case action",
+  "challenge": "jevons-step-up/1\naction=Publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "an action with a space",
+  "challenge": "jevons-step-up/1\naction=publish now\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "an action of 33 characters",
+  "challenge": "jevons-step-up/1\naction=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "an empty subject",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "an empty summary",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "a subject of 513 bytes",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "a summary of 201 bytes",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "a summary that starts with a space",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary= Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "a summary that ends with a space",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches \ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "a tab in the summary",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish\tapp at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "a bidirectional override in the summary",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish ‮ppa at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "a zero-width space in the summary",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish​app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "a line separator in the summary",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "a C1 control in the summary",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publishapp at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "a combining grapheme joiner in the summary",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish͏ app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "a Hangul filler in the summary",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish ㅤ app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "a variation selector that is not the text or emoji one in the summary",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish︀ app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "a private-use character in the summary",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish  app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "a tag character in the summary",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish 󠁁app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "a soft hyphen in the subject",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=a­pp;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "an invisible times in the summary",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2⁢ sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "a delete character in the subject",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "a nonce with a space",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=a b\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "an empty nonce",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "a nonce of 65 characters",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "expires zero",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=0\n",
+  "valid": false
+ },
+ {
+  "name": "expires negative",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=-5\n",
+  "valid": false
+ },
+ {
+  "name": "expires with a plus",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=+1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "expires with a leading zero",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=01800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "expires not a number",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=soon\n",
+  "valid": false
+ },
+ {
+  "name": "expires beyond 64 bits",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=99999999999999999999\n",
+  "valid": false
+ },
+ {
+  "name": "expires with a space",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000 \n",
+  "valid": false
+ },
+ {
+  "name": "longer than 2048 bytes",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "valid": false
+ },
+ {
+  "name": "no detail line (the form before the detail was signed)",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "an empty detail",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "a detail that is not hex",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "a detail in upper case",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=D50929A5E4CEBF025B82DA39B5033CF54FA12326CCBF927A3E796725C2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "a detail of 63 digits",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c280222\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "a detail of 65 digits",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c28022290\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "the detail after the nonce",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\nnonce=N0nce_-1234567890abcd\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "the detail twice",
+  "challenge": "jevons-step-up/1\naction=publish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "an action no host knows",
+  "challenge": "jevons-step-up/1\naction=deploy\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "an action that looks like publish",
+  "challenge": "jevons-step-up/1\naction=pub1ish\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "publish with a hyphen after it",
+  "challenge": "jevons-step-up/1\naction=publish-\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "an action that looks like run-on-mac",
+  "challenge": "jevons-step-up/1\naction=run-on-rnac\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "enrol-key with a digit after it",
+  "challenge": "jevons-step-up/1\naction=enrol-key2\nsubject=repo=app;head=abc1234;hits=9f2c;for=push\nsummary=Publish app at abc1234: 2 sensitive-term matches\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=N0nce_-1234567890abcd\nexpires=1800000600000\n",
+  "valid": false
+ },
+ {
+  "name": "an action that looks like pair-device",
+  "challenge": "jevons-step-up/1\naction=pair-devlce\nsubject=device=q25;cred=ab;node=none\nsummary=Give iPad chat with your agents\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=x\nexpires=1\n",
+  "valid": false
+ },
+ {
+  "name": "forget-key with a letter more",
+  "challenge": "jevons-step-up/1\naction=forget-keys\nsubject=device=q25;cred=ab;node=none\nsummary=Give iPad chat with your agents\ndetail=d50929a5e4cebf025b82da39b5033cf54fa12326ccbf927a3e796725c2802229\nnonce=x\nexpires=1\n",
+  "valid": false
+ }
+]

@@ -8,9 +8,10 @@
 -- as a host.notify spec (docs/pad-modules.md, "Notifications by full
 -- spec"). The daemon decides only when to push.
 --
--- It is run in two places: by the daemon, to make the spec it pushes to a
--- pad whose app may not be running, and by the pad, to read a
--- notification the owner opened and to tell iOS which buttons exist. So
+-- It is run in two places: by the iOS app's notification extension, to
+-- show an alert wake for a pad whose app is not running (alert, below),
+-- and by the pad, to post and read its notifications and to tell iOS which
+-- buttons exist. So
 -- it is pure: no require, no host, no state. Every function is a function
 -- of its arguments, and both sides get the same answer from the same
 -- source. Publishing a new version changes the next push without a daemon
@@ -114,6 +115,9 @@ end
 function M.spec(topic: any, platform: string): any
 	local title = if type(topic.badge) == "string" and topic.badge ~= "" then topic.badge else topic.title
 	local words = if type(topic.ask) == "string" and topic.ask ~= "" then topic.ask else topic.summary
+	if type(words) ~= "string" or words == "" then
+		words = topic.title -- a card with no words still says what it is
+	end
 	local spec: any = {
 		id = M.id(topic.id),
 		title = title,
@@ -130,6 +134,61 @@ function M.spec(topic: any, platform: string): any
 		end
 	end
 	return spec
+end
+
+local NOTICE_PREFIX = "notice:"
+-- A notice's own channel: quiet, so a warning does not buzz like a question.
+local NOTICE_CHANNEL = { id = "notices", name = "Notices", importance = "low", sound = false, vibration = false }
+
+-- The notification for a notice (a topic row whose id is "notice:..."):
+-- {id, title, summary | body}. Passive and silent.
+function M.notice(row: any): any
+	local body = if type(row.summary) == "string" then row.summary else row.body
+	return {
+		id = row.id,
+		title = row.title,
+		body = if type(body) == "string" then body else "",
+		silent = true,
+		level = "passive",
+		channel = NOTICE_CHANNEL,
+	}
+end
+
+-- The notification for a row of the chat replica's topic table, as a
+-- closed iOS app's notification extension shows it (docs/design/wake.md,
+-- "Alert wakes"): the service sends the row, JSON columns decoded, and the
+-- extension runs this. The same words the pad's own post would have; the
+-- pad's next read replaces it if they differ, and takes it down when the
+-- topic no longer needs the owner. nil for a row it cannot read.
+function M.alert(row: any, platform: string): any?
+	if type(row) ~= "table" or type(row.id) ~= "string" or row.id == "" then
+		return nil
+	end
+	if string.sub(row.id, 1, #NOTICE_PREFIX) == NOTICE_PREFIX then
+		return M.notice(row)
+	end
+	local topic: any = {
+		id = row.id,
+		title = row.title,
+		badge = row.badge,
+		summary = row.summary,
+		ask = row.ask,
+		ask_hash = row.ask_hash,
+	}
+	if type(row.needs) == "string" and row.needs ~= "" then
+		-- Whether this device can do what the topic needs is the pad's to
+		-- judge (topics.luau); the fallback's words are for any device,
+		-- and no buttons.
+		local fb = if type(row.fallback) == "table" then row.fallback else {}
+		if type(fb.title) == "string" and fb.title ~= "" then
+			topic.title = fb.title
+		end
+		topic.summary, topic.ask = fb.summary, fb.ask
+	elseif type(row.asks) ~= "table" or #row.asks == 0 then
+		-- A topic with questions of its own has no answers of its own.
+		topic.options = row.options
+	end
+	return M.spec(topic, platform)
 end
 
 -- The categories iOS is to know, one for each topic with buttons.

@@ -201,7 +201,7 @@ func TestFindingTheUsageTrendNeverHoldsUpTheService(t *testing.T) {
 	}()
 	select {
 	case <-returned:
-	case <-time.After(30 * time.Second):
+	case <-time.After(patience):
 		t.Fatal("UseUsageTrend did not return while finding its sources was stuck")
 	}
 	select {
@@ -226,16 +226,16 @@ func TestFindingTheUsageTrendNeverHoldsUpTheService(t *testing.T) {
 		if code == 0 {
 			t.Fatal("the service did not answer")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(patience):
 		t.Fatal("the service did not answer while the trend's sources were being found")
 	}
 	close(stuck)
 	select {
 	case <-found:
-	case <-time.After(5 * time.Second):
+	case <-time.After(patience):
 		t.Fatal("the trend was never found")
 	}
-	for deadline := time.Now().Add(5 * time.Second); ; {
+	for deadline := time.Now().Add(patience); ; {
 		s.mu.Lock()
 		have := s.trend != nil
 		s.mu.Unlock()
@@ -303,7 +303,7 @@ func TestTheTrendIsWrittenWhenItChangesNotWhenAPadSyncs(t *testing.T) {
 	close(release)
 	waitFor := func(what string, l *session) {
 		t.Helper()
-		for deadline := time.Now().Add(5 * time.Second); ; {
+		for deadline := time.Now().Add(patience); ; {
 			if ready, rows := readiness(l); ready == 1 && rows == 1 {
 				return
 			}

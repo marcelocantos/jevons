@@ -40,7 +40,11 @@ function hostCall(handle, name, argsJSON) {
 }
 
 import createLuau from './luau.js'
-export async function createVM({ hostNames, host }) {
+// clockCeilingMs is how long a call may run by the clock alone (2500 on the
+// pads and here by default). A test on a machine so busy that a healthy call
+// is stretched past it sets a longer one, or JEVONS_VM_CLOCK_CEILING_MS does
+// for every VM it makes (the gate's UI steps); the pad itself sets neither.
+export async function createVM({ hostNames, host, clockCeilingMs = Number(globalThis.process?.env?.JEVONS_VM_CLOCK_CEILING_MS) || 0 }) {
   const chosen = 'wasm'
   const M = await (builds.wasm ??= createLuau({ hostCall }))
   function withStrings(strings, fn) {
@@ -70,6 +74,7 @@ export async function createVM({ hostNames, host }) {
   const handle = withStrings([encode(hostNames)], (names) => M._jv_create(names))
   if (!handle) throw new Error('could not create a Luau state')
   hosts.set(handle, host)
+  if (clockCeilingMs > 0) M._jv_set_clock_ceiling(handle, clockCeilingMs)
   let closed = false
   function live() {
     if (closed) throw new Error('Luau VM is closed')

@@ -15,6 +15,8 @@ final class AudioHost {
   MediaPlayer player;
   PadSession.Answer played;
   int playGeneration;
+  /** The current clip's lead-in (LeadIn), while it runs. */
+  android.media.AudioTrack lead;
 
   AudioHost(PadSession session) {
     this.session = session;
@@ -51,7 +53,8 @@ final class AudioHost {
           byte[] data = Media.bytes(source);
           session.main.post(() -> {
             if (generation == playGeneration && session.audioAllowed())
-              start(answer, player -> player.setDataSource(new Clip(data)));
+              start(answer, player -> player.setDataSource(new Clip(data)), n(source, "lead", 0),
+                  s(source, "playback"));
           });
         } catch (Exception problem) {
           session.main.post(() -> {
@@ -77,7 +80,7 @@ final class AudioHost {
    * this one stopped, and the clip, when it comes, is dropped. A failure to fetch it is answered
    * as {error = "direct: why"}, for the module to fall back and show why.
    */
-  void playFetched(Fetch fetch, PadSession.Answer answer) {
+  void playFetched(Fetch fetch, double lead, String playback, PadSession.Answer answer) {
     stop();
     int generation = ++playGeneration;
     played = answer;
@@ -102,8 +105,12 @@ final class AudioHost {
           answer.error(why);
           return;
         }
-        if (session.audioAllowed())
-          play(source, answer);
+        if (session.audioAllowed()) {
+          Map<String, Object> led = new LinkedHashMap<>(source);
+          led.put("lead", lead);
+          led.put("playback", playback);
+          play(led, answer);
+        }
         else
           answer.stopped();
       });
@@ -113,17 +120,36 @@ final class AudioHost {
   interface Source {
     void set(MediaPlayer player) throws IOException;
   }
-  private void start(PadSession.Answer answer, Source source) {
+  private void start(PadSession.Answer answer, Source source, double leadSeconds, String playback) {
     MediaPlayer p = new MediaPlayer();
-    p.setAudioAttributes(new AudioAttributes.Builder()
+    AudioAttributes attributes = new AudioAttributes.Builder()
             .setUsage(session.backgroundAudio() ? AudioAttributes.USAGE_VOICE_COMMUNICATION : AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_UNKNOWN)
-            .build());
-    p.setOnPreparedListener(mp -> {
-      if (mp == player && session.audioAllowed()) {
-        mp.start();
+            .build();
+    p.setAudioAttributes(attributes);
+    // The lead-in starts now, while the clip prepares; the clip starts once it has run.
+    long leadMs = LeadIn.millis(leadSeconds);
+    long due = android.os.SystemClock.uptimeMillis() + leadMs;
+    if (leadMs > 0) {
+      lead = LeadIn.start(attributes, leadMs);
+      if (lead != null)
         session.busyState.playing(true);
-      }
+    }
+    p.setOnPreparedListener(mp -> {
+      if (mp != player || !session.audioAllowed())
+        return;
+      session.busyState.playing(true);
+      Runnable go = () -> {
+        if (mp != player || !session.audioAllowed())
+          return;
+        mp.start();
+        session.playbackStarted(playback);
+      };
+      long wait = due - android.os.SystemClock.uptimeMillis();
+      if (wait > 0)
+        session.main.postDelayed(go, wait);
+      else
+        go.run();
     });
     p.setOnCompletionListener(mp -> endPlayback(mp, map("finished", true)));
     p.setOnErrorListener((mp, what, extra) -> {
@@ -138,6 +164,8 @@ final class AudioHost {
       p.release();
       player = null;
       played = null;
+      LeadIn.release(lead);
+      lead = null;
       session.busyState.playing(false);
       answer.error("the audio could not be played");
     }
@@ -146,12 +174,33 @@ final class AudioHost {
     if (mp != player)
       return;
     PadSession.Answer answer = played;
+    LeadIn.release(lead);
+    lead = null;
     player.release();
     player = null;
     played = null;
     session.busyState.playing(false);
     if (answer != null)
       answer.send(result);
+  }
+  /**
+   * host.audio_gain(level): the clip playing now is turned down to level (0..1) of its volume, or
+   * back up. It is the clip's own volume, not the device's; a clip that begins later is a new
+   * player at full volume, so nothing turned down here stays down past its clip.
+   */
+  void gain(double level) {
+    if (player == null)
+      return;
+    float g = clamp(level);
+    try {
+      player.setVolume(g, g);
+    } catch (IllegalStateException released) {
+      // The clip ended under the call.
+    }
+  }
+  /** A gain as a player takes it: 0..1, and full volume for what is not a number. */
+  static float clamp(double level) {
+    return Double.isNaN(level) ? 1f : (float) Math.max(0, Math.min(1, level));
   }
   void stop() {
     playGeneration++;

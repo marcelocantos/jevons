@@ -188,6 +188,20 @@ function M.open(ref: any, width: number, height: number, look: boolean?, see_thr
 	return true
 end
 
+-- Opens a picture an agent's reply shows (replyimages.luau), only to be
+-- seen: pic is {data (base64), width, height, small (a smaller copy already
+-- drawn, shown while data is decoded), alt}.
+function M.open_data(pic: any): boolean
+	local width, height = tonumber(pic.width) or 0, tonumber(pic.height) or 0
+	if width < 1 or height < 1 or type(pic.data) ~= "string" then
+		return false
+	end
+	at = { hash = "", width = width, height = height, look = true, data = pic.data, small = pic.small, caption = pic.alt or "" }
+	at.rect = whole()
+	view, hold, near = nil, nil, nil
+	return true
+end
+
 function M.close()
 	at, view, hold, near = nil, nil, nil, nil
 end
@@ -387,6 +401,10 @@ local function canvas(): any
 	local s, r = view.s, at.rect
 	local x, y, w, h = view.x, view.y, at.width * s, at.height * s
 	local function lay(from: Rect, query: string): any
+		if at.data then
+			-- (A reply's picture: its bytes, not the service's address.)
+			return { op = "image", x = x + from.x * s, y = y + from.y * s, w = from.w * s, h = from.h * s, fit = "stretch", data = query }
+		end
 		return { op = "image", x = x + from.x * s, y = y + from.y * s, w = from.w * s, h = from.h * s, fit = "stretch", url = url(at.hash, query) }
 	end
 	local inside: { any } = { { op = "rect", x = x, y = y, w = w, h = h, fill = "#2C2C2E" } }
@@ -398,11 +416,18 @@ local function canvas(): any
 	end
 	-- (The small copy is already here from the tile. Under a picture that can
 	-- be seen through it would show at the edges of the larger one.)
-	if not at.see_through then
-		table.insert(inside, lay(whole(), "thumb=1"))
+	if at.data then
+		if type(at.small) == "string" then
+			table.insert(inside, lay(whole(), at.small))
+		end
+		table.insert(inside, lay(whole(), at.data))
+	else
+		if not at.see_through then
+			table.insert(inside, lay(whole(), "thumb=1"))
+		end
+		table.insert(inside, lay(whole(), "area=" .. tostring(BASE_AREA)))
 	end
-	table.insert(inside, lay(whole(), "area=" .. tostring(BASE_AREA)))
-	if near and not at.see_through then
+	if near and not at.see_through and not at.data then
 		table.insert(inside, lay(near, "area=" .. tostring(NEAR_AREA) .. "&crop=" .. text_of(near)))
 	end
 	local l, t = x + r.x * s, y + r.y * s
@@ -465,6 +490,9 @@ local function canvas(): any
 	end
 	local size = rounded(r)
 	local words = tostring(size.w) .. " × " .. tostring(size.h) .. (if is_whole(size) then "" else " of " .. tostring(at.width) .. " × " .. tostring(at.height))
+	if at.caption and at.caption ~= "" then
+		words = at.caption
+	end
 	if y + h > view.h - 28 then
 		-- (Come closer, the picture lies under the words.)
 		local wide = utf8.len(words) * 8 + 24
@@ -473,7 +501,8 @@ local function canvas(): any
 	table.insert(ops, { op = "text", x = 0, y = view.h - 27, w = view.w, h = 22, text = words, color = "#E5E5EA", size = 14, align = "center", valign = "center" })
 	return {
 		type = "drawing", id = CANVAS, width = view.w, height = view.h, on_pointer = true, multi_touch = true, back_guard = guard,
-		label = if at.look then "The whole picture, with what was sent marked" else "Crop: drag the corners, the edges or the box; pinch to come closer",
+		label = if at.data then (if at.caption ~= "" then at.caption .. ". " else "") .. "Pinch to come closer"
+			elseif at.look then "The whole picture, with what was sent marked" else "Crop: drag the corners, the edges or the box; pinch to come closer",
 		ops = ops,
 	}
 end
@@ -496,7 +525,9 @@ function M.sheet(w: number, h: number, left_handed: boolean?): any?
 			background = if main then "#0A84FF" else "#2C2C2E",
 			content = { type = "text", text = title, color = "#FFFFFF", font = { size = 17, weight = if main then "bold" else "regular" }, align = "center", padding = { 12, 14 } } }
 	end
-	local row: { any } = if at.look
+	local row: { any } = if at.data
+		then { button("crop.dismiss", "Close") }
+		elseif at.look
 		then { button("crop.dismiss", "Close"), button("crop.again", "Attach again", true) }
 		else { button("crop.cancel", "Cancel"), button("crop.reset", "Reset"), button("crop.done", "Done", true) }
 	if left_handed then

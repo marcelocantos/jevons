@@ -70,6 +70,21 @@ final class Luau implements AutoCloseable {
     this.host = host;
     handle = create(functions);
   }
+  /**
+   * How long a call may run by the clock alone, whatever its CPU (2.5 s by default, the pad's). Only
+   * a test sets another, on a machine so busy that a healthy call is stretched past it.
+   */
+  void setClockCeiling(double seconds) {
+    setClockCeiling(handle, seconds);
+  }
+  /**
+   * Whether a call is limited by the clock ceiling alone, and not also by the 0.25 s of CPU one
+   * frame may take. The session sets it for a new bundle's start-up calls and while the pad is
+   * not on screen (PadSession.load, PadSession.lifecycle): vm.cpp, run, says why.
+   */
+  void setUnhurried(boolean on) {
+    setUnhurried(handle, on);
+  }
   private Object hostCall(String name, Object[] args) {
     audio.remember(args);
     UiTiming t = timing;
@@ -148,5 +163,7 @@ final class Luau implements AutoCloseable {
   private native boolean defines(long handle, String name);
   private native Object invoke(long handle, int ref, Object[] args);
   private native void release(long handle, int ref);
+  private native void setClockCeiling(long handle, double seconds);
+  private native void setUnhurried(long handle, boolean on);
   private native void destroy(long handle);
 }

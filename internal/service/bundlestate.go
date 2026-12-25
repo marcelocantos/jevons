@@ -73,6 +73,17 @@ func (l *session) publishServedBundle(hash string, at int64) error {
 		WHERE served_bundle.hash<>excluded.hash`, hash, at)
 }
 
+// publishPadDevice is the id and name this device is paired as, in its own
+// chat database, so the pad can say it without keeping it (pad_device).
+func (l *session) publishPadDevice() error {
+	if l.chat == nil || l.user == nil || l.user.dev.ID == "" {
+		return nil
+	}
+	return l.chat.db.Exec(`INSERT INTO pad_device(pk,id,name) VALUES(1,?,?)
+		ON CONFLICT(pk) DO UPDATE SET id=excluded.id, name=excluded.name
+		WHERE pad_device.id<>excluded.id OR pad_device.name<>excluded.name`, l.user.dev.ID, l.user.dev.Name)
+}
+
 func (l *session) bundleAccount() bundleAccount {
 	var a bundleAccount
 	if l.chat != nil {
@@ -149,7 +160,8 @@ func (a *bundleAccount) decode(running, gap string, written int64) {
 		}
 	case "refused", "timeout":
 		switch g.Stage {
-		case "load", "init", "restore", "view":
+		// "frame" is the warm view after the first (Android PadSession.load).
+		case "load", "init", "restore", "view", "frame":
 		default:
 			return
 		}

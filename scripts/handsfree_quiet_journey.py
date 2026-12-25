@@ -121,6 +121,25 @@ def groups(long):
     }
 
 
+def pad_voice_log(folder):
+    """What the voice module logged on an Android device, oldest first: for a failure's report."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("send", ROOT / "scripts" / "android_send_journey.py")
+    send = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(send)
+    send.base.adb_serial = base.adb_serial
+    out = []
+    for (line,) in send.query(send.pull_bytes(send.DEVICE_DB, Path(folder) / "device"), "SELECT line FROM pad_log ORDER BY pk"):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        summary = str(entry.get("summary") or entry.get("message") or "")
+        if summary.startswith(("voice:", "turn:", "hands-free")) or entry.get("kind") in ("client.voice", "client.turn"):
+            out.append(f"{entry.get('at') or entry.get('time') or ''} {summary} {json.dumps(entry.get('detail') or {})}")
+    return "\n".join(out)
+
+
 class Android:
     name = "android"
 
@@ -382,6 +401,8 @@ def main():
                 print(f"FAIL {device.name} {name}: {problem}", flush=True)
                 device.shot(Path(args.shots or folder.parent, f"{device.name}-handsfree-failure.png"))
                 print((run.home.parent / "lab.err").read_text()[-1500:], flush=True)
+                if device.name == "android":
+                    print("  pad log:\n" + pad_voice_log(run.home.parent)[-6000:], flush=True)
             finally:
                 run.stop()
         print("\n".join("  host log: " + line[-150:] for line in device.log().splitlines() if "hands-free" in line)[:4000], flush=True)

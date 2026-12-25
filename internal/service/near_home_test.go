@@ -80,7 +80,7 @@ func armNearHome(t *testing.T, s *Server, f *nearHomeSender, device string, i in
 	if device != "fold" {
 		return
 	}
-	deadline := time.After(5 * time.Second)
+	deadline := time.After(patience)
 	for {
 		f.mu.Lock()
 		asked := f.checks > before
@@ -108,7 +108,7 @@ func endNearHome(t *testing.T, s *Server, f *nearHomeSender, device string, i in
 	if note.Send != nil && note.Send.FinishedAt == 0 {
 		select {
 		case <-f.done:
-		case <-time.After(5 * time.Second):
+		case <-time.After(patience):
 			t.Fatal("the send did not finish")
 		}
 		note = s.location.nearHomeSnapshot()[nearID(i)]
@@ -273,7 +273,7 @@ func TestNearHomeWarnsAtArming(t *testing.T) {
 	f.ready = `{"refused":"no_policy"}`
 	now := time.Now()
 	armNearHome(t, s, f, "fold", 1, now)
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(patience)
 	for s.location.nearHomeSnapshot()[nearID(1)].Warning == "" {
 		if time.Now().After(deadline) {
 			t.Fatal("no warning")

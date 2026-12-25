@@ -4,16 +4,13 @@
 package service
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/marcelocantos/jevons/internal/conversation"
 	"github.com/marcelocantos/jevons/internal/voice"
@@ -57,7 +54,40 @@ func t3Refused(err error) (bool, string) {
 	case e.Status == 0, e.Status/100 == 5, e.Status == 404, e.Status == 408, e.Status == 429:
 		return false, ""
 	}
-	return true, "T3 declined this message. Check the conversation before sending again."
+	what := e.Code
+	switch {
+	case e.Status == 413:
+		return true, "T3 says this message is too long. Shorten it and send it again."
+	case what == "" && e.Status/100 != 2 && e.Status != 0:
+		what = fmt.Sprintf("HTTP %d", e.Status)
+	}
+	if what != "" {
+		what = " (" + what + ")"
+	}
+	return true, "T3 declined this message" + what + ". Check the conversation before sending again."
+}
+
+// waitingWhy says, for the owner, why T3 has not taken a send that is
+// worth trying again. Like sendErrClass it never carries what was sent.
+func waitingWhy(err error) string {
+	var e *conversation.Error
+	switch {
+	case err == nil:
+		return ""
+	case !errors.As(err, &e):
+		return "T3 gave no receipt for it"
+	case e.Status == 0 && e.Kind == "timeout":
+		return "T3 didn't answer in time"
+	case e.Status == 0:
+		return "T3 can't be reached"
+	case e.Status == 404:
+		return "T3 couldn't find the conversation"
+	case e.Status == 429:
+		return "T3 is too busy"
+	case e.Status/100 == 2:
+		return "T3 answered in a way the Mac couldn't read"
+	}
+	return fmt.Sprintf("T3 failed on it (HTTP %d)", e.Status)
 }
 
 // sendErrClass names how a call to T3 failed, for the log: the kind of
@@ -131,127 +161,84 @@ func (l *session) withT3(call func(*conversation.Client)) {
 	call(client)
 }
 
+// requestable is whether a pad may still ask for this by a request row
+// (exchange.luau): the relayed clips of hosted speech, which wait for sqlpipe
+// to carry a value that large, and the picture upload, crop and discard,
+// which wait for the same. Everything else a pad says is a row of its own:
+// a message, an answer or an edit (owner_message), a voice choice
+// (setting), what it wants said (speech_wish) and how its own fetch went
+// (speech_fetch).
+func requestable(method, path string) bool {
+	path, _, _ = strings.Cut(path, "?")
+	switch method + " " + path {
+	case "POST /v1/speech", "POST /v1/speech/sample",
+		"POST /v1/thread/attachment", "POST /v1/thread/attachment/crop", "POST /v1/thread/attachment/discard":
+		return true
+	}
+	return false
+}
+
 func (l *session) perform(a action) (int, any, error) {
 	p := l.user
 	s := p.service
-	cfg := s.config
+	thread := s.config.Thread
 	b := a.Body
 	path, _, _ := strings.Cut(a.Path, "?")
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	google := voice.Google{}
-	chosen, _ := l.voice["voice"].(string)
-	if chosen == "" {
-		chosen = google.DefaultVoice()
-	}
 	switch a.Method + " " + path {
-	case "GET /v1/recognition/status":
-		return 200, s.withRecognitionLists(s.recognitionStatus()), nil
-	case "GET /v1/speech/status", "POST /v1/speech/voice":
-		if cfg.Speech == "" || cfg.MonthlyCharacters <= 0 {
-			return 200, record{"available": false, "reason": "Hosted speech is not configured"}, nil
-		}
-		if a.Method == "POST" {
-			if !google.VoiceValid(b.Voice) {
-				return 400, "Choose a voice from the list.", nil
-			}
-			chosen = b.Voice
-			if err := l.changeVoice("voice", chosen, false, b.At); err != nil {
-				return 500, nil, err
-			}
-
-		}
-		return 200, record{"available": true, "name": google.VoiceLabel(chosen), "provider": google.Name(), "voice": chosen}, nil
-	case "GET /v1/speech/voices":
-		var voices []record
-		for _, v := range google.Voices() {
-			voices = append(voices, record{"id": v, "name": google.VoiceLabel(v)})
-		}
-		return 200, record{"voices": voices}, nil
-	case "POST /v1/speech/words", "POST /v1/speech", "POST /v1/speech/sample":
-		var words string
-		if path == "/v1/speech/sample" {
-			words = voice.SampleText
-			chosen = b.Voice
-		} else {
-			if b.Thread != cfg.Thread {
-				return 409, "The conversation changed.", nil
-			}
-			words = l.spokenWords(b.Thread, b.Message, cfg.Thread)
-		}
+	case "POST /v1/speech", "POST /v1/speech/sample":
+		sample := path == "/v1/speech/sample"
+		words, chosen := l.speechRequest(&credentialRequest{
+			Thread: b.Thread, Message: b.Message, Sample: sample, Voice: b.Voice,
+		}, thread)
 		if words == "" {
 			return 422, "No spoken paragraph.", nil
 		}
-		if path == "/v1/speech/words" {
-			return 200, record{"text": words}, nil
-		}
-		// Words a direct grant just counted (its fetch failed and the
-		// device fell back here) are not counted again.
-		// One answer to the pad for every cause; the cause is logged
-		// (2026-12-18: which voice spoke, and why not the hosted one).
+		// A failure with no state for the owner to know of has one answer,
+		// logged with its cause (2026-12-18: which voice spoke, and why not
+		// the hosted one); a state the owner needs (Google's per-minute
+		// limit, the month's budget) is answered as {reason}, the owner's
+		// sentence, which the pad shows (voice.luau).
 		switch {
-		case cfg.Speech == "":
+		case !s.speechConfigured():
 			log.Printf("speech: device %s refused: not configured", p.dev.ID)
 			return 503, "Hosted speech is unavailable.", nil
 		case !google.VoiceValid(chosen):
 			log.Printf("speech: device %s invalid voice", p.dev.ID)
 			return 503, "Hosted speech is unavailable.", nil
-		case !(s.grants.counted(p.dev.ID, chosen, words) || s.reserve(0, utf8.RuneCountInString(words))):
-			log.Printf("speech: device %s refused: the allowance is used up", p.dev.ID)
-			return 503, "Hosted speech is unavailable.", nil
 		}
-		var clip bytes.Buffer
-		if err := google.Synthesize(ctx, &voice.Request{Key: cfg.Speech, Voice: chosen, Text: words}, &clip); err != nil {
-			log.Printf("speech: device %s relayed clip failed: %s", p.dev.ID, voice.ErrorKind(err))
-			return 503, "Hosted speech is unavailable.", nil
-		}
-		return 200, record{"data": base64.StdEncoding.EncodeToString(clip.Bytes()), "mime": google.Mime()}, nil
-	case "POST /v1/voice/settings":
-		switch b.Setting {
-		case "source", "recognition", "fallback", "cue", "pause", "quiet_limit":
-		default:
-			return 400, "Unknown setting.", nil
-		}
-		if err := l.changeVoice(b.Setting, b.Value, b.Adopt, b.At); err != nil {
-			return 500, nil, err
-		}
-		return 200, record{"voice": l.voice}, nil
-	case "GET /v1/topics":
-		// The previous bundle reconciles this same value over either API.
-		var selected string
-		for row := range l.chat.db.Rows("SELECT topic_id FROM topic_selections WHERE pk=1") {
-			if err := row.Err(); err != nil {
-				return 500, nil, err
-			}
-			selected = row.Text(0)
-		}
-		return 200, record{"configured": true, "version": fmt.Sprint(l.version), "topics": l.topics, "device": p.dev.ID, "selected": selected}, nil
-	case "POST /v1/topics/answer":
-		if err := l.loadTopics(); err != nil {
-			return 500, nil, err
-		}
-		return l.answer(a, true)
-	case "POST /v1/topics/select", "POST /v1/topics/deselect", "POST /v1/topics/snooze", "POST /v1/topics/wake":
-		return l.legacyTopic(a)
+		return s.relaySpeech(ctx, p.dev.ID, chosen, words, b.Grant, !sample)
 	case "POST /v1/thread/send", "POST /v1/thread/edit":
+		if !s.padThreadAllowed(b.Thread, a.binding) {
+			log.Printf("device %s refused conversation %s: no live binding", p.dev.ID, digest(b.Thread))
+			return 409, specialistUnavailable, nil
+		}
+		if b.Thread != thread && (b.Topic.ID != "" || path != "/v1/thread/send") {
+			return 409, "This action belongs to the Overseer conversation.", nil
+		}
 		if b.Topic.ID != "" && len(b.Text) > maxMessageBytes {
 			return 422, answerTooLong, nil
 		}
 		if len(b.Attachments) > 0 && (path != "/v1/thread/send" || b.Topic.ID != "") {
 			return 422, "An image cannot be sent with this.", nil
 		}
-		if b.Thread != cfg.Thread || b.Key == "" || len(b.Key) > 128 || len(b.Text) > maxMessageBytes ||
+		if b.Key == "" || len(b.Key) > 128 || len(b.Text) > maxMessageBytes ||
 			(strings.TrimSpace(b.Text) == "" && len(b.Attachments) == 0) {
 			return 409, "Check the message and conversation.", nil
 		}
 		if len(b.Attachments) > 0 {
+			if b.Thread != thread {
+				return 422, "Send images to this specialist in T3 Code.", nil
+			}
 			return l.sendPictures(a)
 		}
 		if path == "/v1/thread/send" && b.Topic.ID != "" {
 			if err := l.loadTopics(); err != nil {
 				return 422, "Cannot read the question. Reopen the card and try again.", nil
 			}
-			return l.answer(a, false)
+			return l.answer(a)
 		}
 		key := digest(p.dev.ID + "\x00" + b.Key)
 		s.history.RLock()
@@ -263,6 +250,29 @@ func (l *session) perform(a action) (int, any, error) {
 			}
 			return 200, record{"message_id": r.ID}, nil
 		}
+		if wait, ok := l.sendRetry[key]; ok && time.Now().Before(wait.at) {
+			return statusNotYet, nil, nil
+		}
+		if path == "/v1/thread/edit" && b.Of != "" {
+			var done bool
+			var err error
+			l.withT3(func(client *conversation.Client) {
+				done, err = s.editQueued(ctx, client, b.Of, b.Was, b.Text)
+			})
+			if err != nil {
+				if l.sendRetry == nil {
+					l.sendRetry = map[string]sendRetry{}
+				}
+				l.sendRetry[key] = l.sendRetry[key].after()
+				log.Printf("device %s edit %s not settled yet: %s", p.dev.ID, digest(b.Key), sendErrClass(err))
+				return statusNotYet, nil, nil
+			}
+			if done {
+				delete(l.sendRetry, key)
+				log.Printf("device %s edit %s changed the queued message", p.dev.ID, digest(b.Key))
+				return 200, record{"message_id": b.Of, "delivery": "edited"}, nil
+			}
+		}
 		marker := headerMarker(b.Spoken, b.Speaker)
 		about, aboutName := b.About.ID, b.About.Name
 		if about != "" && cardName(aboutName) == "" {
@@ -271,7 +281,7 @@ func (l *session) perform(a action) (int, any, error) {
 		if about != "" && !validID(about) {
 			log.Printf("device %s invalid card id", p.dev.ID)
 		}
-		body := padMessage(marker, p.dev.Name, about, aboutName, b.Text)
+		body := padMessageWith(marker, p.dev.Name, about, aboutName, b.Text, messageRef(p.dev.ID, b.Key), s.drawingTags(b.Key, about))
 		if path == "/v1/thread/edit" {
 			found := false
 			// The edit note names the earlier message by its T3 id as well
@@ -287,6 +297,16 @@ func (l *session) perform(a action) (int, any, error) {
 				}
 			}
 			if !found {
+				// Its turn has only just begun, or it is still queued: the
+				// thread's page does not list it yet, the service's own
+				// words do.
+				refs, err := s.sentAs(b.Of)
+				if err != nil {
+					return 500, nil, err
+				}
+				found = len(refs) > 0
+			}
+			if !found {
 				return 409, "Check the original message before editing.", nil
 			}
 			others, position := recentOwnerWords(l.messages, b.Of)
@@ -294,9 +314,6 @@ func (l *session) perform(a action) (int, any, error) {
 				return 422, "This message cannot be edited yet. Try again in a moment.", nil
 			}
 			body = withMachineLine(markEdit(editNote(cardName(p.dev.Name), b.Was, b.Text, position, others), b.Speaker), "message", edited)
-		}
-		if wait, ok := l.sendRetry[key]; ok && time.Now().Before(wait.at) {
-			return statusNotYet, nil, nil
 		}
 		if b.Speaker == nil {
 			// Said once a try, not once a message: the owner cannot see it, and
@@ -316,13 +333,27 @@ func (l *session) perform(a action) (int, any, error) {
 		// nothing said how long the send itself took).
 		sendStart := time.Now()
 		l.withT3(func(client *conversation.Client) {
-			result, err = client.Send(ctx, cfg.Thread, requestID, body)
+			if b.Thread == thread {
+				result, err = client.Send(ctx, thread, requestID, body)
+				return
+			}
+			result, err = client.SendChecked(ctx, b.Thread, requestID, body, func() bool {
+				return s.padThreadAllowed(b.Thread, a.binding)
+			})
 		})
 		elapsed := time.Since(sendStart).Milliseconds()
 		prior := l.sendRetry[key]
+		if errors.Is(err, conversation.ErrThreadUnavailable) {
+			log.Printf("device %s refused conversation %s: binding changed before send", p.dev.ID, digest(b.Thread))
+			return 409, specialistUnavailable, nil
+		}
 		refused, why := t3Refused(err)
 		s.t3.observe(err == nil || refused, sendErrClass(err), time.Now())
 		if err != nil {
+			if b.Thread != thread && !refused {
+				log.Printf("device %s specialist submission %s unconfirmed (%s)", p.dev.ID, digest(b.Key), sendErrClass(err))
+				return 422, unconfirmedMessage, nil
+			}
 			if refused {
 				log.Printf("device %s submission %s refused (%s) after %d tries elapsed=%dms", p.dev.ID, digest(b.Key), sendErrClass(err), prior.tries+1, elapsed)
 				delete(l.sendRetry, key)
@@ -340,7 +371,7 @@ func (l *session) perform(a action) (int, any, error) {
 				log.Printf("device %s submission %s not taken yet: try %d since %s, %s elapsed=%dms",
 					p.dev.ID, digest(b.Key), next.tries, next.since.Format(time.TimeOnly), sendErrClass(err), elapsed)
 			}
-			return statusNotYet, nil, nil
+			return statusNotYet, waitingWhy(err), nil
 		}
 		if prior.tries > 0 {
 			log.Printf("device %s submission %s landed after %d tries in %s elapsed=%dms",

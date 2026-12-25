@@ -1,0 +1,122 @@
+[
+ [
+  "All is well.",
+  "All is well."
+ ],
+ [
+  "All is well.\n\nDetail here",
+  "All is well."
+ ],
+ [
+  "Sent. Run this on the Mac:\n\n```sh\nmake build\nuv run x.py\n```\n\nReplies go to owner@example.com.",
+  "Sent. Run this on the Mac:"
+ ],
+ [
+  "```\nx := 1\n```",
+  "The commands are on the screen."
+ ],
+ [
+  "```sh\nmake gate\n```\n\nThat runs the checks.",
+  "The commands are on the screen."
+ ],
+ [
+  "A.\n```\na\n```\nB.",
+  "A."
+ ],
+ [
+  "Unclosed:\n```\nrm -rf x\n\nmore code",
+  "Unclosed:"
+ ],
+ [
+  "## Findings\n\n- one",
+  "Findings"
+ ],
+ [
+  "Verdict\n=======\n\nIt works.",
+  "Verdict"
+ ],
+ [
+  "- **one** thing\n- two `make gate`\n  continued\n1. three\n\nAfter.",
+  "one thing. two make gate continued. three"
+ ],
+ [
+  "- [x] done\n- [ ] not yet",
+  "done. not yet"
+ ],
+ [
+  "| a | b |\n|---|:-:|\n| 1 | 2 |\n\nAfter.",
+  "a, b. 1, 2"
+ ],
+ [
+  "> quoted\n> words\n\n---\n\nEnd",
+  "quoted words"
+ ],
+ [
+  "See [the guide](https://example.com/x) and https://example.com/y now.",
+  "See the guide and a link now."
+ ],
+ [
+  "The password is velvet sunset; key `sk-123`.",
+  "The password is velvet sunset; key sk-123."
+ ],
+ [
+  "🎯T148 is in progress.\nOne build remains.\n\nMore.",
+  "target T148 is in progress. One build remains."
+ ],
+ [
+  "**Landed**: `chat.luau` talks, see [the diff](https://x.test/d).\n\n## Evidence\n- one",
+  "Landed: chat.luau talks, see the diff."
+ ],
+ [
+  "Three things changed:\n- one\n- two",
+  "Three things changed:"
+ ],
+ [
+  "The answer.\n## Detail\nMore.",
+  "The answer."
+ ],
+ [
+  "\n\n  The answer, after blank lines.\n\nMore.",
+  "The answer, after blank lines."
+ ],
+ [
+  "<details>hidden</details>",
+  "hidden"
+ ],
+ [
+  "It is 3 - 2 = 1, not a list.",
+  "It is 3 - 2 = 1, not a list."
+ ],
+ [
+  "A · B is fine.",
+  "A · B is fine."
+ ],
+ [
+  "·",
+  ""
+ ],
+ [
+  " ·\n",
+  ""
+ ],
+ [
+  "",
+  ""
+ ],
+ [
+  "  \n\n",
+  ""
+ ],
+ [
+  "Ask the [[Battery expert]] about it.",
+  "Ask the Battery expert about it."
+ ],
+ [
+  "See [[topic/spec-battery|the expert]] and [[settings/voice]], or [the card](jevons:topic/x).",
+  "See the expert and settings/voice, or the card."
+ ],
+ [
+  "In shell, [[ -f x ]] tests a file, and [[|x]] is nothing.",
+  "In shell, [[ -f x ]] tests a file, and [[|x]] is nothing."
+ ]
+]

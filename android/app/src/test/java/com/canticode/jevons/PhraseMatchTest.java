@@ -65,6 +65,51 @@ public class PhraseMatchTest {
     assertNull(PhraseMatch.match(phrases, "hey", false));
   }
 
+  /** "Jevons, mic off" as the module registers it: one phrase a heard form (wake_words.json). */
+  private static List<PhraseMatch.Phrase> micOff(Map<String, Object> table, boolean withWake) {
+    java.util.ArrayList<Object> specs = new java.util.ArrayList<>();
+    if (withWake)
+      specs.add(map("id", "wake", "like", table.get("pattern"), "more", true, "within", true, "anywhere", true));
+    for (Object like : list(table.get("mic_off_like")))
+      specs.add(map("id", "mic_off", "like", like, "more", true, "within", true, "anywhere", true, "busy", true,
+          "stay", true));
+    return PhraseMatch.parse(specs);
+  }
+
+  @Test
+  public void micOffIsHeardWhereverItFallsAndOnlyAfterTheName() throws Exception {
+    Map<String, Object> table = table();
+    List<PhraseMatch.Phrase> all = micOff(table, true);
+    for (Object said : list(table.get("mic_off"))) {
+      PhraseMatch.Hit hit = PhraseMatch.first(all, str(said), false);
+      // ("Hey Jevons, mic off" is the wake, by the host's earliest rule: the module reads its text.)
+      assertNotNull(str(said), hit);
+      assertNotNull(str(said), PhraseMatch.first(PhraseMatch.busy(all), str(said), false));
+    }
+    for (Object said : list(table.get("not_mic_off"))) {
+      PhraseMatch.Hit hit = PhraseMatch.first(PhraseMatch.busy(all), str(said), false);
+      assertNull(str(said), hit);
+    }
+  }
+
+  @Test
+  public void whileTheAppListensOnlyTheBusyPhrasesAreHeardAndTheyStayWhereTheAppIs() throws Exception {
+    List<PhraseMatch.Phrase> all = micOff(table(), true);
+    List<PhraseMatch.Phrase> busy = PhraseMatch.busy(all);
+    assertFalse(busy.isEmpty());
+    for (PhraseMatch.Phrase p : busy) {
+      assertEquals("mic_off", p.id);
+      assertTrue(p.stay);
+      assertTrue(p.firstSpelling().busy);
+    }
+    assertNull("the wake phrase is not heard in the app's own dictation",
+        PhraseMatch.first(busy, "and then hey jevons what's on", false));
+    assertEquals("mic_off", PhraseMatch.first(busy, "and then Jevons might off", false).id);
+    assertFalse(PhraseMatch.named(all, "wake").busy);
+    assertTrue(PhraseMatch.named(all, "mic_off").stay);
+    assertTrue(PhraseMatch.busy(phrases).isEmpty());
+  }
+
   /** The table both matchers answer to: the lab devices' spellings wake, other names do not. */
   private static Map<String, Object> table() throws Exception {
     // (Files.readString is not on the classpath the Android tests compile against.)

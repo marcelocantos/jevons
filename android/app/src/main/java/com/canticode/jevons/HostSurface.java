@@ -73,6 +73,7 @@ final class HostSurface {
       "next_frame", "key_events", "hover", "scroll", "measure", "pointer", "bluetooth",
       "facts_callback", "wake_lock", "phrases", "rehear"};
   static final String PERMISSION_PREFIX = "android.permission.";
+  /** Where earlier builds kept "the owner has been asked" (AskedFlags takes it up once). */
   static final String ASKED = "permission.asked.";
   static final String GRANTED = "granted", DENIED = "denied", BLOCKED = "blocked",
                       UNDECLARED = "undeclared";
@@ -381,6 +382,8 @@ final class HostSurface {
   void observePointer(MotionEvent event, View root) {
     if (event == null)
       return;
+    // Whether another app's window covers this touch, for the button click it may make (StepUp.touched).
+    StepUp.touched(event);
     int action = event.getActionMasked();
     int index = event.getActionIndex();
     int pointerId = event.getPointerId(index);
@@ -659,6 +662,11 @@ final class HostSurface {
     sheetId = id == null ? "" : id;
     if (watching.contains("back"))
       sheetBack(true);
+  }
+  /** A window's sheet is going: only its own record is cleared, never a newer window's sheet. */
+  void sheetGone(Dialog gone) {
+    if (sheet == gone)
+      sheet(null, "");
   }
   @SuppressWarnings("deprecation")
   private void sheetBack(boolean on) {
@@ -1049,7 +1057,7 @@ final class HostSurface {
       return UNDECLARED;
     if (holds(name))
       return GRANTED;
-    boolean asked = session.preferences.getBoolean(ASKED + name, false);
+    boolean asked = session.asked.asked(name, ASKED + name);
     return asked && activity != null && !activity.shouldShowRequestPermissionRationale(name)
         ? BLOCKED
         : DENIED;
@@ -1062,7 +1070,7 @@ final class HostSurface {
       answer.send(map("state", state));
       return state;
     }
-    session.preferences.edit().putBoolean(ASKED + name, true).apply();
+    session.asked.mark(name);
     session.main.post(()
         -> session.requests.permissions(requestSet(name),
             granted -> answer.send(map("state", permissionState(name)))));
@@ -1104,6 +1112,23 @@ final class HostSurface {
     }
     for (Object category : list(t.get("categories")))
       intent.addCategory(str(category));
+    // What a launcher sends for a package (MAIN, LAUNCHER, no activity named) is aimed at that
+    // package's launcher activity. Left as it is it finds nothing: Android resolves an intent
+    // that names no activity only against filters with the DEFAULT category, which a launcher
+    // activity's filter does not have (seen on a lab S24, 2026-12-25: an installed game was
+    // "not installed").
+    boolean startsApp =
+        Intent.ACTION_MAIN.equals(intent.getAction()) && intent.hasCategory(Intent.CATEGORY_LAUNCHER);
+    if (startsApp && intent.getComponent() == null && intent.getPackage() != null) {
+      Intent launcher = context.getPackageManager().getLaunchIntentForPackage(intent.getPackage());
+      if (launcher != null)
+        intent.setComponent(launcher.getComponent());
+    }
+    // The app that is started can ask who started it (Activity.getReferrer). Android leaves that
+    // empty when package visibility hides this app from that one (seen on a lab S24, 2026-12-25),
+    // so this app names itself; getReferrer reads this extra first.
+    if (startsApp)
+      intent.putExtra(Intent.EXTRA_REFERRER_NAME, "android-app://" + context.getPackageName());
     Map<Integer, String> flagNames = AudioSession.names(Intent.class, "FLAG_");
     for (Object flag : list(t.get("flags"))) {
       Integer value = AudioSession.value(flagNames, flag);
@@ -1133,6 +1158,12 @@ final class HostSurface {
   }
   /** host.open(target, cb?): cb({ok = true}), for_result {result_code, intent}, or {error}. */
   void open(Object target, PadSession.Answer answer) {
+    // Nothing is opened over an approval's screen, before its prompt or under it: what the
+    // fingerprint approves stays what is in front (StepUp.showing).
+    if (StepUp.showing()) {
+      answer.error(StepUp.APPROVING);
+      return;
+    }
     Intent intent;
     try {
       intent = intent(target);
@@ -1428,7 +1459,7 @@ final class HostSurface {
         return null;
       case "logs": {
         Map<String, Object> options = obj(a);
-        return HostLog.read((long) n(options, "since", 0), (int) n(options, "limit", 200));
+        return session.device.hostLines((long) n(options, "since", 0), (int) n(options, "limit", 200));
       }
       case "next_frame": {
         if (!(a instanceof Luau.Fn))

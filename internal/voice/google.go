@@ -10,7 +10,10 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // Google is Google Cloud Text-to-Speech with its Chirp 3 HD voices, over
@@ -30,10 +33,6 @@ const (
 	// googleDefaultVoice is an Australian male Chirp 3 HD voice; the
 	// full lists of en-AU and en-GB voices are googleVoices.
 	googleDefaultVoice = "en-AU-Chirp3-HD-Charon"
-	// googleMonthlyChars keeps a month under Chirp 3 HD's free million
-	// characters, with a margin for the daemon's count differing from
-	// Google's.
-	googleMonthlyChars = 900000
 	// googleMaxResponse bounds the answer read back: audio of at most
 	// maxClipBytes, as base64.
 	googleMaxResponse = maxClipBytes*4/3 + 1024
@@ -41,9 +40,7 @@ const (
 	maxErrorBody = 2048
 )
 
-func (Google) ID() string           { return "google" }
 func (Google) Name() string         { return "Google" }
-func (Google) KeyURL() string       { return "https://console.cloud.google.com/apis/credentials" }
 func (Google) Mime() string         { return "audio/mpeg" }
 func (Google) DefaultVoice() string { return googleDefaultVoice }
 
@@ -54,15 +51,6 @@ func (Google) VoiceValid(voice string) bool {
 		}
 	}
 	return false
-}
-
-// GoogleVoiceNames are the style names offered, the same in en-AU and en-GB.
-func GoogleVoiceNames() []string {
-	names := make([]string, len(googleChirpVoices))
-	for i, v := range googleChirpVoices {
-		names[i] = v.Name
-	}
-	return names
 }
 
 // VoiceLabel is the style's name: "Charon" for en-AU-Chirp3-HD-Charon.
@@ -145,8 +133,10 @@ func (g Google) Synthesize(ctx context.Context, req *Request, w io.Writer) error
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, maxErrorBody))
-		return refused("Google", res.StatusCode)
+		body, _ := io.ReadAll(io.LimitReader(res.Body, maxErrorBody))
+		err := refused("Google", res.StatusCode)
+		err.(*DeclinedError).Why, err.(*DeclinedError).RetryAfter = googleLimit(res.Header, body)
+		return err
 	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, googleMaxResponse))
 	if err != nil {
@@ -164,6 +154,56 @@ func (g Google) Synthesize(ctx context.Context, req *Request, w io.Writer) error
 	}
 	_, err = w.Write(audio)
 	return err
+}
+
+// token is what a provider's name for a limit may look like to be kept: a
+// short run of the characters such names are made of.
+var token = regexp.MustCompile(`^[A-Za-z0-9_./-]{1,80}$`)
+
+// maxRetryAfter bounds how long a provider's own request to wait is taken
+// at its word: a hint is never a sentence.
+const maxRetryAfter = time.Hour
+
+// googleLimit is which limit a refusal named and how long it asked to be
+// left alone, from its headers and its error body (google.rpc.Status:
+// error.status, ErrorInfo.reason and metadata quota_limit / quota_metric,
+// RetryInfo.retryDelay). Only tokens of the kind quota names are made of
+// are kept, so no project, key or sentence of Google's reaches a log.
+func googleLimit(h http.Header, body []byte) (string, time.Duration) {
+	var out struct {
+		Error struct {
+			Status  string `json:"status"`
+			Details []struct {
+				Reason     string            `json:"reason"`
+				Metadata   map[string]string `json:"metadata"`
+				RetryDelay string            `json:"retryDelay"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(body, &out)
+	var parts []string
+	keep := func(label, v string) {
+		if token.MatchString(v) {
+			if label != "" {
+				v = label + "=" + v
+			}
+			parts = append(parts, v)
+		}
+	}
+	keep("", out.Error.Status)
+	var wait time.Duration
+	if secs, err := strconv.Atoi(strings.TrimSpace(h.Get("Retry-After"))); err == nil && secs > 0 {
+		wait = time.Duration(secs) * time.Second
+	}
+	for _, d := range out.Error.Details {
+		keep("", d.Reason)
+		keep("limit", d.Metadata["quota_limit"])
+		keep("metric", d.Metadata["quota_metric"])
+		if delay, err := time.ParseDuration(d.RetryDelay); err == nil && delay > wait {
+			wait = delay
+		}
+	}
+	return strings.Join(parts, " "), min(wait, maxRetryAfter)
 }
 
 func (Google) Voices() []string { return append([]string(nil), googleVoices...) }

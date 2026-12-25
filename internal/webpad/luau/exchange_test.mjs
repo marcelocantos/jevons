@@ -28,7 +28,7 @@ return {
   answers = function() return answers end,
   flush = ex.flush,
 }`}, 'probe')
-vm.call('submit','POST','/v1/thread/send')
+vm.call('submit','POST','/v1/thread/attachment')
 assert.equal(pending.get('request/req-1').body.text,'sample')
 acks = [{id:'req-1',status:200,result:'{"message_id":"sent"}'}]
 vm.call('flush')
@@ -36,7 +36,7 @@ vm.call('flush')
 assert.equal(pending.size,0)
 assert.deepEqual(vm.call('answers'),[{ok:true,result:{message_id:'sent'},status:200}])
 refused = true
-vm.call('submit','POST','/v1/thread/send')
+vm.call('submit','POST','/v1/thread/attachment')
 vm.call('flush')
 assert.equal(vm.call('answers')[1].status,403)
 assert.equal(pending.size,0)

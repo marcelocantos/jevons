@@ -4,6 +4,7 @@
 package service
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -23,7 +24,7 @@ func TestSpokenWordsSayWhyThereAreNone(t *testing.T) {
 		{"ok", "t", "All is well.", ""},
 		{"live", "t", "", "still being written"},
 		{"cut", "t", "", "truncated by T3"},
-		{"code", "t", voice.OnScreen, "nothing in its first paragraph may be said"},
+		{"code", "t", voice.CommandsOnScreen, ""},
 		{"gone", "t", "", "not among the 4 messages served"},
 		{"ok", "other", "", "another conversation"},
 	} {
@@ -37,32 +38,29 @@ func TestSpokenWordsSayWhyThereAreNone(t *testing.T) {
 	}
 }
 
-// A refused reply is announced by the fixed sentence, whatever it holds:
-// the same words for every refusal, never "Amended:", nothing of the reply.
-// It is announced once: asked again with the same text (a retry, the relay)
-// it is, amended into another refused text it is not, and amended into one
-// that may be said, that is said.
-func TestRefusedReplyIsAnnouncedOnce(t *testing.T) {
+// Every reply that is shown is said, whatever it holds, again in its new
+// words when it is amended (the owner, 2026-12-22: "No filter, please.");
+// a hidden reply and one still being written are not.
+func TestEveryShownReplyIsSaid(t *testing.T) {
 	m := record{"from": "agent", "id": "r"}
 	l := &session{messages: []record{m}}
 	say := func(text string, edited bool) string {
 		m["text"], m["edited"] = text, edited
 		return l.spokenWords("t", "r", "t")
 	}
-	for _, text := range []string{"The password is velvet sunset.", "- one", "# Head", "Enter 492817 now.", "| a |", "```\nx\n```", "<b>x</b>"} {
-		for _, edited := range []bool{false, true} {
-			l.onScreen = nil
-			if got := say(text, edited); got != "My reply is on the screen." {
-				t.Errorf("%q (edited %v) is said as %q", text, edited, got)
-			}
-		}
-	}
-	l.onScreen = nil
-	for i, c := range []struct{ text, want string }{
-		{"- one", voice.OnScreen}, {"- one", voice.OnScreen}, {"- two", ""}, {"- one", voice.OnScreen}, {"All is well.", "All is well."},
+	for _, c := range []struct{ text, want string }{
+		{"The password is velvet sunset.", "The password is velvet sunset."},
+		{"- one", "one"},
+		{"# Head", "Head"},
+		{"Enter 492817 now.", "Enter 492817 now."},
+		{"| a |", "a"},
+		{"```\nx\n```", voice.CommandsOnScreen},
+		{"<b>x</b>", "x"},
 	} {
-		if got := say(c.text, i > 0); got != c.want {
-			t.Errorf("step %d: %q is said as %q, want %q", i, c.text, got, c.want)
+		for _, edited := range []bool{false, true} {
+			if got := say(c.text, edited); got != c.want {
+				t.Errorf("%q (edited %v) is said as %q, want %q", c.text, edited, got, c.want)
+			}
 		}
 	}
 	for _, text := range []string{"·", " ·\n", "", " \n"} {
@@ -73,5 +71,38 @@ func TestRefusedReplyIsAnnouncedOnce(t *testing.T) {
 	m["live"] = true
 	if got := say("- one", false); got != "" {
 		t.Errorf("a reply still being written is said as %q", got)
+	}
+}
+
+// A long first block is asked for part by part ("<id>#part=N", voice.Parts):
+// each part is the daemon's own split of the reply's words, the parts
+// together are the whole block, and a part past the end or a malformed one
+// is refused with why (2026-12-23: a 974-character story).
+func TestSpokenWordsByPart(t *testing.T) {
+	long := strings.TrimSpace(strings.Repeat("The keeper climbed the steps again. ", 40))
+	l := &session{messages: []record{{"from": "agent", "id": "story", "text": long + "\n\nMore."}}}
+	whole, why := l.spokenWordsWhy("t", "story", "t")
+	if whole != long || why != "" {
+		t.Fatalf("whole: %d bytes, %q", len(whole), why)
+	}
+	parts := voice.Parts(whole)
+	if len(parts) < 3 {
+		t.Fatalf("%d parts", len(parts))
+	}
+	var said []string
+	for i := range parts {
+		words, why := l.spokenWordsWhy("t", "story"+voice.PartSuffix+strconv.Itoa(i+1), "t")
+		if why != "" || len(words) > voice.PartChars {
+			t.Fatalf("part %d: %d bytes, %q", i+1, len(words), why)
+		}
+		said = append(said, words)
+	}
+	if strings.Join(said, " ") != whole {
+		t.Error("the parts are not the whole block")
+	}
+	for _, name := range []string{"story#part=" + strconv.Itoa(len(parts)+1), "story#part=0", "story#part=x"} {
+		if words, why := l.spokenWordsWhy("t", name, "t"); words != "" || why == "" {
+			t.Errorf("%s: %q, %q", name, words, why)
+		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -210,7 +211,7 @@ func TestPictureReadFailsClosed(t *testing.T) {
 		t.Fatal("a text-only message matched a picture send")
 	}
 	withID := textOnly
-	withID.Attachments = []struct{ Type, ID string }{{Type: "image", ID: "att-1"}}
+	withID.Attachments = []conversation.Attachment{{Type: "image", ID: "att-1"}}
 	if !pictureLanded(withID, intent) {
 		t.Fatal("the upload id did not match")
 	}
@@ -316,15 +317,14 @@ func TestEditWithAPictureIsRefused(t *testing.T) {
 	f := newFakeT3(t)
 	f.mode.Store("up")
 	chat := clientLink(t, chatDDL, false)
-	dev := clientLink(t, deviceDDL, true)
+	dev := clientLink(t, topicDeviceDDL(t), true)
 	f.c.sync("chat", chat)
 	hash := strings.Repeat("ab", 32)
-	dev.write(t, "INSERT INTO pad_state(pad_id,key,value,at) VALUES('lab','request/edit',?,CAST(unixepoch('subsec')*1000 AS INTEGER))",
-		`{"method":"POST","path":"/v1/thread/edit","body":{"key":"e1","thread":"scratch","text":"hello","attachments":["`+hash+`"]}}`)
+	dev.write(t, "INSERT INTO owner_message(id,thread_id,text,written_at,revises,was,pictures) VALUES('e1','scratch','hello',?,'m1','hi',?)", time.Now().UnixMilli(), hash)
 	f.c.sync("device", dev)
 	f.c.sync("chat", chat)
-	if got := chat.scalar(t, "SELECT CAST(status AS TEXT) FROM ack WHERE id='edit'"); got != "422" {
-		t.Fatalf("an edit with a picture returned %s", got)
+	if got := chat.scalar(t, "SELECT refused FROM landing WHERE owner_message='e1'"); got == "" {
+		t.Fatal("an edit with a picture was not refused")
 	}
 	if f.images.Load() != 0 {
 		t.Fatal("the edit was sent as a picture")
@@ -504,7 +504,7 @@ func TestConcurrentPictureSendKeepsSessionReadable(t *testing.T) {
 	<-started
 	select {
 	case <-f.blocked:
-	case <-time.After(2 * time.Second):
+	case <-time.After(patience):
 		close(f.release)
 		t.Fatal("first send never reached T3")
 	}
@@ -518,7 +518,7 @@ func TestConcurrentPictureSendKeepsSessionReadable(t *testing.T) {
 	}()
 	select {
 	case <-read:
-	case <-time.After(time.Second):
+	case <-time.After(patience):
 		t.Error("waiting for the picture lock held the session lock")
 	}
 	close(f.release)
@@ -624,11 +624,67 @@ func TestPictureFailuresLetTextThrough(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			f.c.sync("chat", chat)
-			if got := chat.scalar(t, "SELECT refused FROM landing WHERE owner_message='photo'"); got != want || f.images.Load() != sends || f.landed.Load() != 1 {
-				t.Fatalf("refused %q, picture sends %d, texts landed %d", got, f.images.Load(), f.landed.Load())
+			// The outcome is decided by the forwarder, after the test's own
+			// sync has returned, so look until it is there. It takes 0.6 s on
+			// a quiet machine and took 35 s under the race detector at machine
+			// load 300 (cv 7582), so the wait is long, and costs nothing when
+			// the state arrives; it stays under forwardLimit, after which the
+			// forwarder would refuse the picture for another reason.
+			//
+			// A lost reply has two right answers, and which one the test sees
+			// is a race with the service's own reader. The forwarder cannot
+			// confirm the picture arrived and refuses it. Once, and at most a
+			// second later (watchThread's tick), the reader finds the picture on
+			// the thread by its upload id and the same message lands on that
+			// proof (observeSubmissions). On a quiet machine the test looks
+			// within the second and sees the refusal; at load 100 or more it
+			// looks later and sees the landing (🎯T1486: refused "", picture
+			// sends 1, texts landed 1, in 27 of 40 processes at once). What
+			// must hold either way is that the picture was sent exactly once,
+			// the text behind it went through, and the picture's own message
+			// is decided, never left waiting and never sent twice.
+			landedAs := "message:image:photo"
+			decided := func(state string) bool {
+				// The landed message carries its ref line (`[id …]`, padmessage.go)
+				// after the text, so the T3 id read here has it too.
+				return state == want || cause == "lost image reply" && landedPhoto(state)
+			}
+			got := ""
+			for deadline := time.Now().Add(90 * time.Second); ; time.Sleep(20 * time.Millisecond) { // patience is forwardLimit: too long here
+				f.c.sync("chat", chat)
+				if got = chat.scalar(t, "SELECT refused || t3_message_id FROM landing WHERE owner_message='photo'"); decided(got) || time.Now().After(deadline) {
+					break
+				}
+			}
+			if !decided(got) || f.images.Load() != sends || f.landed.Load() != 1 {
+				t.Fatalf("the picture's message is %q (refusal and T3 id, run together), want %q or, for a lost reply, %q; picture sends %d (want %d), texts landed %d (want 1)", got, want, landedAs, f.images.Load(), sends, f.landed.Load())
 			}
 		})
+	}
+}
+
+// landedRE is the T3 id of the picture's message once it has landed: the id
+// itself, then the ref line padmessage.go appends, `[id ` and messageRef's ten
+// hex digits.
+var landedRE = regexp.MustCompile(`^message:image:photo(\n\[id [0-9a-f]{10}\])?$`)
+
+func landedPhoto(state string) bool { return landedRE.MatchString(state) }
+
+func TestLandedPhotoWantsTheWholeRefLine(t *testing.T) {
+	ref := messageRef("fold", "k")
+	for state, want := range map[string]bool{
+		"message:image:photo":                       true,
+		"message:image:photo\n[id " + ref + "]":     true,
+		"message:image:photo\n[id ":                 false,
+		"message:image:photo\n[id zzzzzzzzzz]":      false,
+		"message:image:photo\n[id " + ref[:9] + "]": false,
+		"message:image:photo\n[id " + ref + "] x":   false,
+		"message:image:photo2":                      false,
+		"":                                          false,
+	} {
+		if landedPhoto(state) != want {
+			t.Errorf("landedPhoto(%q) = %v, want %v", state, !want, want)
+		}
 	}
 }
 
@@ -659,10 +715,7 @@ func TestSentPictureShowsOnItsMessage(t *testing.T) {
 	var shown []any
 	waitUntil(t, "the thread's copy names its picture", func() bool {
 		f.c.sync("chat", chat)
-		var page struct{ Messages []record }
-		if json.Unmarshal([]byte(chat.scalar(t, "SELECT value FROM conversation")), &page) != nil {
-			return false
-		}
+		page := struct{ Messages []record }{chatMessages(t, chat)}
 		for _, m := range page.Messages {
 			if m["message_id"] == landed {
 				shown, _ = m["pictures"].([]any)

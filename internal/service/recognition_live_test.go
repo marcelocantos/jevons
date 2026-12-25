@@ -142,7 +142,7 @@ func TestLiveRecognitionContext(t *testing.T) {
 // measureNames are the hard names scored one by one, as they are written.
 var measureNames = []string{"Squz", "Canticode", "sqlpipe", "Wispr Flow", "Jevons", "Loadmon",
 	"Spyder", "Loadmon", "mnemo", "bullseye", "Pippa", "Soniox", "Luau", "worktree", "Vellum", "Codex", "Grok",
-	"Fable", "Overseer", "Sentinel", "Pixel Fold", "T3 Code", "Claude"}
+	"Fable", "Overseer", "Sentinel", "Pixel Fold", "T3 Code", "Claude", "Imogen", "Astra"}
 
 // measureSentences are what the owner might say, full of the hard names.
 var measureSentences = []string{
@@ -166,6 +166,8 @@ var measureSentences = []string{
 	"Ask the Overseer why sqlpipe stalled on the Pixel Fold.",
 	"Canticode needs release notes for the Squz build.",
 	"Jevons should read the glossary before Soniox opens the stream.",
+	"Get Astra six point three to have a look at the Quillfern build.",
+	"Ask Codex Astra to review the worktree.",
 }
 
 // The two new groups reuse disjoint names from synthetic corrections and
@@ -375,27 +377,63 @@ func recogniseTimed(ctx context.Context, key string, brief voice.Brief, pcm []by
 }
 
 // applyReplacements is voice.luau's corrected(): whole words and phrases,
-// case ignored, the longest first.
+// case ignored, the longest first, a correction with a When list only in
+// its context (voice.luau, in_context).
 func applyReplacements(text string, list []Replacement) string {
-	type fix struct{ heard, written string }
+	type fix struct {
+		heard, written string
+		when           []ReplacementContext
+	}
 	var fixes []fix
 	for _, r := range list {
 		for _, h := range r.Heard {
-			fixes = append(fixes, fix{h, r.Written})
+			fixes = append(fixes, fix{h, r.Written, r.When})
 		}
 	}
 	sort.SliceStable(fixes, func(i, j int) bool { return len(fixes[i].heard) > len(fixes[j].heard) })
 	for _, f := range fixes {
 		re := regexp.MustCompile(`(?i)(^|[^A-Za-z0-9])(` + regexp.QuoteMeta(f.heard) + `)($|[^A-Za-z0-9])`)
-		for {
-			next := re.ReplaceAllString(text, "${1}"+strings.ReplaceAll(f.written, "$", "$$")+"${3}")
-			if next == text {
+		for at := 0; at <= len(text); {
+			m := re.FindStringSubmatchIndex(text[at:])
+			if m == nil {
 				break
 			}
-			text = next
+			first, last := at+m[4], at+m[5]
+			if f.when != nil && !inContext(f.when, text, first, last) {
+				at = first + 1
+				continue
+			}
+			text = text[:first] + f.written + text[last:]
+			at = first + len(f.written)
 		}
 	}
 	return text
+}
+
+// inContext is voice.luau's in_context: some clause holds for the heard
+// word at text[first:last].
+func inContext(when []ReplacementContext, text string, first, last int) bool {
+	before := regexp.MustCompile(`(\S+)\s+$`).FindStringSubmatch(strings.ToLower(text[:first]))
+	after := regexp.MustCompile(`^\s+(\S+)`).FindStringSubmatch(strings.ToLower(text[last:]))
+	matches := func(items []string, found []string, trim string) bool {
+		if found == nil {
+			return false
+		}
+		word := strings.TrimRight(found[1], trim)
+		for _, item := range items {
+			pattern := "^" + strings.ReplaceAll(regexp.QuoteMeta(strings.ToLower(item)), "#", `\d+`) + "$"
+			if regexp.MustCompile(pattern).MatchString(word) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, c := range when {
+		if (c.After != nil || c.Before != nil) && (c.After == nil || matches(c.After, before, "")) && (c.Before == nil || matches(c.Before, after, ".,;:!?")) {
+			return true
+		}
+	}
+	return false
 }
 
 // wordErrors is the word-level edit distance from want to got, and want's

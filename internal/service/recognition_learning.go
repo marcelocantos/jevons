@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +37,15 @@ const (
 	// new id, and rows kept under the old id must not count the same message
 	// again.
 	minLearnedUses = 2
+	// minListedUses is how many a word on the common-passwords list needs.
+	// The list (zxcvbn's first 12,000) is mostly ordinary words and names:
+	// 5,764 of its entries pass every other check, and Astra, Gemini,
+	// Mythos and Galadriel are among them. Refusing them taught the owner's
+	// own model name nothing. A hit is weak evidence of a secret, since
+	// anything on a public list protects little, so it asks for one more
+	// message instead of refusing. Passphrases are still refused outright
+	// (passwordCompound, letterRun, spellsSecret).
+	minListedUses = 3
 	// minUnchangedWords is how much of what was heard must stand as it was,
 	// so a one-word message or a rewrite is not a correction.
 	minUnchangedWords = 2
@@ -221,7 +231,7 @@ ORDER BY uses DESC, corrected_at DESC, folded`, minLearnedUses) {
 			return err
 		}
 		heard := wordCores(strings.Fields(row.Text(4)))
-		if word := row.Text(0); len(keep) < maxLearnedTerms && pairTeaches(heard, word) && voice.Boring(word) { // guard:corr-list-cap guard:corr-revet-pair guard:corr-revet-boring
+		if word := row.Text(0); len(keep) < maxLearnedTerms && pairTeaches(heard, word) && voice.Boring(word) && listedWordHasUses(word, row.Int64(2)) { // guard:corr-list-cap guard:corr-revet-pair guard:corr-revet-boring guard:corr-password-list
 			keep = append(keep, ranked{word, row.Text(1), row.Int64(2), row.Int64(3)})
 		}
 	}
@@ -279,6 +289,23 @@ ORDER BY uses DESC, corrected_at DESC, folded`, minLearnedUses) {
 	}
 	r.terms.Store(&terms)
 	return nil
+}
+
+// listedWordHasUses is whether a word may be told after uses messages: two
+// (minLearnedUses, applied by the query) for most, minListedUses for a word
+// on the common-passwords list that the built-in vocabulary does not hold.
+func listedWordHasUses(word string, uses int64) bool {
+	return uses >= minListedUses || !commonPasswords()[strings.ToLower(word)] || authoredWord(word)
+}
+
+// authoredWord is whether word is in the built-in vocabulary, case aside.
+func authoredWord(word string) bool {
+	for known := range authoredTerms() {
+		if strings.EqualFold(known, word) {
+			return true
+		}
+	}
+	return false
 }
 
 // nextLearnedSerial is an id no learned word has had.
@@ -531,19 +558,13 @@ func pairTeaches(old []string, term string) bool {
 	if hexWord(term) || spellsSecret(letters(term), join) || spellsSecret(letters(was), join) { // guard:corr-hex guard:corr-written-spells-secret guard:corr-heard-spells-secret
 		return false
 	}
-	known := false
-	for word := range authoredTerms() {
-		if strings.EqualFold(word, term) { // guard:corr-glossary-case
-			known = true
-			break
-		}
-	}
-	if !known { // guard:corr-join-glossary
+	known := authoredWord(term) // guard:corr-glossary-case
+	if !known {                 // guard:corr-join-glossary
 		a, b := letters(was), letters(term)
 		if !plausibleName(term) || a == b { // guard:corr-plausible guard:corr-join-ordinary
 			return false
 		}
-		if passwordCompound(b) || letterRun(b) || commonPasswords()[b] { // guard:corr-compound guard:corr-letter-run guard:corr-password-list
+		if passwordCompound(b) || letterRun(b) { // guard:corr-compound guard:corr-letter-run
 			return false
 		}
 		if join { // not-guard: choose the sound check for a join
@@ -895,9 +916,15 @@ func (l *session) takeRemovals() (bool, error) {
 	}
 	type removal struct{ pk, learnedAt, at int64 }
 	var removals []removal
+	now := time.Now()
 	for row := range l.device.db.Rows(`SELECT pk, learned_at, at FROM learned_term_removal WHERE at > ? ORDER BY at`, l.removalSeen) {
 		if err := row.Err(); err != nil {
 			return false, err
+		}
+		// A removal dated ahead is left until the clock reaches it: taken, its
+		// time would be how far removals are read, and hide every later one.
+		if l.aheadOfClock("learned word removal", strconv.FormatInt(row.Int64(0), 10), row.Int64(2), now) {
+			continue
 		}
 		removals = append(removals, removal{row.Int64(0), row.Int64(1), row.Int64(2)})
 	}
@@ -959,10 +986,8 @@ func (l *session) writeLearnedTerms() error {
 // shareLearnedTerms writes the learned words to the database of every
 // open session that holds an older version.
 func (s *Server) shareLearnedTerms() {
-	for _, l := range s.openSessions() {
-		l.mu.Lock()
+	for l := range s.eachOpenSession() { // l.mu held, session open
 		err := l.writeLearnedTerms()
-		l.mu.Unlock()
 		if err != nil {
 			log.Printf("learned terms: %v", err)
 		}

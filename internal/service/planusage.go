@@ -28,9 +28,15 @@ const (
 // The loopback HTTP reader is a temporary source until sqlpipe can relay
 // the plugin's facts (sqlpipe 🎯T135). Only these fields go to the pads.
 type planReading struct {
-	ComputedAt time.Time     `json:"computed_at"`
-	Pending    bool          `json:"pending"`
-	Backends   []planBackend `json:"backends"`
+	ComputedAt time.Time `json:"computed_at"`
+	Pending    bool      `json:"pending"`
+	// A restarting meter serves its previous run's last snapshot, dated when it
+	// was computed, marked Starting while it replays its history, and with the
+	// failure on it if the replay cannot finish. It is not a reading. Omitted
+	// when unset, so a revision never changes for fields that are not facts.
+	Starting    bool          `json:"starting,omitempty"`
+	ReplayError string        `json:"replay_error,omitempty"`
+	Backends    []planBackend `json:"backends"`
 }
 
 type planBackend struct {
@@ -89,6 +95,38 @@ type planUsage struct {
 	since   int64
 }
 
+// The problems recorded beside a kept reading when the meter cannot give a
+// fresh one. The pads' usage widget tells the first two apart by these
+// prefixes (android UsageView.PROBLEM_STARTING, PROBLEM_CANNOT_START).
+const (
+	planProblemUnavailable = "Usage feed unavailable."
+	planProblemStarting    = "Usage meter starting."
+	planProblemCannotStart = "Usage meter cannot start"
+)
+
+// meterStarting is the meter saying it is not up yet. Its snapshot is the
+// previous run's, so it never replaces the reading the pads already hold.
+type meterStarting struct{ replayError string }
+
+func (e *meterStarting) Error() string {
+	if e.replayError != "" {
+		return "usage meter cannot start: " + e.replayError
+	}
+	return "usage meter is starting"
+}
+
+// planProblem is what the pads are told about a read that failed.
+func planProblem(err error) string {
+	var starting *meterStarting
+	if errors.As(err, &starting) {
+		if starting.replayError != "" {
+			return planProblemCannotStart + ": " + starting.replayError + "."
+		}
+		return planProblemStarting
+	}
+	return planProblemUnavailable
+}
+
 func readPlanUsage(ctx context.Context, client *http.Client, url string) (*planReading, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -112,6 +150,9 @@ func readPlanUsage(ctx context.Context, client *http.Client, url string) (*planR
 	var reading planReading
 	if err := json.Unmarshal(body, &reading); err != nil {
 		return nil, fmt.Errorf("invalid usage plugin response: %w", err)
+	}
+	if reading.Starting {
+		return nil, &meterStarting{replayError: reading.ReplayError}
 	}
 	if reading.ComputedAt.IsZero() || time.Since(reading.ComputedAt) > planUsageMaxAge {
 		return nil, errors.New("usage plugin snapshot is stale")
@@ -173,9 +214,17 @@ func collectPlanUsage(ctx context.Context, url string, share func(planUsage)) {
 				current = next
 			}
 		}
-		if err != nil && current.problem == "" {
-			log.Printf("plan usage: %v", err)
-			current = planUsage{problem: "Usage feed unavailable.", since: time.Now().UnixMilli()}
+		if err != nil {
+			// A different problem replaces the one shown, but an outage keeps
+			// the time it began.
+			if problem := planProblem(err); current.problem != problem {
+				log.Printf("plan usage: %v", err)
+				since := time.Now().UnixMilli()
+				if current.problem != "" {
+					since = current.since
+				}
+				current = planUsage{problem: problem, since: since}
+			}
 		}
 		share(current)
 		select {
@@ -219,10 +268,8 @@ func (s *Server) sharePlanUsage(usage planUsage) {
 	s.mu.Lock()
 	s.planUsage = usage
 	s.mu.Unlock()
-	for _, l := range s.openSessions() {
-		l.mu.Lock()
+	for l := range s.eachOpenSession() { // l.mu held, session open
 		err := l.writePlanUsage(usage)
-		l.mu.Unlock()
 		if err != nil {
 			log.Printf("share plan usage: %v", err)
 		}

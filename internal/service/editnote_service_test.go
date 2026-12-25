@@ -55,9 +55,9 @@ func TestEditArrivesAsAShortNote(t *testing.T) {
 			switch raw.Params.Name {
 			case "t3_thread_read":
 				items := []record{
-					{"position": 1, "type": "assistant_message", "status": "completed", "messageId": "reply", "itemId": "reply-item", "text": "The square is red."},
+					{"position": 1, "type": "assistant_message", "status": "completed", "messageId": "reply", "itemId": "reply-item", "text": "The square is red.\n[card first]"},
 					{"position": 2, "type": "assistant_message", "status": "completed", "messageId": "revision-1", "itemId": "revision-item-1", "text": "JEVONS-AMEND reply\nThe square is blue."},
-					{"position": 3, "type": "assistant_message", "status": "completed", "messageId": "revision-2", "itemId": "revision-item-2", "text": "JEVONS-AMEND reply\nThe square is green."},
+					{"position": 3, "type": "assistant_message", "status": "completed", "messageId": "revision-2", "itemId": "revision-item-2", "text": "JEVONS-AMEND reply\nThe square is green.\n\n[card square]"},
 					{"position": 4, "type": "user_message", "createdBy": "user", "messageId": "user", "itemId": "user-item", "text": "JEVONS-AMEND reply\nUser text."},
 					{"position": 5, "type": "assistant_message", "status": "completed", "messageId": "missing", "itemId": "missing-item", "text": "JEVONS-AMEND unknown\nMissing target."},
 					{"position": 6, "type": "assistant_message", "status": "completed", "textTruncated": true, "messageId": "truncated", "itemId": "truncated-item", "text": "JEVONS-AMEND reply\nTruncated text."},
@@ -110,30 +110,32 @@ func TestEditArrivesAsAShortNote(t *testing.T) {
 		t.Fatal(err)
 	}
 	chat := clientLink(t, chatDDL, false)
-	dev := clientLink(t, deviceDDL, true)
+	dev := clientLink(t, topicDeviceDDL(t), true)
 	was := "Please move the red square to the left side of the screen now"
 	now := "Please move the blue square to the left side of the screen now"
-	request := func(id, path string, body record) {
-		dev.write(t, "INSERT INTO pad_state(pad_id,key,value,at) VALUES('scratch',?,?,CAST(unixepoch('subsec')*1000 AS INTEGER))", "request/"+id, encoded(record{"method": "POST", "path": path, "body": body}))
+	// The owner's message and their edit of it, as rows of the pad's own.
+	write := func(id, text, revises, prior string) {
+		dev.write(t, "INSERT INTO owner_message(id,thread_id,text,written_at,revises,was) VALUES(?,'scratch',?,?,?,?)", id, text, time.Now().UnixMilli(), revises, prior)
 		c.sync("device", dev)
 		c.sync("chat", chat)
 	}
-	request("a", "/v1/thread/send", record{"key": "k1", "thread": "scratch", "text": was})
+	write("k1", was, "", "")
 	waitUntil(t, "the original is visible for editing", func() bool {
 		c.sync("chat", chat)
-		return strings.Contains(strings.Join(chat.column(t, "SELECT value FROM conversation"), ""), was)
+		return strings.Contains(chatPage(t, chat), was)
 	})
-	request("b", "/v1/thread/edit", record{"key": "k2", "thread": "scratch", "text": now, "was": was, "of": "m1"})
-	var page struct{ Messages []record }
-	if err := json.Unmarshal([]byte(chat.scalar(t, "SELECT value FROM conversation")), &page); err != nil {
-		t.Fatal(err)
-	}
+	write("k2", now, "m1", was)
+	page := struct{ Messages []record }{chatMessages(t, chat)}
 	if len(page.Messages) < 7 {
 		t.Fatalf("missing transcript: %v", page.Messages)
 	}
 	reply := page.Messages[0]
 	if reply["message_id"] != "reply" || reply["text"] != "The square is green." || reply["original"] != "The square is red." || reply["edited"] != true {
 		t.Fatalf("amendment did not revise the original reply: %v", reply)
+	}
+	// The card markers are not words, and the row says which cards.
+	if reply["cards"] != "square" {
+		t.Fatalf("the amendment's card is the reply's: %v", reply)
 	}
 	if page.Messages[1]["from"] != "revision" || page.Messages[2]["from"] != "revision" || page.Messages[3]["message_id"] != "user" {
 		t.Fatalf("revision leaked as a separate reply or captured user text: %v", page.Messages)
@@ -156,7 +158,7 @@ func TestEditArrivesAsAShortNote(t *testing.T) {
 		"📐 Fold: " + was,
 		"📐✏️ Fold: «Please move the red square to…» Please move the [red→blue] square to the …\n[message m1]",
 	}
-	if len(sent) != 2 || sent[0] != want[0] || sent[1] != want[1] {
+	if len(sent) != 2 || stripRef(sent[0]) != want[0] || sent[1] != want[1] {
 		t.Fatalf("the agent received %q\nwant %q", sent, want)
 	}
 }

@@ -124,6 +124,21 @@ public class BundleFollowTest {
     }
   }
 
+  // One try a second, for ever, froze a pad in use: each compiles the whole interface.
+  @Test
+  public void aStartThatRanOutOfTimeIsTriedLessAndLessOftenButNeverGivenUp() {
+    assertEquals(1000, BundleFollow.retryDelay(1));
+    assertEquals(2000, BundleFollow.retryDelay(2));
+    assertEquals(64_000, BundleFollow.retryDelay(7));
+    assertEquals(BundleFollow.RETRY_MAX_MS, BundleFollow.retryDelay(10));
+    assertEquals(BundleFollow.RETRY_MAX_MS, BundleFollow.retryDelay(Integer.MAX_VALUE));
+    assertEquals(1000, BundleFollow.retryDelay(0));
+    long total = 0;
+    for (int count = 1; count <= 8; count++) total += BundleFollow.retryDelay(count);
+    // Eight tries in the service's three minutes of grace and a little over (bundlewatch.go).
+    assertTrue(total > 180_000 && total < 300_000);
+  }
+
   @Test
   public void acceptanceClearsOldGapsForThisPadOnly() throws Exception {
     String sql = "CREATE TABLE pad_state(pad_id,key,value,at,UNIQUE(pad_id,key));"

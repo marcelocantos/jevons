@@ -4,7 +4,7 @@
 
 -- The AI providers' marks, exactly as the T3 Code usage plugin draws them
 -- (owner, 2026-12-13: "the same SVGs that we use on the T3 Code plugin"),
--- in their own colours. Luau cannot draw an SVG, so each was drawn once
+-- in their own colours (one saturated, below). Luau cannot draw an SVG, so each was drawn once
 -- into pixels (providermarks.luau, made by internal/padmod/providermarks)
 -- and is drawn here as one image op where the host can (picture.luau): as a
 -- rectangle per run of pixels the meter's marks were 2,700 ops in every
@@ -16,6 +16,30 @@ local pictures: { [string]: any } = require("providermarks")
 local picture = require("picture")
 
 local M = {}
+
+-- A mark drawn with its colours saturated by this much. Antigravity's
+-- gradient is soft enough that at the bar's size it read much like its grey
+-- (owner, 2026-12-24: "just enough to make it clearly colorful"). The other
+-- marks are solid orange or black and stand well clear of the grey.
+local SATURATE: { [string]: number } = { antigravity = 1.3 }
+
+-- The pixels with each colour's HSV saturation multiplied, up to full; its
+-- hue, value and coverage are unchanged.
+local function saturated(pixels: string, factor: number): string
+	return (string.gsub(pixels, "(%x%x)(%x%x)(%x%x)(%x%x)", function(r: string, g: string, b: string, a: string): string
+		local c = { tonumber(r, 16) :: number, tonumber(g, 16) :: number, tonumber(b, 16) :: number }
+		local hi, lo = math.max(c[1], c[2], c[3]), math.min(c[1], c[2], c[3])
+		local k = if hi > lo then math.min(factor, hi / (hi - lo)) else 1
+		return string.format("%02x%02x%02x", math.floor(hi - (hi - c[1]) * k + 0.5), math.floor(hi - (hi - c[2]) * k + 0.5), math.floor(hi - (hi - c[3]) * k + 0.5)) .. a
+	end))
+end
+
+for key, factor in SATURATE do
+	local pic = pictures[key]
+	if pic then
+		pictures[key] = { size = pic.size, pixels = saturated(pic.pixels, factor) }
+	end
+end
 
 local WHITE = "#FFFFFF"
 -- A mark for a reading that is not current: the mark's own shape, all in

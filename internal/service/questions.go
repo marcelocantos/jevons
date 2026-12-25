@@ -47,6 +47,12 @@ func questionHash(q record) string {
 	ask, _ := q["ask"].(string)
 	var options []string
 	for _, o := range askList(q["options"]) {
+		// A try card asks the same question with or without the answer
+		// every one of them now carries: its name stays what it was, so a
+		// card the owner snoozed, dismissed or answered is not brought back.
+		if q["purpose"] == "try" && isAssumed(o) {
+			continue
+		}
 		label, _ := o["label"].(string)
 		send, _ := o["send"].(string)
 		var next []string
@@ -209,21 +215,21 @@ func matchesOption(q record, label, text string) bool {
 	return text == ""
 }
 
-func (set questionSet) resolve(token, child, label, text string, ack bool) (questionID, bool) {
+func (set questionSet) resolve(token, child, label, text string) (questionID, bool) {
 	if id, ok := set.questions[token]; ok {
 		if child != "" && child != id.Child {
 			return questionID{}, false
 		}
 		return id, true
 	}
-	if token != set.whole && token != "" || token == "" && ack {
+	if token != set.whole && token != "" {
 		return questionID{}, false
 	}
 	// A whole-card name is not itself a question. Older pads sometimes
 	// omitted the child id. Only an unambiguous match can supply it.
 	var match questionID
 	for id, q := range set.words {
-		if child != "" && id.Child != child || !ack && !matchesOption(q, label, text) {
+		if child != "" && id.Child != child || !matchesOption(q, label, text) {
 			continue
 		}
 		if match.Topic != "" {

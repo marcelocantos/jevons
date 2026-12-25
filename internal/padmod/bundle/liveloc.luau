@@ -15,10 +15,12 @@
 
 local S = require("state")
 local facts = require("facts")
+local json = require("json")
 local clock = require("clock")
 local system = require("system")
 local decide = require("decide")
 local phrase = require("phrase")
+local acknowledge = require("acknowledge")
 
 local M = {}
 
@@ -251,18 +253,33 @@ local function stop_wife_phrase(text: string): boolean
 	return said == "stop sharing my location with my wife" or said == "stop sharing my live location with my wife"
 end
 
-local function known_person(spoken: string): string?
-	local rows = facts.query("SELECT name FROM location_person WHERE spoken = ? OR name = ?", { spoken, spoken })
+-- Who a name means: one the owner settled on a pad, the last one first. Or
+-- what they call someone in messages (nicknames.go), when it is plain who that
+-- is, with whether they approved a message to that person by the name (a
+-- program on the Mac can enter one too, and that is only offered to them) and
+-- the nickname as they write it.
+local function known_person(spoken: string): (string?, boolean, string?)
+	local rows = facts.query("SELECT name FROM location_person WHERE spoken = ? OR name = ? ORDER BY at DESC", { spoken, spoken })
 	if rows and rows[1] and type(rows[1].name) == "string" then
-		return rows[1].name
+		return rows[1].name, true, nil
 	end
-	return nil
+	local h: any = host
+	if type(h.chat_query) == "function" then
+		local ok, held = pcall(h.chat_query, "SELECT value FROM remembered WHERE source = 'nickname' AND key = ?", { string.lower(spoken) })
+		if ok and type(held) == "table" and held[1] then
+			local value: any = json.decode(held[1].value)
+			if type(value) == "table" and type(value.name) == "string" then
+				return value.name, value.approved == true, if type(value.alias) == "string" then value.alias else spoken
+			end
+		end
+	end
+	return nil, false, nil
 end
 
 local function remember_person(spoken: string, name: string)
 	facts.exec(
 		"INSERT INTO location_person (name, spoken, channel, at) VALUES (?, ?, 'signal', ?) ON CONFLICT(name) DO UPDATE SET spoken = excluded.spoken, at = excluded.at",
-		{ name, spoken, facts.now_ms() }
+		{ name, spoken, facts.choice_ms() }
 	)
 end
 
@@ -486,6 +503,7 @@ local function take_wife(asked: { ms: number, refused: boolean }): boolean
 		failure = nil
 		begin("wife", WIFE, asked.ms)
 	end
+	acknowledge.reply(if failure then failure else "Sharing your live location with your wife for " .. duration_words(asked.ms) .. ".")
 	host.invalidate()
 	return true
 end
@@ -493,12 +511,14 @@ end
 function M.take(text: string): boolean
 	if M.stop_phrase(text) then
 		M.stop()
+		acknowledge.reply("Stopped sharing your location.")
 		return true
 	end
 	if stop_wife_phrase(text) then
 		for _, share in M.shares() do
 			if share.recipient == WIFE then
 				stop_share(share.share_id)
+				acknowledge.reply("Stopped sharing your location with your wife.")
 				return true
 			end
 		end
@@ -517,10 +537,17 @@ function M.take(text: string): boolean
 	end
 	if parsed.person == "me" or parsed.person == "myself" or parsed.person == "my signal" then
 		ask = { kind = "confirm", person = SELF, self_only = true, ms = parsed.ms }
+		acknowledge.reply("Share your live location with yourself for " .. duration_words(parsed.ms) .. "? Confirm on the card.")
 		host.invalidate()
 		return true
 	end
-	local name = known_person(parsed.person)
+	local name, settled, nickname = known_person(parsed.person)
+	if name ~= nil and not settled then
+		ask = { kind = "which", person = parsed.person, ms = parsed.ms, matches = { name }, nickname = nickname }
+		acknowledge.reply("Is " .. (nickname or parsed.person) .. " " .. name .. "? Choose on the card.")
+		host.invalidate()
+		return true
+	end
 	local matches = if name then { name } else contacts(parsed.person)
 	if name == nil and #matches == 1 then
 		name = matches[1]
@@ -528,15 +555,18 @@ function M.take(text: string): boolean
 	end
 	if name == nil and #matches > 1 then
 		ask = { kind = "which", person = parsed.person, ms = parsed.ms, matches = matches }
+		acknowledge.reply("Which " .. parsed.person .. "? Choose on the card.")
 		host.invalidate()
 		return true
 	end
 	if name == nil then
 		ask = { kind = "who", person = parsed.person, ms = parsed.ms }
+		acknowledge.reply("I don’t know who " .. parsed.person .. " is. Say who on the card.")
 		host.invalidate()
 		return true
 	end
-	ask = { kind = "confirm", person = name, spoken = parsed.person, ms = parsed.ms }
+	ask = { kind = "confirm", person = name, spoken = parsed.person, ms = parsed.ms, nickname = nickname }
+	acknowledge.reply("Share your live location with " .. name .. " for " .. duration_words(parsed.ms) .. "? Confirm on the card.")
 	host.invalidate()
 	return true
 end
@@ -1343,7 +1373,7 @@ function M.card(): any?
 		local title = ""
 		local row: any = nil
 		if ask.kind == "confirm" then
-			title = "Share your location with " .. ask.person .. " for " .. duration_words(ask.ms) .. "?"
+			title = "Share your location with " .. ask.person .. (if ask.nickname then " (“" .. ask.nickname .. "”)" else "") .. " for " .. duration_words(ask.ms) .. "?"
 			local choices: { any } = {}
 			if not ask.self_only then
 				table.insert(choices, { type = "button", id = SHARE, title = "Share", style = "prominent" })
@@ -1358,7 +1388,8 @@ function M.card(): any?
 				{ type = "button", id = CANCEL, title = "Cancel", style = "bordered" },
 			})
 		elseif ask.kind == "which" then
-			title = "Which " .. ask.person .. "?"
+			-- A nickname here was only entered for someone: theirs to say.
+			title = if ask.nickname then "Who is " .. ask.nickname .. "?" else "Which " .. ask.person .. "?"
 			local buttons = {}
 			for i, name in ask.matches do
 				table.insert(buttons, { type = "button", id = PERSON_PREFIX .. tostring(i), title = name, style = "bordered" })

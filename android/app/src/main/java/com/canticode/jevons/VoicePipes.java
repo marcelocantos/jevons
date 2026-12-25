@@ -16,9 +16,8 @@ final class VoicePipes implements VoiceLink {
       CREATE TABLE mic (pk INTEGER PRIMARY KEY, value TEXT NOT NULL);
       """;
   private static final int POLL_MS = 100, MAX_ROUNDS = 16;
-  // Bound the backlog to the recogniser's five seconds of audio run-ahead.
-  // Five seconds of its own, and the backlog a direct link hands over when the relay stands in
-  // (DirectRecognition): everything it kept, at once.
+  // Five seconds of its own, and the backlog it may be handed at once: all that a listen keeps
+  // while its link is made again (MendedLink), and what a direct link kept to be heard again.
   private static final int QUEUE_SIZE = 5000 / POLL_MS + DirectRecognition.MAX_WAITING + DirectRecognition.MAX_REPLAY;
   private final BlockingQueue<byte[]> frames = new ArrayBlockingQueue<>(QUEUE_SIZE);
   private final String id = UUID.randomUUID().toString();

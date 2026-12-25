@@ -134,6 +134,22 @@ final class NotificationRelay: NSObject, UNUserNotificationCenterDelegate {
     /// group?, level?, silent?, badge?, at?, image?}. The same
     /// table a push carries. {ok = true}, or {error}.
     func post(_ spec: [String: Any]) async -> [String: Any] {
+        posting += 1
+        defer { posting -= 1 }
+        return await place(spec)
+    }
+
+    /// Posts under way. A background wake finishes only after they land (idle()).
+    private var posting = 0
+
+    /// Returns once no post is under way, or after two seconds.
+    func idle() async {
+        for _ in 0..<20 where posting > 0 {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    private func place(_ spec: [String: Any]) async -> [String: Any] {
         guard let id = spec["id"] as? String, !id.isEmpty else { return ["error": "notify needs an id"] }
         let center = UNUserNotificationCenter.current()
         switch await center.notificationSettings().authorizationStatus {
@@ -168,6 +184,21 @@ final class NotificationRelay: NSObject, UNUserNotificationCenterDelegate {
         if let at = PadValue.num(spec["at"]) {
             trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(1, at - Date().timeIntervalSince1970), repeats: false)
         }
+        // An alert wake the extension showed for this same alert is under Apple's id: this post
+        // takes its place, so the owner sees one.
+        let delivered = await center.deliveredNotifications()
+        let shownByWake = delivered
+            .filter { $0.request.identifier != id && Self.specID($0) == id }
+            .map(\.request.identifier)
+        // The same words already showing: update in place without presenting again. An alert
+        // alerts once for what it says (Android: setOnlyAlertOnce).
+        if delivered.contains(where: {
+            ($0.request.identifier == id || Self.specID($0) == id)
+                && $0.request.content.title == content.title && $0.request.content.body == content.body
+        }) {
+            content.interruptionLevel = .passive
+        }
+        if !shownByWake.isEmpty { center.removeDeliveredNotifications(withIdentifiers: shownByWake) }
         do {
             try await center.add(UNNotificationRequest(identifier: id, content: content, trigger: trigger))
             return trigger == nil ? ["ok": true] : ["ok": true, "scheduled": true]
@@ -176,19 +207,34 @@ final class NotificationRelay: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    /// The id a notification is the bundle's under: the spec id it carries
+    /// (an alert wake the extension filled in, docs/design/wake.md), else its
+    /// own.
+    nonisolated static func specID(_ n: UNNotification) -> String {
+        if let spec = n.request.content.userInfo["spec_id"] as? String, !spec.isEmpty { return spec }
+        return n.request.identifier
+    }
+
     /// host.cancel_notification(id): takes it down, and forgets it if it
-    /// was still to come.
+    /// was still to come. An alert wake shown under Apple's id for this
+    /// spec id comes down too.
     func cancel(_ id: String) {
         let center = UNUserNotificationCenter.current()
         center.removeDeliveredNotifications(withIdentifiers: [id])
         center.removePendingNotificationRequests(withIdentifiers: [id])
+        Task {
+            let shownByWake = await center.deliveredNotifications()
+                .filter { $0.request.identifier != id && Self.specID($0) == id }
+                .map(\.request.identifier)
+            if !shownByWake.isEmpty { center.removeDeliveredNotifications(withIdentifiers: shownByWake) }
+        }
     }
 
     /// host.notifications(cb): what is showing now.
     func showing() async -> [[String: Any]] {
         await UNUserNotificationCenter.current().deliveredNotifications().map { n in
             let c = n.request.content
-            var m: [String: Any] = ["id": n.request.identifier, "title": c.title, "body": c.body]
+            var m: [String: Any] = ["id": Self.specID(n), "title": c.title, "body": c.body]
             if !c.threadIdentifier.isEmpty { m["group"] = c.threadIdentifier }
             if !c.categoryIdentifier.isEmpty { m["category"] = c.categoryIdentifier }
             return m
@@ -199,7 +245,8 @@ final class NotificationRelay: NSObject, UNUserNotificationCenterDelegate {
     /// something off screen (a sheet, another document).
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                             withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        completionHandler([.banner, .list])
+        // Nothing of this app's alerts over an approval's words (StepUp.showing).
+        completionHandler(StepUp.showing ? [.list] : [.banner, .list])
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
@@ -215,7 +262,23 @@ final class NotificationRelay: NSObject, UNUserNotificationCenterDelegate {
         let action = response.actionIdentifier
         let open = action == UNNotificationDefaultActionIdentifier
         let text = (response as? UNTextInputNotificationResponse)?.userText
+        // An alert wake the extension could not fill in still has only its ref: read it now,
+        // so opening it opens that topic.
+        let ref = content.userInfo["spec_id"] == nil ? WakeHint.alertRef(content.userInfo) : nil
         Task { @MainActor in
+            var id = id
+            if let ref {
+                // Not read: the chat still opens (the bundle opens it for any notification), on
+                // whatever it shows.
+                id = ref
+                if let token = PadToken.load(),
+                   case let (spec?, _) = await AlertWake.resolve(ref: ref, origin: DaemonClient.origin, token: token),
+                   let specID = spec["id"] as? String {
+                    id = specID
+                } else {
+                    HostLog.w("wake", "an alert opened before its words were read, and they still cannot be")
+                }
+            }
             if open {
                 self.opened(id)
             } else if action != UNNotificationDismissActionIdentifier {

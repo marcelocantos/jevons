@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 .PHONY: test-ui
+include scripts/sandbox.mk
 LUAU := vendor/github.com/luau-lang/luau
 PARTS := Common Ast Bytecode Compiler VM
 UI := internal/webpad
@@ -22,11 +23,13 @@ $(UI)/app/luau.js: $(OBJECTS)
 		-sEXPORTED_RUNTIME_METHODS=UTF8ToString,stringToNewUTF8 -o $@ $(OBJECTS)
 
 # Every file runs, whatever fails (scripts/gate.py); the run names each one that failed.
-test-ui: $(UI)/app/luau.js
+# The Luau VM is 61 C++ files, built here side by side: one after another a clean checkout waited 25 s for it.
+test-ui:
+	@$(MAKE) -j8 $(UI)/app/luau.js
 	@uv run --no-project python -B scripts/gate.py ui
 
 .DEFAULT_GOAL := build
-.PHONY: build test-service test-race gate
+.PHONY: build test-service test-race test-go gate
 build:
 	@history=$$(uv run --no-project scripts/build_history.py) && \
 	cd internal && GOWORK=off go build -trimpath -ldflags "-X github.com/marcelocantos/jevons/internal/service.buildHistory=$$history" -o ../bin/jevons ./cmd/jevons
@@ -35,21 +38,45 @@ build:
 install-service: build
 	uv run --no-project scripts/install_service.py
 
+# Reinstalls the Fold's own installed APK with Jevons in front, after a countdown, so the owner
+# can watch an app update (no freeze, the chat keeps its place). Nothing is built.
+# WHEN_PRESENT=8h: it starts by itself once the owner is at the Mac and the Fold has Jevons in
+# front with the chat scrolled up, waiting up to that long (docs/design/presence.md).
+.PHONY: fold-update-test
+DELAY ?= 20
+fold-update-test:
+	@uv run --no-project python -B scripts/fold_update_drill.py --delay $(DELAY) $(if $(WHEN_PRESENT),--when-present $(WHEN_PRESENT))
+
+# The service package in chunks of a dozen tests, eight processes at a time, beside one for every other
+# package under internal/ (scripts/gotest_shards.py; GATE_GO_SHARDS=1 for one process).
+# `cd internal && go test ./...` is the same tests in one process, unconfined: there the tests of a
+# guard or a cleanup fail and say to run them in the sandbox (internal/testsandbox).
 test-service:
-	cd internal && GOWORK=off go test ./...
+	@$(SANDBOX) uv run --no-project python -B scripts/gotest_shards.py --others ./service
 
 # The service answers devices from many goroutines at once (credentials,
 # warm keys, the voice book), so its tests also run under the race
 # detector. Keychain tests skip themselves unless JEVONS_KEYCHAIN_TESTS=1,
 # which this target does not set.
 test-race:
-	cd internal && GOWORK=off go test -race -count=1 ./service
+	@$(SANDBOX) uv run --no-project python -B scripts/gotest_shards.py --race ./service
+
+# The gate's Go step: the service package once, under the race detector, and every other package
+# under internal/ plain. The race build runs every test the plain one does, with the same assertions:
+# on a clean tree both gave the same 641 test and subtest results, 10 skips for the same reasons, and
+# on six seeded faults from scripts/context_mutations.py (in six service files) every test the plain
+# single-process run failed also failed under race, plain sharded and race sharded. So a second,
+# plain run of the service package caught nothing the race run did not. It cost a second test binary
+# (45 s of cpu to build) and 70 s of cpu to run, a fifth of the gate's cpu. `make test-service` is
+# the plain run for anyone who wants it.
+test-go:
+	@$(SANDBOX) uv run --no-project python -B scripts/gotest_shards.py --race --others ./service
 
 # The public host of a live location share and its page (relay/,
 # docs/design/live-location.md). It needs only Node.
 .PHONY: test-relay
 test-relay:
-	node --test relay/
+	$(SANDBOX) node --test relay/
 
 # Live providers and a loopback-only Worker. This intentionally consumes tile quota.
 .PHONY: test-relay-maps
@@ -72,10 +99,16 @@ deps:
 check-source:
 	@uv run --no-project python -B scripts/gate.py check-source
 
-# build, test-service, test-race, test-ui, test-relay, check-source, vet, the Python
-# tests, Android and iOS.
+# build, test-go (the service package under the race detector, the other packages plain),
+# test-ui, test-relay, check-source, vet, the Python tests, Android and iOS.
 gate:
 	@uv run --no-project python -B scripts/gate.py gate
+
+# The tests that have failed only on a busy machine, on one made busy (scripts/synthetic_load.py).
+# Not part of the gate; `cv -d load-gate` runs it.
+.PHONY: load-gate
+load-gate:
+	@uv run --no-project python -B scripts/gate.py load
 
 # Signed artifacts here are for inspection. Only the lab products may run.
 gate-hosts:
@@ -138,6 +171,18 @@ android-voice-memory-journey: build
 android-voice-memory-lab:
 	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-voice-memory-journey
 
+# The screen stays on while the owner speaks, as it does while they type, and only then: not for an
+# open microphone, not behind the lock (🎯 owner request 2026-12-22). Needs an emulator (never the
+# owner's device) in ANDROID_SERIAL; `make android-voice-awake-lab` runs it on a private one.
+.PHONY: android-voice-awake-journey android-voice-awake-lab
+android-voice-awake-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(RESUME_PORT)
+	uv run --no-project scripts/android_voice_awake_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(RESUME_PORT)
+
+android-voice-awake-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-voice-awake-journey
+
 # The owner's message is a row of the device's own database and lands once: turned away by T3 once,
 # and killed the moment it is sent (docs/sqlpipe-model.md). Needs an emulator (never the owner's
 # device) in ANDROID_SERIAL; `make android-send-lab` runs it on a private one.
@@ -145,7 +190,7 @@ android-voice-memory-lab:
 android-send-journey: build
 	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(RESUME_PORT)
 	uv run --no-project scripts/android_send_journey.py --serial "$(ANDROID_SERIAL)" \
-		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(RESUME_PORT)
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(RESUME_PORT) $(if $(SEND_SHOTS),--shots "$(SEND_SHOTS)")
 
 android-send-lab:
 	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-send-journey
@@ -159,6 +204,18 @@ android-topics-journey: build
 
 android-topics-lab:
 	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-topics-journey
+
+# A card's link starts an installed app, and says so of one that is not there
+# (docs/design/app-links.md). On a private emulator the app is Android's Settings; a lab
+# phone held in spyder takes JOURNEY_FLAGS="--spyder-owner NAME --app 'Name=package'".
+.PHONY: android-launch-journey android-launch-lab
+android-launch-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(RESUME_PORT)
+	uv run --no-project python -B scripts/android_launch_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(RESUME_PORT) $(JOURNEY_FLAGS)
+
+android-launch-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-launch-journey
 
 # A tap while the composer cannot take input is typed into that same field once it can,
 # and nothing is sent (🎯T1477). Private emulator only. EARLY_TAP_PORT is the port inside
@@ -209,6 +266,17 @@ android-reply-queue-journey: build
 android-reply-queue-lab:
 	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-reply-queue-journey
 
+# A reply that arrives while the owner dictates waits, and stopping a listen is not an edit
+# (2026-12-24). Private emulator only; nothing plays through the Mac.
+.PHONY: android-hold-replies-journey android-hold-replies-lab
+android-hold-replies-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(EARLY_TAP_PORT)
+	uv run --no-project python -B scripts/android_hold_replies_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(EARLY_TAP_PORT)
+
+android-hold-replies-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-hold-replies-journey
+
 # Platform facts and events reach Luau under the platform's own names (🎯T1483): charging by plug
 # type, the screen, the fold, Bluetooth facts, and the wake lock let go on reload. Private emulator
 # only; the lab backend takes a free host port.
@@ -234,6 +302,117 @@ android-reactions-journey: build
 
 android-reactions-lab:
 	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-reactions-journey
+
+# A long press on a reply keeps its selection through the emoji rail, and the quote button under
+# the emoji quotes that selection into the draft (scripts/android_selection_journey.py). Private
+# emulator only.
+SELECTION_PORT ?= 17531
+.PHONY: android-selection-journey android-selection-lab
+android-selection-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(SELECTION_PORT)
+	uv run --no-project python -B scripts/android_selection_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(SELECTION_PORT) \
+		--out "$${SELECTION_EVIDENCE:-$$(scratch-root)/jevons-selection-$$(date +%Y%m%d%H%M%S)}"
+
+android-selection-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-selection-journey
+
+# A fast swipe across the message box parks the draft, and a fast swipe left clears it, after
+# a question (scripts/android_park_journey.py). Private emulator only.
+PARK_PORT ?= 17493
+.PHONY: android-park-journey android-park-lab
+android-park-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(PARK_PORT)
+	uv run --no-project python -B scripts/android_park_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(PARK_PORT) \
+		--out "$${PARK_EVIDENCE:-$$(scratch-root)/jevons-park-$$(date +%Y%m%d%H%M%S)}"
+
+android-park-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-park-journey
+
+# An agent's request opens a web page on the pad, once, and the conversation says so
+# (scripts/android_open_journey.py, docs/design/open-links.md). Private emulator only.
+OPEN_PORT ?= 17503
+.PHONY: android-open-journey android-open-lab
+android-open-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(OPEN_PORT)
+	uv run --no-project python -B scripts/android_open_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(OPEN_PORT) \
+		--out "$${OPEN_EVIDENCE:-$$(scratch-root)/jevons-open-$$(date +%Y%m%d%H%M%S)}"
+
+android-open-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-open-journey
+
+# A reply's links to places in the app, and an agent's request to show one, on a Fold open and
+# folded (scripts/android_deeplink_journey.py, docs/design/deep-links.md). Private emulator only.
+# The lab reads this Mac's Loadmon and usage plugin, read only.
+DEEPLINK_PORT ?= 17513
+.PHONY: android-deeplink-journey android-deeplink-lab
+android-deeplink-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(DEEPLINK_PORT)
+	uv run --no-project python -B scripts/android_deeplink_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(DEEPLINK_PORT) \
+		--out "$${DEEPLINK_EVIDENCE:-$$(scratch-root)/jevons-deeplink-$$(date +%Y%m%d%H%M%S)}"
+
+android-deeplink-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-deeplink-journey
+
+# A held link, topic chip or card heading puts the place's link in the message box, and the sent
+# link opens it (scripts/android_insert_link_journey.py, docs/design/deep-links.md, "A link
+# held"). Private emulator only.
+INSERT_LINK_PORT ?= 17541
+.PHONY: android-insert-link-journey android-insert-link-lab
+android-insert-link-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(INSERT_LINK_PORT)
+	uv run --no-project python -B scripts/android_insert_link_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(INSERT_LINK_PORT) \
+		--out "$${INSERT_LINK_EVIDENCE:-$$(scratch-root)/jevons-insert-link-$$(date +%Y%m%d%H%M%S)}"
+
+android-insert-link-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-insert-link-journey
+
+# The car mode screen: each state as one large word, what just happened as an aside that fades;
+# "things to check here" with the cards that are for the car; and what the pad says of the owner
+# being in a car as one connects and goes (scripts/android_car_screen_journey.py, car.luau).
+# Private emulator only.
+CAR_SCREEN_PORT ?= 17537
+.PHONY: android-car-screen-journey android-car-screen-lab
+android-car-screen-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(CAR_SCREEN_PORT)
+	uv run --no-project python -B scripts/android_car_screen_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(CAR_SCREEN_PORT) \
+		--out "$${CAR_SCREEN_EVIDENCE:-$$(scratch-root)/jevons-car-screen-$$(date +%Y%m%d%H%M%S)}"
+
+android-car-screen-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-car-screen-journey
+
+# A held address offers Open on Mac: a link in a reply and the owner's own message, the menu, and
+# the lab's opener (which opens nothing) being asked for that address
+# (scripts/android_browse_journey.py, docs/design/open-on-mac.md). Private emulator only.
+BROWSE_PORT ?= 17504
+.PHONY: android-browse-journey android-browse-lab
+android-browse-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(BROWSE_PORT)
+	uv run --no-project python -B scripts/android_browse_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(BROWSE_PORT) \
+		--out "$${BROWSE_EVIDENCE:-$$(scratch-root)/jevons-browse-$$(date +%Y%m%d%H%M%S)}"
+
+android-browse-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-browse-journey
+
+# The transcript's end: a reply taller than the view stops with its top in view and the next message
+# scrolls on; the scroll-to-bottom button shows while the bottom is out of view, and a tap goes
+# there (scripts/android_scroll_end_journey.py). Private emulator only.
+SCROLL_END_PORT ?= 17495
+.PHONY: android-scroll-end-journey android-scroll-end-lab
+android-scroll-end-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(SCROLL_END_PORT)
+	uv run --no-project python -B scripts/android_scroll_end_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(SCROLL_END_PORT) \
+		--out "$${SCROLL_END_EVIDENCE:-$$(scratch-root)/jevons-scroll-end-$$(date +%Y%m%d%H%M%S)}"
+
+android-scroll-end-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-scroll-end-journey
 
 # An idle pad does nothing: a minute in front and a minute behind cost the host a handful of
 # updates, not two a second (scripts/android_idle_journey.py). IDLE_COMPARE names an older lab
@@ -366,7 +545,7 @@ android-wake-journey: build
 	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(WAKE_PORT)
 	uv run --no-project python -B scripts/android_wake_journey.py --serial "$(ANDROID_SERIAL)" \
 		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(WAKE_PORT) \
-		$(if $(WAKE_ONLY),--only "$(WAKE_ONLY)")
+		$(if $(WAKE_ONLY),--only "$(WAKE_ONLY)") $(if $(WAKE_LIVE_VOICE),--live-voice)
 
 # "Hey Jevons" in your voice, from the first take to the counts, and the check in use
 # (scripts/android_teach_journey.py). A private emulator or a lab device reserved with spyder,
@@ -423,6 +602,17 @@ android-upgrade-lab: build
 	uv run --no-project scripts/lab_emulator.py -- uv run --no-project python -B scripts/upgrade_journey.py android \
 		--old $(OLD) --port $(EARLY_TAP_PORT) $(JOURNEY_FLAGS)
 
+# An owner's settings through the upgrade to watched rows (docs/design/local-config.md), against an
+# older checkout (OLD): the service first, then the app, in place (scripts/android_settings_upgrade.py).
+SETTINGS_UPGRADE_PORT := 17497
+.PHONY: android-settings-upgrade-lab
+android-settings-upgrade-lab: build
+	$(MAKE) -C $(OLD) build
+	$(MAKE) -C $(OLD)/android lab LAB_ORIGIN=http://127.0.0.1:$(SETTINGS_UPGRADE_PORT)
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(SETTINGS_UPGRADE_PORT)
+	uv run --no-project scripts/lab_emulator.py -- uv run --no-project python -B scripts/android_settings_upgrade.py \
+		--old $(OLD) --port $(SETTINGS_UPGRADE_PORT) $(JOURNEY_FLAGS)
+
 ios-upgrade-lab: build
 	$(MAKE) -C $(OLD) build
 	$(MAKE) -C $(OLD)/ios sim-lab
@@ -443,13 +633,24 @@ service-history-lab:
 	cd "$(OLD)/internal" && GOWORK=off go build -trimpath -overlay '$(HISTORY)/overlay.json' -o '$(HISTORY)/old' ./cmd/historylab
 	cd internal && GOWORK=off go build -trimpath -o '$(HISTORY)/new' ./cmd/historylab
 	cd internal && GOWORK=off JEVONS_HISTORY_LAB='$(HISTORY)' JEVONS_HISTORY_OLD="$(abspath $(OLD))" \
-		go test ./service -count=1 -run '^TestServiceHistorySurvivesAnUpgradeAndADowngrade$$' -v
+		$(SANDBOX) go test ./service -count=1 -run '^TestServiceHistorySurvivesAnUpgradeAndADowngrade$$' -v
 
 # The same words on iOS, with the focus the host gives, on a simulator made for the run.
 .PHONY: ios-composer-lab
 ios-composer-lab: build
 	$(MAKE) -C ios sim-lab
 	uv run --no-project python -B scripts/ios_composer_journey.py \
+		--app build/apple/simlab/Build/Products/Debug-iphonesimulator/Jevons.app $(JOURNEY_FLAGS)
+
+# An alert wake on an iPad simulator this run makes: the app is killed, the push Apple would carry is
+# handed to the simulator, and the notification extension shows the alert's own words from the lab
+# (scripts/ios_alert_wake_journey.py, docs/design/wake.md). The extension's address is baked, so the
+# build and the lab share one loopback port. No sound.
+ALERT_WAKE_PORT := 58731
+.PHONY: ios-alert-wake-lab
+ios-alert-wake-lab: build
+	JEVONS_ORIGIN=http://127.0.0.1:$(ALERT_WAKE_PORT) $(MAKE) -C ios sim-lab
+	uv run --no-project python -B scripts/ios_alert_wake_journey.py --port $(ALERT_WAKE_PORT) \
 		--app build/apple/simlab/Build/Products/Debug-iphonesimulator/Jevons.app $(JOURNEY_FLAGS)
 
 # An attached picture is cropped on an iPad simulator this run makes, and the agent is sent that part alone.
@@ -472,21 +673,13 @@ android-voice-direct-journey: build
 
 # What the recogniser's context is worth, against Soniox itself: hard names rendered by `say -o`
 # (never played), word error and names heard right under three briefs (recognition_live_test.go).
-# Costs about three minutes of real-time recognition. REPORT names a file for the table.
+# Costs about three minutes of real-time recognition. REPORT names a file for the table. Not in the
+# test sandbox: REPORT may be anywhere, and it runs one test, which removes nothing.
 REPORT ?=
 .PHONY: recognition-measure
 recognition-measure:
 	cd internal && GOWORK=off JEVONS_LIVE_RECOGNITION=1 JEVONS_LIVE_RECOGNITION_REPORT='$(REPORT)' \
 		go test ./service -count=1 -run '^TestLiveRecognitionContext$$' -v -timeout 15m
-
-# Whether the hosted recogniser writes down the ticks that count a hands-free pause (voice.luau,
-# COUNT_HZ): speech rendered by `say -o` with the ticks mixed in, against Soniox itself
-# (countdown_live_test.go). Run it after changing the tick, with JEVONS_KEYCHAIN_TESTS=1 set by
-# whoever runs it: it reads the Soniox key. About a minute of recognition.
-.PHONY: countdown-measure
-countdown-measure:
-	cd internal && GOWORK=off JEVONS_LIVE_COUNTDOWN=1 \
-		go test ./service -count=1 -run '^TestLiveCountdownTicksAreNotWords$$' -v -timeout 10m
 
 # At an iPad's width on a conversation longer than the pad shows: a reaction sits on its reply and
 # moves nothing, and a reader who has scrolled up keeps their message in place as replies arrive.
@@ -513,6 +706,51 @@ android-handsfree-quiet-journey: build
 		--app android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(HANDSFREE_PORT) $(JOURNEY_FLAGS)
 android-handsfree-quiet-lab:
 	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-handsfree-quiet-journey
+# The owner speaks over a reply in hands-free: the recogniser gets their words from the first
+# syllable, direct and relayed. Injected sound into the lab's own recogniser; no microphone, no sound.
+BARGE_PORT ?= 17487
+.PHONY: android-barge-journey android-barge-lab
+android-barge-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(BARGE_PORT)
+	uv run --no-project python -B scripts/android_barge_journey.py --serial "$(ANDROID_SERIAL)" \
+		--app android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(BARGE_PORT) $(JOURNEY_FLAGS)
+android-barge-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-barge-journey
+# What the pad shows of its microphone (a quiet room, a cough, words) and of its voice (on its
+# way, heard, stopped before it sounds). A microphone read from a file; no sound.
+MIC_SPEAKER_PORT ?= 17491
+.PHONY: android-mic-speaker-journey android-mic-speaker-lab
+android-mic-speaker-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(MIC_SPEAKER_PORT)
+	uv run --no-project --with pillow python -B scripts/android_mic_speaker_journey.py --serial "$(ANDROID_SERIAL)" \
+		--app android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(MIC_SPEAKER_PORT) $(JOURNEY_FLAGS)
+android-mic-speaker-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-mic-speaker-journey
+# The one microphone on a lab device held with spyder (never the owner's): the device's own
+# recorder and echo canceller, open through a question and a whole reply, every stream muted.
+#   spyder reserve S21 --as jevons-voice --ttl 3600 --note "One microphone journey: muted"
+#   cv -d -pool lab -- make android-mic-real-journey MIC_DEVICE=S21 MIC_AS=jevons-voice
+.PHONY: android-mic-real-journey
+android-mic-real-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(BARGE_PORT)
+	uv run --no-project python -B scripts/android_barge_journey.py --device "$(MIC_DEVICE)" --as "$(MIC_AS)" \
+		--app android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(BARGE_PORT) $(JOURNEY_FLAGS)
+# A restart of the service mid-dictation in hands-free: not seen, nothing lost.
+.PHONY: android-handsfree-restart-journey android-handsfree-restart-lab
+android-handsfree-restart-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(HANDSFREE_PORT)
+	uv run --no-project python -B scripts/handsfree_restart_journey.py --serial "$(ANDROID_SERIAL)" \
+		--app android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(HANDSFREE_PORT) $(JOURNEY_FLAGS)
+android-handsfree-restart-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-handsfree-restart-journey
+# Turning or folding the phone with the microphone open: the dictation does not see it.
+.PHONY: android-handsfree-rotate-journey android-handsfree-rotate-lab
+android-handsfree-rotate-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(HANDSFREE_PORT)
+	uv run --no-project python -B scripts/handsfree_rotate_journey.py --serial "$(ANDROID_SERIAL)" \
+		--app android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(HANDSFREE_PORT) $(JOURNEY_FLAGS)
+android-handsfree-rotate-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-handsfree-rotate-journey
 ios-handsfree-quiet-lab: build
 	$(MAKE) -C ios sim-lab
 	uv run --no-project python -B scripts/handsfree_quiet_journey.py --platform ios \
@@ -528,6 +766,21 @@ android-usage-limits-journey: build
 
 android-usage-limits-lab:
 	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-usage-limits-journey
+
+# The home-screen usage widget (android UsageWidget) draws the pad's usage replica, keeps a stored
+# reading through a starting or failed meter, and says why. Private emulator only; --out takes the
+# screenshots and the launcher's hierarchy.
+USAGE_WIDGET_PORT ?= 17511
+USAGE_WIDGET_OUT ?= build/usage-widget-journey
+.PHONY: android-usage-widget-journey android-usage-widget-lab
+android-usage-widget-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(USAGE_WIDGET_PORT)
+	uv run --no-project scripts/android_usage_widget_journey.py \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(USAGE_WIDGET_PORT) \
+		--out $(USAGE_WIDGET_OUT) $(JOURNEY_FLAGS)
+
+android-usage-widget-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-usage-widget-journey
 
 # The Mac's status widget (loadmon 🎯T99) over this Mac's Loadmon, read only.
 MACHINE_PORT ?= 17474
@@ -622,6 +875,18 @@ android-secret-card-journey: build
 
 android-secret-card-lab:
 	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-secret-card-journey
+
+# An especially unsafe action waits for a fingerprint, on a private emulator with one enrolled
+# (docs/design/step-up.md).
+STEP_UP_PORT ?= 17501
+.PHONY: android-step-up-journey android-step-up-lab
+android-step-up-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(STEP_UP_PORT)
+	uv run --no-project scripts/android_step_up_journey.py \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(STEP_UP_PORT)
+
+android-step-up-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-step-up-journey
 
 # An agent's applet on the pad: the beeper headless and with its sheet, and the sandbox on the
 # Android VM, on a private silent emulator (docs/design/applets.md).

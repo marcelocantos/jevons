@@ -10,6 +10,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -117,25 +120,55 @@ func readPrivateFile(path string, limit int64) ([]byte, error) {
 }
 
 // readShared reads JSON kept outside the private directory, such as the
-// topics file an agent maintains. It holds no secret, so any owner-readable
-// regular file will do.
+// topics file an agent maintains. It holds no secret, so others may read it,
+// but what it says is acted on (Open on Mac runs the commands in it): only
+// the owner may have written it. It must be a regular file of this user's,
+// in a directory of this user's, neither of them writable by anyone else.
+//
+// The file is opened once, without following a link (or blocking on a pipe),
+// and the checks are of the file that was opened (fstat), so it cannot be
+// swapped between the check and the read.
 func readShared(path string, out any) error {
-	fi, err := os.Lstat(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return errors.New("expected a regular topics file")
+		}
+		return err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
 	if err != nil {
 		return err
 	}
 	if !fi.Mode().IsRegular() || fi.Size() > privateFileMax {
 		return errors.New("expected a regular topics file")
 	}
-	b, err := os.ReadFile(path)
+	if !ownedNotShared(fi) {
+		return errors.New("the topics file must be the owner's, and writable by no one else")
+	}
+	if di, err := os.Stat(filepath.Dir(path)); err != nil || !ownedNotShared(di) {
+		return errors.New("the topics file's folder must be the owner's, and writable by no one else")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, privateFileMax+1))
 	if err != nil {
 		return err
+	}
+	if int64(len(b)) > privateFileMax {
+		return errors.New("expected a regular topics file")
 	}
 	if json.Unmarshal(b, out) != nil {
 		return errors.New("invalid topics file")
 	}
 	return nil
 }
+
+// ownedNotShared says the file is this user's and no one else may write it.
+func ownedNotShared(fi os.FileInfo) bool {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && st.Uid == uint32(os.Geteuid()) && fi.Mode().Perm()&0o022 == 0
+}
+
 func (r Registry) access(write bool, fn func(*devices) error) error {
 	if err := privateRoot(r.Root); err != nil {
 		return err
@@ -150,8 +183,19 @@ func (r Registry) access(write bool, fn func(*devices) error) error {
 	}
 	state := devices{Paired: map[string]Device{}}
 	path := filepath.Join(r.Root, "devices.json")
-	if err = readPrivate(path, &state); err != nil && !os.IsNotExist(err) {
-		return err
+	if err = readPrivate(path, &state); err != nil {
+		if !os.IsNotExist(err) {
+			return err
+		}
+		// No registry is an empty one only on a fresh install. Beside a
+		// device's files it is a registry that was lost: reading it as empty
+		// would have the sweep tombstone every device and delete its
+		// conversation and settings, and the next write would replace it.
+		if kept, derr := deviceFilesIn(r.Root); derr != nil {
+			return fmt.Errorf("%w: devices.json is missing and %s could not be listed: %v", errRegistryUnread, r.Root, derr)
+		} else if kept != "" {
+			return fmt.Errorf("%w: devices.json is missing but a device's file (%s) is there: restore devices.json from a backup, or, to start afresh, stop the Jevons service first and then delete the device files in %s (chat-*.db with its -wal and -shm files, and device-*.json)", errRegistryUnread, kept, r.Root)
+		}
 	}
 	if state.Paired == nil {
 		return errors.New("invalid device registry")
@@ -394,7 +438,8 @@ func (r Registry) Devices() ([]Device, error) {
 	return list, err
 }
 func (r Registry) Set(id, mode string) error {
-	return r.access(true, func(d *devices) error {
+	revoked := ""
+	err := r.access(true, func(d *devices) error {
 		for hash, dev := range d.Paired {
 			if dev.ID != id {
 				continue
@@ -405,6 +450,7 @@ func (r Registry) Set(id, mode string) error {
 				d.Paired[hash] = dev
 			case "revoke":
 				delete(d.Paired, hash)
+				revoked = dev.ID
 			default:
 				return errors.New("expected on, off or revoke")
 			}
@@ -412,4 +458,77 @@ func (r Registry) Set(id, mode string) error {
 		}
 		return errors.New("unknown device")
 	})
+	if err == nil && revoked != "" {
+		removeDeviceFiles(r.Root, revoked)
+	}
+	return err
+}
+
+// chatDatabasePath is the file a device's conversation is kept in.
+func chatDatabasePath(root, id string) string {
+	return filepath.Join(root, "chat-"+digest(id)+".db")
+}
+
+// deviceSettingsPath is the file a device's settings are kept in. It holds
+// the device's push address, so a revoked device does not keep it.
+func deviceSettingsPath(root, id string) string {
+	return filepath.Join(root, "device-"+digest(id)+".json")
+}
+
+// deviceFilesIn names a file in root that is a device's (a conversation or
+// settings file, as chatDatabasePath and deviceSettingsPath make them), or ""
+// when there is none.
+func deviceFilesIn(root string) (string, error) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return "", err
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, "chat-") && strings.HasSuffix(name, ".db") ||
+			strings.HasPrefix(name, "device-") && strings.HasSuffix(name, ".json") {
+			return name, nil
+		}
+	}
+	return "", nil
+}
+
+// removeDeviceFiles deletes what is kept for a device when the owner revokes
+// it: its conversation, with the files sqlite keeps beside it (what it was
+// shown, the chat and its pictures, is not kept for a device that is gone),
+// and its settings file (device-<digest>.json: its push address, so the Mac
+// cannot wake a device that is gone). A revoke is the only thing that does
+// it; a device that merely pairs again (a new session from the same node)
+// leaves the old one's files where they are. A service still holding the
+// files open closes its session and deletes again (dropRevoked). A file that
+// is not there is not a failure; any other is logged, and the revoke stands
+// whatever happens here.
+func removeDeviceFiles(root string, ids ...string) {
+	for _, id := range ids {
+		path := chatDatabasePath(root, id)
+		settings := deviceSettingsPath(root, id)
+		for _, name := range []string{path, path + "-wal", path + "-shm", path + "-journal", settings, padSettingsPath(root, id)} {
+			if err := os.Remove(name); err != nil && !os.IsNotExist(err) {
+				log.Printf("revoke: could not delete %s: %v", filepath.Base(name), err)
+			}
+		}
+	}
+}
+
+// pairedIDs is the IDs of the devices paired now.
+func pairedIDs(d *devices) map[string]bool {
+	ids := make(map[string]bool, len(d.Paired))
+	for _, dev := range d.Paired {
+		ids[dev.ID] = true
+	}
+	return ids
+}
+
+// RegistryStatus reads the device registry as the service does and says what
+// it found, for `jevons status`: how many devices are paired, or why the
+// registry cannot be read (the reason every pad's request is then refused with
+// 503 and no device is judged revoked). It changes nothing.
+func RegistryStatus(root string) (paired int, err error) {
+	list, err := Registry{Root: root}.Devices()
+	return len(list), err
 }

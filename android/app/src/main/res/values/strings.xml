@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Copyright 2026 Marcelo Cantos; SPDX-License-Identifier: Apache-2.0 -->
+<resources>
+    <string name="usage_widget_label">Jevons usage</string>
+    <string name="usage_widget_description">Plan usage per provider, from the usage the app already syncs</string>
+</resources>

@@ -5,8 +5,11 @@ package com.canticode.jevons;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static com.canticode.jevons.Values.map;
 
 import android.app.ApplicationExitInfo;
+import java.util.ArrayList;
+import java.util.List;
 import org.junit.Test;
 
 public class ExitReporterTest {
@@ -43,18 +46,70 @@ public class ExitReporterTest {
                     ' ', 'd', 'e', 'r', 'e', 'f', 'e', 'r', 'e', 'n', 'c', 'e', 0}));
   }
 
-  // Review finding 9: a queue an earlier process saved and did not send is pending in the next
-  // one, even when that one finds no new exits.
+  /**
+   * The first start after an earlier build: what its queue held becomes rows named by their own
+   * ids, the preferences it kept are deleted once the last row is committed, and the rows are
+   * the same ones whenever they are read again.
+   */
   @Test
-  public void aQueueFromAnEarlierRunIsPendingAtTheStart() {
+  public void aQueueFromAnEarlierBuildMovesIntoThePadLogOnceAndTheKeysGo() {
     MemoryPreferences prefs = new MemoryPreferences();
-    assertFalse(new ExitReporter(prefs).hasPending());
-    prefs.edit().putString("exit.queue", "[{\"id\":\"1@1\",\"reason\":\"CRASH\"}]").apply();
-    ExitReporter next = new ExitReporter(prefs);
-    assertTrue("an inherited queue is never sent", next.hasPending());
-    assertEquals(1, next.queued().size());
-    next.sent(1);
-    assertFalse(next.hasPending());
+    prefs.edit().putString("exit.queue",
+        "[{\"id\":\"4321@1700000000123\",\"reason\":\"CRASH\",\"description\":\"x\"},{\"id\":\"77@1700000009999\",\"reason\":\"ANR\"}]")
+        .putLong("exit.lastReported", 1700000009999L).putString("exit.runs", "[]").apply();
+    List<PadLog.Row> rows = ExitReporter.legacyQueue(prefs);
+    assertEquals(2, rows.size());
+    PadLog.Row first = rows.get(0);
+    assertEquals(PadLog.EXIT, first.source());
+    assertEquals(1700000000123L, first.at());
+    assertEquals("\"id\":\"4321@1700000000123\"", first.key());
+    assertTrue(first.line(), first.line().contains(first.key()));
+    // Again: the same rows, so the table writes them once.
+    assertEquals(first.key(), ExitReporter.legacyQueue(prefs).get(0).key());
+
+    HostLog.reset();
+    HostLogTest.Collector database = new HostLogTest.Collector();
+    HostLog.attach(database);
+    ExitReporter.write(rows, prefs);
+    assertEquals(2, database.rows.size());
+    // The keys stay until the last row has been committed.
+    assertTrue(prefs.contains("exit.queue"));
+    database.rows.get(1).committed().run();
+    assertFalse(prefs.contains("exit.queue"));
+    assertFalse(prefs.contains("exit.lastReported"));
+    assertFalse(prefs.contains("exit.runs"));
+    // Nothing to move: the keys go at once.
+    prefs.edit().putString("exit.queue", "[]").apply();
+    ExitReporter.write(new ArrayList<>(), prefs);
+    assertFalse(prefs.contains("exit.queue"));
+    HostLog.detach(database);
+    HostLog.reset();
+  }
+
+  @Test
+  public void theSummaryTheCrashLeavesFitsThePlatformsLimitAndCarriesTheBuild() {
+    String identity = "0.1.2345 abc1234";
+    String summary = ExitReporter.crashSummary(identity,
+        new IllegalStateException("bundle " + "x".repeat(300) + " \u00e9\n"));
+    assertTrue(summary, summary.getBytes(java.nio.charset.StandardCharsets.US_ASCII).length <= 128);
+    assertTrue(summary, summary.startsWith(identity + " | crash IllegalStateException: bundle xxx"));
+    assertEquals(identity, ExitReporter.buildOf(summary.getBytes()));
+    assertTrue(ExitReporter.crashOf(summary.getBytes()).startsWith("IllegalStateException: bundle"));
+    // A record from a process that did not crash names only its build; one from an old build, nothing.
+    assertEquals(identity, ExitReporter.buildOf(identity.getBytes()));
+    assertEquals("", ExitReporter.crashOf(identity.getBytes()));
+    assertEquals("", ExitReporter.buildOf(null));
+    assertEquals("", ExitReporter.crashOf(new byte[0]));
+    assertTrue(ExitReporter.crashSummary(identity, null).endsWith("| crash ?"));
+  }
+
+  @Test
+  public void anExitIsRowNamedByItsOwnIdentity() {
+    PadLog.Row row = ExitReporter.row(map("id", "12@34", "at", 34L, "reason", "LOW_MEMORY"));
+    assertEquals(PadLog.EXIT, row.source());
+    assertEquals(34L, row.at());
+    assertEquals("\"id\":\"12@34\"", row.key());
+    assertTrue(row.line().contains(row.key()));
   }
 
   /** SharedPreferences in memory: enough for the queue. */

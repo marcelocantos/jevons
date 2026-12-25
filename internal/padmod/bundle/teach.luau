@@ -176,7 +176,7 @@ local function write_row(changes: { [string]: any })
 				enabled = excluded.enabled, tested = excluded.tested,
 				rejected = excluded.rejected, rejected_at = excluded.rejected_at, at = excluded.at]],
 		{ KEY, r.weights or "", r.bias or 0, r.threshold or 0, r.span or 0, r.dim or 0, r.fitted_at or 0,
-			r.enabled or 0, r.tested or "", r.rejected or 0, r.rejected_at or 0, facts.now_ms() }
+			r.enabled or 0, r.tested or "", r.rejected or 0, r.rejected_at or 0, facts.choice_ms() }
 	)
 	if not ok then
 		S.show_toast("Could not save that: it lasts until the app restarts.", true)

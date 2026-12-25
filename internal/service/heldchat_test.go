@@ -66,7 +66,7 @@ func TestHeldChat(t *testing.T) {
 			return (lab.chat.watch.waiting != nil) == want
 		})
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), patience)
 	defer cancel()
 	first := read(ctx, "background")
 	waiting(true)

@@ -31,6 +31,11 @@ enum DeviceCapabilities {
             "drawing_images": true,
             // on_pointer nodes take multi_touch.
             "multi_touch": true,
+            // A bottom-anchored scroll takes end_row, end_row_pulls and on_end_token.
+            "end_row": true,
+            // A bottom-anchored scroll says where the reader stands (on_place) and puts a row at
+            // an offset when asked (place).
+            "scroll_place": true,
             "haptics": Haptics.isAvailable,
             "motion": CMMotionManager().isDeviceMotionAvailable,
             // A Mac is not shaken.
@@ -56,6 +61,23 @@ enum DeviceCapabilities {
             // (DirectVoice). Finals say engine = "direct", or carry relayed = why
             // when the relay through the Mac stood in.
             "speech_direct": Microphone.isAvailable,
+            // The credential request of a spoken reply carries the pad's name for the
+            // fetch ("grant", DirectVoice.speech), which the Mac keeps for the grant.
+            // A host without this flag drops the name, and the pad then gives the
+            // Mac none to settle the grant by.
+            "speech_grant_id": Microphone.isAvailable,
+            // on_speech({started = true}) says the microphone is open.
+            "speech_started": Microphone.isAvailable,
+            // {type = "level_meter"}: bars for what the listen under way hears,
+            // drawn by the host with no call into the module (LevelMeterNode).
+            "level_meter": Microphone.isAvailable,
+            // The level_meter node is a ring of spikes (bars round its middle).
+            "level_ring": Microphone.isAvailable,
+            // The level_meter node is bars going round its middle, once in period seconds.
+            "level_orbit": Microphone.isAvailable,
+            // host.play_audio and host.speak take playback = id, and
+            // on_playback({id, state = "started"}) says when it is really heard.
+            "playback_started": true,
             "speak": true,
             "voices": true,
             "notifications": true,
@@ -71,6 +93,11 @@ enum DeviceCapabilities {
         can["speech_hosted"] = true
         can["speech_doubts"] = true
         can["speech_direct"] = true
+        can["speech_grant_id"] = true
+        can["speech_started"] = true
+        can["level_meter"] = true
+        can["level_ring"] = true
+        can["level_orbit"] = true
         for feature in ["notifications", "haptics", "clipboard", "clipboard_write", "clipboard_peek", "receive_content"] {
             can[feature] = false
         }

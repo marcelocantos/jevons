@@ -16,7 +16,6 @@ let deferred = false
 let held = null
 let posted = null
 let columnRows = null
-let jsonRows = null
 const api = {
   now: () => 1_000,
   after: () => 1,
@@ -47,7 +46,6 @@ const api = {
     if (at >= 0) showing.splice(at, 1)
   },
   chat_query(sql) {
-    if (sql.includes('topic_json')) return jsonRows ?? []
     if (sql.includes('FROM topic')) return columnRows
     return null
   },
@@ -57,7 +55,9 @@ const vm = await createVM({ hostNames: Object.keys(api), host: (name, args) => a
 vm.load({
   json: source('json'),
   clock: source('clock'),
+  held: source('held'),
   facts: source('facts'),
+  alerted: source('alerted'),
   exchange: source('exchange'),
   state: source('state'),
   system: source('system'),
@@ -90,7 +90,6 @@ function reset() {
   held = null
   posted = null
   columnRows = null
-  jsonRows = null
 }
 const ask = (over = {}) => ({
   id: 'walk', title: 'Sunday walk', badge: 'Sunday', state: 'waiting_on_owner',
@@ -152,9 +151,9 @@ assert.ok(cancels().includes('topic:old'), 'a reconcile cancels a topic the repl
 assert.deepEqual(notifies(), [['notify', 'topic:fresh', 'Sunday', 'Where shall we start?']])
 
 reset()
-jsonRows = [{ id: 'walk', topic_json: JSON.stringify({ id: 'walk', ask_hash: 'h1', answered_hash: 'h1', state: 'waiting_on_owner' }) }]
+columnRows = [{ id: 'walk', ask_hash: 'h1', answered_hash: 'h1', snoozed_until: 0 }]
 vm.call('sync', [ask({ answered: false })], true, false)
-assert.deepEqual(notifies(), [], 'topic_json answered_hash wins over the boolean')
+assert.deepEqual(notifies(), [], 'the topic table answered_hash wins over the boolean')
 
 reset()
 columnRows = [{ id: 'walk', ask_hash: 'h1', answered_hash: '', snoozed_until: 9e12 }]
@@ -205,6 +204,40 @@ calls.splice(0)
 vm.call('sync', [ask()], true, false)
 assert.deepEqual(notifies(), [], 'reloading the same waiting question does not post again')
 assert.deepEqual(showing.map(n => n.id), kept.map(n => n.id))
+
+// The service's cards that wait for the owner alert too: an approval raised
+// on 2026-12-25 reached the Fold and lit nothing. Which cards do is one
+// table, held by this and by the closed-app wake (wake_cards_test.go).
+const cards = JSON.parse(readFileSync(new URL('../../service/testdata/card-alerts.json', import.meta.url), 'utf8')).cards
+assert.ok(cards.length > 0)
+const card = c => ({
+  id: c.id, title: 'Approval needed', badge: 'Approve?', state: 'in_progress', ephemeral: true,
+  purpose: c.purpose, severity: c.severity, summary: 'Your fingerprint is asked for.',
+  ask_hash: 'c1', answered_hash: '',
+})
+for (const c of cards) {
+  reset()
+  vm.call('sync', [card(c)], true, false)
+  assert.deepEqual(notifies().map(n => n[1]), c.alerts ? ['topic:' + c.id] : [], c.name)
+}
+
+const approval = card(cards[0])
+reset()
+vm.call('sync', [approval], true, false)
+assert.deepEqual(notifies(), [['notify', 'topic:' + approval.id, 'Approve?', 'Your fingerprint is asked for.']])
+calls.splice(0)
+vm.call('sync', [approval], false, true)
+assert.deepEqual(notifies(), [], 'a card already said is not said again')
+vm.call('sync', [], true, false)
+assert.ok(cancels().includes('topic:' + approval.id), 'a settled card leaves the shade')
+
+reset()
+vm.call('sync', [{ ...approval, snoozed_until: 9e12 }], true, false)
+assert.deepEqual(notifies(), [], 'a card put away is not said')
+
+reset()
+vm.call('sync', [card({ id: 'context:private/p1', purpose: 'entry', severity: '' })].map(c => ({ ...c, badge: 'Private input', title: 'Private request', summary: undefined })), true, false)
+assert.deepEqual(notifies(), [['notify', 'topic:context:private/p1', 'Private input', 'Private request']], 'a card with no words still says what it is')
 
 vm.close()
 console.log('Topic alerts track the replica: post, replace, answer, snooze, and a missed cancel')

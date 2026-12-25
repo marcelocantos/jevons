@@ -2,6 +2,7 @@
 -- Copyright 2026 Marcelo Cantos
 -- SPDX-License-Identifier: Apache-2.0
 
+local facts = require("facts")
 local request = require("exchange").request
 local json = require("json")
 
@@ -14,16 +15,25 @@ local json = require("json")
 -- rather than to what this process remembers posting.
 --
 -- An ask needs an alert while waiting_on_owner, unanswered, unsnoozed
--- and outside the shared selection. Opening the card takes that entry
+-- and outside the shared selection. So does a card of the service's that
+-- waits for the owner (card_waits). Opening the card takes that entry
 -- down; closing it does not post the same ask again. The shared row wins over the previous
 -- bundle's boolean. Answered only when ask_hash is non-empty and
 -- equals answered_hash, and snoozed while snoozed_until is still ahead
 -- of clock.wall_ms(). An empty ask_hash is not an ask.
 --
+-- An alert buzzes once per topic and words (alerted.luau): what this
+-- device has raised is its own fact, so a fresh process (a new bundle, a
+-- process the system ended, a wake push) does not raise every open
+-- question again. A dismissed alert stays dismissed until its words change
+-- or the topic stops needing the owner.
+--
 -- topics.luau calls sync on each read of the list, row when it builds the
 -- strip, and action for the row's button.
 
+local alerted = require("alerted")
 local clock = require("clock")
+local held = require("held")
 local S = require("state")
 local system = require("system")
 local topicpush = require("topicpush")
@@ -33,9 +43,11 @@ local M = {}
 M.TURN_ON = "topics.notifications.on"
 
 local PERMISSION_PATH = "/v1/pad/notification-permission"
--- Asking is remembered across launches. The first is T86's (push.luau):
--- an owner who was asked for an agent's push is not asked again for a
--- topic.
+-- Asking is remembered across launches, as a fact of the device. The first
+-- pref is T86's (push.luau): an owner who was asked for an agent's push is
+-- not asked again for a topic. The prefs are where earlier bundles kept it:
+-- facts.flag takes them up once and deletes them.
+local ASKED_FLAG = "notification_permission_asked"
 local ASKED_PREFS = { "jevonsPushNotificationsAsked", "jevonsTopicNotificationsAsked" }
 -- How often the permission is read again: the owner can change it in the
 -- system's settings at any time, and is likely to just after being told
@@ -54,11 +66,12 @@ local categories_told: string? = nil
 local last: { any }? = nil
 -- A post of this title and body that has not been seen in the shade yet.
 -- The same alert is not posted again while it is in flight, so a read
--- every second does not buzz again. Once the shade has shown it, a
--- dismiss sticks until the words change or the process starts again.
+-- every second does not buzz again. Once raised, a dismiss sticks until
+-- the words change (alerted.luau), whatever restarts in between.
 local inflight: { [string]: string } = {}
-local seen: { [string]: string } = {}
 local told_failure = false
+-- A reconcile is waiting for the device's tables to say what was raised.
+local awaiting_known = false
 
 local function can_project(): boolean
 	return S.can("notifications") and host.notify ~= nil and host.cancel_notification ~= nil
@@ -70,7 +83,7 @@ local function alerts_available(): boolean
 end
 
 local function fingerprint(spec: any): string
-	return tostring(spec.title) .. "\n" .. tostring(spec.body)
+	return alerted.revision(tostring(spec.title) .. "\n" .. tostring(spec.body))
 end
 
 -- Answered only when the facts say so. Without answered_hash on the row,
@@ -90,22 +103,35 @@ local function has_ask(topic: any): boolean
 end
 
 -- snoozed_until is wall-clock milliseconds, the same unit as every sqlpipe stamp.
+-- A card the service holds (held.luau) is asleep with no time of its own.
 local function snoozed(topic: any): boolean
 	local until_ms = topic.snoozed_until
-	return type(until_ms) == "number" and until_ms > clock.wall_ms()
+	return topic.held == true or (type(until_ms) == "number" and until_ms > clock.wall_ms())
 end
 
--- A waiting question, whether or not its card is open. The card is view
+-- A card the service raised (context:) that waits for the owner: an
+-- approval, a message to send, a private or a T3 request, or a warning. It
+-- is never waiting_on_owner, so without this it reaches the replica and
+-- says nothing (an approval, 2026-12-25). A device's own conditions
+-- (context:pad/) are waitnotice's. The closed-app wake holds the same rule
+-- (alertFacts, wake.go), both by testdata/card-alerts.json.
+local function card_waits(topic: any): boolean
+	if not topic.ephemeral or string.sub(topic.id, 1, 8) ~= "context:" or string.sub(topic.id, 1, 12) == "context:pad/" then
+		return false
+	end
+	local severity = topic.severity
+	return severity == "warning" or severity == "critical"
+		or ((topic.purpose == "answer" or topic.purpose == "entry") and severity ~= "info")
+end
+
+-- A waiting question or card, whether or not it is open. The card is view
 -- state: opening it may take the shade entry down, and closing it must
 -- not post another.
 local function waiting(topic: any): boolean
-	return type(topic) == "table"
-		and type(topic.id) == "string"
-		and topic.id ~= ""
-		and topic.state == "waiting_on_owner"
-		and has_ask(topic)
-		and not answered(topic)
-		and not snoozed(topic)
+	if type(topic) ~= "table" or type(topic.id) ~= "string" or topic.id == "" or snoozed(topic) then
+		return false
+	end
+	return card_waits(topic) or topic.state == "waiting_on_owner" and has_ask(topic) and not answered(topic)
 end
 
 local function open_ask(topic: any): boolean
@@ -129,12 +155,12 @@ local function with_facts(topic: any, row: any): any
 	if type(row.snoozed_until) == "number" then
 		copy.snoozed_until = row.snoozed_until
 	end
+	copy.held = row.held == true
 	return copy
 end
 
--- Facts from the replica when the list's objects do not carry them yet.
--- Slice 3 stores columns on `topic`. Until then each topic is JSON in
--- `topics`, and a snooze or an answer written there still counts.
+-- Facts from the replica when the list's objects do not carry them yet
+-- (the columns of `topic`).
 local function facts_by_id(): { [string]: any }
 	local out: { [string]: any } = {}
 	if not host.chat_query then
@@ -142,28 +168,14 @@ local function facts_by_id(): { [string]: any }
 	end
 	local ok, rows = pcall(host.chat_query, "SELECT id, ask_hash, answered_hash, snoozed_until FROM topic", {})
 	if ok and type(rows) == "table" then
+		local holds = held.holds(clock.wall_ms())
 		for _, row in rows do
 			if type(row) == "table" and type(row.id) == "string" then
+				row.held = holds[row.id] ~= nil
 				out[row.id] = row
 			end
 		end
 		return out
-	end
-	local ok_json, stored = pcall(host.chat_query, "SELECT id, topic_json FROM topics", {})
-	if not ok_json or type(stored) ~= "table" then
-		return out
-	end
-	for _, row in stored do
-		if type(row) == "table" and type(row.id) == "string" and type(row.topic_json) == "string" then
-			local decoded = json.decode(row.topic_json)
-			if type(decoded) == "table" then
-				out[row.id] = {
-					ask_hash = decoded.ask_hash,
-					answered_hash = decoded.answered_hash,
-					snoozed_until = decoded.snoozed_until,
-				}
-			end
-		end
 	end
 	return out
 end
@@ -177,8 +189,10 @@ local function on_posted(id: string, spec: any, result: any)
 		return
 	end
 	if type(result) == "table" and result.error then
-		-- Remember the attempt so the next read does not ask again every second.
+		-- Remember the attempt so the next read does not ask again every second,
+		-- but not as raised: the next process tries again.
 		inflight[id] = fingerprint(spec)
+		alerted.forget(id)
 		if not told_failure then
 			told_failure = true
 			S.show_toast("Could not show a notification. Check Notifications in System Settings.", true)
@@ -186,9 +200,44 @@ local function on_posted(id: string, spec: any, result: any)
 	end
 end
 
+-- A card the car's chime stands for (carchime.luau) is posted without
+-- sound or buzz, on a channel of its own: Android's silent flag does not
+-- quiet a notification's first post.
+local FOLDED_CHANNEL = { id = "topics.folded", name = "Cards the car chime stands for", importance = "low", sound = false, vibration = false }
+local function post(id: string, spec: any): boolean
+	local gate = (S :: any).alert_gate
+	local how = if gate then gate(id) else nil
+	if how == "wait" then
+		return false
+	end
+	local out = spec
+	if how == "silent" then
+		out = table.clone(spec)
+		out.silent, out.channel = true, FOLDED_CHANNEL
+	end
+	host.notify(out, function(result: any)
+		on_posted(id, spec, result)
+	end)
+	return true
+end
+
 -- The shade becomes the open asks. Same id replaces, so a changed ask
 -- updates the one notification; an id the replica no longer wants is cancelled.
 local function reconcile(topics: { any })
+	if not alerted.known() then
+		-- Until this device can say what it already raised, it raises nothing:
+		-- a fresh process would otherwise raise every open question again.
+		if not awaiting_known then
+			awaiting_known = true
+			alerted.when_known(function()
+				awaiting_known = false
+				if last ~= nil and can_project() then
+					reconcile(last)
+				end
+			end)
+		end
+		return
+	end
 	-- The shared reader already supplies the question and its current facts
 	-- in one snapshot. Only the previous reader needs a separate lookup.
 	local facts: { [string]: any }? = nil
@@ -230,22 +279,21 @@ local function reconcile(topics: { any })
 				if spec == nil then
 					inflight[n.id] = nil
 					if quiet[n.id] ~= nil then
-						seen[n.id] = quiet[n.id]
+						alerted.mark(n.id, quiet[n.id])
 					else
-						seen[n.id] = nil
+						alerted.forget(n.id)
 					end
 					host.cancel_notification(n.id)
 				else
 					present[n.id] = true
 					local fp = fingerprint(spec)
 					if n.title ~= spec.title or n.body ~= spec.body then
-						inflight[n.id] = fp
-						seen[n.id] = nil
-						host.notify(spec, function(result: any)
-							on_posted(n.id, spec, result)
-						end)
+						if post(n.id, spec) then
+							inflight[n.id] = fp
+							alerted.mark(n.id, fp)
+						end
 					else
-						seen[n.id] = fp
+						alerted.mark(n.id, fp)
 						inflight[n.id] = nil
 					end
 				end
@@ -254,33 +302,31 @@ local function reconcile(topics: { any })
 		for id, spec in desired do
 			if not present[id] then
 				local fp = fingerprint(spec)
-				-- In flight, or already shown and dismissed: do not buzz again.
-				if inflight[id] ~= fp and seen[id] ~= fp then
+				-- In flight, or already raised and dismissed: do not buzz again.
+				if inflight[id] ~= fp and not alerted.raised(id, fp) and post(id, spec) then
 					inflight[id] = fp
-					host.notify(spec, function(result: any)
-						on_posted(id, spec, result)
-					end)
+					alerted.mark(id, fp)
 				end
 			end
 		end
 		local retire: { string } = {}
 		for id in inflight do
 			if quiet[id] ~= nil then
-				seen[id] = quiet[id]
+				alerted.mark(id, quiet[id])
 				inflight[id] = nil
 				host.cancel_notification(id)
 			elseif desired[id] == nil then
 				table.insert(retire, id)
 			end
 		end
-		for id in seen do
-			if desired[id] == nil and inflight[id] == nil and quiet[id] == nil then
+		for _, id in alerted.ids() do
+			if topicpush.is_topic(id) and desired[id] == nil and inflight[id] == nil and quiet[id] == nil then
 				table.insert(retire, id)
 			end
 		end
 		for _, id in retire do
 			inflight[id] = nil
-			seen[id] = nil
+			alerted.forget(id)
 			host.cancel_notification(id)
 		end
 	end
@@ -296,10 +342,9 @@ local function asked(): boolean
 	if S.push_permission_asked then
 		return true
 	end
-	for _, pref in ASKED_PREFS do
-		if host.pref(pref) == true then
-			return true
-		end
+	if facts.flag(ASKED_FLAG, ASKED_PREFS) then
+		S.push_permission_asked = true
+		return true
 	end
 	return false
 end
@@ -333,9 +378,7 @@ local function check(asking: boolean)
 	system.permission("notifications", false, function(now: string)
 		if now == "denied" and asking and not asked() then
 			S.push_permission_asked = true
-			for _, pref in ASKED_PREFS do
-				host.set_pref(pref, true)
-			end
+			facts.set_setting(ASKED_FLAG, true)
 			system.permission("notifications", true, function(after: string)
 				checking = false
 				learned(after)
@@ -392,6 +435,9 @@ function M.shown()
 		reconcile(last)
 	end
 end
+
+-- An alert that waited is raised now (carchime.luau).
+;(S :: any).alerts_again = M.shown
 
 -- The line that says notifications are off, with the way to turn them
 -- on; nil when they are on, not yet known, or still to be asked for.

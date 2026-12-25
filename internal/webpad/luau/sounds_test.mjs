@@ -14,7 +14,10 @@ const timers = new Map()
 let ids = 0
 const calls = []
 let refuse = false
+// host.facts("audio"): what is connected, and the route a call-like session holds.
+let audio = { outputs: [{ type: 'builtin_speaker', sink: true }] }
 const api = {
+  facts: (name) => name === 'audio' ? audio : null,
   now: () => now,
   after: (s, fn) => { timers.set(++ids, { at: now + s, fn }); return ids },
   cancel: (id) => { timers.delete(id) },
@@ -44,6 +47,7 @@ function M.said() local l = M.log M.log = {} return l end
 function M.speak(name) turn.speak(function() talk = true table.insert(M.log, name .. " begins") end) end
 M.try = function(id) turn.try("try", sounds.resolve(id)) end
 M.record, M.hush, M.busy, M.silence = turn.record, turn.hush, turn.busy, turn.silence
+M.cue = function(ms) turn.cue({ mime = "audio/wav", filename = "sent.wav", data = "" }, ms) end
 return M` }, 'main')
 const list = (v) => Object.values(v ?? {})
 
@@ -273,4 +277,26 @@ refuse = false
 vm.call('alert', 't20', 'bell'); run(0.25)
 assert.deepEqual(said(), ['t20 sounding'], 'and the next one is not held up by it')
 finish(); reset()
+// Bluetooth earbuds fade in after a quiet spell (2026-12-22: "your replies start quiet", never
+// without them): a sound to Bluetooth leads with an inaudible lead-in, one to the phone's own
+// speaker starts at once.
+vm.call('alert', 'a', 'three'); run(0)
+assert.equal(played().at(-1).clip.lead, undefined, 'no delay where none is needed')
+finish(); reset()
+audio = { outputs: [{ type: 'builtin_speaker', sink: true }, { type: 'bluetooth_a2dp', sink: true }] }
+vm.call('alert', 'a', 'three'); run(0)
+assert.equal(played().at(-1).clip.lead, 0.5, 'an alert to earbuds')
+finish(); reset()
+vm.call('cue', 200)
+assert.equal(played().at(-1).clip.lead, 0.5, 'a cue to earbuds')
+finish(); reset()
+audio = { outputs: [{ type: 'builtin_speaker', sink: true }], route: { type: 'bluetooth_sco', sink: true } }
+vm.call('alert', 'a', 'three'); run(0)
+assert.equal(played().at(-1).clip.lead, 0.5, 'a call-like session routed to a headset')
+finish(); reset()
+audio = { outputs: [{ type: 'builtin_speaker', sink: true }, { type: 'ble_headset', sink: true }] }
+vm.call('cue', 200)
+assert.equal(played().at(-1).clip.lead, 0.5, 'LE Audio earbuds')
+finish(); reset()
+audio = { outputs: [{ type: 'builtin_speaker', sink: true }] }
 console.log('sounds ok')

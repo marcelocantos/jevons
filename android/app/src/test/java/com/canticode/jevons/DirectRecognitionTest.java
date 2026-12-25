@@ -48,6 +48,19 @@ public class DirectRecognitionTest {
     assertFalse(ahead.useRelay());
   }
 
+  /** A silent chat in front stops telling the Mac that dictation is likely, until something happens. */
+  @Test public void theLikelyNotesStopWhenNothingHappens() {
+    long[] now = {1L};
+    DirectVoice.Ahead ahead = new DirectVoice.Ahead(null, () -> now[0]);
+    ahead.stir();
+    now[0] += java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(DirectVoice.Ahead.QUIET_AFTER_MS);
+    assertTrue(ahead.stirring());
+    now[0] += 1;
+    assertFalse(ahead.stirring());
+    ahead.stir();
+    assertTrue(ahead.stirring());
+  }
+
   @Test public void aHintCannotHoldTheDirectRouteOffForLongerThanAKeyLives() {
     long[] now = {1L};
     DirectVoice.Ahead ahead = new DirectVoice.Ahead(null, () -> now[0]);
@@ -56,33 +69,87 @@ public class DirectRecognitionTest {
     assertFalse(ahead.useRelay());
   }
 
-  @Test public void aDelayedOpenPacesTheBacklogAndLiveTailBeforeStop() {
-    DirectRecognition d = new DirectRecognition(null, null, "d", r -> {}, why -> fail(why), KeptRelay::new);
-    Queue<Runnable> ticks = new ArrayDeque<>();
-    List<Object> writes = new ArrayList<>();
-    d.schedule = (task, delay) -> {
-      assertTrue(delay >= 90 && delay < 100);
-      ticks.add(task);
-    };
+  /** A main thread by a made-up clock: what is posted runs late by however busy it is. */
+  static final class Thread0 {
+    long now = 1_000_000_000L, lateMs;
+    private final List<Object[]> posted = new ArrayList<>();
+    void post(Runnable task, long delay) {
+      posted.add(new Object[] {now + (delay + (delay > 0 ? lateMs : 0)) * 1_000_000, task});
+    }
+    /** Runs what falls due in the next ms milliseconds, in order. */
+    void pass(long ms) {
+      long end = now + ms * 1_000_000;
+      while (true) {
+        Object[] next = null;
+        for (Object[] p : posted)
+          if ((long) p[0] <= end && (next == null || (long) p[0] < (long) next[0]))
+            next = p;
+        if (next == null)
+          break;
+        posted.remove(next);
+        now = Math.max(now, (long) next[0]);
+        ((Runnable) next[1]).run();
+      }
+      now = end;
+    }
+  }
+
+  /** A direct link over a socket that keeps what it is given. */
+  private DirectRecognition over(Thread0 main, List<Object> writes, java.util.function.Consumer<String> got) {
+    DirectRecognition d = new DirectRecognition(null, null, "d", got, why -> fail(why), KeptRelay::new);
+    d.start = map("type", "start");
+    d.schedule = main::post;
+    d.clock = () -> main.now;
     d.socket = (okhttp3.WebSocket) java.lang.reflect.Proxy.newProxyInstance(
         getClass().getClassLoader(), new Class<?>[] {okhttp3.WebSocket.class}, (proxy, method, args) -> {
           assertEquals("send", method.getName());
           writes.add(args[0]);
           return true;
         });
-    d.audio(frame(1));
-    d.audio(frame(2));
+    return d;
+  }
+
+  @Test public void aDelayedOpenPacesTheBacklogAndLiveTailBeforeStop() {
+    Thread0 main = new Thread0();
+    List<Object> writes = new ArrayList<>();
+    DirectRecognition d = over(main, writes, r -> {});
+    for (int i = 1; i <= 40; i++)
+      d.audio(frame(i));
     d.opened(d.socket, "start");
-    d.audio(frame(3));
+    assertEquals("one at once", 2, writes.size());
+    main.pass(30 * DirectRecognition.QUICK_DELAY_MS);
+    assertEquals("the past goes quickly, a short burst of it", 1 + 31, writes.size());
+    d.audio(frame(41));
     d.stop();
-    for (int i = 1; i <= 3; i++) {
-      assertEquals(i + 1, writes.size());
+    main.pass(5 * DirectRecognition.FRAME_DELAY_MS);
+    assertEquals("then little faster than it was spoken", 1 + 36, writes.size());
+    main.pass(10 * DirectRecognition.FRAME_DELAY_MS);
+    for (int i = 1; i <= 41; i++)
       assertEquals(okio.ByteString.of(frame(i)), writes.get(i));
-      assertEquals(1, ticks.size());
-      ticks.remove().run();
+    assertEquals("", writes.get(42));
+  }
+
+  /**
+   * The owner's words arrived later and later as they spoke: each frame went 90 ms after the last
+   * had gone, and a main thread 42 ms late each time made that 132 ms for every 100 ms of sound
+   * (the Fold, 2026-12-25: 9 s from the end of a 23 s dictation to its last words).
+   */
+  @Test public void aBusyMainThreadDoesNotPutTheAudioFurtherBehindTheVoice() {
+    Thread0 main = new Thread0();
+    main.lateMs = 42;
+    List<Object> writes = new ArrayList<>();
+    DirectRecognition d = over(main, writes, r -> {});
+    for (int i = 0; i < 9; i++) // what was said while the link opened
+      d.audio(frame(1));
+    d.opened(d.socket, "start");
+    for (int i = 0; i < 230; i++) {
+      main.pass(100);
+      d.audio(frame(1));
+      if (i % 20 == 0)
+        d.message("{\"tokens\":[]}");
     }
-    assertEquals("", writes.get(4));
-    assertTrue(ticks.isEmpty());
+    int behind = 9 + 230 - (writes.size() - 1);
+    assertTrue("behind by " + behind + " frames of 100 ms", behind <= 1);
   }
 
   /** Soniox's responses read as the relay's records: words so far, the tail, doubts, the end. */
@@ -107,6 +174,27 @@ public class DirectRecognitionTest {
     Map<String, Object> last = out.get(out.size() - 2);
     assertEquals("Hello Jevons.", s(last, "final") + s(last, "partial"));
     assertFalse(end.containsKey("doubts"));
+  }
+
+  /**
+   * A listen opened because the owner spoke as the pause ran out, who had then finished: the
+   * provider listened to all of it and gave no word. That is its end, with nothing asked again
+   * (2026-12-25: the relay was asked to hear the silence again, and the turn gave up on it).
+   */
+  @Test public void silenceInAListenTakenUpIsItsEnd() throws Exception {
+    List<String> got = new ArrayList<>();
+    Thread0 main = new Thread0();
+    DirectRecognition d = over(main, new ArrayList<>(), got::add);
+    d.start = map("type", "start", HostedSpeech.CARRIED, true);
+    d.opened(d.socket, "{}");
+    for (int i = 0; i < 20; i++)
+      d.audio(new byte[HostedSpeech.FRAME_BYTES]);
+    d.stop();
+    main.pass(3000);
+    d.message("{\"tokens\":[],\"total_audio_proc_ms\":2000,\"finished\":true}");
+    Map<String, Object> end = obj(decode(got.get(got.size() - 1)));
+    assertEquals("stopped", s(end, "reason"));
+    assertEquals(true, end.get("complete"));
   }
 
   @Test public void aFinishBeforeStopIsAFailure() {
@@ -144,7 +232,7 @@ public class DirectRecognitionTest {
     frames.clear();
     for (int i = 0; i < DirectRecognition.MAX_WAITING + DirectRecognition.MAX_REPLAY; i++)
       frames.add(new byte[3200]);
-    assertEquals(25, DirectRecognition.backlogSeconds(frames));
+    assertEquals((DirectRecognition.MAX_WAITING + DirectRecognition.MAX_REPLAY) / 10, DirectRecognition.backlogSeconds(frames));
   }
 
   /** A relay that keeps what it is given, and refuses audio past a limit like a bounded queue. */
@@ -173,7 +261,7 @@ public class DirectRecognitionTest {
 
   /**
    * The relay takes the whole backlog a direct link hands over, far more than the old 50-frame
-   * queue: here ten seconds that waited for a slow credential, in order, then the live audio.
+   * queue: here all that may wait, in order, then the live audio.
    */
   @Test public void theRelayTakesTheWholeBacklog() {
     KeptRelay relay = new KeptRelay();
@@ -188,7 +276,7 @@ public class DirectRecognitionTest {
     assertEquals(DirectRecognition.MAX_WAITING + 1, relay.frames.size());
     for (int i = 0; i < relay.frames.size(); i++)
       assertEquals(i, (relay.frames.get(i)[0] & 0xff) | (relay.frames.get(i)[1] & 0xff) << 8);
-    assertEquals(10, num(relay.start.get("backlog"), 0), 0);
+    assertEquals(DirectRecognition.MAX_WAITING / 10, num(relay.start.get("backlog"), 0), 0);
     assertEquals("Soniox could not be reached", d.problem());
   }
 

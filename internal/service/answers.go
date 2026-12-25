@@ -45,7 +45,7 @@ type answer struct {
 // uses; the second names it by id so the agent can match it exactly. An
 // answer always has its topic: the question it answers is keyed by it.
 func (a answer) line() string {
-	return padMessage(withSpeaker(padMarker, a.Speaker), a.Name, a.Topic, a.Badge, a.Body)
+	return padMessage(withSpeaker(padMarker, a.Speaker), a.Name, a.Topic, a.Badge, a.Body, messageRef(a.Device, a.Message))
 }
 
 func answerRequest(device, message string) string { return padRequestID(device, message) }
@@ -151,17 +151,11 @@ func (s *Server) answered(q questionID) answer {
 	return answer{}
 }
 
-func (l *session) answer(a action, ack bool) (int, any, error) {
+func (l *session) answer(a action) (int, any, error) {
 	s := l.user.service
-	slot, created, why := l.choose(a, ack)
+	slot, _, why := l.choose(a)
 	if why != "" {
 		return 409, why, nil
-	}
-	if ack {
-		if created {
-			l.invalidateTopics()
-		}
-		return 200, record{}, l.projectTopics()
 	}
 	tap := answer{Device: l.deviceID(), Name: l.user.dev.Name, Message: a.Body.Key, Speaker: a.Body.Speaker, Body: a.Body.Text, RecordedAt: time.Now().UTC()}
 	var c answer
@@ -181,21 +175,39 @@ func (l *session) answer(a action, ack bool) (int, any, error) {
 
 // choose is the only writer that can create an answer. No network operation
 // or session lock is taken under the book lock. Publish only after fsync.
-func (l *session) choose(a action, ack bool) (*answerSlot, bool, string) {
+func (l *session) choose(a action) (*answerSlot, bool, string) {
 	s := l.user.service
 	req := a.Body
 	topic, token := req.Topic.ID, req.Topic.AskHash
-	if ack {
-		topic, token = req.ID, req.AskHash
-	}
 	child, option := cmp.Or(req.Ask, req.Topic.Child), cmp.Or(req.Option, req.Topic.Option)
-	if !ack && !validID(topic) {
+	if !validID(topic) {
 		// The agent matches an answer by its card's id. Without one it can
 		// be read as nothing, so it is not sent.
 		return nil, false, "That card cannot be answered. Check the current choices."
 	}
 	set := l.questions[topic]
-	q, valid := set.resolve(token, child, option, req.Text, ack)
+	q, valid := set.resolve(token, child, option, req.Text)
+	asking := l.asking[topic]
+	commandHash, commandDone := strings.CutPrefix(token, terminalDonePrefix)
+	if commandDone {
+		q = questionID{Topic: topic, Hash: token}
+		valid = false
+		if child == "" && l.terminalBook() != nil {
+			for _, t := range l.topics {
+				if t["id"] != topic {
+					continue
+				}
+				for _, block := range topicTerminalBlocks(t) {
+					if block.Run && block.Hash == commandHash && req.Text == "Done: `"+block.Text+"`" {
+						valid = true
+						break
+					}
+				}
+				break
+			}
+		}
+		asking = valid
+	}
 	b := &s.answers
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -204,26 +216,18 @@ func (l *session) choose(a action, ack bool) (*answerSlot, bool, string) {
 	if known, ok := b.tokens[topicToken{topic, token}]; ok && !valid && (child == "" || child == known.Child) {
 		q = known
 	}
-	if !ack {
-		if original, ok := b.messages[answerRequest(l.deviceID(), req.Key)]; ok {
-			if original.Topic != topic || child != "" && original.Child != child || q.Topic != "" && q != original {
-				return nil, false, "That message changed."
-			}
-			q = original
+	if original, ok := b.messages[answerRequest(l.deviceID(), req.Key)]; ok {
+		if original.Topic != topic || child != "" && original.Child != child || q.Topic != "" && q != original {
+			return nil, false, "That message changed."
 		}
+		q = original
 	}
 	if slot := b.facts[q]; slot != nil {
 		prior := slot.fact
-		if !prior.Settled && (!valid || !l.asking[topic]) {
+		if !prior.Settled && (!valid || !asking) {
 			return nil, false, "The question changed. Check the current choices."
 		}
-		if ack {
-			if !prior.Settled {
-				return nil, false, "This answer has not reached the conversation."
-			}
-			return slot, false, ""
-		}
-		if prior.Settled && prior.ID == "" && !l.asking[topic] {
+		if prior.Settled && prior.ID == "" && !asking {
 			return nil, false, "That choice is no longer available."
 		}
 		if questionText(prior.Body) != questionText(req.Text) || prior.Option != "" && option != "" && questionText(prior.Option) != questionText(option) || prior.Settled && prior.ID == "" {
@@ -231,23 +235,21 @@ func (l *session) choose(a action, ack bool) (*answerSlot, bool, string) {
 		}
 		return slot, false, ""
 	}
-	if !l.asking[topic] {
+	if !asking {
 		return nil, false, "That choice is no longer available."
 	}
 	if !valid {
 		return nil, false, "The question changed. Check the current choices."
 	}
-	fact := answer{questionID: q, Settled: ack}
+	fact := answer{questionID: q}
 	if token == set.whole && len(set.questions) == 1 {
 		fact.Aliases = []string{token}
 	}
-	if !ack {
-		fact.Device, fact.Name, fact.Message = l.deviceID(), l.user.dev.Name, req.Key
-		fact.Body, fact.Option = req.Text, option
-		fact.Badge = l.topicName(topic)
-		fact.Speaker = req.Speaker
-		fact.RecordedAt = time.Now().UTC().Truncate(time.Millisecond)
-	}
+	fact.Device, fact.Name, fact.Message = l.deviceID(), l.user.dev.Name, req.Key
+	fact.Body, fact.Option = req.Text, option
+	fact.Badge = l.topicName(topic)
+	fact.Speaker = req.Speaker
+	fact.RecordedAt = time.Now().UTC().Truncate(time.Millisecond)
 	// Reserve room for the result in the same record. The question name
 	// and labels, unlike the send text, can come from a much larger feed.
 	if err := s.saveQuestion(fact); err != nil {

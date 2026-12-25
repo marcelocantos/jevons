@@ -44,6 +44,11 @@ type Result struct {
 	// Heard is how many seconds of the audio the provider has listened to,
 	// when it says; 0 when it does not.
 	Heard float64
+	// FinalHeard is how many seconds of the audio the words made final so
+	// far cover, when the provider says; 0 when it does not. A device that
+	// loses the link mid-dictation sends a new one the audio after it
+	// (MendedLink), and keeps the final words: nothing is said twice or lost.
+	FinalHeard float64
 	// FinalTokens and PartialTokens are the same words as Final and Partial,
 	// in the provider's own pieces, with how sure it was of each. A provider
 	// that reports no confidence leaves Known false on its tokens.
@@ -56,6 +61,37 @@ type Token struct {
 	// Confidence is the provider's own, 0 to 1, when Known.
 	Confidence float64
 	Known      bool
+	// From and To are where the piece was said, in milliseconds from the
+	// start of the stream's audio, when Timed. Speaker is the provider's
+	// label for who said it ("1", "2", ...), when it tells voices apart.
+	// The device measures the voice's pitch over the same stretch and the
+	// bundle judges from both whether the owner said it (owner.luau).
+	From, To float64
+	Timed    bool
+	Speaker  string
+}
+
+// TimedTokens is tokens as a record carries them to the device: text (t),
+// from (s) and to (e) in milliseconds, and speaker (k) when known. Nil when
+// no token has a time: a provider that gives none says nothing of when.
+func TimedTokens(tokens []Token) []map[string]any {
+	var out []map[string]any
+	timed := false
+	for _, t := range tokens {
+		m := map[string]any{"t": t.Text}
+		if t.Timed {
+			timed = true
+			m["s"], m["e"] = t.From, t.To
+		}
+		if t.Speaker != "" {
+			m["k"] = t.Speaker
+		}
+		out = append(out, m)
+	}
+	if !timed {
+		return nil
+	}
+	return out
 }
 
 // DoubtThreshold is the confidence below which a word is shown as one the
@@ -138,8 +174,10 @@ type Brief struct {
 type Fact struct{ Key, Value string }
 
 const (
-	SampleRate   = 16000
-	MaxChars     = 500
+	SampleRate = 16000
+	// PartChars is the most of a spoken form one provider request carries
+	// (Parts).
+	PartChars    = 500
 	maxClipBytes = 2 << 20
 )
 

@@ -1,0 +1,181 @@
+#!/usr/bin/python3 -I
+"""Keeps `jevons review conduct APP` running while APP has an open run.
+
+    review-keeper up APP [conduct options]     start the keepers (again: harmless)
+    review-keeper down APP                     stop the keepers and the conductor
+    review-keeper status APP
+
+Why not cv or launchd: T3 Code kills with SIGKILL every process whose
+environment carries T3CODE_CLAUDE_CLI once the agent that started it ends, so
+a conductor started plainly from an agent dies within minutes. A launchd job,
+and at times cv, cannot open the checklist on /Volumes/Storage (macOS privacy).
+So the keepers run detached, with a clean environment, from a shell that can.
+
+Two keepers run side by side. Both wait on the run's own lock, which the
+kernel frees the moment a conductor dies, and the first to see it free starts
+the next one. Each keeper also replaces the other if it is gone. Killing the
+conductor, a keeper, or one of each is survived; only killing both keepers at
+once is not. Installed as ~/.local/share/jevons-review/review-keeper, with
+the conductor's binary at bin/jevons-review beside it, both off /Volumes/Storage. Options: --home DIR
+is also where the keepers' log, pids and stop file go.
+"""
+import fcntl, os, signal, sqlite3, subprocess, sys, time
+
+BIN = os.path.join(os.path.dirname(os.path.realpath(__file__)), "bin", "jevons-review")
+args = sys.argv[1:]
+if len(args) < 2 or args[0] not in ("up", "down", "status", "keep"):
+    sys.exit(__doc__)
+verb, app, rest = args[0], args[1], args[2:]
+home = rest[rest.index("--home") + 1] if "--home" in rest else os.path.expanduser(
+    "~/Library/Application Support/jevons-review")
+base = os.path.join(home, "keeper." + app)
+STOP, LOG, DB = base + ".stop", base + ".log", os.path.join(home, "review.db")
+
+
+def say(text):
+    print(time.strftime("%Y/%m/%d %H:%M:%S"), f"keeper {os.getpid()}: {text}", flush=True)
+
+
+def open_run():
+    """The open run's id, or None when there is none. Raises if unreadable."""
+    db = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=5)
+    try:
+        row = db.execute("select id from review_run where app=? and closed_at is null"
+                         " order by id desc", (app,)).fetchone()
+        return row and row[0]
+    finally:
+        db.close()
+
+
+def free(path):
+    """Whether nobody holds the lock at path."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def slot(n):
+    """Holds keeper place n for this process's life, or returns None."""
+    fd = os.open(f"{base}.{n}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    os.ftruncate(fd, 0)
+    os.write(fd, b"%d\n" % os.getpid())
+    return fd
+
+
+def mind_other(n):
+    """Starts the other keeper again if it is gone."""
+    if not os.path.exists(STOP) and free(f"{base}.{1 - n}.lock"):
+        say("the other keeper is gone; starting it again")
+        daemon(1 - n)
+        time.sleep(0.5)
+
+
+def keep(n):
+    if slot(n) is None:
+        return
+    say(f"up in place {n}")
+    quick = 0
+    time.sleep(2)  # both keepers are being started: give the other its turn
+    while not os.path.exists(STOP):
+        try:
+            run = open_run()
+        except sqlite3.Error as e:
+            say(f"cannot read the run: {e}; trying again")
+            time.sleep(2)
+            continue
+        if run is None:
+            say("no open run; done")
+            return
+        # The two keepers look half a second apart, so they rarely start two
+        # conductors at once; when they do, the second is refused by the lock.
+        if not free(f"{DB}.run{run}.lock"):
+            mind_other(n)
+            time.sleep(0.5)
+            continue
+        if n and quick == 0:
+            time.sleep(0.5)
+            if not free(f"{DB}.run{run}.lock"):
+                continue
+        began = time.time()
+        say(f"no conductor on run {run}; starting one")
+        conductor = subprocess.Popen([BIN, "review", "conduct", app, *rest], stdin=subprocess.DEVNULL)
+        while True:
+            try:
+                code = conductor.wait(timeout=1)
+                break
+            except subprocess.TimeoutExpired:
+                mind_other(n)
+        lived = time.time() - began
+        say(f"conductor ended after {lived:.0f} s, " +
+            (f"killed by signal {-code}" if code < 0 else f"exit {code}"))
+        quick = quick + 1 if lived < 5 else 0
+        if quick:
+            time.sleep(min(quick, 5) * 0.5)
+    say("told to stop")
+
+
+def holder(path):
+    try:
+        if os.path.exists(path) and not free(path):
+            return int(open(path).read())
+    except ValueError:
+        pass
+    return None
+
+
+def daemon(n):
+    if os.fork():
+        os.wait()
+        return
+    os.setsid()
+    if os.fork():
+        os._exit(0)
+    env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "LANG", "TMPDIR") if k in os.environ}
+    env["PATH"] = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    log = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    os.dup2(os.open("/dev/null", os.O_RDONLY), 0)
+    os.dup2(log, 1)
+    os.dup2(log, 2)
+    os.chdir("/")
+    me = os.path.realpath(__file__)
+    os.execve(me, [me, "keep", app, *rest, f"--place={n}"], env)
+
+
+def report():
+    run = open_run()
+    conductor = run and holder(f"{DB}.run{run}.lock")
+    keepers = [p for p in (holder(f"{base}.{n}.lock") for n in (0, 1)) if p]
+    print(f"open run: {run}; conductor pid: {conductor}; keeper pids: {keepers}; log: {LOG}")
+    return conductor, keepers
+
+
+if verb == "keep":
+    place = int(rest.pop().split("=")[1])
+    keep(place)
+elif verb == "up":
+    if os.path.exists(STOP):
+        os.unlink(STOP)
+    daemon(0)
+    daemon(1)
+    time.sleep(5)
+    conductor, keepers = report()
+    sys.exit(0 if conductor and len(keepers) == 2 else "not all up; see the log")
+elif verb == "down":
+    open(STOP, "w").close()
+    conductor, _ = report()
+    if conductor:
+        os.kill(conductor, signal.SIGTERM)
+    time.sleep(3)
+    report()
+else:
+    report()

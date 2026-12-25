@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/marcelocantos/jevons/internal/testsandbox"
 )
 
 // An older build cannot open a database a newer one has added a table or a column to, which
@@ -17,6 +19,7 @@ import (
 // out what the older build does not know; here sqlpipe itself says whether it then opens.
 // Every database is a scratch one.
 func TestARolledBackBuildOpensTheDatabasesOnceTheNewerSchemaIsTakenOut(t *testing.T) {
+	testsandbox.Require(t)
 	secretCard := regexp.MustCompile(`(?s)CREATE TABLE secret_card \(.*?\n\);`)
 	olderChat := secretCard.ReplaceAllString(chatBaseDDL, "")
 	const ack = "result TEXT NOT NULL);"
@@ -26,7 +29,7 @@ func TestARolledBackBuildOpensTheDatabasesOnceTheNewerSchemaIsTakenOut(t *testin
 	}
 
 	home, tree := t.TempDir(), t.TempDir()
-	files := map[string]string{"chat.sql": olderChat, "notice.sql": noticeDDL, "applet.sql": appletDDL, "practice.sql": geoDDL}
+	files := map[string]string{"chat.sql": olderChat, "notice.sql": noticeDDL, "applet.sql": appletDDL, "practice.sql": geoDDL, "presence.sql": presenceFactsDDL, "hold.sql": holdDDL, "wake.sql": wakeDDL}
 	for _, name := range []string{"sync.go", "recognition_learning.go"} {
 		source, err := os.ReadFile(name)
 		if err != nil {
@@ -154,6 +157,7 @@ func TestARolledBackBuildOpensTheDatabasesOnceTheNewerSchemaIsTakenOut(t *testin
 // against this service's own source, has nothing to take out and none the tool does not know: a
 // table or a database added here and missed there would be dropped, or passed over, by a rollback.
 func TestTheRollbackToolKnowsEveryDatabaseThisServiceMakes(t *testing.T) {
+	testsandbox.Require(t)
 	home := shortDir(t)
 	s := openServerIn(t, home)
 	stop, err := s.StartNotices()
@@ -163,8 +167,8 @@ func TestTheRollbackToolKnowsEveryDatabaseThisServiceMakes(t *testing.T) {
 	defer stop()
 	s.openFor(t, "fold")
 	made, err := filepath.Glob(filepath.Join(home, "*.db"))
-	if err != nil || len(made) != 4 {
-		t.Fatalf("the service made %v (%v), want a chat, an applet, a recognition and an owner database", made, err)
+	if err != nil || len(made) != 5 {
+		t.Fatalf("the service made %v (%v), want a chat, an applet, a recognition, an owner and a presence database", made, err)
 	}
 	out, err := exec.Command("python3", "-B", "../../scripts/schema_rollback.py", "--home", home, "--tree", "../..").CombinedOutput()
 	if err != nil {
@@ -179,6 +183,7 @@ func TestTheRollbackToolKnowsEveryDatabaseThisServiceMakes(t *testing.T) {
 // back as it was, the service's new rows are numbers that pad has already seen: it skips them, says
 // it is live, and shows none of them.
 func TestARestoredDatabaseReachesAPadThatHadSeenMore(t *testing.T) {
+	testsandbox.Require(t)
 	home := t.TempDir()
 	path, folder := filepath.Join(home, "chat-scratch.db"), filepath.Join(home, "schema-backups", "copy")
 	if err := os.MkdirAll(folder, 0o700); err != nil {

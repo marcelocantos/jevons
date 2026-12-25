@@ -5,6 +5,8 @@ package com.canticode.jevons;
 import static com.canticode.jevons.Values.*;
 
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.media.*;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
@@ -121,9 +123,24 @@ final class AudioSession {
         "ringer", ringer(audio.getRingerMode()), "other_playing", audio.isMusicActive(), "mode",
         modes.getOrDefault(audio.getMode(), String.valueOf(audio.getMode())), "mic_muted",
         audio.isMicrophoneMute());
+    // What is sounding now, any app's, by usage: "assistance_navigation_guidance".
+    Map<Integer, String> usages = names(AudioAttributes.class, "USAGE_");
+    List<Object> playing = new ArrayList<>();
+    for (AudioPlaybackConfiguration p : audio.getActivePlaybackConfigurations()) {
+      int usage = p.getAudioAttributes().getUsage();
+      playing.add(usages.getOrDefault(usage, String.valueOf(usage)));
+    }
+    f.put("playing", playing);
     AudioDeviceInfo route = audio.getCommunicationDevice();
     if (route != null)
       f.put("route", describe(new AudioDeviceInfo[] {route}).get(0));
+    // Where the system would send what Jevons says now (Speaker, AudioHost: the same usage).
+    int usage = session.backgroundAudio() ? AudioAttributes.USAGE_VOICE_COMMUNICATION : AudioAttributes.USAGE_MEDIA;
+    List<Object> speech = new ArrayList<>();
+    for (AudioDeviceInfo d : audio.getAudioDevicesForAttributes(new AudioAttributes.Builder()
+             .setUsage(usage).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()))
+      speech.add(deviceTypes.getOrDefault(d.getType(), String.valueOf(d.getType())));
+    f.put("speech", map("usage", usages.getOrDefault(usage, String.valueOf(usage)), "outputs", speech));
     return f;
   }
   private static String ringer(int mode) {
@@ -132,15 +149,35 @@ final class AudioSession {
                                                    : "normal";
   }
 
-  /** host.watch("audio", on): device changes; the rest of audio arrives as broadcasts. */
+  private final AudioManager.OnCommunicationDeviceChangedListener routes = this::routed;
+  private final AudioManager.OnModeChangedListener modeChanges = this::modeChanged;
+
+  private void routed(AudioDeviceInfo device) {
+    session.surface.system("audio", "route",
+        device == null ? map() : map("route", describe(new AudioDeviceInfo[] {device}).get(0)));
+  }
+
+  private void modeChanged(int mode) {
+    session.surface.system("audio", "mode", map("mode", modes.getOrDefault(mode, String.valueOf(mode))));
+  }
+
+  /**
+   * host.watch("audio", on): device changes, the communication route (as facts has it; none: {})
+   * and the audio mode; the rest of audio arrives as broadcasts.
+   */
   void watch(boolean on) {
     if (audio == null || on == watching)
       return;
     watching = on;
-    if (on)
+    if (on) {
       audio.registerAudioDeviceCallback(devices, new Handler(session.main.getLooper()));
-    else
+      audio.addOnCommunicationDeviceChangedListener(session.context.getMainExecutor(), routes);
+      audio.addOnModeChangedListener(session.context.getMainExecutor(), modeChanges);
+    } else {
       audio.unregisterAudioDeviceCallback(devices);
+      audio.removeOnCommunicationDeviceChangedListener(routes);
+      audio.removeOnModeChangedListener(modeChanges);
+    }
   }
 
   /**
@@ -261,14 +298,21 @@ final class AudioSession {
     int ms = (int) Math.max(1, Math.min(MAX_TONE_MS, n(spec, "ms", 120)));
     int usage = session.backgroundAudio() ? AudioAttributes.USAGE_VOICE_COMMUNICATION
                                           : AudioAttributes.USAGE_ASSISTANCE_SONIFICATION;
+    // {lead = seconds}: an inaudible lead-in (LeadIn's dither) in the same track before the tone,
+    // for an output that wakes slowly.
+    int lead = (int) (TONE_RATE * LeadIn.millis(n(spec, "lead", 0)) / 1000);
     session.media.execute(() -> {
-      int count = TONE_RATE * ms / 1000;
+      int tone = TONE_RATE * ms / 1000;
+      int count = lead + tone;
       short[] samples = new short[count];
+      java.util.Random dither = new java.util.Random();
+      for (int i = 0; i < lead; i++)
+        samples[i] = (short) (dither.nextInt(2 * LeadIn.DITHER + 1) - LeadIn.DITHER);
       // A short fade at each end, so the tone does not click.
-      int ramp = Math.min(count / 2, TONE_RATE / 200);
-      for (int i = 0; i < count; i++) {
-        double envelope = Math.min(1, Math.min(i, count - 1 - i) / (double) Math.max(1, ramp));
-        samples[i] = (short) (Math.sin(2 * Math.PI * hz * i / TONE_RATE) * TONE_PEAK * volume * envelope);
+      int ramp = Math.min(tone / 2, TONE_RATE / 200);
+      for (int i = 0; i < tone; i++) {
+        double envelope = Math.min(1, Math.min(i, tone - 1 - i) / (double) Math.max(1, ramp));
+        samples[lead + i] = (short) (Math.sin(2 * Math.PI * hz * i / TONE_RATE) * TONE_PEAK * volume * envelope);
       }
       try {
         AudioTrack track = new AudioTrack.Builder()
@@ -301,7 +345,7 @@ final class AudioSession {
           session.main.postDelayed(() -> {
             if (tracks.remove(track) != null)
               track.release();
-          }, ms + 500L);
+          }, ms + lead * 1000L / TONE_RATE + 500L);
         });
       } catch (RuntimeException noTrack) {
         HostLog.w("AudioSession", "tone", noTrack);
@@ -323,20 +367,35 @@ final class AudioSession {
     }
   }
 
+  /** The last art drawn for the media session, by the key the module gave it. */
+  private String artKey;
+  private Bitmap art;
+  private Map<String, Object> mediaSpec;
+  private DisplayList painter;
+  /** The largest art drawn, in pixels a side: the car is sent it over Bluetooth. */
+  static final int MAX_ART = 512;
+
   /**
-   * host.media_session({title?, artist?, state?, actions?} | nil): a media session, so headset
-   * and watch buttons reach the module as on_system {source = "media", name = "play" | "pause" |
-   * "stop" | "next" | "previous" | "media_button"}. state is a PlaybackState.STATE_* name;
-   * actions are PlaybackState.ACTION_* names. nil ends it.
+   * host.media_session({title?, artist?, album?, art?, state?, actions?} | nil): a media
+   * session, so headset, watch and car buttons reach the module as on_system {source = "media",
+   * name = "play" | "pause" | "stop" | "next" | "previous" | "media_button"}, and what it says
+   * shows where the platform shows what is playing (a car's screen, over Bluetooth). state is a
+   * PlaybackState.STATE_* name; actions are PlaybackState.ACTION_* names. art is {key, size,
+   * ops}: a display list (as a drawing's) drawn on a size-pixel square, kept by key, so a later
+   * spec with the same key and no ops reuses it. nil ends it.
    */
   void mediaSession(Object wanted) {
     if (!(wanted instanceof Map)) {
       if (media != null)
         media.release();
       media = null;
+      mediaSpec = null;
       return;
     }
     Map<String, Object> spec = obj(wanted);
+    if (media != null && spec.equals(mediaSpec))
+      return;
+    mediaSpec = new LinkedHashMap<>(spec);
     if (media == null) {
       media = new MediaSession(session.context, "jevons");
       media.setCallback(new MediaSession.Callback() {
@@ -384,11 +443,41 @@ final class AudioSession {
                                .setState(state == null ? PlaybackState.STATE_PAUSED : state,
                                    PlaybackState.PLAYBACK_POSITION_UNKNOWN, 1f, SystemClock.elapsedRealtime())
                                .build());
-    media.setMetadata(new MediaMetadata.Builder()
-                          .putString(MediaMetadata.METADATA_KEY_TITLE, s(spec, "title"))
-                          .putString(MediaMetadata.METADATA_KEY_ARTIST, s(spec, "artist"))
-                          .build());
+    MediaMetadata.Builder metadata = new MediaMetadata.Builder()
+                                         .putString(MediaMetadata.METADATA_KEY_TITLE, s(spec, "title"))
+                                         .putString(MediaMetadata.METADATA_KEY_ARTIST, s(spec, "artist"));
+    if (!s(spec, "album").isEmpty())
+      metadata.putString(MediaMetadata.METADATA_KEY_ALBUM, s(spec, "album"));
+    Bitmap picture = art(obj(spec.get("art")));
+    if (picture != null)
+      metadata.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, picture);
+    media.setMetadata(metadata.build());
     media.setActive(true);
+  }
+
+  /** The art a spec asks for: drawn when its key is new and it brings ops, else the last kept. */
+  private Bitmap art(Map<String, Object> wanted) {
+    String key = s(wanted, "key");
+    if (key.isEmpty())
+      return null;
+    if (key.equals(artKey))
+      return art;
+    List<Object> ops = list(wanted.get("ops"));
+    if (ops.isEmpty())
+      return null;
+    int size = (int) Math.max(16, Math.min(MAX_ART, n(wanted, "size", 256)));
+    try {
+      Bitmap drawn = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+      if (painter == null)
+        painter = new DisplayList(session);
+      painter.draw(new Canvas(drawn), ops, 0);
+      artKey = key;
+      art = drawn;
+      return drawn;
+    } catch (RuntimeException problem) {
+      HostLog.w("AudioSession", "media art", problem);
+      return null;
+    }
   }
 
   /** Tones playing now, each with the Luau state that asked for it. */

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"iter"
 	"log"
 	"os"
 	"os/exec"
@@ -208,11 +209,9 @@ func (s *Server) shareUsageTrend() {
 	s.mu.Lock()
 	c := s.trend
 	s.mu.Unlock()
-	for _, l := range s.openSessions() {
-		l.mu.Lock()
+	for l := range s.eachOpenSession() { // l.mu held, session open
 		l.trend = c
 		err := l.shareUsageTrend()
-		l.mu.Unlock()
 		if err != nil {
 			log.Printf("usage trend: %v", err)
 		}
@@ -243,7 +242,9 @@ func (l *session) UseUsageTrend(ctx context.Context, home string) error {
 	return nil
 }
 
-// openSessions is every device whose database is under the service now.
+// openSessions is every session the service has now, in no order. It is a
+// snapshot: a session in it may be closed before it is used (its device was
+// revoked), so nothing outside eachOpenSession uses it.
 func (s *Server) openSessions() []*session {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -252,4 +253,44 @@ func (s *Server) openSessions() []*session {
 		sessions = append(sessions, l)
 	}
 	return sessions
+}
+
+// sessionOf is the open session of a device, or nil: none made, or one that
+// was closed and is still in the map (the window before dropRevoked removes
+// it). It takes s.mu itself and none of the session's locks (the voice paths
+// must not wait on them), so it reads gone, which Close sets with closed. The
+// session may be closed straight after, so a caller that uses more than its
+// lock-free fields takes its lock and checks closed (lockOpen) as ever.
+func (s *Server) sessionOf(id string) *session {
+	s.mu.Lock()
+	l := s.sessions[id]
+	s.mu.Unlock()
+	if l == nil || l.gone.Load() {
+		return nil
+	}
+	return l
+}
+
+// hasSession says whether the map holds a session for the device, closed or
+// not, with s.mu held by the caller: a route that must not make a second
+// writer of the device's files asks it under the lock that makes sessions.
+func (s *Server) hasSession(id string) bool { return s.sessions[id] != nil }
+
+// eachOpenSession yields each open session with its lock held (l.mu), and
+// skips one that was closed after the snapshot was taken. This is the only
+// way to reach every session: the loop body runs under the lock, so Close
+// (which takes it) cannot free the databases under it.
+func (s *Server) eachOpenSession() iter.Seq[*session] {
+	return func(yield func(*session) bool) {
+		for _, l := range s.openSessions() {
+			if !l.lockOpen(&l.mu) {
+				continue
+			}
+			more := yield(l)
+			l.mu.Unlock()
+			if !more {
+				return
+			}
+		}
+	}
 }

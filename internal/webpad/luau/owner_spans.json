@@ -1,0 +1,757 @@
+[
+{
+"clip": "1272-1919-other_only-plain",
+"set": "clean",
+"spans": [
+{
+"text": "The long pepper is less aromatic than the\u2014",
+"speaker": "1",
+"hz": 197.9,
+"voiced": 1.44,
+"truth": "other"
+}
+]
+},
+{
+"clip": "1272-1919-owner_only-plain",
+"set": "clean",
+"spans": [
+{
+"text": "Under general principles of art, Mr. Quilter writes with equal lucidity.",
+"speaker": "1",
+"hz": 107.4,
+"voiced": 2.34,
+"truth": "owner"
+}
+]
+},
+{
+"clip": "1272-1919-mixed-plain",
+"set": "clean",
+"spans": [
+{
+"text": "On the general principles of art, Mr. Quilter writes with equal lucidity.",
+"speaker": "1",
+"hz": 107.4,
+"voiced": 2.34,
+"truth": "owner"
+},
+{
+"text": " The long pepper is less aromatic than the.",
+"speaker": "2",
+"hz": 197.9,
+"voiced": 1.44,
+"truth": "other"
+},
+{
+"text": " He laments most",
+"speaker": "1",
+"hz": 116.0,
+"voiced": 0.58,
+"truth": "owner"
+},
+{
+"text": " bitterly the divorce that has been made between.",
+"speaker": "1",
+"hz": 109.8,
+"voiced": 1.52,
+"truth": "owner"
+}
+]
+},
+{
+"clip": "2086-3576-other_only-plain",
+"set": "clean",
+"spans": [
+{
+"text": "Who is touching me and untrusting me?",
+"speaker": "1",
+"hz": 166.5,
+"voiced": 0.84,
+"truth": "other"
+}
+]
+},
+{
+"clip": "2086-3576-owner_only-plain",
+"set": "clean",
+"spans": [
+{
+"text": "The white double rose bush had evidently been propped up anew against the house.",
+"speaker": "1",
+"hz": 137.2,
+"voiced": 1.88,
+"truth": "owner"
+}
+]
+},
+{
+"clip": "2086-3576-mixed-plain",
+"set": "clean",
+"spans": [
+{
+"text": "The white double rose bush had evidently been propped up anew against the house.",
+"speaker": "1",
+"hz": 137.2,
+"voiced": 1.88,
+"truth": "owner"
+},
+{
+"text": " Who is touching me and untrusting me?",
+"speaker": "2",
+"hz": 169.1,
+"voiced": 0.9,
+"truth": "other"
+},
+{
+"text": " Phoebe wondered whose care and toil it could have been that had planted these.",
+"speaker": "1",
+"hz": 139.7,
+"voiced": 1.88,
+"truth": "owner"
+}
+]
+},
+{
+"clip": "3000-2277-other_only-plain",
+"set": "clean",
+"spans": [
+{
+"text": "He was of a clean saving disposition.",
+"speaker": "1",
+"hz": 189.0,
+"voiced": 1.26,
+"truth": "other"
+}
+]
+},
+{
+"clip": "3000-2277-owner_only-plain",
+"set": "clean",
+"spans": [
+{
+"text": "Only a little food will be required.",
+"speaker": "1",
+"hz": 85.0,
+"voiced": 1.32,
+"truth": "owner"
+},
+{
+"text": " Thus one saunters on and on.",
+"speaker": "1",
+"hz": 116.1,
+"voiced": 1.54,
+"truth": "owner"
+}
+]
+},
+{
+"clip": "3000-2277-mixed-plain",
+"set": "clean",
+"spans": [
+{
+"text": "Only a little food will be required.",
+"speaker": "1",
+"hz": 85.0,
+"voiced": 1.32,
+"truth": "owner"
+},
+{
+"text": " Thus one saunters on and on.",
+"speaker": "1",
+"hz": 116.1,
+"voiced": 1.54,
+"truth": "owner"
+},
+{
+"text": " He was of a clean, saving disposition.",
+"speaker": "2",
+"hz": 189.6,
+"voiced": 1.38,
+"truth": "other"
+},
+{
+"text": " At such time its height seems much less, as if.",
+"speaker": "1",
+"hz": 114.6,
+"voiced": 1.42,
+"truth": "owner"
+}
+]
+},
+{
+"clip": "5536-8842-other_only-plain",
+"set": "clean",
+"spans": [
+{
+"text": "The only true motive for putting poetry into.",
+"speaker": "1",
+"hz": 200.2,
+"voiced": 1.12,
+"truth": "other"
+}
+]
+},
+{
+"clip": "5536-8842-owner_only-plain",
+"set": "clean",
+"spans": [
+{
+"text": "The first Bambi, or religious retreat,",
+"speaker": "1",
+"hz": 103.4,
+"voiced": 1.16,
+"truth": "owner"
+},
+{
+"text": " marked an epoch in the life of the.",
+"speaker": "1",
+"hz": 105.8,
+"voiced": 0.8,
+"truth": "owner"
+}
+]
+},
+{
+"clip": "5536-8842-mixed-plain",
+"set": "clean",
+"spans": [
+{
+"text": "The first Bambi, or religious retreat,",
+"speaker": "1",
+"hz": 103.4,
+"voiced": 1.16,
+"truth": "owner"
+},
+{
+"text": " marked an epoch in the life of the.",
+"speaker": "1",
+"hz": 105.8,
+"voiced": 0.8,
+"truth": "owner"
+},
+{
+"text": " The only true motive for putting poetry into.",
+"speaker": "2",
+"hz": 200.0,
+"voiced": 1.1,
+"truth": "other"
+},
+{
+"text": " When he returned to the camp, he must remain at a distance until he had.",
+"speaker": "1",
+"hz": 114.4,
+"voiced": 2.18,
+"truth": "owner"
+}
+]
+},
+{
+"clip": "2902-1993-other_only-plain",
+"set": "clean",
+"spans": [
+{
+"text": "The board, not so formidable as\u2014",
+"speaker": "1",
+"hz": 201.4,
+"voiced": 1.02,
+"truth": "other"
+}
+]
+},
+{
+"clip": "2902-1993-owner_only-plain",
+"set": "clean",
+"spans": [
+{
+"text": "But if the emperors had become Christian, the empire had not.",
+"speaker": "1",
+"hz": 153.7,
+"voiced": 1.48,
+"truth": "owner"
+},
+{
+"text": " In the meantime.",
+"speaker": "1",
+"hz": 201.7,
+"voiced": 0.38,
+"truth": "owner"
+}
+]
+},
+{
+"clip": "2902-1993-mixed-plain",
+"set": "clean",
+"spans": [
+{
+"text": "But if the emperors had become Christian, the empire had not.",
+"speaker": "1",
+"hz": 153.6,
+"voiced": 1.5,
+"truth": "owner"
+},
+{
+"text": " In the mean\u2014",
+"speaker": "1",
+"hz": 201.7,
+"voiced": 0.38,
+"truth": "owner"
+},
+{
+"text": " The board, not so formidable as\u2014",
+"speaker": "2",
+"hz": 201.4,
+"voiced": 1.02,
+"truth": "other"
+},
+{
+"text": " But the health of a church depends not merely on the creed which it\u2014",
+"speaker": "1",
+"hz": 134.7,
+"voiced": 1.38,
+"truth": "owner"
+}
+]
+},
+{
+"clip": "174-7850-other_only-plain",
+"set": "clean",
+"spans": [
+{
+"text": "General Halleck, in speaking of the spec.",
+"speaker": "1",
+"hz": 201.4,
+"voiced": 0.84,
+"truth": "other"
+}
+]
+},
+{
+"clip": "174-7850-owner_only-plain",
+"set": "clean",
+"spans": [
+{
+"text": "She felt that which she had never felt before.",
+"speaker": "1",
+"hz": 130.9,
+"voiced": 1.06,
+"truth": "owner"
+},
+{
+"text": " A sensation.",
+"speaker": "1",
+"hz": 172.9,
+"voiced": 0.22,
+"truth": "owner"
+}
+]
+},
+{
+"clip": "174-7850-mixed-plain",
+"set": "clean",
+"spans": [
+{
+"text": "She felt that which she had never felt before.",
+"speaker": "1",
+"hz": 130.9,
+"voiced": 1.06,
+"truth": "owner"
+},
+{
+"text": " A sensation.",
+"speaker": "1",
+"hz": 172.9,
+"voiced": 0.22,
+"truth": "owner"
+},
+{
+"text": " General Helick, in speaking of the spec.",
+"speaker": "2",
+"hz": 201.4,
+"voiced": 0.84,
+"truth": "other"
+},
+{
+"text": " To meet was to find each other.",
+"speaker": "1",
+"hz": 111.3,
+"voiced": 0.66,
+"truth": "owner"
+},
+{
+"text": " When.",
+"speaker": "1",
+"hz": 153.8,
+"voiced": 0.1,
+"truth": "owner"
+}
+]
+},
+{
+"clip": "2902-3576-other_only-plain",
+"set": "hard",
+"spans": [
+{
+"text": "Who is touching me and untrusting me?",
+"speaker": "1",
+"hz": 166.5,
+"voiced": 0.84,
+"truth": "other"
+}
+]
+},
+{
+"clip": "2902-3576-owner_only-plain",
+"set": "hard",
+"spans": [
+{
+"text": "But if the emperors had become Christian, the empire had not.",
+"speaker": "1",
+"hz": 177.6,
+"voiced": 1.0,
+"truth": "owner"
+},
+{
+"text": " In the meantime.",
+"speaker": "1",
+"hz": 201.9,
+"voiced": 0.34,
+"truth": "owner"
+}
+]
+},
+{
+"clip": "2902-3576-mixed-plain",
+"set": "hard",
+"spans": [
+{
+"text": "But if the emperors had become Christian, the empire had not.",
+"speaker": "1",
+"hz": 177.4,
+"voiced": 1.04,
+"truth": "owner"
+},
+{
+"text": " In the mean\u2014",
+"speaker": "1",
+"hz": 201.9,
+"voiced": 0.34,
+"truth": "owner"
+},
+{
+"text": " Who is touching me and untrusting me?",
+"speaker": "2",
+"hz": 169.1,
+"voiced": 0.9,
+"truth": "other"
+},
+{
+"text": " But the health of a church depends not merely on the creed which it\u2014",
+"speaker": "1",
+"hz": 165.3,
+"voiced": 0.96,
+"truth": "owner"
+}
+]
+},
+{
+"clip": "174-2277-other_only-plain",
+"set": "hard",
+"spans": [
+{
+"text": "He was of a clean saving disposition.",
+"speaker": "1",
+"hz": 189.0,
+"voiced": 1.26,
+"truth": "other"
+}
+]
+},
+{
+"clip": "174-2277-owner_only-plain",
+"set": "hard",
+"spans": [
+{
+"text": "She felt that which she had never felt before. A sensation.",
+"speaker": "1",
+"hz": 141.7,
+"voiced": 0.92,
+"truth": "owner"
+}
+]
+},
+{
+"clip": "174-2277-mixed-plain",
+"set": "hard",
+"spans": [
+{
+"text": "She felt that which she had never felt before. A sensation.",
+"speaker": "1",
+"hz": 141.7,
+"voiced": 0.92,
+"truth": "owner"
+},
+{
+"text": " He was of a clean, saving disposition.",
+"speaker": "2",
+"hz": 189.9,
+"voiced": 1.4,
+"truth": "other"
+},
+{
+"text": " To meet was to find each other.",
+"speaker": "1",
+"hz": 118.4,
+"voiced": 0.44,
+"truth": "owner"
+},
+{
+"text": " When.",
+"speaker": "1",
+"hz": 151.8,
+"voiced": 0.1,
+"truth": "owner"
+}
+]
+},
+{
+"clip": "1272-1988-other_only-plain",
+"set": "hard",
+"spans": [
+{
+"text": "Now, why is that, Otto?",
+"speaker": "1",
+"hz": 173.9,
+"voiced": 0.9,
+"truth": "other"
+}
+]
+},
+{
+"clip": "1272-1988-owner_only-plain",
+"set": "hard",
+"spans": [
+{
+"text": "Under general principles of art, Mr. Quilter writes with equal lucidity.",
+"speaker": "1",
+"hz": 109.6,
+"voiced": 1.7,
+"truth": "owner"
+}
+]
+},
+{
+"clip": "1272-1988-mixed-plain",
+"set": "hard",
+"spans": [
+{
+"text": "On the general principles of art, Mr. Quilter writes with equal lucidity.",
+"speaker": "1",
+"hz": 109.6,
+"voiced": 1.7,
+"truth": "owner"
+},
+{
+"text": " Now, why is that, Otto?",
+"speaker": "2",
+"hz": 178.4,
+"voiced": 0.98,
+"truth": "other"
+},
+{
+"text": " He laments most bitterly the divorce that has been made between.",
+"speaker": "1",
+"hz": 115.2,
+"voiced": 1.78,
+"truth": "owner"
+}
+]
+},
+{
+"clip": "2086-6241-other_only-plain",
+"set": "hard",
+"spans": [
+{
+"text": "My uncle was delighted, for myself.",
+"speaker": "1",
+"hz": 120.7,
+"voiced": 0.6,
+"truth": "other"
+}
+]
+},
+{
+"clip": "2086-6241-owner_only-plain",
+"set": "hard",
+"spans": [
+{
+"text": "The white double rose bush had evidently been propped up anew against the house.",
+"speaker": "1",
+"hz": 141.2,
+"voiced": 1.5,
+"truth": "owner"
+}
+]
+},
+{
+"clip": "2086-6241-mixed-plain",
+"set": "hard",
+"spans": [
+{
+"text": "The white double rose bush had evidently been propped up anew against the house.",
+"speaker": "1",
+"hz": 141.2,
+"voiced": 1.5,
+"truth": "owner"
+},
+{
+"text": " My uncle was delighted,",
+"speaker": "2",
+"hz": 120.4,
+"voiced": 0.42,
+"truth": "other"
+},
+{
+"text": " for myself.",
+"speaker": "2",
+"hz": 121.9,
+"voiced": 0.22,
+"truth": "other"
+},
+{
+"text": " Phoebe wondered whose care and toil it could have been that had planted these.",
+"speaker": "1",
+"hz": 142.4,
+"voiced": 1.58,
+"truth": "owner"
+}
+]
+},
+{
+"clip": "2902-2277-other_only-plain",
+"set": "hard",
+"spans": [
+{
+"text": "He was of a clean saving disposition.",
+"speaker": "1",
+"hz": 189.0,
+"voiced": 1.26,
+"truth": "other"
+}
+]
+},
+{
+"clip": "2902-2277-owner_only-plain",
+"set": "hard",
+"spans": [
+{
+"text": "But if the emperors had become Christian, the empire had not.",
+"speaker": "1",
+"hz": 166.3,
+"voiced": 1.02,
+"truth": "owner"
+},
+{
+"text": " In the meantime.",
+"speaker": "1",
+"hz": 201.7,
+"voiced": 0.34,
+"truth": "owner"
+}
+]
+},
+{
+"clip": "2902-2277-mixed-plain",
+"set": "hard",
+"spans": [
+{
+"text": "But if the emperors had become Christian, the empire had not.",
+"speaker": "1",
+"hz": 167.7,
+"voiced": 1.12,
+"truth": "owner"
+},
+{
+"text": " In the mean\u2014",
+"speaker": "1",
+"hz": 201.7,
+"voiced": 0.34,
+"truth": "owner"
+},
+{
+"text": " He was of a clean, saving disposition.",
+"speaker": "2",
+"hz": 189.9,
+"voiced": 1.4,
+"truth": "other"
+},
+{
+"text": " But the health of a church depends not merely on the creed which it\u2014",
+"speaker": "1",
+"hz": 166.4,
+"voiced": 1.02,
+"truth": "owner"
+}
+]
+},
+{
+"clip": "174-3576-other_only-plain",
+"set": "hard",
+"spans": [
+{
+"text": "Who is touching me and untrusting me?",
+"speaker": "1",
+"hz": 166.5,
+"voiced": 0.84,
+"truth": "other"
+}
+]
+},
+{
+"clip": "174-3576-owner_only-plain",
+"set": "hard",
+"spans": [
+{
+"text": "She felt that which she had never felt before. A sensation.",
+"speaker": "1",
+"hz": 140.4,
+"voiced": 0.9,
+"truth": "owner"
+}
+]
+},
+{
+"clip": "174-3576-mixed-plain",
+"set": "hard",
+"spans": [
+{
+"text": "She felt that which she had never felt before. A sensation.",
+"speaker": "1",
+"hz": 140.4,
+"voiced": 0.9,
+"truth": "owner"
+},
+{
+"text": " Who is touching me and untrusting me?",
+"speaker": "2",
+"hz": 169.1,
+"voiced": 0.9,
+"truth": "other"
+},
+{
+"text": " To meet was to find each other.",
+"speaker": "1",
+"hz": 117.3,
+"voiced": 0.46,
+"truth": "owner"
+},
+{
+"text": " When.",
+"speaker": "1",
+"hz": 151.8,
+"voiced": 0.1,
+"truth": "owner"
+}
+]
+}
+]

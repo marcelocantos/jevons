@@ -26,7 +26,9 @@ const char *kLoadingSentinel = "jevons.loading";
 
 // Nesting deeper than this while converting is a cycle or a mistake.
 // Every nested level also costs Luau stack, which is not unbounded.
-const int kMaxConvertDepth = 32;
+// Far past what a real view reaches: at 32 a drawing under a code block in a
+// topic's card lost its paths (the Android host's vm.cpp says the same).
+const int kMaxConvertDepth = 128;
 
 constexpr size_t kMaxHeap = 128 * 1024 * 1024;
 // An applet's call (appletcall) has a shorter limit of its own inside the
@@ -185,7 +187,11 @@ id tableToObjC(lua_State *L, int idx, LuauVM *vm, int depth) {
 // lua_pcall returns), so they must never raise: a value nested too deep —
 // almost certainly a cycle — becomes nil instead.
 id toObjC(lua_State *L, int idx, LuauVM *vm, int depth) {
-    if (depth > kMaxConvertDepth) return [NSNull null];
+    if (depth > kMaxConvertDepth) {
+        // Never silent: what is missing on screen has to say why.
+        NSLog(@"jevons: a value nested past %d tables was dropped", kMaxConvertDepth);
+        return [NSNull null];
+    }
     switch (lua_type(L, idx)) {
         case LUA_TNIL:
             return [NSNull null];
@@ -215,6 +221,8 @@ id toObjC(lua_State *L, int idx, LuauVM *vm, int depth) {
 }
 
 void pushObjC(lua_State *L, id value, int depth) {
+    if (depth > kMaxConvertDepth && value != nil && value != [NSNull null])
+        NSLog(@"jevons: a value nested past %d tables was dropped", kMaxConvertDepth);
     if (depth > kMaxConvertDepth || value == nil || value == [NSNull null]) {
         lua_pushnil(L);
     } else if ([value isKindOfClass:[NSNumber class]]) {
@@ -447,7 +455,7 @@ bool appletWindow(LuauVM *vm, AppletWindow &w) {
     double start = nowSeconds(), cpu = cpuSeconds();
     w.until = start + kAppletSeconds;
     w.cpuUntil = cpu + kAppletSeconds;
-    w.clockCeiling = start + kClockCeiling;
+    w.clockCeiling = start + vm.clockCeilingSeconds;
     if (vm->_deadline > 0) {
         w.until = std::min(w.until, vm->_deadline - kAppletReserve);
         w.cpuUntil = std::min(w.cpuUntil, vm->_cpuStart + vm.timeLimit - kAppletReserve);
@@ -506,6 +514,7 @@ int appletCall(lua_State *L) {
     if ((self = [super init])) {
         _handler = [handler copy];
         _timeLimit = 0.25;
+        _clockCeilingSeconds = kClockCeiling;
         _appRef = LUA_NOREF;
         _L = lua_newstate(boundedHeap, &_heap);
         if (!_L) return nil;
@@ -571,7 +580,7 @@ int appletCall(lua_State *L) {
     if (_depth == 0) {
         double t = nowSeconds();
         _deadline = t + _timeLimit;
-        _clockCeiling = t + std::max(kClockCeiling, _timeLimit);
+        _clockCeiling = t + std::max(_clockCeilingSeconds, _timeLimit);
         _cpuStart = cpuSeconds();
     }
     _depth++;

@@ -38,14 +38,27 @@ const notTheOwners = "This device's own working state; "
 
 var padTables = map[string]padTable{
 	"mic":                  {gone: "A live recognition stream ends with the microphone."},
+	"setting_known":        {gone: "The settings this device's bundle has, whose each is and its default: the bundle writes the list again at every start, so a wiped pad has it back before it has synced."},
 	"setting_removal":      {kept: "remembered", write: "INSERT INTO setting_removal(source,key,at) VALUES('location_person','Lee',?1)", back: "SELECT json_extract(value,'$.removed') FROM remembered WHERE source='location_person' AND key='Lee'", want: "1"},
 	"practice_observation": {kept: "practice_fact", write: "INSERT INTO practice_observation(kind,name,epoch,at,value) VALUES('place','Test',0,?1,'{\"north\":0,\"east\":0,\"radius\":200}')", back: "SELECT name FROM practice_fact WHERE kind='place'", want: "Test"},
 	"pad_topic":            {gone: "A current device condition, recomputed by its host. Shared choices belong to the service."},
+	"speech_wish":          {gone: "A wish to hear a reply in this device's own voice, answered at once in the service's speech_outcome; a new pad wishes again for what it still wants read."},
+	"speech_fetch":         {gone: "This device's account of a speech fetch, settled once when it arrives; a grant no account reaches is settled by its own timeout (spokenFor)."},
+	"play_request":         {gone: "A tap that asks the Mac to start a game on this device now, acted on once at once or refused as too old; its answer is the service's own (play_launch)."},
+	"revoke_request":       {gone: "A tap that asks the Mac to end another device's pairing now, acted on once at once or refused as too old; its answer is the service's own (revoke_answer), and the pairing it ended is in devices.json."},
+	"step_up_answer":       {gone: "The owner's decision on a step-up, taken by the service when it arrives (step-up.json); a challenge lapses in minutes, and a lost approval is asked for again."},
+	"view_state":           {gone: notTheOwners + "where the owner is in the app (Settings and its page, a sheet, the cursor), put back after an update; a wiped pad starts on the conversation."},
+	"screen_shown":         {gone: notTheOwners + "what it shows, in words, for agents to read (jevons pad view); written again as soon as it draws."},
+	"open_outcome":         {gone: "This device's account of one request to open a web page, settled once when it ends; the service copies the end onto its own row (open_request), and a request nothing decided in two minutes lapses there."},
+	"outbound_answer":      {gone: "The owner's decision on a message an agent proposed or a person to verify, taken by the service when it arrives (outbound.json); a fingerprint approval lapses in minutes, and one that was lost is given again from the card, which still waits."},
+	"link_menu":            {gone: notTheOwners + "the menu that is up for a held web address; a wiped pad has none."},
+	"browse_request":       {gone: "A tap that asks the Mac to open a web page now, acted on once at once or refused as too old; its answer is the service's own (browse_open)."},
+	"terminal_request":     {gone: "A tap that asks the Mac to open a command now, acted on once at once or refused as too old; its answer is the service's own (terminal_open)."},
 	"owner_message": {kept: "owner_words, before T3 is asked to take it; T3 once it has",
 		write:          "INSERT INTO owner_message (id, thread_id, text, written_at, pictures, about, about_name, speaker) VALUES ('w-1', 'scratch', 'Kept words', ?1, '', 'lunch', 'Lunch', 0)",
 		back:           "SELECT text || ':' || about || ':' || about_name FROM owner_words WHERE id = 'w-1'",
 		want:           "Kept words:lunch:Lunch",
-		columnsNotKept: "pk draft_no draft_rev voice_reply voice_cancelled voice_run voice_position"},
+		columnsNotKept: "pk draft_no draft_rev voice_reply voice_cancelled voice_run voice_position began_over began_run"},
 	"setting": {kept: "remembered", write: "INSERT INTO setting (name, value, at) VALUES ('left_handed', 'true', ?1)",
 		back: "SELECT key || '=' || json_extract(value, '$.value') FROM remembered WHERE source = 'setting'", want: "left_handed=true"},
 	"ears": {kept: "remembered", write: "INSERT INTO ears (pk, listening, at) VALUES (1, 0, ?1)",
@@ -58,10 +71,18 @@ var padTables = map[string]padTable{
 		columnsNotKept: "pk collecting kept kept_ms"},
 	"location_person": {kept: "remembered", write: "INSERT INTO location_person (name, spoken, at) VALUES ('Sam', 'sam', ?1)",
 		back: "SELECT key || ':' || json_extract(value, '$.channel') FROM remembered WHERE source = 'location_person' AND key='Sam'", want: "Sam:signal", columnsNotKept: "pk"},
+	"expert_voice": {kept: "remembered", write: "INSERT INTO expert_voice (thread_id, voice, at) VALUES ('scratch-expert', 'en-AU-Chirp3-HD-Leda', ?1)",
+		back: "SELECT json_extract(value, '$.voice') FROM remembered WHERE source = 'expert_voice' AND key = 'scratch-expert'", want: "en-AU-Chirp3-HD-Leda"},
+	"owner_pitch": {kept: "remembered", write: "INSERT INTO owner_pitch (slot, hz, seconds, at) VALUES (7, 118.5, 3.2, ?1)",
+		back: "SELECT key || ':' || json_extract(value, '$.hz') FROM remembered WHERE source = 'owner_pitch'", want: "7:118.5", columnsNotKept: "pk"},
 	"inverter_module": {kept: "remembered", write: "INSERT INTO inverter_module (mac, name, home_ssid, sent_at) VALUES ('aa', 'Shed', 'Home', ?1)",
 		back: "SELECT json_extract(value, '$.name') || ':' || json_extract(value, '$.home_ssid') FROM remembered WHERE source = 'inverter_module'", want: "Shed:Home", columnsNotKept: "pk"},
 	"reaction": {kept: "reactions.json", write: "INSERT INTO reaction (message_id, emoji, at) VALUES ('m1', '👍', ?1)",
 		back: "SELECT emoji FROM message_reaction WHERE message_id = 'm1'", want: "👍"},
+	"command_note": {kept: "command-notes.json", write: "INSERT INTO command_note (id, thread_id, said, reply, at, position, updated) VALUES ('c1', 'scratch', 'This is home', 'Saved home.', ?1, 12.0001, ?1)",
+		back: "SELECT said || '/' || reply FROM command_note WHERE id = 'c1'", want: "This is home/Saved home.", columnsNotKept: "pk"},
+	"parked_draft": {kept: "parked-drafts.json", write: "INSERT INTO parked_draft (id, thread_id, text, about, about_name, parked_at, gone, updated) VALUES ('p1', 'scratch', 'Half a thought', 'lunch', 'Lunch', ?1, 0, ?1)",
+		back: "SELECT text || ':' || about || ':' || about_name || ':' || gone FROM parked_draft WHERE id = 'p1'", want: "Half a thought:lunch:Lunch:0", columnsNotKept: "pk"},
 	"emoji_use": {kept: "reactions.json", write: "INSERT INTO emoji_use (emoji, used_at) VALUES ('👍', ?1)",
 		back: "SELECT emoji FROM emoji_choice", want: "👍"},
 	"topic_selection": {kept: "topic-order.json", write: "INSERT INTO topic_selection (topic_id, selected_at) VALUES ('lunch', ?1)",
@@ -78,15 +99,30 @@ var padTables = map[string]padTable{
 			('c2', 'Please ask Solo Mun today.', 'Please ask Solomon today.', ?1, 'Please ask Solo Mun today.')`,
 		back: "SELECT term FROM learned_term", want: "Solomon"},
 	"learned_term_removal": {kept: "recognition.db"}, // TestLearnedWordsAreTheSameOnBothDevices
+	"voice_budget_raise": {kept: "owner.db voice_month and the voice usage file",
+		write: "INSERT INTO voice_budget_raise (provider, month, at) VALUES ('google', strftime('%Y-%m', ?1 / 1000, 'unixepoch', 'localtime'), ?1)",
+		back:  "SELECT raised || ':' || limit_cents FROM voice_budget WHERE provider = 'google'", want: "1:2000"},
 
+	"message_check":         {gone: "A Check status tap, answered at once by the service (message_checked); the message and what became of it are the service's."},
 	"pad_state":             {gone: "Requests on their way and gauges. A new wording asked for here is in owner_words before T3 is asked."},
 	"pad_log":               {gone: "Diagnostics. What the service has read of it is in its own log."},
 	"thread_draft":          {gone: "Words the owner has not sent. They are the device's until Send."},
 	"draft":                 {gone: "An earlier bundle's draft, read once."},
-	"dictation":             {gone: "Timing of one dictation, for the service's log."},
+	"dictation":             {gone: "Timing of one dictation, for the service's log. Its words, once a message names it, are copied to owner.db (dictation_message)."},
+	"dictation_message":     {kept: "owner.db dictation_evidence"}, // TestDictationEvidenceOutlastsThePad: nothing of it is told back to a pad
 	"reply_voice":           {gone: notTheOwners + "which replies it said aloud."},
 	"voice_thread":          {gone: notTheOwners + "from where it reads replies aloud."},
+	"wake_drive":            {gone: notTheOwners + "that one drive's hearing of the wake phrase was recorded, for a diagnosis; it lapses by itself."},
+	"wake_stretch":          {gone: "What was heard in that one drive, kept a week at most and read once on the Mac; it is meant to go."},
+	"wake_route":            {gone: "How the sound was routed in that one drive; it goes with what was heard in it."},
 	"car_mark":              {gone: "An earlier bundle's car choices, moved to car_flag."},
+	"car_override":          {gone: notTheOwners + "leaving or entering car mode ends with the car's Bluetooth connection or after eight hours, and a wiped pad is not in the car it was made in."},
+	"car_arrival":           {gone: notTheOwners + "the owner's latest getting into a car with this phone and what became of its chime, which matters only while that stay lasts."},
+	"presence_report":       {gone: notTheOwners + "whether one of the owner's cars is connected to it now, which it writes again at every start; the service's own copy (presence.db, presence_fact) stands until then."},
+	"car_listed":            {gone: notTheOwners + "the cars the owner's Mac named, as this device's own hashed ids of their addresses; the Mac names them again when it pairs the pad again."},
+	"alert_raised":          {gone: notTheOwners + "which alerts it has already raised, so a restart does not raise them again. A wiped pad alerts once more for what is still open."},
+	"conversation_seen":     {gone: notTheOwners + "which Overseer replies it has already shown. A wiped pad starts without a watermark."},
+	"specialist_choice":     {gone: "A choice about a binding or a run. Once received, hand-backs and stopped runs are both kept in the owner database."},
 	"device_view":           {gone: notTheOwners + "what is on its screen."},
 	"inverter_setup":        {gone: notTheOwners + "a set-up in progress ends with the app that runs it."},
 	"voice_take":            {gone: "The numbers of the recordings the voice check was fitted to (1 to 2 MB). The fitted check is kept; fitting again asks for new recordings."},
@@ -152,7 +188,7 @@ func TestEveryPadTableIsDeclared(t *testing.T) {
 	}
 	// TestAWipedPadComesBack exercises the store named by each declaration.
 	for name, d := range padTables {
-		if d.kept != "" && d.write == "" && name != "learned_term_removal" {
+		if d.kept != "" && d.write == "" && name != "learned_term_removal" && name != "dictation_message" {
 			t.Errorf("%s has no wipe case", name)
 		}
 	}
@@ -175,7 +211,7 @@ func TestEveryPadTableIsDeclared(t *testing.T) {
 
 // A pad writes every kind of fact while T3 is away, and its data is wiped.
 // It pairs again, before and after the service restarts, and each fact is
-// there. The words were sent once.
+// there. The words are sent once.
 func TestAWipedPadComesBack(t *testing.T) {
 	for _, restart := range []bool{false, true} {
 		t.Run(fmt.Sprintf("restart=%v", restart), func(t *testing.T) {
@@ -188,6 +224,8 @@ func TestAWipedPadComesBack(t *testing.T) {
 			projectTopics(t, f.server)
 			pad := pairPad(t, &f, "Fold")
 			f.mode.Store("down")
+			// Google's month at its limit, where a raise is taken.
+			setMonth(t, f.server, func(u *usage) { u.Characters = googleFreeChars + 334_000 })
 			now := time.Now().UnixMilli()
 			for name, d := range padTables {
 				if d.write == "" {
@@ -197,9 +235,8 @@ func TestAWipedPadComesBack(t *testing.T) {
 					t.Fatalf("%s: %v", name, err)
 				}
 			}
-			// The voice settings go by a request, and are the service's already.
-			pad.dev.write(t, "INSERT INTO pad_state(pad_id,key,value,at) VALUES('pad','request/v',?,1)",
-				`{"method":"POST","path":"/v1/voice/settings","body":{"setting":"quiet_limit","value":7}}`)
+			// A voice setting row is adopted into voice_settings, the service's already.
+			pad.dev.write(t, "INSERT INTO setting(name,value,at) VALUES('jevonsHandsFreeQuiet','120',?) ON CONFLICT(name) DO UPDATE SET value=excluded.value, at=excluded.at", now)
 			pad.sync("device", pad.dev)
 			// The pad's data goes at this moment: nothing more is heard of it.
 			if restart {
@@ -222,22 +259,16 @@ func TestAWipedPadComesBack(t *testing.T) {
 					t.Errorf("%s: the pad comes back with %q, want %q", name, got, d.want)
 				}
 			}
-			if got := again.chat.scalar(t, "SELECT json_extract(value, '$.quiet_limit') FROM voice_settings"); got != "7" {
+			if got := again.chat.scalar(t, "SELECT json_extract(value, '$.quiet_limit') FROM voice_settings"); got != "120" {
 				t.Errorf("the pad comes back with a quiet limit of %s", got)
 			}
+			// The words T3 had not taken go by themselves, once.
 			f.mode.Store("up")
-			waitUntil(t, "a decision is needed", func() bool {
+			waitUntil(t, "the kept words land", func() bool {
+				f.server.deliverPending(t.Context(), time.Now().Add(liveFirst))
 				again.sync("chat", again.chat)
-				return len(again.chat.column(t, "SELECT id FROM owner_words WHERE refused!=''")) == 1
+				return len(again.chat.column(t, "SELECT id FROM owner_words WHERE id='w-1' AND t3_message_id!=''")) == 1
 			})
-			for len(f.messages) > 0 {
-				if strings.Contains(<-f.messages, "Kept words") {
-					t.Fatal("sent while the pad was absent")
-				}
-			}
-			again.dev.write(t, "INSERT INTO owner_message (id,thread_id,text,written_at,resends,about,about_name,speaker) VALUES ('w-2','scratch','Kept words',?,'w-1','lunch','Lunch',0)", time.Now().UnixMilli())
-			again.both()
-			again.check("SELECT count(*) FROM owner_words WHERE t3_message_id!=''", "1")
 			var sent []string
 			for len(f.messages) > 0 {
 				if m := <-f.messages; strings.Contains(m, "Kept words") {
@@ -245,7 +276,7 @@ func TestAWipedPadComesBack(t *testing.T) {
 				}
 			}
 			if len(sent) != 1 || !strings.Contains(sent[0], "Lunch") || !strings.Contains(sent[0], "🔇") {
-				t.Fatalf("after the tap: %q", sent)
+				t.Fatalf("delivered: %q", sent)
 			}
 		})
 	}

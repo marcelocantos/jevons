@@ -18,17 +18,16 @@ local request = exchange.request
 -- the chat replica have them now, asked again whenever the replica changes
 -- (transcript.luau), and what the owner sends becomes a turn in the thread.
 -- Nothing is kept here or on the daemon; closing the sheet only stops the
--- asking.
---
--- Otherwise it is the chat with the maintainer agent: the daemon posts
--- it into the maintainer's T3 thread, the replies arrive on the live
--- socket (app.on_live), and closing the sheet ends it.
+-- asking. Without a named thread there is no chat: the sheet says so.
 
 local S = require("state")
 local json = require("json")
 local transcript = require("transcript")
+local acknowledge = require("acknowledge")
 local pairing = require("pairing")
 local markdown = require("markdown")
+local replyimages = require("replyimages")
+local linkmenu = require("linkmenu")
 local links = require("links")
 local topics = require("topics")
 -- Who has the draft, and every send from its bubble to its confirmation,
@@ -39,6 +38,7 @@ local crop = require("crop")
 local shown = require("shown")
 local overlay = require("overlay")
 local decide = require("decide")
+local park = require("park")
 -- Message reactions (🎯T1458). A bundle without the module is the chat as
 -- it was: no rail, and a long press only selects text.
 local has_reactions, reactions = pcall(require, "reactions")
@@ -57,7 +57,28 @@ if not has_reactions then
 		end,
 		note_action = function(_id: string) end,
 		dismiss = function(_reason: string) end,
+		quote = function(): string?
+			return nil
+		end,
 	}
+end
+local QUOTE_ACTION = "chat.react.quote"
+
+-- Words as a Markdown quote: each line after "> " (a blank line a bare ">"),
+-- with the blank lines at either end and the spaces ending each line left out.
+local function quote_lines(words: string): string
+	local lines: { string } = {}
+	for line in string.gmatch(string.gsub(words, "\r\n?", "\n") .. "\n", "([^\n]*)\n") do
+		line = string.gsub(line, "%s+$", "")
+		table.insert(lines, if line == "" then ">" else "> " .. line)
+	end
+	while #lines > 0 and lines[1] == ">" do
+		table.remove(lines, 1)
+	end
+	while #lines > 0 and lines[#lines] == ">" do
+		table.remove(lines)
+	end
+	return table.concat(lines, "\n")
 end
 -- (Where the bundle draws icons: a reply kept from one view to the next is
 -- passed over by icons.resolve.)
@@ -110,10 +131,7 @@ if not has_usage then
 end
 
 local M = {}
-
--- The live-socket message type a reply arrives as (LiveChatMessage in
--- internal/daemon/chatapi.go).
-local LIVE_REPLY = "chat.message"
+M.quote_lines = quote_lines
 
 -- How tall the text field grows before it scrolls, in lines.
 local DRAFT_LINES = 5
@@ -140,12 +158,95 @@ local TIME_INSET = 8
 local TIME_WIDTH = TIME_REVEAL - TIME_INSET
 local TIME_SIZE = 12
 local TRANSCRIPT = "chatTranscript"
+-- The scroll-to-bottom button (the owner, 2026-12-23: "a scroll to bottom
+-- button at the bottom of the transcript view if I'm not at the bottom
+-- already"). The host says when the transcript leaves or reaches its end
+-- (TRANSCRIPT_END: {at_end, following}, sent when it changes, and once when the
+-- transcript is first shown), and scrolls to the end, eased, when
+-- to_end_token changes (the topic strip's reveal_token, for the end).
+-- Local view state, in memory only: reset when the chat opens or closes.
+local TRANSCRIPT_END = TRANSCRIPT .. ".end"
+local TO_END = "chat.toend"
+-- Whether the transcript is scrolled away from its end, the key of the
+-- newest message when it left (the replies after it are the count on the
+-- button), and the number of times the button has been tapped. away is where
+-- the view is; following is whether the next message will be scrolled to. They
+-- differ at a message taller than the view: the host stops with its top at the
+-- top of the view (end_row), which is still following (the owner,
+-- 2026-12-23: "logically considered to be at the bottom") with the bottom out
+-- of view, so the button is there and counts nothing.
+local away = false
+local following = true
+local away_key: any = nil
+-- The host eases to the end on ANY change of the token it last saw, and it keeps what it saw
+-- through a new bundle. So the token changes only at the owner's tap: a new bundle takes the old
+-- one's (save), and one taking over from a bundle that did not say sends none, which a host reads
+-- as no ask. It was a count from 0 in each bundle, so every update after a tap jumped the reader
+-- to the end (the owner, 2026-12-24: "the view scrolled to the bottom spontaneously").
+local to_end_token: number? = 0
+-- When this bundle first drew the transcript: a bundle that takes over from
+-- another starts with none of the above, and a new token has the host say
+-- again where the transcript stands (on_end_token).
+local end_asked: number? = nil
+-- Where the reader is in the transcript, kept so that an update or a restart
+-- puts them back at the message they were reading (the owner, 2026-12-24;
+-- the "scroll" fact, viewstate.luau). The host says where the reader stands
+-- once their scrolling has settled (TRANSCRIPT_PLACE: {row = the first row
+-- still in view, offset = points from the top of the view down to that row's
+-- top}, or {at_end = true} where what comes next is followed, said at once),
+-- and puts a row at an offset when asked (place = {row, offset, token}, once
+-- for each token; it then says where the reader stands, wherever that is).
+-- The host only scrolls and says: which message, and what to do when it is
+-- gone, are decided here.
+local TRANSCRIPT_PLACE = TRANSCRIPT .. ".place"
+-- How long the owner is told that the message they were reading is gone.
+local PLACE_NOTICE_SECONDS = 6
+local MESSAGE_ROW = "chat.message."
+local TOPIC_ROW = "chat.topicline."
+-- What the host last said: {at_end = true} or {row, offset}. nil until it
+-- has said anything to this bundle.
+local place: any = nil
+-- The ask that is out, {row, offset, token}, and whether a view has carried it.
+local place_ask: any = nil
+local place_sent = false
+-- How the transcript stands in the tree (M.transcript_shape): "" in place,
+-- else what is over or in place of it.
+local shape = ""
+-- This bundle took a drawn transcript over from the one before it (restore):
+-- the host holds where the reader is, and says so again (on_end_token).
+local took_over = false
 -- How far the bubbles are slid to the left now, in points, and whether
 -- the host is to ease the change (they spring back when the finger lifts).
 -- Local view state, in memory only: it is never written anywhere, and a
 -- chat that closes mid-drag opens at rest.
 local pan_x = 0
 local pan_ease = false
+-- Setting the draft aside, or clearing it, by a fast swipe across the message
+-- box (the owner, 2026-12-23: "it would have to be fast and cover a
+-- substantial portion of the horizontal real estate, maybe half the width of
+-- the folded screen"). The host reports a swipe only when one finger goes at
+-- least SWIPE_MIN_DX points sideways, within SWIPE_MAX_MS of touching down,
+-- with at most 1/SWIPE_LEVEL of that up or down (host: on_swipe, SwipeWatch).
+-- 200 points is half the width of the Fold's folded screen (about 412), and
+-- the share of the box's width below is what that is on a wider one, where a
+-- thumb has the room. No caret placed, selection made or scroll of the box's
+-- text goes that far in that time, and one that is level at that speed is
+-- always on purpose. Right parks, left clears (after a question).
+local SWIPE_MIN_DX = 200
+local SWIPE_MIN_SHARE = 0.4
+local SWIPE_MAX_MS = 300
+local SWIPE_LEVEL = 3
+local COMPOSER = "chatComposer"
+local SWIPED = COMPOSER .. ".swipe"
+local PARK_RESTORE = "park.restore."
+local PARK_ASK = "park.ask."
+local PARK_DROP_YES = "park.drop.yes."
+-- The parked draft slides out in this many steps, this many seconds apart,
+-- before the box gives its words up: local view state, nothing is kept
+-- of it (the words are parked, or not, at the end of the last step).
+local SLIDE_STEPS = 4
+local SLIDE_STEP_SECONDS = 0.04
+local slide: { step: number, thread: string }? = nil
 local REPLY_MARGIN_SHARE = 0.10
 local OWNER_MARGIN_SHARE = 0.25
 -- A screen whose shorter side is under this is a phone. A screen whose
@@ -168,6 +269,20 @@ local TEXT_SIZE_PHONE = 17
 -- an Android dp's 48 both met), and neighbours sit this far apart.
 local TOUCH_MIN = 48
 local TOUCH_GAP = 10
+-- The number of parked drafts on the attach button (park.luau) is a circle
+-- centred on the button's top-right corner arc, placed as topics.luau places
+-- the state's circle on a chip's top-left (CHIP_CORNER, STATE_DOT,
+-- CORNER_ARC) and its bulb on the top-right (MARK_SIZE), mirrored: the
+-- centre is PLUS_ARC in from the top and the right, so the circle sticks out
+-- past both edges by PARK_OVERHANG. The owner, 2026-12-23: "partly outside
+-- the round corners of the box ... keep it at the top right".
+-- The box is the Android host's own (PadViews.java: a control is at least 44
+-- dp, BUTTON_CORNER 10); the iPad's button, 48 points, fits the room too.
+local PLUS_BOX = 44
+local PLUS_CORNER = 10
+local PARK_BADGE = 18
+local PLUS_ARC = PLUS_CORNER - PLUS_CORNER / math.sqrt(2)
+local PARK_OVERHANG = PARK_BADGE / 2 - PLUS_ARC
 -- The transcript's padding on a tablet's sheet and where the chat takes
 -- the whole screen, and the padding inside a bubble (vertical,
 -- horizontal), in points.
@@ -185,9 +300,40 @@ local REDRAW_DELAY = 0.05
 -- in_motion), in seconds: its own beat. Nothing of the conversation is read
 -- on it; the rows are asked when they change.
 local VOICE_BEAT = 1
--- How long a message of the owner's may be on its way, in milliseconds,
--- before its bubble says what it is waiting for.
-local SLOW_AFTER_MS = 45 * 1000
+-- How long the chat replica may go without being live before the heading
+-- says "Sync delayed", in seconds. (A late receipt alone is the message's
+-- own wait, said on its bubble, never a link fault.)
+local LINK_STALL_AFTER = 15
+-- The owner's rule (2026-12-24): a settled message shows nothing, ever; a
+-- message on its way shows a cue only once it has taken longer than normal
+-- traffic does. The thresholds are measured, from the service's owner_words
+-- over 2026-12-19 to 24 (592 messages): written on the Fold to received by
+-- the Mac, median 1.45 s, p99 4.4 s (max 11.0 s); written to accepted by
+-- T3, median 2.0 s, p90 4.2 s, p99 8.6 s (max 12.2 s); the iPad is faster
+-- (p99 0.65 s and 1.9 s). Each cue comes above its stage's p99, in
+-- milliseconds since the message was written; Check status comes when it
+-- is well past the worst seen.
+local CUE_HERE_AFTER_MS = 5 * 1000
+local CUE_TAKEN_AFTER_MS = 9 * 1000
+local CUE_CHECK_AFTER_MS = 30 * 1000
+-- What each unsettled state says on the owner's bubble once it is due
+-- (compose.delivery). The state is the rows'; only the words are here, so
+-- the look can change without touching what is true. Nothing animates.
+local DELIVERY_LINE: { [string]: string } = {
+	here = "Saved here · not on the Mac yet",
+	taken = "On the Mac · T3 hasn't taken it yet",
+	unknown = "Delivery unconfirmed · Check status looks again. It never makes a second copy.",
+}
+-- How the Mac's own reason for a message still on its way begins.
+local NOT_SENT_YET = "Not sent yet:"
+-- A tap on Check status: CHECK_ACTION.<the message's name>. It writes a row
+-- the Mac answers (compose.check): delivered, not sent with Send again, or
+-- why it is still unknown. The bubble says which.
+local CHECK_ACTION = "chat.check"
+-- How long a check may go unanswered before the bubble says the Mac has not
+-- answered, and how long "Delivered" stays after a check found it so, in ms.
+local CHECK_SILENT_MS = 20 * 1000
+local CHECK_DELIVERED_MS = 60 * 1000
 -- A tap on the composer while it could not take input: {thread, editor}. It
 -- is focus, owed once it can, to the conversation and the editor it was made
 -- in (a tap made before the conversation was known is for the first one
@@ -213,11 +359,11 @@ local BUBBLE_ACTION = "chat.bubble"
 local LONG_PRESS = ".long_press"
 -- The Edit button a tap on the owner's message opens under it.
 local EDIT_TAP = ".edit"
--- The quiet line under an edited message. A tap shows the word diff in
--- place; the next tap hides it. Which messages are open is this table
--- alone: not a row, not in save(), gone when the app restarts. The line
--- is smaller than the message and in the bubble's own colour (a paler
--- one was hard to read on the blue bubble).
+-- The quiet line under an amended reply. A tap shows the word diff in
+-- place; the next tap hides it. Which replies are open is this table
+-- alone: not a row, not in save(), gone when the app restarts. The
+-- owner's own messages have no mark and no diff, only their latest words
+-- (the owner, 2026-12-24).
 local EDIT_DIFF = "chat.edited"
 local diff_shown: { [number]: boolean } = {}
 local EDIT_QUIET_SIZE = 13
@@ -249,8 +395,9 @@ local ATTACH_AREA, ATTACH_LONGEST = 12600000, 16384
 local ATTACH_PHOTO_PIXELS, ATTACH_SCREEN_PIXELS = 4096, 8192
 local THUMB = 64
 -- The image types a keyboard, a paste or a drop may put in the draft. A GIF
--- is left out on purpose (see the draft field).
-local KEYBOARD_IMAGES = { "image/png", "image/jpeg", "image/webp", "image/heic", "image/heif" }
+-- is in on purpose: declaring image/gif is what makes Gboard show its GIF
+-- search, which the owner wants. (The host attaches a GIF as a still.)
+local KEYBOARD_IMAGES = { "image/png", "image/jpeg", "image/webp", "image/gif", "image/heic", "image/heif" }
 -- A sent image on its message, in points.
 local SENT_THUMB = 120
 -- The daemon's answer when an image named in a send is no longer there.
@@ -296,7 +443,6 @@ end
 --   recent_taken  the screenshot ids already added, so one is offered once
 --   opened_before when the attach row opened before its latest opening
 --   unpaired   this device has no valid token
---   ended      the daemon no longer has the chat
 --   warning    the daemon's warning on open (no notifier)
 --   error      the last failure, in words
 --   next_key   names local messages, so a reply finds its message after a hot swap
@@ -314,8 +460,9 @@ end
 --   thread_id  the thread shown, once the rows have said; nothing is sent before
 --   messages   the transcript, worked out again at every change (assemble):
 --              each carries id (T3's item id), position, message_id, live,
---              edited and original (changed after sending: text is what it
---              now reads, original what it read first), truncated; one of the
+--              edited and original (a reply amended after it was sent: text
+--              is what it now reads, original what it read first; never on
+--              the owner's), truncated; one of the
 --              owner's not in the thread yet carries name (its row's id)
 --   objects    each message's bubble, by the message's identity: its key and
 --              what the owner opened in it. Local, about the view only
@@ -360,34 +507,6 @@ local function find(key: number): any?
 	return nil
 end
 
-local function has_seq(seq: number): boolean
-	for _, m in S.chat.messages do
-		if m.seq == seq then
-			return true
-		end
-	end
-	return false
-end
-
--- A bubble that is not a row's: a message of the chat with the maintainer
--- (which has no rows), or a request the machine has on its way.
-local function add(from: string, text: string, seq: number?): any
-	local c = S.chat
-	c.next_key += 1
-	local m = { key = c.next_key, from = from, text = text, seq = seq }
-	table.insert(c.messages, m)
-	-- (The chat with the maintainer keeps its newest: nothing reads it back.)
-	local i = 1
-	while #c.messages > transcript.SHOWN and i <= #c.messages do
-		if c.messages[i].pending or c.messages[i].failed then
-			i += 1
-		else
-			table.remove(c.messages, i)
-		end
-	end
-	return m
-end
-
 local hidden = shown.hidden
 
 -- The message an edit names: by T3's message id, or its item id.
@@ -396,7 +515,7 @@ local function by_ref(c: any, ref: any): any?
 		return nil
 	end
 	for _, have in c.messages do
-		if have.message_id == ref or have.id == ref then
+		if have.message_id == ref or have.id == ref or have.edit_ref == ref then
 			return have
 		end
 	end
@@ -870,7 +989,7 @@ end
 -- its draft (turn.luau, put_away), and is there when it is shown again. The
 -- old one's transcript and chosen topic go, and the sheet says so until the
 -- owner next sends.
-local function leave_conversation(c: any, now_shows: string)
+local function leave_conversation(c: any, now_shows: string, chosen: boolean?)
 	-- An image not on the daemon yet is in no row.
 	local lost_images = #pending(c) > 0
 	drop_pending(c)
@@ -889,13 +1008,24 @@ local function leave_conversation(c: any, now_shows: string)
 	c.edits_dropped = nil
 	c.messages, c.next, c.running = {}, nil, false
 	c.q, c.objects, c.locals, c.edited, c.thread_facts = nil, nil, {}, nil, nil
-	c.topics = nil
+	if not chosen then c.topics = nil end
 	c.error, c.read_error = nil, nil
-	c.notice = "The conversation changed: this chat now shows " .. now_shows .. "."
+	local head = (if chosen then "" else "The conversation changed: this chat now shows " .. now_shows .. ".")
 		.. (if not away then "" elseif away.kept then " What you were writing was not sent. It is kept with the other conversation."
-			else " What you were writing was not sent, and this device could not keep it: “" .. away.text .. "”")
-		.. (if lost_images then " An image that was still being attached was dropped." else "")
+			else " What you were writing was not sent, and this device could not keep it")
+	local tail = (if lost_images then " An image that was still being attached was dropped." else "")
 		.. (if edits > 0 then " An edit that had not been sent was dropped." else "")
+	-- Words that could not be kept are quoted to the owner, on this device
+	-- alone: whatever leaves it says the same without them (public_notice).
+	local lost: string? = if away and not away.kept then away.text else nil
+	local notice = string.gsub(head .. (if lost then ": “" .. lost .. "”" else "") .. tail, "^ ", "")
+	-- The owner's own choice can leave nothing to say. An empty string is
+	-- still a notice (a blank card), and it would wipe one that stands.
+	if notice == "" then return end
+	c.notice = notice
+	c.private_notice = if lost then notice else nil
+	c.private_words = lost
+	c.public_notice = if lost then (string.gsub(head .. "." .. tail, "^ ", "")) else nil
 end
 
 -- MARK: The transcript, as a view of the rows
@@ -923,6 +1053,7 @@ end
 local COPY_GIVE_UP = 10
 
 local assemble: (c: any) -> ()
+local cue_of: (m: any, now: number) -> (string?, boolean, number?)
 
 -- Sets the chat's one timer. The new one is set before the old is let go,
 -- so a handler cut off anywhere in here leaves one that will fire.
@@ -1011,6 +1142,30 @@ local function object_for(c: any, kept: { [string]: any }, ident: string, also: 
 	return m
 end
 
+-- The cue a message on its way is due to show at now (ms), and whether
+-- Check status goes with it: nil and false while it is settled, refused, or
+-- younger than its stage's threshold; and the moment (ms) the next one is
+-- due, or nil. An unknown outcome is said at once (it comes only after the
+-- service gave up, two minutes on).
+function cue_of(m: any, now: number): (string?, boolean, number?)
+	if not m.pending or type(m.waiting) ~= "table" then
+		return nil, false, nil
+	end
+	if m.delivery == "unknown" then
+		return "unknown", true, nil
+	end
+	local since: number = m.waiting.since
+	local first = if m.delivery == "here" then CUE_HERE_AFTER_MS else CUE_TAKEN_AFTER_MS
+	local age = now - since
+	if age < first then
+		return nil, false, since + first
+	end
+	if age < CUE_CHECK_AFTER_MS then
+		return m.delivery, false, since + CUE_CHECK_AFTER_MS
+	end
+	return m.delivery, true, nil
+end
+
 -- Works out c.messages from the rows as last asked (c.q, compose.sent) and
 -- the requests on their way (c.locals). It reads no database and changes no
 -- fact: given the same answers it gives the same transcript.
@@ -1071,10 +1226,23 @@ function assemble(c: any)
 			end
 			m = m or object_for(c, kept, ident, if row then "n:" .. row.id else nil)
 			m.id, m.from, m.position, m.message_id = src.id, src.from, src.position, src.message_id
-			m.at, m.run, m.live = src.at, src.run, src.live
+			m.at, m.run, m.live, m.cards = src.at, src.run, src.live, src.cards
 			m.text, m.truncated, m.edited, m.original = src.text, src.truncated, src.edited or nil, src.original
-			m.pending, m.failed, m.why, m.waiting, m.unconfirmed = nil, nil, nil, nil, nil
+			m.attached = src.attached
+			m.pending, m.failed, m.why, m.waiting, m.unconfirmed, m.check = nil, nil, nil, nil, nil, nil
 			m.name = if row then row.id else m.name
+			-- A check that found it delivered says so on the thread's copy.
+			local tap = if row then compose.check_of(row.id) else nil
+			m.delivered_note = if tap and now_ms - tap.asked < CHECK_DELIVERED_MS then true else nil
+			if m.delivered_note then
+				clock.due("chat.cue." .. row.id, clock.uptime() + (tap.asked + CHECK_DELIVERED_MS - now_ms) / 1000)
+			end
+			-- What it is about (topic_divider): as the rows say, else, from a
+			-- service that does not say, as this pad wrote it.
+			m.topic_id, m.topic_name, m.topic_system = src.topic_id, src.topic_name, src.topic_system
+			if m.topic_id == nil and row and type(row.about) == "string" then
+				m.topic_id, m.topic_name = row.about, row.about_name
+			end
 			if src.pictures and #src.pictures > 0 then
 				m.pictures, m.images = src.pictures, #src.pictures
 			elseif row and row.pictures and #row.pictures > 0 then
@@ -1083,11 +1251,12 @@ function assemble(c: any)
 			-- An edit the service has taken and the rows do not show yet.
 			local edit = if c.edited then c.edited[src.message_id or ""] or c.edited[src.id] else nil
 			if edit then
-				if (edit.id ~= nil and q.held[edit.id]) or src.text == edit.text then
+				-- (One made to the queued message itself has that message's
+				-- id, so only its words say the row is up to date.)
+				if (edit.id ~= nil and edit.id ~= src.message_id and q.held[edit.id]) or src.text == edit.text then
 					c.edited[src.message_id or ""], c.edited[src.id] = nil, nil
 				else
-					m.original = m.original or (if type(edit.was) == "string" then edit.was else src.text)
-					m.text, m.edited, m.truncated = edit.text, true, false
+					m.text, m.truncated = edit.text, false
 				end
 			end
 			local below, above = nil, nil
@@ -1134,20 +1303,41 @@ function assemble(c: any)
 			show = not row.replaced
 		end
 		if not show then
-			clock.due("chat.slow." .. row.id, nil)
 			clock.due("chat.absent." .. row.id, nil)
+			clock.due("chat.cue." .. row.id, nil)
 			continue
 		end
 		local m = object_for(c, kept, "n:" .. row.id, nil)
-		m.id, m.position, m.message_id, m.at, m.run, m.live = nil, nil, nil, nil, nil, nil
+		m.id, m.position, m.message_id, m.at, m.run, m.live, m.cards = nil, nil, nil, nil, nil, nil, nil
+		-- The thread has it and no page lists it (queued, say): it can still
+		-- be edited, by the id it landed as.
+		m.edit_ref = if landed then row.message_id else nil
 		m.from, m.text, m.name = "owner", row.text, row.id
+		m.topic_id = if type(row.about) == "string" then row.about else nil
+		m.topic_name = if type(row.about_name) == "string" then row.about_name else nil
 		m.truncated, m.edited, m.original = nil, nil, nil
+		m.attached = nil
 		m.images = if row.pictures and #row.pictures > 0 then #row.pictures else nil
 		m.pictures = if row.pictures and #row.pictures > 0 then row.pictures else nil
-		m.pending = if not landed and row.refused == "" then true else nil
-		m.failed = if not landed and row.refused ~= "" then true else nil
+		m.delivery = compose.delivery(row)
+		-- (An unknown outcome is on its way as far as anyone knows: never
+		-- "not sent", and never offered again on the pad's say-so.)
+		m.pending = if not landed and (row.refused == "" or m.delivery == "unknown") then true else nil
+		m.failed = if not landed and m.delivery == "refused" then true else nil
 		m.why = if m.failed then row.refused else nil
-		m.waiting = if m.pending then { since = row.written_at, problem = row.problem } else nil
+		m.waiting = if m.pending then { since = row.written_at, problem = row.problem, delivery = m.delivery } else nil
+		-- (The sheet is drawn again when its next cue is due; a taken
+		-- message is drawn again on its own row's change.)
+		local _, _, next_at = cue_of(m, now_ms)
+		local tap = compose.check_of(row.id)
+		m.check = tap
+		m.delivered_note = if tap and landed and now_ms - tap.asked < CHECK_DELIVERED_MS then true else nil
+		if tap and m.pending and tap.answered ~= tap.asked and now_ms < tap.asked + CHECK_SILENT_MS then
+			next_at = math.min(next_at or math.huge, tap.asked + CHECK_SILENT_MS)
+		elseif m.delivered_note then
+			next_at = tap.asked + CHECK_DELIVERED_MS
+		end
+		clock.due("chat.cue." .. row.id, if next_at then clock.uptime() + (next_at - now_ms) / 1000 else nil)
 		m.sent_ms = if landed then row.landed_at else nil
 		-- Said of a landed message, by the clock, while no turn is under way:
 		-- the thread has had the time to list it and has not.
@@ -1159,9 +1349,6 @@ function assemble(c: any)
 		end
 		m.unconfirmed = if unconfirmed then true else nil
 		clock.due("chat.absent." .. row.id, if absent_in then clock.uptime() + absent_in else nil)
-		-- (Its bubble says it has been a while once SLOW_AFTER_MS have passed.)
-		local slow_in = if m.waiting and m.waiting.problem == "" then (SLOW_AFTER_MS - (now_ms - m.waiting.since)) / 1000 else nil
-		clock.due("chat.slow." .. row.id, if slow_in and slow_in > 0 then clock.uptime() + slow_in else nil)
 		table.insert(list, m)
 	end
 	-- The requests on their way (turn.luau's outbox), last. One whose
@@ -1224,8 +1411,6 @@ local function reconcile(c: any)
 	end
 end
 
-local open_legacy: (c: any) -> ()
-
 -- The replica as the host last said it was: its state and change number.
 local function replica_key(): string
 	local h: any = host
@@ -1241,8 +1426,12 @@ end
 -- forward, and when the sheet is built over a replica that has moved since
 -- (step): never by a clock. The thread's messages are read again only when
 -- their number has moved (transcript.luau).
+local function chosen_conversation(c: any): any?
+	return if topics.conversation then topics.conversation(c) else nil
+end
+
 local function refresh(c: any, told: boolean?)
-	if c.unpaired or c.ended or (not c.mirror and c.id ~= nil) then
+	if c.unpaired then
 		return
 	end
 	local key = replica_key()
@@ -1264,31 +1453,31 @@ local function refresh(c: any, told: boolean?)
 		c.read_error = "Couldn’t read this conversation."
 		c.replica = key
 		return
-	elseif t.state == "none" then
-		-- No thread is named (any more): the chat with the maintainer.
-		-- (No thread first: the edits not yet sent were for the one that was.)
-		c.replica = key
-		if c.mirror then
-			c.thread_id = nil
-			leave_conversation(c, "the chat with the maintainer, no longer a thread")
-			c.mirror, c.title = nil, nil
-		end
-		if not c.legacy_asked then
-			c.legacy_asked = true
-			open_legacy(c)
-		end
-		return
 	end
 	c.mirror = true
+	topics.refresh(c, true)
+	local overseer = t
+	local specialist = chosen_conversation(c)
+	t = if specialist then transcript.specialist(specialist, overseer) else overseer
+	local binding = if specialist then specialist.binding else nil
+	local switched = c.binding ~= binding
+	c.overseer_id, c.specialist, c.binding = overseer.id, specialist, binding
+	c.specialist_loading = t.loading
+	-- A pad marks replies seen only while the Overseer transcript is in
+	-- front. The other transcript can keep filling independently.
+	if specialist then
+		local seen = facts.query("SELECT rev FROM conversation_seen WHERE thread_id = ?", { overseer.id })
+		c.overseer_unread = transcript.reply_revision(overseer.id) > (if seen and seen[1] then tonumber(seen[1].rev) or 0 else 0)
+	end
 	if has_notices then notices.refresh() end
 	c.opening = false
-	c.read_error = nil
-	if c.thread_id ~= nil and c.thread_id ~= t.id then
+	c.read_error = t.problem
+	if c.thread_id ~= nil and (c.thread_id ~= t.id or switched) then
 		-- The chat thread was changed on the Mac: what is shown belongs to
 		-- the old one, so it goes.
 		c.thread_id = t.id
 		c.title = if t.title ~= "" then t.title else nil
-		leave_conversation(c, "“" .. (c.title or "another thread") .. "”, another thread")
+		leave_conversation(c, "“" .. (c.title or "another thread") .. "”, another thread", switched)
 	elseif type(focus_pending) == "table" and focus_pending.thread == nil then
 		-- A tap while the conversation was still unknown belongs to the one
 		-- the rows name, and only to that one.
@@ -1305,7 +1494,7 @@ local function refresh(c: any, told: boolean?)
 		end
 		voice.take_settings(c.voice_settings)
 	end
-	local stamp = t.id .. ":" .. tostring(t.rev)
+	local stamp = t.id .. ":" .. tostring(t.rev) .. ":" .. acknowledge.stamp(t.id)
 	local facts_now = table.concat({ t.id, t.title, tostring(t.editable), tostring(t.running), tostring(t.active_run), tostring(t.idle_since), tostring(t.voice_raw) }, "\0")
 	if told and t.rev ~= nil and c.q ~= nil and c.q.stamp == stamp and c.thread_facts == facts_now and not compose.refresh() then
 		-- The replica changed and nothing this view is made of did (the
@@ -1333,6 +1522,17 @@ local function refresh(c: any, told: boolean?)
 			c.read_error = "Couldn’t read this conversation."
 		end
 	end
+	if not specialist and c.q and c.q.stamp == stamp and facts.ready() and (S.lifecycle == nil or S.lifecycle == "active") then
+		-- The thread revision is the upper bound on the revisions of
+		-- replies the foreground transcript just took.
+		local rev = tonumber(overseer.rev) or 0
+		if rev > 0 and c.seen_overseer ~= stamp then
+			if facts.exec([[INSERT INTO conversation_seen(thread_id,rev) VALUES (?, ?)
+				ON CONFLICT(thread_id) DO UPDATE SET rev=excluded.rev WHERE rev < excluded.rev]], { overseer.id, rev }) then
+				c.seen_overseer = stamp
+			end
+		end
+	end
 	-- The owner's own rows and the service's landings, as they are now.
 	compose.load(c.thread_id)
 	assemble(c)
@@ -1340,19 +1540,29 @@ local function refresh(c: any, told: boolean?)
 	reconcile(c)
 	assemble(c)
 	voice.after_read(c)
-	topics.refresh(c)
+	if topics.observe then topics.observe(c) end
 	arm_clock(c)
 	-- Only now is this state of the replica shown: a refresh cut off before
 	-- here (the pad's time limit) is made again when the sheet is next built.
 	c.replica = key
 end
 
+-- A command the pad took has left its words and reply (acknowledge.luau):
+-- the next build asks the rows again, which now include them.
+acknowledge.on_note(function()
+	local c = S.chat
+	if c then
+		c.replica = nil
+	end
+end)
+
 -- The sheet is being built: if the replica has moved since the rows were
 -- last asked (a change this bundle was not told of, or a refresh that was
 -- cut off), they are asked now. So what is on the screen is never older than
 -- the replica, with no timer to make it so.
 local function step(c: any)
-	if c.replica ~= replica_key() then
+	local chosen = chosen_conversation(c)
+	if c.replica ~= replica_key() or c.binding ~= (if chosen then chosen.binding else nil) then
 		refresh(c, true)
 	end
 end
@@ -1384,6 +1594,9 @@ function M.open()
 		return
 	end
 	pan_x, pan_ease = 0, false
+	away, following, away_key = false, true, nil
+	place, place_ask, place_sent = nil, nil, false
+	shape = ""
 	table.clear(diff_shown)
 	-- (A bundle that began with no saved state takes up what the journal
 	-- holds: the sends that were on their way keep their names.)
@@ -1415,33 +1628,16 @@ function M.open()
 	refresh(c)
 end
 
-function open_legacy(_c: any)
-	request("POST", "/v1/chat/open", {}, function(ok, res, status)
-		local c = S.chat
-		if not c then
-			-- Dismissed while opening: end it at once.
-			if ok and type(res) == "table" and type(res.id) == "string" then
-				request("POST", "/v1/chat/close", { id = res.id }, nil)
-			end
-			return
-		end
-		c.opening = false
-		if ok and type(res) == "table" and type(res.id) == "string" then
-			c.id = res.id
-			c.warning = res.warning
-		elseif status == 401 then
-			c.unpaired = true
-		else
-			c.error = failure(status, res)
-		end
-	end)
-end
-
 -- Whether the sheet can send: a thread view only once a read has said
 -- which thread it shows, since the daemon refuses a send that does not
 -- name it, and once the box holds that thread's draft (turn.luau, settle).
+-- A send does not wait for the box to be the conversation's draft: the
+-- message row is written at the tap (turn.luau, send_box; 🎯T1540). It needs
+-- only somewhere to write it.
 local function can_send(c: any): boolean
-	return c ~= nil and not c.ended and (c.id ~= nil or (c.mirror == true and c.thread_id ~= nil and c.draft_of == c.thread_id))
+	if not c or not c.mirror or not c.thread_id or c.specialist_loading or not facts.ready() then return false end
+	local chosen = chosen_conversation(c)
+	return c.binding == (if chosen then chosen.binding else nil)
 end
 
 -- Which editor the composer is: the message being written, or an earlier one.
@@ -1470,9 +1666,6 @@ end
 -- field as well as in its placeholder: a host hides the placeholder once
 -- the field has text.
 local function input_hold(c: any): string?
-	if c.ended then
-		return "Chat ended"
-	end
 	if c.unpaired then
 		return "Pair to type"
 	end
@@ -1505,50 +1698,6 @@ turn.on("rows", function(_e: any)
 		assemble(c)
 		arm_clock(c)
 	end
-end)
-
--- A request began, or began again: its one bubble, at the end, on its way.
-turn.on("bubble", function(e: any)
-	local c = S.chat
-	if not c then
-		return
-	end
-	local send = e.send
-	-- A try before this one left its bubble: this is the same message. So
-	-- is a bubble that says the same words were not sent, whose send was
-	-- refused for good and is being made afresh: the owner sees their
-	-- words once, as they now stand.
-	for i = #c.locals, 1, -1 do
-		local m = c.locals[i]
-		if m.name ~= nil and m.name == send.name then
-			table.remove(c.locals, i)
-		end
-	end
-	if c.failed_name == send.name then
-		c.error, c.failed_name = nil, nil
-	end
-	c.next_key += 1
-	local m: any = { key = c.next_key, from = "owner", text = send.text, outbox = true }
-	table.insert(c.locals, m)
-	m.pending = true
-	m.name = send.name
-	-- Only an answer names its topic (🎯T156): typed or dictated words name
-	-- none, whatever is open; the agent knows the chosen topic from the
-	-- pad's notes.
-	m.topic_title = if send.answer ~= nil and send.topic then send.topic.title else nil
-	-- (The images that went with the words: how many the bubble says, and
-	-- which, so that sending it again from the bubble sends them too.)
-	local handles: { any } = if type(send.attachments) == "table" then send.attachments else {}
-	m.images = if #handles > 0 then #handles else nil
-	m.handles = if #handles > 0 then table.clone(handles) else nil
-	m.pictures = m.handles
-	-- (The topic as it stood, with it: a bubble that says "not sent" is
-	-- what its message is known by if the send itself is no longer held.)
-	m.sent_under = send.topic
-	-- A topic's answer: what it answered, so that sending it again from the
-	-- bubble is the same answer.
-	m.answer = send.answer
-	assemble(c)
 end)
 
 -- Voice.Boring vets a complete field of at most 300 bytes on the service.
@@ -1626,6 +1775,7 @@ function prune_corrections(): boolean
 	return ok == true
 end
 
+
 turn.on("dictation_correction", function(e: any)
 	if not facts.ready() or not correction_kept(tostring(e.heard or ""), tostring(e.written or "")) then
 		return
@@ -1646,178 +1796,63 @@ turn.on("dictation_correction", function(e: any)
 	end
 end)
 
+-- Which dictations a message's words came from (facts.luau,
+-- dictation_message): one row a dictation, keyed by the two ids, whether or
+-- not the owner changed a word. Ids and places only; the words are on the
+-- dictation's own row and the message's.
+local MAX_DICTATION_MESSAGE_AGE_MS = 72 * 60 * 60 * 1000
+turn.on("dictation_message", function(e: any)
+	if not facts.ready() or type(e.message) ~= "string" or e.message == "" or type(e.parts) ~= "table" then
+		return
+	end
+	local now = facts.now_ms()
+	local ok = true
+	for i, part in e.parts do
+		if type(part) == "table" and type(part.id) == "string" and part.id ~= "" then
+			ok = facts.exec([[INSERT INTO dictation_message (dictation_id, message_id, ordinal, span_from, span_to, at)
+				VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(dictation_id, message_id) DO NOTHING]],
+				{ part.id, e.message, i, tonumber(part.from) or -1, tonumber(part.to) or -1, now }) and ok
+		end
+	end
+	ok = facts.exec("DELETE FROM dictation_message WHERE at < ?", { now - MAX_DICTATION_MESSAGE_AGE_MS }) and ok
+	if not ok then
+		host.event("client.error", "could not keep which dictations a message came from", {})
+	end
+end)
+
 -- Any send drops old rows too: waiting for the next correction would keep them.
 turn.on("sent", function(_e: any)
 	prune_or_report()
 end)
 
+-- A Send of words already on their way in this conversation (turn.luau,
+-- send_box): nothing more was written. The owner is shown the one that is.
+turn.on("already_sent", function(e: any)
+	following = true
+	if not S.show_toast then
+		return
+	end
+	S.show_toast("That message is already on its way. Send again to send another copy.")
+	if host.log then
+		host.log("send: same words already on their way as " .. tostring(e.name) .. " (" .. tostring(e.delivery) .. ")")
+	end
+end)
+
+-- The only thing the machine posts is an edit's note: a message, an answer
+-- and a message with pictures are rows (compose.luau), and the service reads
+-- them from the device's database.
 turn.on("post", function(e: any)
 	prune_or_report()
 	local send, gen = e.send, e.gen
-	if send.edit then
-		-- An edit's note, through the same door under its own key: the
-		-- daemon words it from what the message read and now reads.
-		local edit = { of = send.edit.ref, was = send.edit.was, text = send.text, key = send.name, thread = send.thread, speaker = turn.env.speaker(S.chat) }
-		request("POST", "/v1/thread/edit", edit, function(ok, res, status)
-			turn.dispatch({ type = "ack", name = send.name, gen = gen, ok = ok, res = res, status = status })
-		end)
+	if not send.edit then
 		return
 	end
-	-- thread: the thread the send was written for. The daemon refuses it
-	-- if the chat thread is another by now.
-	-- spoken: the words were dictated, which the daemon tells the agent.
-	-- attachments: the images staged with the words, by the daemon's handles.
-	-- topic: only an answer's (🎯T156), which also ends the choice of that
-	-- topic at the daemon.
-	local topic = nil
-	if send.answer ~= nil and type(send.topic) == "table" then
-		-- ask_hash is the question this answer belongs to. The service
-		-- refuses it once that question has left the feed, and a second
-		-- device is given the delivery that already happened.
-		topic = { id = send.topic.id, title = send.topic.title, option = send.answer.label }
-		if type(send.topic.ask_hash) == "string" and send.topic.ask_hash ~= "" then
-			topic.ask_hash = send.topic.ask_hash
-		end
-	end
-	local attachments = if type(send.attachments) == "table" and #send.attachments > 0 then send.attachments else nil
-	-- Words written with a card selected are about it: the daemon names it
-	-- to the agent, who cannot see which card was open.
-	local about = nil
-	if send.answer == nil and type(send.topic) == "table" and send.topic.chosen == true and type(send.topic.id) == "string" and send.topic.id ~= "" then
-		about = { id = send.topic.id, name = send.topic.name or send.topic.title }
-	end
-	local body = { text = send.text, key = send.name, thread = send.thread, topic = topic, about = about, spoken = if send.spoken then true else nil, attachments = attachments, speaker = turn.env.speaker(S.chat) }
-	local function answered(ok, res, status)
+	-- An edit's note, under its own key: the daemon words it from what the
+	-- message read and now reads.
+	local edit = { of = send.edit.ref, was = send.edit.was, text = send.text, key = send.name, thread = send.thread, speaker = turn.env.speaker(S.chat) }
+	exchange.edit(edit, function(ok, res, status)
 		turn.dispatch({ type = "ack", name = send.name, gen = gen, ok = ok, res = res, status = status })
-	end
-	request("POST", "/v1/thread/send", body, answered)
-end)
-
-
--- A note to the agent about the chosen topic (🎯T156), as turn.luau puts it
--- on its way: "selected topic" or "cleared topic", by its name, so a note
--- tried again is posted once. It is invisible to the owner: no bubble, and
--- no read gives it to a transcript.
-turn.on("note_post", function(e: any)
-	local note, gen = e.note, e.gen
-	local path, body
-	if note.kind == "select" then
-		path, body = "/v1/topics/select", { id = note.id, thread = note.thread, key = note.name, guard = note.guard, order = note.order }
-	else
-		path, body = "/v1/topics/deselect", { id = note.id, thread = note.thread, key = note.name, auto = note.why, order = note.order }
-	end
-	request("POST", path, body, function(ok, res, status)
-		turn.dispatch({ type = "note_ack", name = note.name, gen = gen, ok = ok, res = res, status = status,
-			note = { name = note.name, kind = note.kind, id = note.id, thread = note.thread } })
 	end)
-end)
-turn.on("noted", function(e: any)
-	local c = S.chat
-	if c and topics.noted ~= nil then
-		topics.noted(c, e)
-	end
-end)
-
--- The journal (turn.luau): the requests not yet settled, kept by the host
--- the moment they change, so that an app that is killed still knows the ones
--- that were on their way. It holds only what goes by request: a topic's
--- answer, a message with images, an edit. A plain message and a draft are
--- rows (compose.luau) and never touch it.
-local JOURNAL_PREF = "jevonsChatJournal"
-turn.env.journal = function(): any?
-	local kept = if host.pref then host.pref(JOURNAL_PREF) else nil
-	return if type(kept) == "table" then kept else nil
-end
-turn.on("journal", function(_e: any)
-	if host.set_pref then
-		host.set_pref(JOURNAL_PREF, turn.journal())
-	end
-end)
-
--- A send reached the thread: the daemon said so, or a read brought the
--- message back.
-turn.on("delivered", function(e: any)
-	local c = S.chat
-	if not c then
-		return
-	end
-	local send = e.send
-	if send and send.thread == c.thread_id and type(send.answer) == "table" and topics.answered ~= nil then
-		-- A topic's answer reached the thread (the daemon said so, or a read
-		-- found it): only now is the topic marked answered, and against the
-		-- question it answered.
-		topics.answered(c, send.answer)
-	elseif send and send.thread == c.thread_id and not send.keep_topic then
-		-- The choice of topic is spent, and the topic answered: as it stood
-		-- when the send began.
-		topics.sent(c, send.topic)
-	end
-	if c.failed_name == e.name then
-		-- (Taken after all, if it had been given up on.)
-		c.error, c.failed_name = nil, nil
-	end
-	if c.slow then
-		c.slow[e.name] = nil
-	end
-	local sent = bubble_of(c, e.name)
-	if sent then
-		sent.pending, sent.failed = nil, nil
-		if type(e.message_id) == "string" then
-			sent.message_id = e.message_id
-		end
-	end
-	-- (A bubble whose message the thread already holds goes: assemble.)
-	assemble(c)
-end)
-
--- A send has had no answer yet: it is asked again by itself (turn.luau,
--- retry_send). Its bubble stays on its way; nothing says it failed.
-turn.on("slow", function(e: any)
-	local c = S.chat
-	if not c then
-		return
-	end
-	local sent = bubble_of(c, e.name)
-	if sent then
-		sent.pending, sent.failed = true, nil
-	end
-	if c.failed_name == e.name then
-		c.error, c.failed_name = nil, nil
-	end
-	c.slow = c.slow or {}
-	c.slow[e.name] = true
-end)
-
--- A send did not get through, as far as the owner can tell: the bubble
--- says so and keeps its words. Sending them again uses the same name, so
--- if it did arrive it is not posted twice.
-turn.on("undelivered", function(e: any)
-	local c = S.chat
-	if not c then
-		return
-	end
-	local sent = bubble_of(c, e.name)
-	if sent then
-		sent.pending, sent.failed = nil, true
-	end
-	if c.slow then
-		c.slow[e.name] = nil
-	end
-	c.failed_name = e.name
-	if e.orphan then
-		c.error = "Not sent: a message did not reach the thread before the chat closed. Tap Send again on it to retry."
-	elseif e.timed_out then
-		c.error = "Not sent: no answer from the daemon. Send it again to retry."
-	else
-		c.error = "Not sent: " .. (if e.status == 0 then "can't reach the daemon." else failure(e.status, e.res))
-		if e.status == STATUS_GONE then
-			c.error ..= " Attach the images again to send them."
-		end
-		if e.status == 409 then
-			-- Another thread now: show it before anything is sent.
-			M.changed()
-		end
-	end
 end)
 
 -- An earlier message opened in the composer: the keyboard comes up on it.
@@ -1828,17 +1863,17 @@ turn.on("focus_draft", function(_e: any)
 	end
 end)
 
--- An edit reached the thread: the message reads as edited from now on.
+-- An edit reached the thread: the message reads its new words from now on.
 turn.on("edit_delivered", function(e: any)
 	local c = S.chat
 	if not c then
 		return
 	end
 	if e.send.thread == c.thread_id then
-		-- The message reads as edited from now; the thread's own row of the
-		-- edit takes over when it comes (assemble).
+		-- The new words stand until the thread's own row of the edit comes
+		-- (assemble).
 		c.edited = c.edited or {}
-		c.edited[e.send.edit.ref] = { text = e.send.text, was = e.send.edit.was, id = e.message_id }
+		c.edited[e.send.edit.ref] = { text = e.send.text, id = e.message_id }
 		assemble(c)
 	end
 	if c.failed_name == e.name then
@@ -1854,10 +1889,8 @@ turn.on("edit_undelivered", function(e: any)
 	if not c then
 		return
 	end
-	local why = if e.timed_out then "no answer from the daemon." elseif e.status == 0 then "can't reach the daemon." else failure(e.status, e.res)
 	c.failed_name = e.name
-	c.error = "Edit not sent: " .. why .. (if e.refused then " Hold the message to change it."
-		else " It will be sent again; tap the message to send it now.")
+	c.error = "Edit not sent: " .. failure(e.status, e.res) .. " Hold the message to change it."
 	if e.status == 409 then
 		-- Another thread now: show it before anything else is sent.
 		M.changed()
@@ -1879,33 +1912,6 @@ turn.on("edit_dropped", function(e: any)
 	end
 end)
 
--- The chat with the maintainer (no thread is named): its own send.
-turn.on("legacy_send", function(e: any)
-	local c = S.chat
-	if not c then
-		return
-	end
-	local m = add("owner", e.text)
-	m.pending = true
-	local key = m.key
-	request("POST", "/v1/chat/send", { id = c.id, text = e.text }, function(ok, res, status)
-		local sent = find(key)
-		if not sent then
-			return
-		end
-		sent.pending = nil
-		if ok and type(res) == "table" then
-			sent.seq = res.seq
-		elseif status == 404 then
-			sent.failed = true
-			S.chat.ended = true
-		else
-			sent.failed = true
-			S.chat.error = if status == 0 then "Not sent: can't reach the daemon." else "Not sent: " .. tostring(res)
-		end
-	end)
-end)
-
 turn.env.can_send = can_send
 turn.env.can_edit = function(c: any): boolean
 	return c ~= nil and c.can_edit == true
@@ -1916,10 +1922,26 @@ turn.env.topic = function(c: any): any?
 	return if topics.snapshot ~= nil then topics.snapshot(c) else topics.selected(c)
 end
 
+-- What an earlier bundle kept on this device outside the database (a
+-- journal of sends on their way) is taken up once into the rows and the
+-- preference deleted (turn.luau: M.resume, adopt). Nothing writes it now.
+local JOURNAL_PREF = "jevonsChatJournal"
+turn.env.journal = function(): any?
+	return if host.pref then host.pref(JOURNAL_PREF) else nil
+end
+turn.env.retire_journal = function()
+	if host.pref and host.set_pref and host.pref(JOURNAL_PREF) ~= nil then
+		host.set_pref(JOURNAL_PREF, nil)
+	end
+end
+
 -- The owner sends the draft. When nothing goes, the words stay where they
 -- wrote them (and why is on the sheet).
 function M.send()
 	local c = S.chat
+	if c then
+		c.clear_asked = nil
+	end
 	-- A Send that cannot go says so: it is never swallowed (the owner pressed a
 	-- key and must be able to see why nothing was sent).
 	if c and c.mirror and not c.editing then
@@ -1931,11 +1953,23 @@ function M.send()
 			return
 		end
 	end
-	turn.dispatch({ type = "send" })
+	local said = if c then c.error else nil
+	local had = if c then trim(c.draft or "") else ""
+	local sent = turn.dispatch({ type = "send" })
+	-- The backstop: a Send that went nowhere and left the words where they
+	-- were, with nothing on the sheet to say why, says so (turn.luau gives
+	-- the reason where it knows it). Never a press that does nothing.
+	if sent == false and c and c.mirror and not c.editing and had ~= "" and c.same_ok ~= had
+		and trim(c.draft or "") == had and (c.error == nil or c.error == said) then
+		S.show_toast("Not sent: Jevons could not send this just now. Your words are still here; send again.")
+		if host.log then
+			host.log("send refused with no reason given (draft_of " .. tostring(c.draft_of) .. ", thread " .. tostring(c.thread_id) .. ")")
+		end
+	end
 end
 
--- Shared answers are owner messages. Only a previous service needs the
--- turn machine. Never save a second copy of the answer or schedule a send.
+-- An answer is an owner message: a row (compose.luau), which the service
+-- reads and lands in the thread.
 local function send_answer(ans: any): boolean
 	local c = S.chat
 	if not can_send(c) or type(ans) ~= "table" or trim(tostring(ans.words or "")) == "" then
@@ -1945,95 +1979,27 @@ local function send_answer(ans: any): boolean
 	if type(ans.topic) ~= "table" or type(ans.topic.id) ~= "string" or ans.topic.id == "" then
 		return false
 	end
-	if topics.shared(c) then
-		local key = "a" .. string.gsub(host.request_id(), "-", "")
-		return compose.answer(key, c.thread_id, { id = ans.topic.id, ask_hash = ans.topic.ask_hash, option = ans.label }, ans.words, turn.env.speaker(c)) == true
-	end
-	return type(turn.dispatch({ type = "answer", answer = ans })) == "string"
+	local key = "a" .. string.gsub(host.request_id(), "-", "")
+	return compose.answer(key, c.overseer_id or c.thread_id, { id = ans.topic.id, ask_hash = ans.topic.ask_hash, option = ans.label }, ans.words, turn.env.speaker(c)) == true
 end
 
--- The answer to a topic that is on its way or did not get through, as the
--- machine holds it: {waiting, failed, answer}, or nil.
+-- The answer to a topic that is on its way or did not get through, as its
+-- rows say: {waiting} or {failed, reason}, or nil.
 local function outstanding(topic_id: string): any?
 	local c = S.chat
-	if topics.shared(c) then
-		local t = c.topics
-		local a = t.answering and t.answering[topic_id]
-		return if a then topics.answer_status(topic_id, a.hash) else nil
-	end
-	local found: any = nil
-	for _, e in turn.state.outbox do
-		if type(e.answer) == "table" and type(e.answer.topic) == "table" and e.answer.topic.id == topic_id
-			and (c == nil or e.thread == c.thread_id) then
-			-- (One on its way outweighs any that failed.)
-			if e.waiting then
-				return { waiting = true, failed = false, answer = e.answer }
-			end
-			found = found or { waiting = false, failed = e.failed == true, answer = e.answer }
-		end
-	end
-	return found
+	local t = if c ~= nil then c.topics else nil
+	local a = if type(t) == "table" and t.answering then t.answering[topic_id] else nil
+	return if a then topics.answer_status(topic_id, a.hash) else nil
 end
 
--- A note to the agent about the chosen topic (🎯T156): {kind, id, why,
--- guard}. A send of the machine's; what became of it, as turn.luau says
--- (on_note).
-local function send_note(note: any): string?
-	if type(note) == "table" and note.kind == "cancel" then
-		turn.dispatch({ type = "note_cancel" })
-		return nil
-	end
-	return turn.dispatch({ type = "note", note = note })
-end
-
--- A reply from the maintainer, from the live socket or a catch-up.
-local function receive(m: any)
-	if m.from ~= "maintainer" or type(m.seq) ~= "number" or has_seq(m.seq) then
-		return
-	end
-	add("maintainer", tostring(m.text or ""), m.seq)
-end
-
--- Fetches what the live socket may have missed (it was down, or fell
--- behind), and adds the replies not shown yet.
+-- Back online after a drop: the rows are asked again.
 function M.catch_up()
 	local c = S.chat
 	if c and c.mirror then
 		M.changed()
-		return
 	end
-	if not c or not c.id then
-		return
-	end
-	local id = c.id
-	request("GET", "/v1/chat/messages?id=" .. id .. "&after=0", nil, function(ok, res, status)
-		local cur = S.chat
-		if not cur or cur.id ~= id then
-			return
-		end
-		if ok and type(res) == "table" and type(res.messages) == "table" then
-			for _, m in res.messages do
-				receive(m)
-			end
-		elseif status == 404 then
-			cur.ended = true
-		end
-	end)
 end
 
--- A typed live-socket message. Returns whether it was a chat's.
-function M.on_live(msg: any): boolean
-	if type(msg) ~= "table" or msg.type ~= LIVE_REPLY then
-		return false
-	end
-	local c = S.chat
-	if c and msg.chat == c.id then
-		receive(msg)
-	end
-	return true
-end
-
--- Back online after a drop: the replies sent meanwhile are fetched.
 function M.on_status(prev: any, st: any)
 	if st and st.state == "connected" and not (prev and prev.state == "connected") then
 		if has_voice and prev and (prev.state == "failed" or prev.state == "retry") then voice.reconnected() end
@@ -2041,13 +2007,15 @@ function M.on_status(prev: any, st: any)
 	end
 end
 
--- Ends the chat: the daemon forgets it and tells the thread; this
--- forgets it too.
+-- Ends the chat: nothing is kept on the daemon, so this only forgets it.
 function M.close()
 	-- Pairing closes the sheet. The pending focus is about the conversation,
 	-- not about this sheet, so it stays. An open diff goes with the sheet.
 	table.clear(diff_shown)
 	pan_x, pan_ease = 0, false
+	away, following, away_key = false, true, nil
+	place, place_ask, place_sent = nil, nil, false
+	shape = ""
 	reactions.dismiss("close")
 	local c = S.chat
 	-- A topic the owner had chosen goes with the sheet, and the agent is told.
@@ -2062,9 +2030,6 @@ function M.close()
 	voice.reset()
 	if c and c.timer then
 		host.cancel(c.timer)
-	end
-	if c and c.id and not c.ended then
-		request("POST", "/v1/chat/close", { id = c.id }, nil)
 	end
 end
 
@@ -2089,6 +2054,7 @@ function M.save(): any
 	saved.outbox = kept.outbox
 	saved.turn_state = kept
 	saved.topics_memory = topics.export()
+	saved.to_end_token = to_end_token
 	saved.timer, saved.redraw, saved.kept = nil, nil, nil
 	-- (What the rows said is asked of them again.)
 	saved.q, saved.objects, saved.replica, saved.thread_facts, saved.voice_raw, saved.voice_settings = nil, nil, nil, nil, nil, nil
@@ -2100,10 +2066,15 @@ function M.restore(saved: any)
 		return
 	end
 	local state = saved.turn_state
+	to_end_token = tonumber(saved.to_end_token)
+	saved.to_end_token = nil
 	turn.import(saved.outbox, state)
 	topics.import(saved.topics_memory)
 	if saved.closed ~= true and type(saved.messages) == "table" then
 		S.chat = saved
+		took_over = true
+		-- An earlier bundle left a blank notice here (a card that says nothing).
+		if S.chat.notice == "" then S.chat.notice = nil end
 		S.chat.outbox = nil
 		S.chat.turn_state = nil
 		S.chat.topics_memory = nil
@@ -2172,7 +2143,7 @@ function M.restore(saved: any)
 	if c then
 		-- Its opening may have been under way when the bundle before was
 		-- replaced: the rows are asked again, whatever it had found.
-		if not c.mirror and c.id == nil and not c.unpaired and not c.ended then
+		if not c.mirror and not c.unpaired then
 			c.opening = true
 		end
 		refresh(c)
@@ -2320,6 +2291,22 @@ end
 -- time cost more than anything else in it (🎯T1460): a reply is built
 -- again only when what it is drawn from changes (drawn_from).
 local drawn: { [any]: any } = setmetatable({}, { __mode = "k" }) :: any
+-- The reply pictures' stamp the bubbles in drawn were built with
+-- (replyimages.luau).
+local pictures_drawn = 0
+-- A reply that names places in the app (deeplink.luau) is drawn from what
+-- they are now as well: a topic that came, went or was put away since, a
+-- switch that was thrown. places(text) is its words with each link as it
+-- would be drawn now, or nil for a reply that names none: kept with the
+-- bubble, and a bubble whose places have changed is built again. (Only
+-- such a reply pays for the check, and an address is read once a view.)
+local has_places, deeplink = pcall(require, "deeplink")
+local function places(text: string): string?
+	if has_places and deeplink.has(text) then
+		return deeplink.rewrite(text)
+	end
+	return nil
+end
 
 local function toggle_fold(key: number, block: string)
 	local c = S.chat
@@ -2400,9 +2387,106 @@ local function owner_text(text: string, pressable: boolean, color: string, size:
 	}
 end
 
+-- The addresses in the owner's own message, for the hold on one that is a
+-- button (whose words are not tappable). Cheap for the many with none.
+local function own_links(text: string): { string }
+	if not string.find(text, "://", 1, true) and not string.find(text, ".md", 1, true) then
+		return {}
+	end
+	return links.found(text)
+end
+
+-- A quote in a bubble of the owner's: white on the accent.
+local OWN_QUOTE = { color = "white", bar = "#C9DBFF", shade = "#1D4FB8", opacity = 0.85 }
+
+local function owner_words(text: string, pressable: boolean, color: string, size: number, room: number?, prefix: string?): { any }
+	return markdown.quoted(text, function(piece: string)
+		return owner_text(piece, pressable, color, size)
+	end, { size = size, color = color, quote = OWN_QUOTE, inert = pressable, room = room, prefix = prefix })
+end
+
+-- The lines of a diff's spans that start with ">" drawn as quotes, the markers
+-- taken off. Nil when there is no quote. A line's depth is what it now reads;
+-- a line taken out whole has the depth it had.
+local function quoted_spans(spans: { any }, size: number): any?
+	local lines: { { any } } = { {} }
+	for _, span in spans do
+		for i, part in string.split(span.text, "\n") do
+			if i > 1 then
+				table.insert(lines, {})
+			end
+			if part ~= "" then
+				local piece = table.clone(span)
+				piece.text = part
+				table.insert(lines[#lines], piece)
+			end
+		end
+	end
+	local groups: { any } = {}
+	local fenced, any_quote = false, false
+	for _, line in lines do
+		local now, whole = "", ""
+		for _, piece in line do
+			whole ..= piece.text
+			if not piece.strike then
+				now ..= piece.text
+			end
+		end
+		local words = if string.match(now, "%S") then now else whole
+		local marks = if fenced then "" else string.match(words, "^[ \t]*>[> \t]*") or ""
+		if marks == "" and string.match(words, "^%s*\96\96\96") then
+			fenced = not fenced
+		end
+		local depth = select(2, string.gsub(marks, ">", ""))
+		any_quote = any_quote or depth > 0
+		if depth > 0 then
+			local rest: { any } = {}
+			local leading = true
+			for _, piece in line do
+				if leading then
+					piece.text = (string.gsub(piece.text, "^[> \t]+", ""))
+					leading = piece.text == ""
+				end
+				if piece.text ~= "" then
+					table.insert(rest, piece)
+				end
+			end
+			line = rest
+		end
+		local group = groups[#groups]
+		if not group or group.depth ~= depth then
+			group = { depth = depth, spans = {} }
+			table.insert(groups, group)
+		elseif #group.spans > 0 or depth > 0 then
+			table.insert(group.spans, { text = "\n" })
+		end
+		table.move(line, 1, #line, #group.spans + 1, group.spans)
+	end
+	if not any_quote then
+		return nil
+	end
+	local out: { any } = {}
+	for _, group in groups do
+		local text = ""
+		for _, piece in group.spans do
+			text ..= piece.text
+		end
+		-- (A blank line between two blocks is the space between them.)
+		if string.match(text, "%S") then
+			local node: any = { type = "text", spans = group.spans, selectable = true, font = { size = size } }
+			if group.depth > 0 then
+				node = markdown.quote_wrap(node, group.depth, nil)
+			end
+			table.insert(out, node)
+		end
+	end
+	return { type = "vstack", align = "leading", frame_align = "leading", spacing = 8, children = out }
+end
+
+-- The word diff of an amended reply.
 -- Use a bounded longest common subsequence of whitespace and word tokens.
 -- Strip the common edges first so a small edit to a long reply stays cheap.
-local function revision_text(before: string, after: string, color: string, size: number, selectable: boolean, mine: boolean): any
+local function revision_text(before: string, after: string, color: string, size: number): any
 	local function tokens(text: string): {string}
 		local result = {}
 		local pos = 1
@@ -2419,7 +2503,7 @@ local function revision_text(before: string, after: string, color: string, size:
 
 	local old, new = tokens(before), tokens(after)
 	local spans = {}
-	local colors = if mine then { added = "#c2ffcb", removed = "#ffd0d0" } else { added = "#22804a", removed = "#c84242" }
+	local colors = { added = "#22804a", removed = "#c84242" }
 	local kind: string? = nil
 	local pieces: {string} = {}
 	local function flush()
@@ -2485,7 +2569,7 @@ local function revision_text(before: string, after: string, color: string, size:
 	end
 	for j = newEnd + 1, #new do append(new[j], nil) end
 	flush()
-	return { type = "text", text = after, spans = spans, selectable = selectable, font = { size = size } }
+	return quoted_spans(spans, size) or { type = "text", text = after, spans = spans, selectable = true, font = { size = size } }
 end
 
 -- When a message was written, as shown behind it (clock.stamp), by the
@@ -2536,7 +2620,7 @@ local function bubble(m: any, newest: any?, L: any): any
 	local when = when_of(m)
 	if was and was.text == m.text and was.level == level and was.size == L.text_size
 		and was.across == L.across and was.pending == m.pending and was.id == m.id and was.reacted == reacted
-		and was.diff == showing and was.when == when then
+		and was.diff == showing and was.when == when and (was.places == nil or was.places == places(was.placed)) then
 		return was.node
 	end
 	-- In a thread view, a message from neither the owner nor the
@@ -2550,7 +2634,7 @@ local function bubble(m: any, newest: any?, L: any): any
 	local edit = if mine and c.mirror then turn.edit_of(c, m) else nil
 	-- (By the message's ref: the edit may have been opened by a bundle
 	-- before this one, whose keys were its own.)
-	local editing = mine and c.editing ~= nil and c.editing.ref ~= nil and (c.editing.ref == m.message_id or c.editing.ref == m.id)
+	local editing = mine and c.editing ~= nil and c.editing.ref ~= nil and (c.editing.ref == m.message_id or c.editing.ref == m.id or c.editing.ref == m.edit_ref)
 	-- Held to edit or tapped to send an edit again:
 	-- then it is a button, and its text is not the system's to select.
 	local held = mine and turn.editable(c, m)
@@ -2565,15 +2649,41 @@ local function bubble(m: any, newest: any?, L: any): any
 		color = color,
 		room = L.reply_room,
 	}
-	-- The latest wording, drawn like any other message. The word diff is
-	-- there only while this pad's marker is open.
+	-- The latest wording, drawn like any other message. An amended reply's
+	-- word diff is there only while this pad's marker is open. (Never the
+	-- owner's: a chat saved by an earlier bundle may still say theirs was
+	-- edited.)
 	local latest = if edit then edit.text else m.text
-	local revised = (edit ~= nil or m.edited) and (m.original or (edit and edit.was))
-	local content: { any } = if showing and type(revised) == "string"
-		then { revision_text(revised, latest, color, size, not pressable or desktop(), mine) }
+	local amended = not mine and m.edited == true
+	-- A place the owner named in it (a link put in the message from the link
+	-- menu) is a link to tap, so the words cannot be the bubble's button:
+	-- they are drawn apart from it, as on a desktop, with Edit a target of
+	-- its own. (An edit not yet sent keeps the whole bubble: its tap sends.)
+	-- (Most have none, and every one of them is built at every view: one
+	-- plain look for the mark.)
+	local apart = false
+	if pressable then
+		apart = desktop() or (string.find(latest, "[[", 1, true) ~= nil and edit == nil and has_places and deeplink.rewrite(latest, true) ~= latest)
+	end
+	local content: { any } = if showing and amended and type(m.original) == "string"
+		then { revision_text(m.original, latest, color, size) }
 		elseif mine
-		then { owner_text(latest, pressable and not desktop(), color, size) }
+		-- (Most have no quote, and every one of them is built at every view.)
+		then if string.find(latest, ">", 1, true)
+			then owner_words(latest, pressable and not apart, color, size, L.reply_room, "own." .. tostring(m.key))
+			else { owner_text(latest, pressable and not apart, color, size) }
 		else markdown.view(latest, folding)
+	-- The images attached to it in T3 (the owner, 2026-12-24: "I'd like to
+	-- be able to see it inside Jevons"), each tapped to see it whole.
+	if type(m.attached) == "table" then
+		if latest == "" then
+			table.remove(content, #content)
+		end
+		for i, src in m.attached do
+			table.insert(content, replyimages.node(src, "", "rimg.attached." .. tostring(m.key) .. "." .. tostring(i),
+				{ room = L.reply_room, size = size, quiet = if mine then "white" else nil }))
+		end
+	end
 	-- Assistant text stays selectable. The host reports a long press on it
 	-- without consuming the selection; the rail is drawn beside the
 	-- transcript, not by changing this bubble.
@@ -2592,7 +2702,7 @@ local function bubble(m: any, newest: any?, L: any): any
 	if images > 0 then
 		-- (Images with no words: no empty line for the words. An edit that
 		-- gives them words shows those.)
-		if not (showing and type(revised) == "string") and latest == "" then
+		if latest == "" then
 			table.remove(content, #content)
 		end
 		local pictures = if type(m.pictures) == "table" then m.pictures else {}
@@ -2628,14 +2738,50 @@ local function bubble(m: any, newest: any?, L: any): any
 			})
 		end
 	end
-	-- What a message still on its way is waiting for: the service's word on
-	-- it, or only that it has been a while.
-	local waiting = if mine and not m.id then m.waiting else nil
-	if waiting and (waiting.problem ~= "" or facts.now_ms() - waiting.since > SLOW_AFTER_MS) then
+	-- Where the owner's message is, from the rows (compose.delivery), said
+	-- only while it is unsettled and has taken longer than normal traffic
+	-- (cue_of). A settled one says nothing.
+	local state: string?, check = nil, false
+	if mine and not m.id and m.pending then
+		state, check = cue_of(m, facts.now_ms())
+	end
+	local said_of: string? = if state then DELIVERY_LINE[state] else nil
+	-- When the Mac knows why T3 has not taken it, or later messages have
+	-- gone ahead, its words say so (waitingProblem, ownerwords.go).
+	if state == "taken" and string.sub(m.waiting.problem or "", 1, #NOT_SENT_YET) == NOT_SENT_YET then
+		said_of = m.waiting.problem
+	end
+	-- What became of the owner's last Check status on it.
+	local tap: any = if mine and not m.id and m.pending then m.check else nil
+	local asked: string? = nil
+	if tap then
+		check = m.name ~= nil
+		if tap.answered == tap.asked then
+			if tap.reason ~= "" then
+				asked = "Checked " .. os.date("%H:%M", math.floor(tap.asked / 1000)) .. " · " .. tap.reason
+			end
+		elseif facts.now_ms() < tap.asked + CHECK_SILENT_MS then
+			asked = "Checking…"
+		else
+			asked = "Checked " .. os.date("%H:%M", math.floor(tap.asked / 1000)) .. " · The Mac hasn't answered yet."
+		end
+	elseif mine and m.delivered_note then
+		asked = "✓ Delivered"
+	end
+	if asked then
+		table.insert(content, {
+			type = "text",
+			id = "chat.checked." .. tostring(m.key),
+			text = asked,
+			color = color,
+			font = { size = EDIT_MARK_SIZE, weight = "semibold" },
+		})
+	end
+	if said_of then
 		table.insert(content, {
 			type = "text",
 			id = "chat.waiting." .. tostring(m.key),
-			text = "Sending… " .. (if waiting.problem ~= "" then waiting.problem else "it goes when the service answers."),
+			text = said_of,
 			color = color,
 			font = { size = EDIT_MARK_SIZE, weight = "semibold" },
 		})
@@ -2662,6 +2808,27 @@ local function bubble(m: any, newest: any?, L: any): any
 			font = { size = EDIT_MARK_SIZE, weight = "semibold" },
 		})
 	end
+	-- An edit the thread does not have says so, and what a touch does about
+	-- it. (One on its way is only dimmed.)
+	if edit and edit.state ~= "sending" then
+		table.insert(content, {
+			type = "text",
+			id = "chat.unsent_edit." .. tostring(m.key),
+			text = if edit.state == "refused" then "edit not sent · hold to change it" else "edit not sent · tap to send again",
+			color = color,
+			font = { size = EDIT_MARK_SIZE, weight = "semibold" },
+		})
+	end
+	if check and m.name ~= nil then
+		table.insert(content, {
+			type = "button",
+			id = CHECK_ACTION .. "." .. tostring(m.name),
+			style = "plain",
+			label = "Check where this message is",
+			min_height = TOUCH_MIN,
+			content = { type = "text", text = "Check status", color = "white", font = { size = 15, weight = "semibold" } },
+		})
+	end
 	if mine and m.failed and m.name ~= nil and not m.id then
 		table.insert(content, {
 			type = "button",
@@ -2672,25 +2839,6 @@ local function bubble(m: any, newest: any?, L: any): any
 			content = { type = "text", text = "↻ Send again", color = "white", font = { size = 15, weight = "semibold" } },
 		})
 	end
-	-- The marker sits under the words, inside the bubble, and is its own
-	-- tap. On a message the whole bubble already answers (hold to edit),
-	-- it stays outside that button so the tap reaches it.
-	local marker: any = nil
-	if edit or m.edited then
-		local mark = if not edit then "edited"
-			elseif edit.state == "sending" then "edited · sending…"
-			elseif edit.state == "refused" then "edit not sent · hold to change it"
-			else "edit not sent · tap to send again"
-		marker = {
-			type = "text",
-			id = EDIT_DIFF .. "." .. tostring(m.key),
-			text = mark,
-			on_tap = true,
-			label = if showing then "Hide what changed" else "Show what changed",
-			color = color,
-			font = { size = EDIT_QUIET_SIZE, weight = "medium" },
-		}
-	end
 	local unsent = m.failed or (edit ~= nil and edit.state ~= "sending")
 	local body: any = {
 		type = "vstack",
@@ -2700,20 +2848,18 @@ local function bubble(m: any, newest: any?, L: any): any
 		background = if mine then (if unsent then UNSENT_BACKGROUND else "accent") elseif other then "secondary_background" else "background",
 		corner = 14,
 		border = if editing then EDITING_BORDER else nil,
-		opacity = if m.pending or (edit ~= nil and edit.state == "sending") then 0.6 else 1,
+		opacity = if edit ~= nil and edit.state == "sending" then 0.6 else 1,
 		children = content,
 	}
 	local coloured = body
-	if pressable and desktop() then
+	if pressable and apart then
 		-- Leave the words selectable. The actions that touch would put on
 		-- the whole bubble have their own targets beside the text.
 		local id = BUBBLE_ACTION .. "." .. tostring(m.key)
 		local actions: { any } = {}
 		if held then
-			table.insert(actions, { type = "button", id = id .. LONG_PRESS, title = "Edit", style = "plain", color = "white" })
-		end
-		if edit and edit.state == "unsent" then
-			table.insert(actions, { type = "button", id = id, title = "Retry edit", style = "plain", color = "white" })
+			table.insert(actions, { type = "button", id = id .. LONG_PRESS, title = "Edit", style = "plain", color = "white",
+				min_height = if desktop() then nil else TOUCH_MIN })
 		end
 		if #actions > 0 then
 			table.insert(content, { type = "hstack", spacing = TOUCH_GAP, font = { size = 13, weight = "medium" }, children = actions })
@@ -2723,8 +2869,8 @@ local function bubble(m: any, newest: any?, L: any): any
 			type = "button",
 			id = BUBBLE_ACTION .. "." .. tostring(m.key),
 			style = "plain",
-			label = if edit then "Your message; its edit is not sent" elseif held then "Your message; tap for Edit" else "Your message, edited",
-			on_long_press = held,
+			label = if edit then "Your message; its edit is not sent" else "Your message; tap for Edit",
+			on_long_press = held or #own_links(latest) > 0,
 			content = body,
 		}
 		-- A tap on the owner's own message shows what can be done with it,
@@ -2738,26 +2884,18 @@ local function bubble(m: any, newest: any?, L: any): any
 			body = { type = "vstack", align = "trailing", spacing = 6, children = { body, { type = "hstack", spacing = TOUCH_GAP, frame_align = "trailing", children = actions } } }
 		end
 	end
-	if marker then
-		if pressable and not desktop() then
-			-- The bubble button would take the tap. Keep the colour and
-			-- padding around both, and let the marker answer for itself.
-			local actions_row: any = nil
-			local button = body
-			if body.type == "vstack" and type(body.children) == "table" and type(body.children[1]) == "table" and body.children[1].type == "button" then
-				actions_row = body.children[2]
-				button = body.children[1]
-			end
-			local chrome = button.content
-			button.content = { type = "vstack", align = "leading", spacing = 8, children = chrome.children }
-			chrome.children = { button, marker }
-			body = chrome
-			if actions_row then
-				body = { type = "vstack", align = "trailing", spacing = 6, children = { body, actions_row } }
-			end
-		else
-			table.insert(body.children, marker)
-		end
+	-- An amended reply's marker sits under its words, inside the bubble,
+	-- and is its own tap.
+	if amended then
+		table.insert(body.children, {
+			type = "text",
+			id = EDIT_DIFF .. "." .. tostring(m.key),
+			text = "edited",
+			on_tap = true,
+			label = if showing then "Hide what changed" else "Show what changed",
+			color = color,
+			font = { size = EDIT_QUIET_SIZE, weight = "medium" },
+		})
 	end
 	-- A reply's reaction sits on the bubble's bottom-right corner, half
 	-- outside its edge (the owner, 19 Dec). The room for the overhang is
@@ -2836,7 +2974,8 @@ local function bubble(m: any, newest: any?, L: any): any
 	-- (A reply shown as plain text because this build had no lines left to
 	-- parse it with is built again, parsed, by a later one: markdown.luau.)
 	if not mine and folding and not folding.unparsed then
-		drawn[m] = { text = m.text, level = level, size = L.text_size, across = L.across, pending = m.pending, id = m.id, reacted = reacted, diff = showing, when = when, node = row }
+		drawn[m] = { text = m.text, pictured = type(m.attached) == "table" or string.find(latest, "![", 1, true) ~= nil, level = level, size = L.text_size, across = L.across, pending = m.pending, id = m.id, reacted = reacted, diff = showing, when = when, node = row,
+			places = places(latest), placed = latest }
 		if has_icons then
 			icons.keep(row)
 		end
@@ -2874,12 +3013,57 @@ end
 -- The status line has one permanent place: a slot above the
 -- composer, always in the tree, so nothing moves when it appears, changes
 -- or goes, and it is outside the scrolling transcript, so it is in view
--- wherever the transcript is scrolled. Voice's line (listening, the
+-- wherever the transcript is scrolled. Voice's line (the
 -- countdown, sending, speaking, a failure) takes it while the microphone or
 -- speaker is active; then a failure of the chat's own (a message not sent,
 -- the daemon out of reach); otherwise "Working…" while the agent is in a
 -- turn; otherwise it is empty. A toast (S.show_toast: a link copied, a
 -- link refused) takes it for its moment after voice's line, since the
+-- When the chat replica stopped being live (uptime), or nil while it is.
+local link_off_since: number? = nil
+
+-- The quiet line under the Jevons heading while the pad is out of step with
+-- the Mac, or nil (the UX audit, 2026-12-24): "Sync paused" when the link
+-- is known to be down (with how many of this pad's messages the Mac has not
+-- received), "Sync delayed" when the chat replica has not been live for
+-- LINK_STALL_AFTER. It clears itself when the link does; it never moves a
+-- message's receipt, which only a row does.
+function M.sync_line(): string?
+	-- (A brief blip says nothing: paused only once the Mac has been away
+	-- longer than a restart takes, S.mac_away; delayed only after
+	-- LINK_STALL_AFTER of a replica that is not live.)
+	clock.due("chat.paused", if S.mac_unreachable and not S.mac_away() and S.mac_down_at
+		then S.mac_down_at + S.MAC_AWAY_AFTER + 0.1 else nil)
+	if S.mac_unreachable and S.mac_away() then
+		local c = S.chat
+		local outbox = 0
+		if c and c.mirror then
+			for _, m in c.messages or {} do
+				if m.from == "owner" and not m.id and m.delivery == "here" then
+					outbox += 1
+				end
+			end
+		end
+		return "Sync paused" .. (if outbox > 0 then " · " .. tostring(outbox) .. " in Outbox" else "")
+	end
+	local h: any = host
+	local info = if h.chat_info then h.chat_info() else nil
+	local now = clock.uptime()
+	if info == nil or info.state == nil or info.state == "live" then
+		link_off_since = nil
+		clock.due("chat.link", nil)
+		return nil
+	end
+	link_off_since = link_off_since or now
+	local off_for = now - (link_off_since :: number)
+	if off_for < LINK_STALL_AFTER then
+		clock.due("chat.link", now + (LINK_STALL_AFTER - off_for) + 0.1)
+		return nil
+	end
+	clock.due("chat.link", nil)
+	return "Sync delayed"
+end
+
 -- chat covers the canvas the toast is drawn on. The line is a button
 -- because voice's lines can be tapped (to cancel or stop).
 local function status_slot(c: any, from_voice: any?): any
@@ -2911,6 +3095,19 @@ local function status_slot(c: any, from_voice: any?): any
 	-- "any time something happens, it seems to scroll back up a bit"). On
 	-- the Mac the owner may be pointing at a bubble, which must not move
 	-- either.
+	local words: any = {
+		type = "text",
+		id = "voiceStatus",
+		text = text,
+		font = if spoken and line.font ~= nil then line.font else "caption",
+		lines = if desktop() then 1 else 2,
+		color = if spoken then (line.color or "secondary")
+			elseif toast then (if toast.error then "red" else "secondary")
+			elseif failure_text then "red"
+			else "secondary",
+		max_width = "infinity",
+		align = "leading",
+	}
 	return {
 		type = "vstack",
 		id = "statusSlot",
@@ -2927,25 +3124,152 @@ local function status_slot(c: any, from_voice: any?): any
 				max_width = "infinity",
 				frame_align = "leading",
 				disabled = not spoken,
-				content = {
-					type = "text",
-					id = "voiceStatus",
-					text = text,
-					font = if spoken and line.font ~= nil then line.font else "caption",
-					lines = if desktop() then 1 else 2,
-					color = if spoken then (line.color or "secondary")
-						elseif toast then (if toast.error then "red" else "secondary")
-						elseif failure_text then "red"
-						else "secondary",
-					max_width = "infinity",
-					align = "leading",
-				},
+				content = words,
 			},
 		},
 	}
 end
 
-local function transcript(c: any, L: any): { any }
+-- A change of topic in the transcript (the owner, 2026-12-23): a faint line
+-- with the new topic's name just under it, before the first message about
+-- it. Nothing is stored: each of the owner's messages says what it is about
+-- (transcript.luau, topic_id: the agent's correction, else the card it was
+-- sent about), and a divider stands wherever that differs from the message
+-- before it, so a correction moves or removes it. Messages whose topic is not
+-- known (typed in T3, or a pad's own requests) and messages not shown (a
+-- tapped answer) take no part. A topic the owner has chosen and not yet
+-- written about shows its divider at once, below the last message, as the
+-- topic of the next; closing it or choosing another before sending changes
+-- it. One that opened by itself is not chosen and shows none. A return to no
+-- topic is the line alone. The name sits on the right when the owner caused
+-- the change (chose the card, tap or voice: it reads as something sent) and
+-- on the left when the system did (the agent's correction to another topic):
+-- m.topic_system, set only for a correction to another topic: a pad's own
+-- row, and a card as sent (a pad sends one only when the owner chose it),
+-- are the owner's.
+local function topic_label(c: any, id: string, name: string?): string
+	if id == "" then
+		return ""
+	end
+	-- The name its chip has now, else the name it had when it was written.
+	local given = if type(name) == "string" and name ~= "" then name else id
+	local short = if topics.short_name ~= nil then topics.short_name(c, id, given) else nil
+	return if type(short) == "string" and short ~= "" then short else given
+end
+
+local function topic_divider(key: string, label: string, by_owner: boolean): any
+	local side = if by_owner then "trailing" else "leading"
+	local children: { any } = { { type = "divider", opacity = 0.5 } }
+	if label ~= "" then
+		table.insert(children, {
+			type = "text",
+			id = key .. ".label",
+			text = label,
+			font = "caption",
+			color = "secondary",
+			opacity = 0.8,
+			lines = 1,
+			max_width = "infinity",
+			frame_align = side,
+			align = side,
+		})
+	end
+	return { type = "vstack", id = key, spacing = 2, padding = { 6, 24, 0, 24 }, max_width = "infinity", children = children }
+end
+
+-- The button that takes the owner back to the newest message while the
+-- transcript is scrolled away from it: on the side of the hand that reaches
+-- it, over the transcript's own corner, so nothing moves when it comes and
+-- goes. A count on it says how many replies came while they were reading
+-- above. Not there at the end, nor with no messages. Its slot is always in
+-- the tree and keeps its place and frame, with only its contents coming and
+-- going: a host then rebuilds the slot and nothing else, where a child
+-- added to the transcript's frame rebuilt the transcript with it, and a
+-- transcript that is rebuilt goes back to its end under the reader.
+local TO_END_SIZE = 48
+local TO_END_MARGIN = 12
+-- It floats over the cards: a shadow lifts it, and the count on it, being
+-- on top, floats higher (Android draws the higher of two siblings last).
+local TO_END_ELEVATION = 6
+local TO_END_RING = 2
+local TO_END_BADGE_ELEVATION = 8
+local function to_end_slot(c: any): any
+	-- (The slot is as large as the transcript and holds the button in its own
+	-- corner, said both ways: the iPad reads frame_align only on a node with a
+	-- frame, and put a slot without one in the top corner; Android places a
+	-- stack's child by the stack's align. Where there is no button it takes no
+	-- touch.)
+	local corner = if S.left_handed then "bottomLeading" else "bottomTrailing"
+	local slot: any = {
+		type = "zstack",
+		id = "chat.toend.slot",
+		align = corner,
+		frame_align = corner,
+		max_width = "infinity",
+		max_height = "infinity",
+		children = {},
+	}
+	if not away or #c.messages == 0 then
+		return slot
+	end
+	local unread = 0
+	local seen = away_key == nil
+	for _, m in (if following then {} else c.messages) do
+		if seen then
+			if m.from == "agent" and shown(m) then
+				unread += 1
+			end
+		elseif m.key == away_key then
+			seen = true
+		end
+	end
+	-- (A marker no longer among the shown messages counts none.)
+	if not seen then
+		unread = 0
+	end
+	-- The button is the circle itself: its own fill, corner and shadow, and
+	-- its icon white on the accent (icons.resolve keeps a button's stated
+	-- surface). A circle holding a button held a second, square surface
+	-- over it, and the first showed round its edge as broken arcs.
+	local pill: any = {
+		type = "button",
+		id = TO_END,
+		icon = "chevron",
+		label = if unread > 0 then "Scroll to the newest message (" .. tostring(unread) .. " new)" else "Scroll to the newest message",
+		style = "borderless",
+		tint = "#FFFFFF",
+		width = TO_END_SIZE,
+		height = TO_END_SIZE,
+		corner = TO_END_SIZE / 2,
+		background = "accent",
+		shadow = { radius = TO_END_ELEVATION, y = 2 },
+		-- A ring in the page's white, so it stands off a card of any colour: on
+		-- the owner's own blue bubbles the circle was blue on blue.
+		border = { color = "#FFFFFF", width = TO_END_RING },
+	}
+	local children: { any } = { pill }
+	if unread > 0 then
+		table.insert(children, {
+			type = "zstack",
+			frame_align = "topTrailing",
+			min_width = PARK_BADGE,
+			height = PARK_BADGE,
+			corner = PARK_BADGE / 2,
+			background = "red",
+			shadow = { radius = TO_END_BADGE_ELEVATION, y = 2 },
+			passthrough = true,
+			children = {
+				{ type = "text", id = "chat.toend.count", text = if unread > 9 then "9+" else tostring(unread), color = "#FFFFFF", font = { size = 11, weight = "bold" }, align = "center", frame_align = "center", padding = { 0, 4 } },
+			},
+		})
+	end
+	slot.children = { { type = "zstack", padding = { TO_END_MARGIN, TO_END_MARGIN }, children = children } }
+	return slot
+end
+
+-- The transcript's rows, and the newest message among them (nil when there
+-- is none) with its row's id.
+local function transcript(c: any, L: any): ({ any }, any?, string?)
 	local rows: { any } = {}
 	if S.offline and S.mac_unreachable and #c.messages == 0 then
 		table.insert(rows, note("chatOffline", S.offline, "secondary"))
@@ -2963,31 +3287,83 @@ local function transcript(c: any, L: any): { any }
 		table.insert(rows, { type = "progress", id = "chatOpening", max_width = "infinity" })
 	end
 	if c.notice and not topics.pad_cards then
-		table.insert(rows, note("chatNotice", tostring(c.notice), "orange"))
+		local n = note("chatNotice", tostring(c.notice), "orange")
+		n.agent_private = c.notice == c.private_notice
+		table.insert(rows, n)
 	end
 	if c.warning and not topics.pad_cards then
 		table.insert(rows, note("chatWarning", tostring(c.warning), "orange"))
 	end
 	local newest = newest_reply(c)
+	local topic = ""
+	local final: any? = nil
+	local named: any = nil -- made when a reply first names a card
 	for _, m in c.messages do
 		if shown(m) then
+			final = m
+			if m.from == "owner" and type(m.topic_id) == "string" and m.topic_id ~= topic then
+				topic = m.topic_id
+				table.insert(rows, topic_divider("chat.topicline." .. tostring(m.key or m.name or m.id), topic_label(c, topic, m.topic_name), not m.topic_system))
+			end
 			table.insert(rows, bubble(m, newest, L))
+			if m.cards and c.mirror and topics.reply_cards ~= nil then
+				named = named or topics.reply_index(c.messages)
+				for _, node in topics.reply_cards(c, m, named, L.reply_room, L.across) do
+					table.insert(rows, node)
+				end
+			end
 		end
 	end
 	local last = c.messages[#c.messages]
 	-- ("Working…" in a thread view lives in the status slot, not here.)
-	if not c.mirror and last and last.from == "owner" and not last.pending and not last.failed and not c.ended then
+	if not c.mirror and last and last.from == "owner" and not last.pending and not last.failed then
 		table.insert(rows, note("chatWaiting", "Waiting for a reply…", "secondary"))
 	end
-	if c.ended then
-		table.insert(rows, note("chatEnded", "This chat has ended. Close it and start another.", "secondary"))
+	local next_topic = if topics.snapshot ~= nil then topics.snapshot(c) else nil
+	if type(next_topic) == "table" and next_topic.chosen == true and type(next_topic.id) == "string"
+		and next_topic.id ~= "" and next_topic.id ~= topic then
+		table.insert(rows, topic_divider("chat.topicline.next", topic_label(c, next_topic.id, next_topic.name), true))
 	end
-	return rows
+	return rows, final, if final then "chat.message." .. tostring(final.key) else nil
+end
+
+-- The attach button with the number of parked drafts on its top-right
+-- corner (PARK_OVERHANG's note, above), or room for it when there is none.
+-- A host clips what a view draws outside itself, so the room is laid out, not
+-- offset: the stack is the box's size plus the overhang above and to the
+-- right, the button on its bottom-left and the circle in its top-right
+-- corner, which is exactly where the circle's centre falls on the arc. The
+-- room is there with or without a number, so a number arriving moves nothing.
+-- (No id on the stack: a container's id replaces its children's on the iPad.)
+local function park_badge_over(plus: any, count: string?): any
+	local children: { any } = { plus }
+	if count then
+		table.insert(children, {
+			type = "zstack",
+			frame_align = "topTrailing",
+			min_width = PARK_BADGE,
+			height = PARK_BADGE,
+			corner = PARK_BADGE / 2,
+			background = "accent",
+			passthrough = true,
+			children = {
+				{ type = "text", id = "chat.attach.count", text = count, color = "#FFFFFF", font = { size = 11, weight = "bold" }, align = "center", frame_align = "center", padding = { 0, 4 } },
+			},
+		})
+	end
+	return {
+		type = "zstack",
+		align = "bottomLeading",
+		width = PLUS_BOX + PARK_OVERHANG,
+		height = PLUS_BOX + PARK_OVERHANG,
+		children = children,
+	}
 end
 
 -- Whether this host can attach an image from anywhere at all.
 local function can_attach(): boolean
-	return can("photo_library") or can("camera") or can("clipboard_peek") or can("view_capture") or can("recent_screenshot")
+	return not (S.chat and S.chat.specialist)
+		and (can("photo_library") or can("camera") or can("clipboard_peek") or can("view_capture") or can("recent_screenshot"))
 end
 
 -- What the attach row offers of the system's newest screenshot, from what
@@ -3110,6 +3486,11 @@ local function attach_row(c: any): any?
 	if clipboard_has_image() then
 		choice("chat.attach.paste", "Paste")
 	end
+	if #choices == 0 then
+		-- (The menu opened for the parked drafts alone, on a host that
+		-- can hand over no image.)
+		return nil
+	end
 	-- (No id on the row: on the iPad a container's id replaces its
 	-- children's, and the choices are what a test looks for.)
 	return { type = "hstack", spacing = TOUCH_GAP, padding = { 4, 16 }, max_width = "infinity", frame_align = if S.left_handed then "trailing" else "leading", children = choices }
@@ -3183,6 +3564,14 @@ local function attach_area(c: any): any
 		table.insert(children, strip)
 		height += THUMB + 8
 	end
+	-- The parked drafts head the menu, above the places to attach from.
+	if c.attach_open and c.mirror then
+		local parked, parked_height = park.menu(c.thread_id, c.park_asked)
+		if parked then
+			table.insert(children, parked)
+			height += parked_height
+		end
+	end
 	if recent then
 		table.insert(children, recent)
 		height += math.max(SHOT_THUMB, TOUCH_MIN) + 16
@@ -3204,6 +3593,17 @@ function M.sheet(): any?
 	reactions.reconcile(c)
 	if markdown.begin then
 		markdown.begin()
+	end
+	replyimages.refresh()
+	if replyimages.stamp() ~= pictures_drawn then
+		-- A reply's picture came, changed or went: the replies that show
+		-- one, named or attached, are drawn again (only then, not a check per reply per build).
+		pictures_drawn = replyimages.stamp()
+		for m, was in drawn do
+			if was.pictured then
+				drawn[m] = nil
+			end
+		end
 	end
 	topics.step(c)
 	local hold = input_hold(c)
@@ -3257,43 +3657,51 @@ function M.sheet(): any?
 			host.log("mac status: " .. tostring(made))
 		end
 	end
+	-- How far the draft has slid, in steps, while it is being parked (M.park).
+	local slid: number? = if slide and slide.thread == c.thread_id then slide.step else nil
 	local can_send_now = ready and (trim(c.draft or "") ~= "" or (#staged(c) > 0 and not c.editing))
 		and (c.editing ~= nil or not uploading(c))
 	local composer = {
 		-- Keep the field alive as the edit bar and status rows come and go.
 		-- A departing field can write its old draft back when it takes focus.
-		id = "chatComposer",
+		id = COMPOSER,
 		type = "hstack",
 		spacing = TOUCH_GAP,
 		align = if desktop() then "center" else "bottom",
 		padding = { 10, 16 },
+		-- A fast swipe across it: right sets the draft aside, left clears it
+		-- (M.swiped). While the draft is being parked it slides out and fades.
+		on_swipe = if c.mirror and ready and not c.editing then { dir = "both", min_dx = math.max(SWIPE_MIN_DX, SWIPE_MIN_SHARE * L.across), max_ms = SWIPE_MAX_MS, ratio = SWIPE_LEVEL } else nil,
+		offset = if slid then { x = (slid / SLIDE_STEPS) * (if L.across > 0 then L.across + 2 * L.padding else 400) } else nil,
+		opacity = if slid then 1 - 0.8 * slid / SLIDE_STEPS else nil,
 		children = {
 			{
 				type = "text_field",
 				id = "chat.draft",
 				font = if desktop() then { size = TEXT_SIZE_PHONE } else nil,
 				value = c.draft,
+				-- Where the caret goes when the host writes the draft or builds the
+				-- field: the end of the words being dictated (turn.selection). The
+				-- host keeps no caret of its own across a rebuild.
+				selection = turn.selection(c),
 				placeholder = hold or "Message",
 				multiline = true,
 				lines = DRAFT_LINES,
 				autocapitalize = true,
 				autocorrect = true,
-				-- The caret is the field's own (🎯T169): nothing here places it. A tap
-				-- puts it where the finger fell, and words written into the draft
-				-- move it only as that edit does (docs/pad-modules.md, "Text fields").
+				-- The caret is the field's own (🎯T169): a tap puts it where the finger
+				-- fell, and words the owner types go where it is. While words are
+				-- dictated into the draft it is the dictation's (selection, below).
 				-- The field's own events, on a host that has them: where the
 				-- caret and the selection are ("chat.draft.selection"), which
 				-- is where dictation goes (turn.luau).
 				events = true,
 				-- Images the keyboard offers (Gboard's chip for a new screenshot
 				-- or a copied image) or the owner pastes arrive as
-				-- "chat.draft.content", scaled by the host. Never "image/*":
-				-- that is also what makes a keyboard show its GIF search, and a
-				-- GIF tapped there becomes a still attached to the draft, which
-				-- then waits on every pad until it is sent (2026-12-22: three
-				-- meme GIFs went out in a message the owner never attached
-				-- them to). A GIF is not a type the keyboard may hand over.
-				accepts = if c.mirror then KEYBOARD_IMAGES else nil,
+				-- "chat.draft.content", scaled by the host. The types are listed, with
+				-- image/gif among them (a keyboard shows its GIF search for it); a GIF
+				-- tapped there is a picture the owner put in the draft, and shows as a tile.
+				accepts = if c.mirror and not c.specialist then KEYBOARD_IMAGES else nil,
 				content_max_pixels = if c.mirror then attach_options(ATTACH_PHOTO_PIXELS).max_pixels else nil,
 				content_max_area = if c.mirror then attach_options(ATTACH_PHOTO_PIXELS).max_area else nil,
 				disabled = not ready,
@@ -3326,19 +3734,29 @@ function M.sheet(): any?
 	-- a host that can hand over images.
 	-- (Not while an earlier message is being edited: an edit is words only,
 	-- and what was attached waits, set aside, with the message being written.)
-	if c.mirror and can_attach() and not c.editing then
-		table.insert(composer.children, 1, {
+	-- The same button opens the drafts set aside (park.luau): while any are
+	-- parked it carries their number on its top-right corner, and is there
+	-- on a host that can attach nothing.
+	local parked_count = if c.mirror then park.count(c.thread_id) else 0
+	if c.mirror and (can_attach() or parked_count > 0) and not c.editing then
+		local plus: any = {
 			type = "button",
 			id = "chat.attach",
 			icon = "plus",
-			label = "Attach an image",
+			label = if parked_count == 0 then "Attach an image"
+				elseif can_attach() then "Attach an image or bring back a parked draft (" .. tostring(parked_count) .. " parked)"
+				else "Bring back a parked draft (" .. tostring(parked_count) .. " parked)",
 			style = "borderless",
 			icon_size = 26,
 			min_width = TOUCH_MIN,
 			min_height = TOUCH_MIN,
 			tint = if c.attach_open then "accent" else "secondary",
 			disabled = not ready,
-		})
+		}
+		-- The same room is kept round the button whether or not anything is
+		-- parked, so the number's arriving moves nothing.
+		plus = park_badge_over(plus, if parked_count > 0 then (if parked_count > 9 then "9+" else tostring(parked_count)) else nil)
+		table.insert(composer.children, 1, plus)
 	end
 	-- Left-handed: the setting moves every button of the chat, not only the
 	-- bar's. The composer is the mirror image of the right-handed one: the
@@ -3352,17 +3770,49 @@ function M.sheet(): any?
 	end
 	-- Top to bottom: the pinned topics, the transcript, whose turn it is
 	-- to talk, the composer.
-	local transcript_rows = transcript(c, L)
+	local transcript_rows, final, final_row = transcript(c, L)
+	-- (A host that does not know these keys would take a new value for a new
+	-- sheet, and rebuild it under the keyboard at every message.)
+	local tells_end = can("end_row")
+	if tells_end then
+		end_asked = end_asked or clock.uptime()
+	end
+	local places = can("scroll_place")
+	if places and place_ask ~= nil then
+		place_sent = true
+	end
 	table.insert(transcript_rows, 1, { type = "vstack", height = 1, children = {} })
 	table.insert(transcript_rows, { type = "vstack", height = 1, children = {} })
 	-- The strip stays above the card. The card's scrim covers the transcript,
-	-- not the chips: a chip is how the owner opens and switches a topic.
-	local strip: { any } = if c.mirror then topics.strip(c, if L.across > 0 then L.across + 2 * L.padding else 0) else {}
+	-- not the chips: a chip is how the owner opens and switches a topic. The
+	-- list of every topic, when open, is another copy of the strip, over both.
+	local strip: { any }, topic_list: any? = {}, nil
+	if c.mirror then
+		strip, topic_list = topics.strip(c, if L.across > 0 then L.across + 2 * L.padding else 0)
+	end
+	-- (Drafts set aside are in the attach button's menu, not on this sheet.)
+	if c.mirror then
+		park.prune()
+	end
 	local column: { any } = {}
-	table.insert(column, reactions.frame({
+	local framed = reactions.frame({
 		type = "scroll",
 		id = TRANSCRIPT,
 		anchor = "bottom",
+		-- The host says when the end is left or reached, and scrolls to it,
+		-- eased, when the token changes (TRANSCRIPT_END).
+		on_end = true,
+		to_end_token = to_end_token,
+		-- The newest message: the end the host follows never takes its top off
+		-- the top of the view, however tall it is or grows. The owner's own is
+		-- followed even from part way down the one before it.
+		end_row = if tells_end then final_row else nil,
+		end_row_pulls = if tells_end and final then final.from == "owner" else nil,
+		on_end_token = if tells_end then end_asked else nil,
+		-- Where the reader stands, said once their scrolling settles; and the
+		-- ask to put them back where they were (TRANSCRIPT_PLACE).
+		on_place = if places then true else nil,
+		place = if places then place_ask else nil,
 		-- A clearly sideways drag to the left is reported as TRANSCRIPT's own
 		-- action; the bubbles follow it by pan_x (and pan_move, on each bubble).
 		on_pan = true,
@@ -3377,7 +3827,11 @@ function M.sheet(): any?
 		max_width = "infinity",
 		max_height = "infinity",
 		children = transcript_rows,
-	}, L))
+	}, L)
+	-- Over the transcript's corner, so the composer and the status line stay
+	-- clear of it and the rows do not move for it.
+	table.insert(framed.children, to_end_slot(c))
+	table.insert(column, framed)
 	table.insert(column, { type = "divider" })
 	-- What is said above the composer comes and goes while the owner types.
 	-- Each kind has a place that is always in the tree, which a host refills
@@ -3394,6 +3848,16 @@ function M.sheet(): any?
 		local slot = status_slot(c, voice.status(c))
 		if slot then
 			table.insert(said, slot)
+		end
+		-- Words left out as another voice's (owner.luau), to put back.
+		local others = voice.others(c)
+		if others then
+			table.insert(said, others)
+		end
+		-- What tidying changed in the draft (phrase.tidy), to take back.
+		local tidied = voice.tidied(c)
+		if tidied then
+			table.insert(said, tidied)
 		end
 	end
 	place("chatSaid", said)
@@ -3434,6 +3898,20 @@ function M.sheet(): any?
 			table.insert(about, replay)
 		end
 	end
+	if c.clear_asked and not c.editing and trim(c.draft or "") ~= "" then
+		-- Clearing the draft is asked first: the words cannot be brought back.
+		-- The two answers sit apart, side by side, whole (decide.luau).
+		table.insert(about, {
+			type = "vstack", id = "chatClear", spacing = 8, padding = { 4, 16, 0, 16 }, max_width = "infinity",
+			children = {
+				{ type = "text", id = "chatClearAsk", text = "Clear this draft? It can’t be brought back.", font = { size = 15, weight = "medium" }, max_width = "infinity", frame_align = "leading", align = "leading" },
+				decide.row({
+					{ type = "button", id = "chat.clear.no", title = "Keep it", style = "bordered" },
+					{ type = "button", id = "chat.clear.yes", title = "Clear it", style = "bordered", role = "destructive" },
+				}),
+			},
+		})
+	end
 	if hold and ((c.draft or "") ~= "" or facts.problem()) then
 		-- The hosts hide the placeholder, which says it, behind whatever the
 		-- owner already typed: then it is said beside the field. So is what
@@ -3473,6 +3951,14 @@ function M.sheet(): any?
 		for _, node in strip do
 			table.insert(children, node)
 		end
+		if c.specialist then
+			table.insert(children, { type = "vstack", align = "leading", padding = { 4, L.padding }, children = {
+				{ type = "text", text = c.specialist.title, font = { size = 16, weight = "bold" }, frame_align = "leading" },
+				{ type = "text", text = c.specialist.model, font = { size = 13 }, frame_align = "leading" },
+				{ type = "button", id = "chat.back_to_overseer", title = if c.overseer_unread then "●  Overseer" else "Overseer",
+					label = if c.overseer_unread then "Back to Overseer, unread reply" else "Back to Overseer", min_height = 44 },
+			} })
+		end
 		table.insert(children, {
 			type = "zstack",
 			id = "chat.stage",
@@ -3492,6 +3978,27 @@ function M.sheet(): any?
 				},
 			},
 		})
+		-- The open list of topics covers the bar and the chat under it, never
+		-- the composer. Its slot is always in the tree, as the scrim's is.
+		children = { {
+			type = "zstack",
+			id = "chat.upper",
+			max_width = "infinity",
+			max_height = "infinity",
+			children = {
+				{ type = "vstack", spacing = 0, max_width = "infinity", max_height = "infinity", children = children },
+				{
+					type = "vstack",
+					id = "topics.list.slot",
+					animate_children = true,
+					max_width = "infinity",
+					max_height = "infinity",
+					disabled = topic_list == nil,
+					opacity = if topic_list then 1 else 0,
+					children = if topic_list then { topic_list } else {},
+				},
+			},
+		} }
 		for _, node in below do
 			table.insert(children, node)
 		end
@@ -3507,7 +4014,11 @@ function M.sheet(): any?
 		body = { type = "vstack", spacing = 0, background = DEFAULT_BACKGROUND, children = column }
 	end
 	local over: any? = nil
-	if c.mirror then
+	-- The link menu lies over everything: it is what the owner just asked for.
+	local menu = linkmenu.overlay()
+	if menu then
+		over = menu
+	elseif c.mirror then
 		local sheet_width = if L.across > 0 then L.across + 2 * L.padding else 0
 		local ok, made = pcall(usage.overlay, sheet_width)
 		if ok then
@@ -3591,19 +4102,439 @@ function M.pan(value: any)
 	end
 end
 
+-- Where the owner is in the transcript: {at_end = the bottom is in view,
+-- following = the next message will be scrolled to}; a host that says only
+-- at_end follows exactly there. When following stops the newest message is
+-- noted, so the button can say what came after.
+function M.transcript_end(value: any)
+	if type(value) ~= "table" then
+		return
+	end
+	local at_end = value.at_end == true or value.at_end == 1
+	local follows = if value.following == nil then at_end else value.following == true or value.following == 1
+	if at_end == not away and follows == following then
+		return
+	end
+	local c = S.chat
+	if follows then
+		away_key = nil
+	elseif following and c then
+		local last = c.messages[#c.messages]
+		away_key = if last then last.key else nil
+	end
+	away, following = not at_end, follows
+	host.invalidate()
+end
+
+-- Whether the transcript's end is in view, as the host last said.
+function M.at_end(): boolean
+	return not away
+end
+
+-- Where the reader stands in the transcript, as the host says once their
+-- scrolling has settled: {row, offset} or {at_end = true} (TRANSCRIPT_PLACE).
+-- Anything it says after an ask has gone out answers the ask.
+function M.transcript_place(value: any)
+	if type(value) ~= "table" then
+		return
+	end
+	if value.at_end == true or value.at_end == 1 then
+		place = { at_end = true }
+	elseif type(value.row) == "string" and value.row ~= "" then
+		place = { row = value.row, offset = math.round(tonumber(value.offset) or 0) }
+	else
+		return
+	end
+	if place_ask ~= nil and place_sent then
+		place_ask, place_sent = nil, false
+		host.invalidate()
+	end
+end
+
+-- A host builds the transcript afresh, at its end, when what surrounds it
+-- changes: another sheet in the chat's place (Settings), the driving screen, a
+-- card over it. Nothing but the owner's own act takes a reader away from what
+-- they were reading to the end, so the one that comes back is asked to put
+-- them where they were. now is "" or "over" (drawn) or "gone".
+function M.transcript_shape(now: string)
+	if now == shape then
+		return
+	end
+	shape = now
+	if now == "gone" or place == nil or place.at_end or not can("scroll_place") then
+		return
+	end
+	place_ask = { row = place.row, offset = place.offset, token = facts.now_ms() }
+	place_sent = false
+end
+
+-- What a message is known by from one start of the app to the next: the
+-- thread's own id for it, else the name this pad gave it. (Its key, which
+-- its row is named by, is only this bundle's.)
+local function lasting_id(m: any): string?
+	if type(m.id) == "string" and m.id ~= "" then
+		return m.id
+	elseif type(m.name) == "string" and m.name ~= "" then
+		return m.name
+	end
+	return nil
+end
+
+-- The messages that have a row, and for each whether a topic line is drawn
+-- above it (transcript, below).
+local function rows_of(c: any): ({ any }, { [any]: boolean })
+	local list: { any } = {}
+	local lined: { [any]: boolean } = {}
+	local topic = ""
+	for _, m in c.messages do
+		if shown(m) then
+			if m.from == "owner" and type(m.topic_id) == "string" and m.topic_id ~= topic then
+				topic = m.topic_id
+				lined[m] = true
+			end
+			table.insert(list, m)
+		end
+	end
+	return list, lined
+end
+
+local function quoted(s: string): string
+	return '"' .. string.gsub(string.gsub(s, "\\", "\\\\"), '"', '\\"') .. '"'
+end
+
+-- The place as it is kept: the thread, the message at the top of the view by
+-- its lasting id, its position in the thread (to find the nearest when it is
+-- gone), how far its top is below the view's top in points (negative part way
+-- down it), and line where the row is the topic line above that message.
+--
+-- A row that is no message's stands for the message beside it, at its top:
+-- one after the messages (the next topic's line, "Waiting for a reply…") for
+-- the newest, and one before them (a note, the blank row at the top of the
+-- transcript, which a host may say when the reader is at its very top) for
+-- the oldest.
+local AFTER_MESSAGES = { [TOPIC_ROW .. "next"] = true, chatWaiting = true }
+local function kept_place(c: any, at: any): string?
+	if type(c.thread_id) ~= "string" then
+		return nil
+	end
+	local line = string.sub(at.row, 1, #TOPIC_ROW) == TOPIC_ROW and not AFTER_MESSAGES[at.row]
+	local key = if line then string.sub(at.row, #TOPIC_ROW + 1)
+		elseif string.sub(at.row, 1, #MESSAGE_ROW) == MESSAGE_ROW then string.sub(at.row, #MESSAGE_ROW + 1)
+		else nil
+	if key == nil then
+		local list = rows_of(c)
+		local beside = if AFTER_MESSAGES[at.row] then list[#list] else list[1]
+		if beside == nil then
+			return nil
+		end
+		key, at = tostring(beside.key), { offset = 0 }
+	end
+	for i = #c.messages, 1, -1 do
+		local m = c.messages[i]
+		if tostring(m.key) == key then
+			local id = lasting_id(m)
+			if id == nil then
+				return nil
+			end
+			local parts = { '"thread":' .. quoted(c.thread_id), '"message":' .. quoted(id) }
+			if type(m.position) == "number" then
+				table.insert(parts, '"position":' .. tostring(m.position))
+			end
+			table.insert(parts, '"offset":' .. tostring(at.offset))
+			if line then
+				table.insert(parts, '"line":true')
+			end
+			return "{" .. table.concat(parts, ",") .. "}"
+		end
+	end
+	return nil
+end
+
+-- The "scroll" fact (viewstate.luau): "" where the transcript follows its
+-- end, else kept_place's words. nil where it cannot be said now (no
+-- conversation, a host that has not said, a row that is no message's): what
+-- is kept then stands.
+function M.place_fact(): string?
+	local c = S.chat
+	if not c or not c.mirror or place == nil then
+		return nil
+	end
+	if place.at_end then
+		return ""
+	end
+	-- (Worked out once for each thing the host says, not at every event.)
+	if place.thread ~= c.thread_id then
+		place.thread, place.fact = c.thread_id, kept_place(c, place)
+	end
+	return place.fact
+end
+
+-- Puts the reader back at a kept place (place_fact's words) by asking the
+-- host for it. Whether it is settled: false while it cannot be told yet (the
+-- conversation's rows have not been read, or a host that kept its transcript
+-- through a new bundle has not said where the reader is).
+--
+-- A message that is gone (the transcript shows only its newest
+-- transcript.SHOWN) gives way to the nearest one that is shown, by position
+-- in the thread, and the owner is told: never a silent jump.
+function M.place_restore(kept: string): boolean
+	if not can("scroll_place") then
+		return true
+	end
+	local c = S.chat
+	if not c or not c.mirror or c.thread_id == nil or c.q == nil then
+		return false
+	end
+	local want = json.decode(kept)
+	if type(want) ~= "table" or want.thread ~= c.thread_id or type(want.message) ~= "string" then
+		-- Another conversation's, or not a place at all.
+		return true
+	end
+	if took_over and place == nil then
+		return false
+	end
+	if place ~= nil and not place.at_end then
+		-- The host kept the transcript through the new bundle, or the reader
+		-- has scrolled since: where they are now is the place.
+		return true
+	end
+	local list, lined = rows_of(c)
+	if #list == 0 then
+		return false
+	end
+	local found: any = nil
+	for _, m in list do
+		if m.id == want.message or m.name == want.message then
+			found = m
+			break
+		end
+	end
+	local exact = found ~= nil
+	if not found then
+		local position = tonumber(want.position)
+		local gap = math.huge
+		for _, m in list do
+			if position ~= nil and type(m.position) == "number" and math.abs(m.position - position) <= gap then
+				found, gap = m, math.abs(m.position - position)
+			end
+		end
+		-- (One with no position was this pad's own, still on its way: the end.)
+		found = found or list[#list]
+	end
+	local on_line = exact and want.line == true and lined[found] == true
+	place_ask = {
+		row = (if on_line then TOPIC_ROW else MESSAGE_ROW) .. tostring(found.key),
+		offset = if exact and (on_line or want.line ~= true) then math.round(tonumber(want.offset) or 0) else 0,
+		-- (Never one a host has carried out: a bundle counts from nothing.)
+		token = facts.now_ms(),
+	}
+	place_sent = false
+	if host.log then
+		host.log("scroll: back to " .. (if exact then "" else "the nearest to ") .. want.message .. " (" .. place_ask.row .. ", " .. tostring(place_ask.offset) .. ")")
+	end
+	if not exact and S.show_toast then
+		-- (Longer than a toast's usual 2.5 s: it comes as the app does, when
+		-- the owner may still be looking for where they are.)
+		S.show_toast("The message you were reading is no longer shown. This is the nearest one.", false, PLACE_NOTICE_SECONDS)
+	end
+	host.invalidate()
+	return true
+end
+
+-- The card that is selected, as a parked draft remembers it.
+local function selected_card(c: any): (string, string)
+	local snap = if type(topics.snapshot) == "function" then topics.snapshot(c) else nil
+	if type(snap) == "table" and type(snap.id) == "string" then
+		return snap.id, tostring(snap.name or snap.title or "")
+	end
+	return "", ""
+end
+
+-- Whether the draft can be parked or cleared now: words in a message box
+-- of a conversation that is not holding an earlier message to edit.
+function M.parkable(): boolean
+	local c = S.chat
+	return c ~= nil and c.mirror == true and not c.editing and trim(c.draft or "") ~= "" and input_hold(c) == nil
+end
+
+-- Sets the draft aside: it slides out, and its words are parked (turn.luau,
+-- park.luau). Nothing is done for an empty draft, an earlier message being
+-- edited, or a draft already on its way out. Whether it began.
+function M.park(): boolean
+	local c = S.chat
+	if not c or slide ~= nil or not M.parkable() then
+		return false
+	end
+	c.clear_asked = nil
+	local thread = c.thread_id
+	local step = 0
+	local about, about_name = selected_card(c)
+	slide = { step = 0, thread = thread }
+	local function advance()
+		local now = S.chat
+		if not now or now.thread_id ~= thread or slide == nil then
+			slide = nil
+			return
+		end
+		step += 1
+		if step <= SLIDE_STEPS then
+			slide = { step = step, thread = thread }
+			host.invalidate()
+			host.after(SLIDE_STEP_SECONDS, advance)
+			return
+		end
+		slide = nil
+		local parked = turn.dispatch({ type = "park", about = about, about_name = about_name })
+		if parked == true then
+			S.show_toast("Draft parked")
+		else
+			S.show_toast("Couldn’t park the draft. It’s still here.", true)
+		end
+		host.invalidate()
+	end
+	advance()
+	return true
+end
+
+-- Asks whether to clear the draft: the question comes up above the box.
+function M.ask_clear(): boolean
+	local c = S.chat
+	if not c or not M.parkable() then
+		return false
+	end
+	c.clear_asked = true
+	host.invalidate()
+	return true
+end
+
+-- A parked draft comes back to the box, and its card is selected again when
+-- it is still there. The words in the box, if any, are parked in its place.
+function M.unpark(id: string): boolean
+	local c = S.chat
+	if not c or input_hold(c) ~= nil then
+		return false
+	end
+	local about, about_name = selected_card(c)
+	c.clear_asked = nil
+	local back = turn.dispatch({ type = "unpark", id = id, about = about, about_name = about_name })
+	if type(back) ~= "table" then
+		return false
+	end
+	if back.about ~= "" and back.about ~= about then
+		pcall(topics.action, "topics.pick." .. back.about, nil)
+	end
+	host.invalidate()
+	return true
+end
+
+-- A fast swipe across the message box: {dir = "left" | "right", dx, dy, ms}.
+function M.swiped(value: any)
+	if type(value) ~= "table" then
+		return
+	end
+	if value.dir == "right" then
+		M.park()
+	elseif value.dir == "left" then
+		M.ask_clear()
+	end
+end
+
 -- A widget fired; true when it was one of this module's.
 function M.action(id: string, value: any): boolean
+	if id == SWIPED then
+		M.swiped(value)
+		return true
+	elseif string.sub(id, 1, #PARK_RESTORE) == PARK_RESTORE then
+		if M.unpark(string.sub(id, #PARK_RESTORE + 1)) and S.chat then
+			-- It is in the box: the menu has done its work.
+			S.chat.attach_open, S.chat.recent, S.chat.park_asked = nil, nil, nil
+			host.invalidate()
+		end
+		return true
+	elseif string.sub(id, 1, #PARK_ASK) == PARK_ASK then
+		if S.chat then
+			S.chat.park_asked = string.sub(id, #PARK_ASK + 1)
+			host.invalidate()
+		end
+		return true
+	elseif id == "park.drop.no" then
+		if S.chat then
+			S.chat.park_asked = nil
+			host.invalidate()
+		end
+		return true
+	elseif string.sub(id, 1, #PARK_DROP_YES) == PARK_DROP_YES then
+		local c = S.chat
+		if c then
+			local gone = park.find(c.thread_id, string.sub(id, #PARK_DROP_YES + 1))
+			c.park_asked = nil
+			if gone and park.release(gone) then
+				S.show_toast("Parked draft thrown away")
+			end
+			if park.count(c.thread_id) == 0 and not can_attach() then
+				-- Nothing left to open the menu for.
+				c.attach_open, c.recent = nil, nil
+			end
+			host.invalidate()
+		end
+		return true
+	elseif id == "chat.park" then
+		M.park()
+		return true
+	elseif id == "chat.clear" then
+		M.ask_clear()
+		return true
+	elseif id == "chat.clear.no" then
+		if S.chat then
+			S.chat.clear_asked = nil
+			host.invalidate()
+		end
+		return true
+	elseif id == "chat.clear.yes" then
+		local c = S.chat
+		if c and c.clear_asked then
+			c.clear_asked = nil
+			if turn.dispatch({ type = "clear_draft" }) == true then
+				S.show_toast("Draft cleared")
+			end
+			host.invalidate()
+		end
+		return true
+	end
 	-- The host reports the tap even while the field is disabled. Remember
 	-- it, then let voice take a dictation turn over. That path does not send.
 	if id == "chat.draft.tap" and S.chat and input_hold(S.chat) then
 		local c = S.chat
 		focus_pending = { thread = c.thread_id, editor = focus_editor(c) }
 	end
+	if id == QUOTE_ACTION then
+		-- The quote button under the emoji rail: the reply, or the words selected
+		-- in it, go in the draft as a quote on lines of their own, and the caret
+		-- waits on a fresh line after it for the owner's answer.
+		local words = reactions.quote()
+		if words and S.chat then
+			turn.dispatch({ type = "insert", text = quote_lines(words), lines = true, why = "the owner quoted a reply" })
+			if type(host.field) == "function" then
+				pcall(host.field, "chat.draft", { command = "focus" })
+			end
+		end
+		host.invalidate()
+		return true
+	end
 	if reactions.action(id, value) then
 		return true
 	end
 	reactions.note_action(id)
 	if crop_action(id, value) then
+		return true
+	end
+	-- A picture in a reply, opened whole.
+	if string.sub(id, 1, 5) == "rimg." then
+		local t = replyimages.tapped(id)
+		local pic = if t then replyimages.whole(t.src, t.alt) else nil
+		if not pic or not crop.open_data(pic) then
+			S.show_toast("This image can’t be opened here")
+		end
 		return true
 	end
 	if id == "chat.open" then
@@ -3618,9 +4549,23 @@ function M.action(id: string, value: any): boolean
 		-- spring back when it lifts. Nothing is kept: this is how the
 		-- screen looks while the finger is down.
 		M.pan(value)
+	elseif id == TRANSCRIPT_END then
+		M.transcript_end(value)
+	elseif id == TRANSCRIPT_PLACE then
+		M.transcript_place(value)
+	elseif id == TO_END then
+		-- Back to the newest message. The button goes when the host says the
+		-- end is reached; the token is the ask.
+		-- (The clock, so it is never a number this host has seen from another bundle.)
+		to_end_token = math.max(facts.now_ms(), (to_end_token or 0) + 1)
+		host.invalidate()
 	elseif id == "chat.draft" then
 		-- An edit makes the draft the owner's at once, whatever voice is
 		-- doing: nothing sends it but the owner (turn.luau).
+		if S.chat then
+			-- (Words typed over the question about clearing them take it back.)
+			S.chat.clear_asked = nil
+		end
 		turn.dispatch({ type = "edit", text = tostring(value or "") })
 	elseif id == "chat.draft.selection" then
 		-- Where the owner put the caret, or what they selected.
@@ -3629,6 +4574,15 @@ function M.action(id: string, value: any): boolean
 		end
 	elseif id == "chat.send" or id == "chat.draft.submit" then
 		M.send()
+	elseif string.sub(id, 1, #CHECK_ACTION + 1) == CHECK_ACTION .. "." then
+		local name = string.sub(id, #CHECK_ACTION + 2)
+		if host.log then
+			host.log("check status: asked")
+		end
+		if not compose.check(name, facts.now_ms()) and host.log then
+			host.log("check status: could not be kept")
+		end
+		M.changed()
 	elseif string.sub(id, 1, #RETRY_ACTION + 1) == RETRY_ACTION .. "." then
 		-- A message that was not sent, sent again by its own name.
 		turn.dispatch({ type = "retry", name = string.sub(id, #RETRY_ACTION + 2) })
@@ -3637,8 +4591,7 @@ function M.action(id: string, value: any): boolean
 	elseif string.sub(id, 1, #EDIT_DIFF + 1) == EDIT_DIFF .. "." then
 		local key = tonumber(string.sub(id, #EDIT_DIFF + 2))
 		local m = if key ~= nil then find(key) else nil
-		local pending = m ~= nil and S.chat ~= nil and turn.edit_of(S.chat, m) ~= nil
-		if key ~= nil and m ~= nil and (m.edited or pending) then
+		if key ~= nil and m ~= nil and m.from ~= "owner" and m.edited then
 			diff_shown[key] = if diff_shown[key] then nil else true
 		end
 	elseif string.sub(id, 1, #BUBBLE_ACTION + 1) == BUBBLE_ACTION .. "." then
@@ -3651,14 +4604,17 @@ function M.action(id: string, value: any): boolean
 		if not m or not c then
 			return true
 		end
-		if long or edit_tap then
+		-- A hold on a message with an address offers the address; Edit is
+		-- still on the tap. A message with none opens Edit as before.
+		local urls = if long then own_links(((turn.edit_of(c, m) or m) :: any).text) else {}
+		if #urls > 0 then
+			m.show_actions = nil
+			linkmenu.open(urls)
+		elseif long or edit_tap then
 			m.show_actions = nil
 			turn.dispatch({ type = "edit_begin", key = m.key })
 		else
-			local edit = turn.edit_of(c, m)
-			if edit and edit.state == "unsent" then
-				turn.dispatch({ type = "edit_retry", name = edit.name })
-			elseif not edit then
+			if not turn.edit_of(c, m) then
 				-- A tap on one's own message: what can be done with it.
 				m.show_actions = if m.show_actions then nil else true
 			end
@@ -3671,7 +4627,7 @@ function M.action(id: string, value: any): boolean
 				attach_opened_at = clock.wall()
 				look_for_screenshot(S.chat)
 			else
-				S.chat.recent = nil
+				S.chat.recent, S.chat.park_asked = nil, nil
 			end
 		end
 	elseif id == "chat.attach.screen" then
@@ -3793,7 +4749,15 @@ function M.action(id: string, value: any): boolean
 	elseif id == "chat.pair" then
 		M.close()
 		pairing.open()
-	elseif voice.action(id) or topics.action(id, value) or select(2, pcall(usage.action, id)) == true
+	elseif id == "chat.back_to_overseer" and S.chat then
+		topics.action("topics.clear", nil)
+		refresh(S.chat)
+		return true
+	elseif topics.action(id, value) then
+		local c = S.chat
+		if c and (c.specialist or chosen_conversation(c)) then refresh(c) end
+		return true
+	elseif voice.action(id) or select(2, pcall(usage.action, id)) == true
 		or select(2, pcall(machine.action, id)) == true then
 		return true
 	elseif string.sub(id, 1, #FOLD_ACTION + 1) == FOLD_ACTION .. "." then
@@ -3811,7 +4775,7 @@ end
 topics.attach(send_answer, function(): boolean
 	local c = S.chat
 	return c ~= nil and (trim(c.draft or "") ~= "" or #staged(c) > 0 or (voice.listening ~= nil and voice.listening()))
-end, outstanding, send_note, turn.note)
+end, outstanding)
 
 
 -- The row of places to attach from: back puts it away before it closes
@@ -3824,7 +4788,7 @@ overlay.layer({
 	end,
 	close = function()
 		if S.chat then
-			S.chat.attach_open, S.chat.recent = nil, nil
+			S.chat.attach_open, S.chat.recent, S.chat.park_asked = nil, nil, nil
 		end
 	end,
 })
@@ -3853,6 +4817,38 @@ overlay.layer({
 	close = function()
 		M.action("chat.edit.cancel")
 	end,
+})
+
+-- The link menu's way into the message box (Insert into message): the link
+-- goes in where the caret is, apart from the words either side, as the
+-- owner's own edit of the draft (turn.luau, "insert"), which is kept as the
+-- draft's row like any other. The box then has the cursor.
+linkmenu.box = {
+	ready = function(): boolean
+		return S.chat ~= nil
+	end,
+	insert = function(text: string): boolean
+		local c = S.chat
+		if not c then
+			return false
+		end
+		c.clear_asked = nil
+		turn.dispatch({ type = "insert", text = text, spaced = true, trail = true, why = "the owner put a link in the draft" })
+		if type(host.field) == "function" then
+			pcall(host.field, "chat.draft", { command = "focus" })
+		end
+		host.invalidate()
+		return true
+	end,
+}
+
+-- The menu a held link opened: back puts it away first.
+overlay.layer({
+	id = "linkmenu",
+	surface = "chat",
+	rank = overlay.MODAL,
+	open = linkmenu.is_open,
+	close = linkmenu.close,
 })
 
 return M

@@ -23,7 +23,7 @@ import (
 // the chat). Grants an earlier service made ahead of a tap, with no hold,
 // are waived, and the waiver is kept in the book.
 func TestAReadOfVoiceUsageWritesNothingAndLogsNothing(t *testing.T) {
-	s, logged, cfg := usageServer(t)
+	s, logged, _ := usageServer(t)
 	// The book as the round-5 service left it on the Fold: grants made
 	// ahead, in that service's own shape (no hold, no session, no day),
 	// all expired; and one held by a tap of this service, also expired,
@@ -60,7 +60,10 @@ func TestAReadOfVoiceUsageWritesNothingAndLogsNothing(t *testing.T) {
 
 	// Every read, many times: nothing is written, nothing logged, and
 	// nothing more is charged.
-	want := cfg.DailySeconds - (charged + 120)
+	want := s.secondsLeft()
+	if full := int(sonioxBudget.limit / sonioxPerSecond); want < full-(charged+120)-1 || want > full-(charged+120) {
+		t.Fatalf("%d s of the month's budget left, want about %d", want, full-(charged+120))
+	}
 	for range 50 {
 		if got := s.secondsLeft(); got != want {
 			t.Fatalf("a read charged the book: %d s left, want %d", got, want)
@@ -83,7 +86,7 @@ func TestAReadOfVoiceUsageWritesNothingAndLogsNothing(t *testing.T) {
 
 	// The next write settles them, once: the grants made ahead are waived
 	// and recorded; the expired hold keeps its seconds; the live one stays.
-	if !s.reserve(0, 10) {
+	if !s.reserveOK(0, 10) {
 		t.Fatal("the write was refused")
 	}
 	u, err := s.usageAt(time.Now())
@@ -115,7 +118,7 @@ func TestAReadOfVoiceUsageWritesNothingAndLogsNothing(t *testing.T) {
 	// waived grants are never charged.
 	lines := logged.Len()
 	for range 5 {
-		s.reserve(0, 1)
+		s.reserveOK(0, 1)
 		s.secondsLeft()
 	}
 	if logged.Len() != lines {
@@ -144,16 +147,16 @@ func (s *Server) liveKeysForTest(device string) int {
 }
 
 // usageServer is a service with voice configured, and its log.
-func usageServer(t *testing.T) (*Server, *bytes.Buffer, Config) {
+func usageServer(t *testing.T) (*Server, *syncBuffer, Config) {
 	t.Helper()
-	logged := &bytes.Buffer{}
+	logged := &syncBuffer{}
 	log.SetOutput(logged)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	root := t.TempDir()
 	if err := os.Chmod(root, 0700); err != nil {
 		t.Fatal(err)
 	}
-	cfg := Config{Thread: "scratch", Soniox: serviceSoniox, Speech: serviceGoogle, DailySeconds: 14400, MonthlyCharacters: 100000,
+	cfg := Config{Thread: "scratch", Soniox: serviceSoniox, Speech: serviceGoogle,
 		Connection: conversation.Credential{Origin: "http://127.0.0.1:1", EnvironmentID: "lab", AccessToken: "synthetic", ExpiresAt: time.Now().Add(time.Hour)}}
 	if err := save(filepath.Join(root, "jevons.json"), cfg); err != nil {
 		t.Fatal(err)
@@ -191,7 +194,7 @@ func TestASettlementIsLoggedOnlyWhenItIsWritten(t *testing.T) {
 	if err := s.reportDictation("fold", &dictationReport{Grant: ahead, Session: "dictation-9", Seconds: 3, Ended: true}); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.secondsLeft(); got != 14400-60 {
+	if got, full := s.secondsLeft(), int(sonioxBudget.limit/sonioxPerSecond); got < full-60-1 || got > full-60 {
 		t.Fatalf("a report charged a grant with no hold: %d s left", got)
 	}
 	// The write fails: nothing is logged.
@@ -199,18 +202,19 @@ func TestASettlementIsLoggedOnlyWhenItIsWritten(t *testing.T) {
 	if err := os.Chmod(dir, 0500); err != nil {
 		t.Fatal(err)
 	}
-	ok := s.reserve(0, 0)
+	ok := s.reserveOK(0, 0)
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
 	if ok {
 		t.Fatal("a write to a read-only folder landed")
 	}
-	if logged.Len() != 0 {
+	// The failed write itself is logged; no settlement is.
+	if strings.Contains(logged.String(), "stay charged") || strings.Contains(logged.String(), "waived") {
 		t.Fatalf("a settlement was logged by a write that failed:\n%s", logged.String())
 	}
 	// The next write lands and logs it once; the week-old waiver goes.
-	if !s.reserve(0, 0) {
+	if !s.reserveOK(0, 0) {
 		t.Fatal("the write was refused")
 	}
 	if n := strings.Count(logged.String(), "the 60 s held on "+day+" stay charged"); n != 1 {
@@ -226,4 +230,13 @@ func TestASettlementIsLoggedOnlyWhenItIsWritten(t *testing.T) {
 	if u.Grants[ahead] == nil || u.Samples != 60*voice.SampleRate {
 		t.Fatalf("the grant inside its window was settled, or the charge moved: %+v, %d s", u.Grants, u.Samples/voice.SampleRate)
 	}
+}
+
+// reserveOK is reserve, or reserveSpeech for characters, answered as
+// whether it charged.
+func (s *Server) reserveOK(samples, characters int) bool {
+	if characters > 0 {
+		return s.reserveSpeech(characters, false) == ""
+	}
+	return s.reserve(samples) == ""
 }

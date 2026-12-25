@@ -4,7 +4,8 @@
 
 On a long conversation (JEVONS_LAB_HISTORY): a reaction sits on its reply and moves nothing, and a
 reader who has scrolled up keeps the message they are reading in place while three replies arrive
-below. The app checks both and says so; this starts the disposable daemon and keeps the renders.
+below; then a reply taller than the view stops with its top in view, the next message scrolls on, and
+the scroll-to-bottom button goes to the bottom. The app checks all of it and says so; this starts the disposable daemon and keeps the renders.
 """
 
 import json
@@ -20,7 +21,7 @@ import tempfile
 
 import lab
 
-WANT = ("a reaction moved nothing", "the message being read stayed")
+WANT = ("a reaction moved nothing", "the message being read stayed", "a tall reply kept its top in view")
 
 
 def run(app, shots):

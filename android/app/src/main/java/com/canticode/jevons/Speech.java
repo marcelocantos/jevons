@@ -380,6 +380,7 @@ final class Speech implements RecognitionListener {
       recognizer.destroy();
     recognizer = null;
     session.busyState.listening(false);
+    session.loudness.ended();
     inSession = false;
     unmute(session.context);
   }
@@ -555,7 +556,10 @@ final class Speech implements RecognitionListener {
   @Override
   public void onBeginningOfSpeech() {}
   @Override
-  public void onRmsChanged(float rms) {}
+  public void onRmsChanged(float rms) {
+    if (recognizer != null && !stopping)
+      session.loudness.heard(Loudness.fromRecogniser(rms), android.os.SystemClock.uptimeMillis());
+  }
   @Override
   public void onBufferReceived(byte[] buffer) {}
   @Override

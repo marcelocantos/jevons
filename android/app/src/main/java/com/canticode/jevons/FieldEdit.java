@@ -3,10 +3,13 @@
 package com.canticode.jevons;
 
 /**
- * A text field's caret belongs to the field. A module that changes the field's text
- * does not say where the caret goes, and the host never guesses "the start" or "the end": the
- * change is applied as the smallest edit that makes it (what the old and new text share at each
- * end is left alone), and the caret moves as that edit would move it.
+ * A text field's caret belongs to the field. A module that changes the field's text and does not
+ * say where the caret goes (its node has no selection) leaves it to the field, and the host never
+ * guesses "the start" or "the end": the change is applied as the smallest edit that makes it (what
+ * the old and new text share at each end is left alone), and the caret moves as that edit would
+ * move it. A module that dictates into the field does say, with every change of its text (the
+ * draft's selection, decided in turn.luau), and then the caret is where the node says and nowhere
+ * else: the host keeps none of its own across a rebuilt window.
  *
  * <ul>
  *   <li>A caret before the changed span stays where it is.

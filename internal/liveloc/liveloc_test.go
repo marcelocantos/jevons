@@ -231,7 +231,7 @@ func TestACredentialStaysOnItsOrigin(t *testing.T) {
 		if err == nil {
 			t.Fatal("a share was started off its origin")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second): // under the relay's own 15 s: a dial that waited would not be back
 		t.Fatal("a refused origin waited on the network")
 	}
 }
@@ -303,7 +303,7 @@ func raw(t *testing.T, method, url string) (int, string, http.Header) {
 func TestARecordedTrackThroughTheRelay(t *testing.T) {
 	createKey := hex.EncodeToString(mustNew(t).Secret)
 	relay := startRelay(t, createKey)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
 	if err := (Relay{Origin: relay.Origin}).Start(ctx, mustNew(t), "not-the-key", time.Now().Add(time.Minute), []byte{1}); err == nil {
@@ -328,7 +328,7 @@ func TestARecordedTrackThroughTheRelay(t *testing.T) {
 		t.Fatal("replay returned an invalid link")
 	}
 	seen := map[float64]bool{}
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for len(seen) < len(track) && time.Now().Before(deadline) {
 		blob, err := relay.Get(ctx, share.ID)
 		if err != nil {

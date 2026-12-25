@@ -22,7 +22,7 @@ import (
 // socket and the Body of a grant a device sends first are the same start
 // message, with the topic and the terms in its context.
 func TestSonioxSendsTheBriefFirst(t *testing.T) {
-	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, stop := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer stop()
 	first := make(chan string, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

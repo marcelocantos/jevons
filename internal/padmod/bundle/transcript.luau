@@ -16,6 +16,7 @@
 
 local json = require("json")
 local shown = require("shown")
+local acknowledge = require("acknowledge")
 
 local M = {}
 
@@ -33,7 +34,7 @@ local VOICE_SQL = "SELECT value FROM voice_settings WHERE pk = 1"
 -- words yet (shown.luau) without reading every reply's text. (Only the SQL
 -- functions both hosts allow: ios/Jevons/Pad/PadSQL.h.)
 local SMALL = 64
-local HEADS = "SELECT pk, item_id, message_id, position, sender, at, run_id, truncated, live, edited, revises, rev, "
+local HEADS = "SELECT pk, item_id, message_id, position, sender, at, run_id, truncated, live, edited, revises, rev, cards, "
 	.. "text IS NOT NULL AS worded, CASE WHEN length(text) <= " .. SMALL .. " THEN text END AS small "
 	.. "FROM message WHERE thread_id = ?"
 local HEADS_SQL = HEADS .. " ORDER BY position DESC"
@@ -44,18 +45,13 @@ local HEADS_SQL = HEADS .. " ORDER BY position DESC"
 local HEADS_SINCE_SQL = HEADS .. " AND rev > ?"
 local COUNT_SQL = "SELECT count(*) AS n FROM message WHERE thread_id = ?"
 local WORDS_SQL = "SELECT pk, rev, text, original, pictures FROM message WHERE pk IN "
-
--- The page a service from before `message` writes: the same answers from
--- its one JSON row, for as long as a pad may meet that service (a rollback).
-local OLD_THREAD_SQL = "SELECT value->>'$.configured' AS configured, value->>'$.thread_id' AS id, value->>'$.title' AS title, "
-	.. "value->>'$.running' AS running, value->>'$.active_run' AS active_run, value->>'$.edits' AS editable, "
-	.. "value->'$.voice' AS voice, json_type(value, '$.messages') AS messages FROM conversation WHERE pk = 1"
-local OLD_ROWS_SQL = "SELECT j.key AS pk, j.value->>'$.id' AS item_id, j.value->>'$.message_id' AS message_id, "
-	.. "j.value->>'$.position' AS position, j.value->>'$.from' AS sender, j.value->>'$.at' AS at, j.value->>'$.run' AS run_id, "
-	.. "j.value->>'$.truncated' AS truncated, j.value->>'$.live' AS live, j.value->>'$.edited' AS edited, "
-	.. "coalesce(j.value->>'$.edits', j.value->>'$.revises') AS revises, j.value->>'$.text' AS text, "
-	.. "j.value->>'$.original' AS original, j.value->'$.pictures' AS pictures "
-	.. "FROM conversation AS c, json_each(c.value, '$.messages') AS j WHERE c.pk = 1 ORDER BY j.key DESC"
+-- The images T3 had attached to a message (a service from before the column
+-- has none, and the query fails).
+local IMAGES_SQL = "SELECT pk, images FROM message WHERE images <> '' AND pk IN "
+-- What each of the owner's messages is about (message_topic): the card the
+-- pad sent it about and the agent's correction, if any. A service from before
+-- the table has none, and the transcript then draws no dividers.
+local TOPICS_SQL = "SELECT message_id, sent, sent_name, agent, agent_name FROM message_topic WHERE message_id IN "
 
 local function truth(v: any): boolean
 	return v == true or v == 1
@@ -81,10 +77,8 @@ end
 --   {state = "refused"}            chat access is off for this device
 --   {state = "waiting"}            nothing has come from the service yet
 --   {state = "unreadable"}         the replica is there and cannot be read
---   {state = "none"}               the service names no thread
 --   {state = "ok", id, title, running, active_run, editable, idle_since,
---    rev (nil from a service before `message`: ask for the messages every
---    time), old (that service), voice_raw (the voice settings, JSON, or nil)}
+--    rev, voice_raw (the voice settings, JSON, or nil)}
 function M.thread(): any
 	local h: any = host
 	local info = if h.chat_info then h.chat_info() else nil
@@ -116,34 +110,33 @@ function M.thread(): any
 			voice_raw = voice,
 		}
 	end
-	local old_ok, old = query(OLD_THREAD_SQL, {})
-	if not old_ok then
-		return { state = if settled then "unreadable" else "waiting" }
-	end
-	local r = old[1]
-	if not r then
-		return { state = "waiting" }
-	end
-	if r.configured ~= nil and not truth(r.configured) then
-		return { state = "none" }
-	end
-	if r.messages ~= "array" or r.configured == nil then
-		return { state = "unreadable" }
-	end
+	return { state = if settled then "unreadable" else "waiting" }
+end
+
+-- A topic can be selected before its first T3 read. Its own identity still
+-- drives the header and draft while the transcript loads.
+function M.specialist(topic: any, overseer: any): any
+	local ok, rows = query([[SELECT active_run, running, idle_since, messages_rev, problem
+		FROM specialist_thread WHERE id = ?]], { topic.id })
+	local r = if ok then rows[1] else nil
 	return {
-		state = "ok",
-		old = true,
-		id = text_of(r.id),
-		title = text_of(r.title),
-		running = truth(r.running),
-		active_run = if text_of(r.active_run) ~= "" then r.active_run else nil,
-		editable = truth(r.editable),
-		idle_since = 0,
-		voice_raw = if type(r.voice) == "string" then r.voice else nil,
+		id = topic.id, title = topic.title, voice_raw = overseer.voice_raw, specialist = true,
+		running = r ~= nil and truth(r.running),
+		active_run = if r and text_of(r.active_run) ~= "" then r.active_run else nil,
+		idle_since = if r then tonumber(r.idle_since) or 0 else 0,
+		rev = if r then tonumber(r.messages_rev) or 0 else 0,
+		problem = if r and text_of(r.problem) ~= "" then r.problem else nil,
+		loading = r == nil or (tonumber(r.messages_rev) or 0) == 0,
 	}
 end
 
--- The words of rows already read, by row: {rev, text, original, pictures}.
+function M.reply_revision(thread: string): number
+	local ok, rows = query("SELECT max(rev) AS rev FROM message WHERE thread_id = ? AND sender = 'agent' AND live = 0", { thread })
+	return if ok and rows[1] then tonumber(rows[1].rev) or 0 else 0
+end
+
+-- The words of rows already read, by row: {rev, text, original, pictures,
+-- attached}.
 local words: { [number]: any } = {}
 
 local function pictures_of(v: any): { string }?
@@ -175,6 +168,14 @@ local function read_words(want: { any }): { [number]: any }?
 		end
 		for _, r in rows do
 			out[r.pk] = { rev = tonumber(r.rev) or 0, text = r.text, original = text_of(r.original), pictures = pictures_of(r.pictures) }
+		end
+		local iok, images = query(IMAGES_SQL .. "(" .. table.concat(marks, ",") .. ")", ask)
+		if iok then
+			for _, r in images do
+				if out[r.pk] then
+					out[r.pk].attached = pictures_of(r.images)
+				end
+			end
 		end
 	end
 	-- Only what this answer uses is remembered.
@@ -244,8 +245,10 @@ end
 --   shown    the newest M.SHOWN the transcript shows, oldest first, each
 --            {id, message_id, position, from ("owner" | "agent"), at, run,
 --             text, truncated, live, edited, original, pictures, ident (what
---             to know its bubble by when that is not its own id)}: an edit
---             or an amendment is already applied to the message it changes
+--             to know its bubble by when that is not its own id), and for
+--             one of the owner's whose topic is known topic_id ("" for none)
+--             and topic_name}: an edit or an amendment is already applied to
+--             the message it changes
 --   held     every message id of the owner's the rows hold, shown or not:
 --            a message of the owner's with no id here is not in the thread
 --   edits    the owner's edits the rows hold, by the edit's own message id
@@ -255,20 +258,11 @@ end
 -- nil when the replica cannot be read now (what was shown stands).
 function M.read(t: any): any?
 	local heads: any
-	local old = t.old == true
-	if old then
-		local ok, rows = query(OLD_ROWS_SQL, {})
-		if not ok then
-			return nil
-		end
-		heads = rows
-	else
-		local rows = read_heads(t)
-		if not rows then
-			return nil
-		end
-		heads = rows
+	local rows = read_heads(t)
+	if not rows then
+		return nil
 	end
+	heads = rows
 	-- The latest change to each message that has one, by the id it names.
 	local changes: { [string]: any } = {}
 	local held: { [string]: boolean } = {}
@@ -283,7 +277,7 @@ function M.read(t: any): any?
 				end
 			end
 		end
-		local worded = if old then type(h.text) == "string" else truth(h.worded)
+		local worded = truth(h.worded)
 		if (sender == "edit" or sender == "revision") and text_of(h.revises) ~= "" and worded and changes[h.revises] == nil then
 			changes[h.revises] = h
 		end
@@ -301,7 +295,7 @@ function M.read(t: any): any?
 		if sender == "owner" or sender == "agent" then
 			local change = changes[text_of(h.message_id)] or changes[text_of(h.item_id)]
 			local blank = false
-			if sender == "agent" and change == nil and not old then
+			if sender == "agent" and change == nil then
 				local small = if truth(h.worded) then h.small else ""
 				blank = type(small) == "string" and (shown.is_dot_reply(small) or shown.is_empty_reply(small))
 			end
@@ -328,25 +322,18 @@ function M.read(t: any): any?
 		table.remove(picked, 1)
 	end
 	local texts: { [number]: any } = {}
-	if old then
-		for _, h in heads do
-			texts[h.pk] = { text = h.text, original = text_of(h.original),
-				pictures = if type(h.pictures) == "string" then json.decode(h.pictures) else nil }
+	local want: { any } = {}
+	for _, p in picked do
+		table.insert(want, { pk = p.head.pk, rev = tonumber(p.head.rev) or 0 })
+		if p.change then
+			table.insert(want, { pk = p.change.pk, rev = tonumber(p.change.rev) or 0 })
 		end
-	else
-		local want: { any } = {}
-		for _, p in picked do
-			table.insert(want, { pk = p.head.pk, rev = tonumber(p.head.rev) or 0 })
-			if p.change then
-				table.insert(want, { pk = p.change.pk, rev = tonumber(p.change.rev) or 0 })
-			end
-		end
-		local got = read_words(want)
-		if not got then
-			return nil
-		end
-		texts = got
 	end
+	local got = read_words(want)
+	if not got then
+		return nil
+	end
+	texts = got
 	local out: { any } = {}
 	for _, p in picked do
 		local h = p.head
@@ -361,9 +348,11 @@ function M.read(t: any): any?
 			text = text_of(w.text),
 			truncated = truth(h.truncated),
 			live = truth(h.live),
+			cards = if text_of(h.cards) ~= "" then h.cards else nil,
 			edited = truth(h.edited) or p.orphan ~= nil,
 			original = if truth(h.edited) and w.original ~= "" then w.original else nil,
 			pictures = w.pictures,
+			attached = w.attached,
 		}
 		if p.orphan then
 			-- It stands for the reply it amends: another amendment finds it,
@@ -380,11 +369,65 @@ function M.read(t: any): any?
 				m.text, m.edited, m.truncated = cw.text, true, false
 			end
 		end
+		-- The owner's message reads its latest words and nothing says they
+		-- changed (the owner, 2026-12-24); only an amended reply does.
+		if m.from == "owner" then
+			m.edited, m.original = nil, nil
+		end
 		if m.truncated then
 			m.text ..= " …"
 		end
 		if not shown.hidden(m) then
 			table.insert(out, m)
+		end
+	end
+	-- What each of the owner's messages is about: the agent's word when it
+	-- has given one, else the card it was sent about. Unknown (no row: a
+	-- message typed in T3, or a service from before the table) is nil.
+	local ids: { string } = {}
+	local by_id: { [string]: any } = {}
+	for _, m in out do
+		if m.from == "owner" and type(m.message_id) == "string" then
+			table.insert(ids, m.message_id)
+			by_id[m.message_id] = m
+		end
+	end
+	if #ids > 0 and not t.specialist then
+		local ok, rows = query(TOPICS_SQL .. "(" .. table.concat(table.create(#ids, "?"), ",") .. ")", ids)
+		if ok then
+			for _, r in rows do
+				local m = by_id[text_of(r.message_id)]
+				if m then
+					-- Who made the topic what it is: the pad sends a card
+					-- only when the owner chose it (tap or voice), so `sent`
+					-- is the owner's; an agent correction to any other
+					-- topic is the system's (topic_system). Only that is
+					-- marked: a field on every message is memory on every
+					-- one of hundreds (budget_test).
+					if type(r.agent) == "string" then
+						m.topic_id, m.topic_name = r.agent, text_of(r.agent_name)
+						m.topic_system = if r.agent ~= text_of(r.sent) then true else nil
+					else
+						m.topic_id, m.topic_name = text_of(r.sent), text_of(r.sent_name)
+					end
+				end
+			end
+		end
+	end
+	-- What the pad answered itself (acknowledge.luau) is in the conversation
+	-- too, among the thread's messages by position.
+	if t.id ~= "" then
+		local own = acknowledge.messages(t.id)
+		if #own > 0 then
+			for _, m in own do
+				table.insert(out, m)
+			end
+			table.sort(out, function(a: any, b: any)
+				return (tonumber(a.position) or 0) < (tonumber(b.position) or 0)
+			end)
+			while #out > M.SHOWN do
+				table.remove(out, 1)
+			end
 		end
 	end
 	local top: number? = nil

@@ -37,10 +37,13 @@ const modules = {
   ears: source('ears'),
   liveloc: source('liveloc'),
   phrase: source('phrase'),
+  owner: source('owner'),
+  acknowledge: source('acknowledge'),
   nearhome: source('nearhome'),
   nearing: source('nearing'),
   crop: source('crop'),
   car: source('car'),
+  nowplaying: source('nowplaying'),
   system: source('system'),
   clock: source('clock'),
   compose: source('compose'),
@@ -50,6 +53,7 @@ const modules = {
   json: source('json'),
   transcript: source('transcript'),
   facts: source('facts'),
+  park: source('park'),
   voice: source('voice'),
   soundturn: source('soundturn'),
   sounds: source('sounds'),
@@ -57,7 +61,8 @@ const modules = {
   overlay: source('overlay'),
   decide: source('decide'),
   markdown: source('markdown'),
-  links: source('links'),
+  replyimages: source('replyimages'), topicart: source('topicart'),
+  links: source('links'), linkmenu: source('linkmenu'),
   topics,
   state: 'local S = { chat = nil, read_only = false } function S.can() return false end function S.show_toast(text) S.toast = text end return S',
   pairing: 'local P = {} function P.paired() return true end function P.open() end function P.interrupted() end return P',
@@ -435,6 +440,92 @@ assert.deepEqual(seen.reactionPref, [])
 shared.chat.prepare("UPDATE message_reaction SET emoji = '', at = 90 WHERE message_id = 'i1'").run()
 const gone = await boot({ dbs: shared })
 assert.equal(byId(sheet(gone.vm), 'chat.react.mark/i1'), undefined)
+
+// Whose time it is (clock.luau). A reaction of this device's own dated further ahead than its clock or
+// the service can vouch for was made while its clock ran fast, and the service never took it. It is
+// the owner's reaction: it is kept, dated now, and shown, and the service takes it as made now. (Dated
+// the oldest there is, as it once was, it was lost to any reaction the service held.) Nothing is left
+// dated ahead for the service to take hours from now.
+{
+  const dbs = openDbs()
+  dbs.chat.prepare("INSERT INTO message_reaction (message_id, emoji, at, device_id) VALUES ('i1', '😀', 50, 'pippa')").run()
+  dbs.chat.prepare("INSERT INTO emoji_choice (emoji, used_at, device_id) VALUES ('😀', 50, 'pippa')").run()
+  ;(await boot({ dbs })).vm.close?.()
+  const HOUR = 3600_000, t0 = Date.now()
+  dbs.device.prepare("INSERT INTO reaction (message_id, emoji, at) VALUES ('i1', '\u{1F389}', ?)").run(t0 + 2 * HOUR)
+  dbs.device.prepare("INSERT INTO reaction (message_id, emoji, at) VALUES ('i2', '\u{1F44D}', ?)").run(t0 + 2 * HOUR + 1)
+  dbs.device.prepare("INSERT INTO emoji_use (emoji, used_at) VALUES ('\u{1F389}', ?)").run(t0 + 2 * HOUR)
+  const ahead = await boot({ dbs })
+  assert.equal(byId(sheet(ahead.vm), 'chat.react.mark/i1').text, '\u{1F389}', 'the reaction made here is kept and shown')
+  const kept = dbs.device.prepare("SELECT message_id, emoji, at FROM reaction ORDER BY message_id").all().map(r => ({ ...r }))
+  assert.deepEqual(kept.map(r => r.emoji), ['\u{1F389}', '\u{1F44D}'])
+  for (const r of [...kept, ...dbs.device.prepare("SELECT used_at AS at FROM emoji_use").all()]) {
+    // (This fixture's uptime runs a second for every read, so its wall clock is within a few seconds.)
+    assert.ok(r.at >= t0 - 1000 && r.at <= Date.now() + 5000, `dated ${r.at - Date.now()} ms from now`)
+  }
+  assert.ok(kept[0].at < kept[1].at, 'in the order they were made')
+  assert.ok(ahead.events.some((e) => e[0] === 'client.clock' && /dated 3 reaction choices again/.test(e[1])), JSON.stringify(ahead.events))
+  // A later reaction here is later than them.
+  open(ahead.vm, 2)
+  release(ahead.vm, 2)
+  ahead.vm.call('act', 'chat.react.use/1f602')
+  const next = dbs.device.prepare("SELECT emoji, at FROM reaction WHERE message_id = 'i1'").get()
+  assert.equal(next.emoji, '😂')
+  assert.ok(next.at > kept[1].at && next.at <= Date.now() + 5000)
+}
+
+// A pad whose clock is slow: the service's reaction, made on another device a moment ago, is dated ten
+// minutes ahead of this clock. The owner's reaction here is dated one past it, shows, and is the one
+// the service takes; dated by this clock it would be the older, and the mark would go back.
+{
+  const real = Date.now, service = real()
+  Date.now = () => real() - 600_000
+  try {
+    const dbs = openDbs()
+    dbs.chat.prepare("INSERT INTO message_reaction (message_id, emoji, at, device_id) VALUES ('i1', '😀', ?, 'pippa')").run(service - 1000)
+    dbs.chat.prepare("INSERT INTO emoji_choice (emoji, used_at, device_id) VALUES ('😀', ?, 'pippa')").run(service - 1000)
+    const slow = await boot({ dbs })
+    assert.equal(byId(sheet(slow.vm), 'chat.react.mark/i1').text, '😀')
+    open(slow.vm, 2)
+    release(slow.vm, 2)
+    slow.vm.call('act', 'chat.react.use/1f44d')
+    const mine = dbs.device.prepare("SELECT emoji, at FROM reaction WHERE message_id = 'i1'").get()
+    assert.equal(mine.emoji, '\u{1F44D}')
+    assert.ok(mine.at > service - 1000 && mine.at <= service, `the reaction is dated ${mine.at - (service - 1000)} ms past the service's`)
+    assert.equal(byId(sheet(slow.vm), 'chat.react.mark/i1').text, '\u{1F44D}', 'and shows')
+    assert.ok(dbs.device.prepare("SELECT used_at FROM emoji_use WHERE emoji = '\u{1F44D}'").get().used_at > service - 1000, 'the recent list is dated the same way')
+    // A restart before the service has taken it: the row is ahead of this clock, and no stray.
+    const again = await boot({ dbs })
+    assert.equal(byId(sheet(again.vm), 'chat.react.mark/i1').text, '\u{1F44D}')
+    assert.deepEqual({ ...dbs.device.prepare("SELECT emoji, at FROM reaction WHERE message_id = 'i1'").get() }, { ...mine })
+    assert.ok(!again.events.some((e) => e[0] === 'client.clock'), 'nothing was dated again')
+  } finally {
+    Date.now = real
+  }
+}
+
+// A clock put right while the app runs: the reaction made when it was fast does not stop the next.
+{
+  const real = Date.now
+  let offset = 2 * 3600_000
+  Date.now = () => real() + offset
+  try {
+    const h = await boot()
+    open(h.vm, 2)
+    release(h.vm, 2)
+    h.vm.call('act', 'chat.react.use/1f389')
+    assert.ok(h.dbs.device.prepare("SELECT at FROM reaction WHERE message_id = 'i1'").get().at > real() + 3600_000, 'made two hours ahead')
+    offset = 0
+    open(h.vm, 2)
+    release(h.vm, 2)
+    h.vm.call('act', 'chat.react.use/1f44d')
+    const row = h.dbs.device.prepare("SELECT emoji, at FROM reaction WHERE message_id = 'i1'").get()
+    assert.equal(row.emoji, '\u{1F44D}', 'the next reaction is applied')
+    assert.ok(Math.abs(row.at - real()) < 5000, `and dated now: ${row.at - real()} ms`)
+  } finally {
+    Date.now = real
+  }
+}
 
 // A write that changes no row is not logged as applied (a newer reaction is already there),
 // and one that fails tells the owner.

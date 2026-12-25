@@ -44,6 +44,31 @@ public final class RegraftTest {
     return out;
   }
 
+  /**
+   * The scroll-to-bottom button comes and goes inside its slot, which is always in the transcript's
+   * frame: only the slot is built again. Without the slot, a child added to the frame rebuilt the
+   * transcript with it, and a rebuilt transcript goes back to its end under the reader.
+   */
+  @Test
+  public void theScrollToBottomButtonComingAndGoingRebuildsOnlyItsSlot() {
+    Map<String, Object> list = map("type", "scroll", "id", "chatTranscript", "anchor", "bottom",
+        "on_end", true, "to_end_token", 0.0, "children", List.of(map("type", "text", "id", "m1")));
+    Map<String, Object> away = map("type", "zstack", "id", "chat.toend.slot", "frame_align", "bottomTrailing",
+        "children", List.of(map("type", "zstack", "children", List.of(map("type", "button", "id", "chat.toend")))));
+    Map<String, Object> home = map("type", "zstack", "id", "chat.toend.slot", "frame_align", "bottomTrailing",
+        "children", map());
+    Map<String, Object> at = map("type", "vstack", "children",
+        List.of(map("type", "zstack", "children", List.of(list, home))));
+    Map<String, Object> scrolledUp = map("type", "vstack", "children",
+        List.of(map("type", "zstack", "children", List.of(list, away))));
+    PadViews.Regraft plan = PadViews.regraft(at, scrolledUp, Set.of("chatTranscript", "chat.toend.slot"));
+    assertTrue(plan.confined());
+    assertEquals(List.of("chat.toend.slot"), ids(plan));
+    plan = PadViews.regraft(scrolledUp, at, Set.of("chatTranscript", "chat.toend.slot"));
+    assertTrue(plan.confined());
+    assertEquals(List.of("chat.toend.slot"), ids(plan));
+  }
+
   /** The fault itself: a new reading is a new label and new bars, and neither is structure. */
   @Test
   public void aWidgetsNewReadingIsSetInPlace() {

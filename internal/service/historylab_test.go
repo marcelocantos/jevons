@@ -184,7 +184,7 @@ func serveLab(t *testing.T, program, home string) (url string, kill func()) {
 			t.Logf("%s said:\n%s", filepath.Base(program), said)
 		}
 	})
-	timer := time.AfterFunc(20*time.Second, func() { _ = cmd.Process.Kill() })
+	timer := time.AfterFunc(patience, func() { _ = cmd.Process.Kill() })
 	defer timer.Stop()
 	line, err := bufio.NewReader(out).ReadString('\n')
 	addr, ready := strings.CutPrefix(strings.TrimSpace(line), "READY ")

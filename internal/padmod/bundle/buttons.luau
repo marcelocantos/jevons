@@ -20,6 +20,13 @@
 --      words may outgrow.
 --   4. Buttons whose outcomes differ sit side by side, decide.GAP apart
 --      (decide.luau), never stacked tight.
+--   5. A button's words are also its spoken name: "Press <name>" presses it
+--      (a template of voicecmd.luau; the bare name does nothing), so a new
+--      button works by voice with no wiring of its own. M.names reads them; a button may add other ways to say it
+--      with `say` (a string or a list). One that spends, releases, deletes
+--      or approves says so where it is declared (`danger = "spend"`, ...,
+--      or role "destructive"), and M.danger also reads that class from its
+--      words: those are never pressed by voice, only by a tap.
 
 local decide = require("decide")
 
@@ -181,6 +188,100 @@ local function settle_children(n: any)
 	if changed then
 		n.children = out
 	end
+end
+
+-- MARK: Spoken names (rule 5)
+
+-- Words a button's danger is read from, whatever it declared: the first
+-- word of its title or label, or any word of a destructive one.
+local DANGER_WORDS: { [string]: string } = {
+	pay = "spend", buy = "spend", purchase = "spend", spend = "spend", subscribe = "spend", order = "spend", upgrade = "spend",
+	release = "release", ship = "release", publish = "release", deploy = "release", merge = "release", push = "release",
+	delete = "delete", remove = "delete", erase = "delete", forget = "delete", discard = "delete", unpair = "delete",
+	wipe = "delete", destroy = "delete", reset = "delete", trash = "delete",
+	approve = "approve", allow = "approve", grant = "approve", authorise = "approve", authorize = "approve",
+	accept = "approve", confirm = "approve", sign = "approve",
+}
+
+-- Text as words to compare: lower case, punctuation of any script
+-- folded (phrase.luau), apostrophes dropped, "&" said as "and", every
+-- other mark a space. "Voices  ›" is "voices"; "‹" is "".
+local phrase = require("phrase")
+function M.words(text: string): string
+	local flat = phrase.fold(text)
+	flat = string.gsub(flat, "'", "")
+	flat = string.gsub(flat, "&", " and ")
+	flat = string.gsub(flat, "[^%w\128-\255]+", " ")
+	flat = string.gsub(flat, "^ +", "")
+	flat = string.gsub(flat, " +$", "")
+	return flat
+end
+
+-- The class of harm a button does, "spend" | "release" | "delete" |
+-- "approve", or nil. Declared (`danger`, role "destructive") or read from
+-- the first word it says.
+function M.danger(n: any): string?
+	if type(n.danger) == "string" and n.danger ~= "" then
+		return n.danger
+	end
+	for _, text in { n.title, n.label } do
+		if type(text) == "string" then
+			local first = string.match(M.words(text), "^(%S+)")
+			if first and DANGER_WORDS[first] then
+				return DANGER_WORDS[first]
+			end
+		end
+	end
+	if n.role == "destructive" then
+		return "delete"
+	end
+	return nil
+end
+
+-- The class of harm any word of `text` names, or nil: an answer to a
+-- question is as dangerous as the question ("Yes" to "Release v1?").
+function M.danger_in(text: string): string?
+	for w in string.gmatch(M.words(text), "%S+") do
+		if DANGER_WORDS[w] then
+			return DANGER_WORDS[w]
+		end
+	end
+	return nil
+end
+
+-- The words drawn inside a button, when they are in its content.
+function M.drawn(n: any): string?
+	return content_words(n)
+end
+
+-- Every way a tappable is said, as M.words: its title, its label and the
+-- name its label leads with ("HF ticks: waiting for you" is "hf ticks"),
+-- the words drawn inside it, and its own `say`. Blank forms are dropped.
+function M.names(n: any): { string }
+	local out: { string } = {}
+	local function add(text: any)
+		if type(text) ~= "string" then
+			return
+		end
+		local w = M.words(text)
+		if w ~= "" and table.find(out, w) == nil then
+			table.insert(out, w)
+		end
+	end
+	add(n.title)
+	add(n.label)
+	if type(n.label) == "string" then
+		add(string.match(n.label, "^([^:]+):"))
+	end
+	add(content_words(n))
+	if type(n.say) == "string" then
+		add(n.say)
+	elseif type(n.say) == "table" then
+		for _, s in n.say do
+			add(s)
+		end
+	end
+	return out
 end
 
 -- Called on every node of a view, children first (icons.resolve).

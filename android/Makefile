@@ -7,6 +7,7 @@ GRADLE := ./gradlew --no-watch-fs
 JDK_HOME ?= $(shell /usr/libexec/java_home 2>/dev/null)
 HOST_VM := $(abspath ../build/android-host)
 .DEFAULT_GOAL := build
+include ../scripts/sandbox.mk
 include ../scripts/sqlpipe_host.mk
 
 .PHONY: build lab test callback-test
@@ -18,7 +19,7 @@ lab:
 	$(GRADLE) --project-cache-dir .gradle-lab -PlabOrigin="$${LAB_ORIGIN}" :app:assembleDebug
 
 test: host-vm host-replica
-	$(GRADLE) :app:testDebugUnitTest
+	$(SANDBOX) $(GRADLE) :app:testDebugUnitTest
 
 # The pad's own VM (app/src/main/cpp/vm.cpp) built for this Mac, which the
 # JVM tests load (AppletVmTest: hostile applets against loadapplet and
@@ -38,7 +39,7 @@ host-vm:
 # that fail on demand, for ReplicaResetTest.
 .PHONY: host-replica
 host-replica: $(HOST_VM)/libjevons_sqlpipe.dylib
-$(HOST_VM)/libjevons_sqlpipe.dylib: app/src/main/cpp/replica.cpp app/src/test/cpp/replica_faults.cpp ../ios/Jevons/Pad/PadSQL.h $(SQLPIPE_LIB)
+$(HOST_VM)/libjevons_sqlpipe.dylib: app/src/main/cpp/replica.cpp app/src/test/cpp/replica_faults.cpp ../ios/Jevons/Pad/PadSQL.h ../ios/Jevons/Pad/PadSchema.h $(SQLPIPE_LIB)
 	mkdir -p $(HOST_VM)
 	xcrun clang++ -std=c++2b -O1 -shared -fPIC -w $(SQLPIPE_INCLUDES) -I$(JDK_HOME)/include -I$(JDK_HOME)/include/darwin \
 		$(filter %.cpp,$^) $(SQLPIPE_LIB) -o $@
@@ -56,4 +57,4 @@ callback-test:
 		$(HOST_BUILD)/libLuau.Compiler.a $(HOST_BUILD)/libLuau.Ast.a $(HOST_BUILD)/libLuau.Bytecode.a \
 		$(HOST_BUILD)/libLuau.VM.a $(HOST_BUILD)/libLuau.Common.a \
 		-o $(abspath ../build/unpack-callback-test)
-	$(abspath ../build/unpack-callback-test)
+	$(SANDBOX) $(abspath ../build/unpack-callback-test)

@@ -42,6 +42,7 @@ public class SecretGatesTest {
     set(views, "editors", new HashMap<>(Map.of(FIRST, secret, SECOND, other, "chat.draft", draft)));
     set(views, "secretIds", new HashSet<>(Set.of(FIRST, SECOND)));
     set(views, "focusWhenEnabled", focusWhenEnabled);
+    set(views, "declaredSelections", new HashMap<>());
     set(views, "keys", mock(PadViews.KeyCapture.class));
     set(session, "ui", views);
     when(session.moduleMayHave(anyInt())).thenCallRealMethod();

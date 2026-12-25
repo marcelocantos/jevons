@@ -4,7 +4,6 @@
 package service
 
 import (
-	"bytes"
 	"log"
 	"strconv"
 	"strings"
@@ -149,9 +148,9 @@ func labBundles(t *testing.T) *session {
 func TestBundleFactsHaveOneValidatedProjection(t *testing.T) {
 	l := labBundles(t)
 	l.user = &personal{service: &Server{registry: Registry{Root: t.TempDir()}}, dev: Device{ID: "lab"}}
-	var logs bytes.Buffer
+	logs := &syncBuffer{}
 	prev := log.Writer()
-	log.SetOutput(&logs)
+	log.SetOutput(logs)
 	defer log.SetOutput(prev)
 	write := func(id, hash string, at int64) {
 		l.device.write(t, "INSERT OR REPLACE INTO pad_state(pad_id,key,value,at) VALUES(?,'running_bundle',?,?)", id, encoded(RunningBundle{hash, at}), at)

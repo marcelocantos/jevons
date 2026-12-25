@@ -370,6 +370,11 @@ final class LocalWifi {
    * datagrams ready, or {error}. gateway is "" unless it is another host on that subnet.
    */
   void join(Map<String, Object> options, PadSession.Answer answer) {
+    // The system's sheet for the network would come over an approval's screen: not while one is up.
+    if (StepUp.showing()) {
+      answer.error(StepUp.APPROVING);
+      return;
+    }
     leave(false);
     String ssid = s(options, "ssid"), prefix = s(options, "prefix"), pass = s(options, "passphrase");
     if (!moduleNetwork(ssid, prefix)) {

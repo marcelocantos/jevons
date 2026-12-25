@@ -13,37 +13,41 @@ import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 /**
- * Says how this app's earlier processes ended. On every process start it reads the
- * platform's exit records, takes each one since the last reported, and queues it for the daemon as
- * a {@code pad.exit} event; {@link PadSession} sends the queue when it is connected, and a send that
- * fails leaves the queue as it was. Nothing here is shown to the owner.
+ * Says how this app's earlier processes ended. On every process start it reads the platform's
+ * exit records (Android keeps them for us, across crashes and kills) and writes each one into the
+ * device database's {@code pad_log} as a row of source {@code exit}, named by the record's own
+ * identity ({@code pid@time of death}): sqlpipe carries it to the daemon, and reading the same
+ * record again at the next start writes nothing. Nothing is staged on the device outside the
+ * database. Nothing here is shown to the owner.
  *
- * <p>An exit record does not say which build was running, so each process start writes a run
- * (time, version, commit) and an exit is given the latest run that began before it died.
+ * <p>An exit record does not say which build was running, so each process puts its build into the
+ * <em>process-state summary</em> the platform keeps with its record ({@code version commit}), and an
+ * uncaught exception adds its head ({@code version commit | crash Class: message}, at most
+ * {@link #SUMMARY_BYTES} bytes). That is how a crash in the first moments, before the device
+ * database is open to take a log line, still reaches the daemon: at the next start. The build before
+ * this one is the summary of the newest record.
+ *
+ * <p>Earlier builds kept a queue, a cursor and a list of runs in preferences. The first start of this
+ * build moves what they held into {@code pad_log} and deletes the keys once the rows are committed.
  */
 final class ExitReporter {
   private static final String LAST_REPORTED = "exit.lastReported", QUEUE = "exit.queue",
                               RUNS = "exit.runs";
-  private static final int HISTORY = 20, MAX_QUEUE = 50, MAX_RUNS = 30, TRACE_BYTES = 8192,
+  /** The platform keeps 16 per package and the summary at most 128 bytes. */
+  private static final int HISTORY = 20, SUMMARY_BYTES = 128, TRACE_BYTES = 8192,
                            TRACE_LINES = 20, TRACE_CHARS = 2000, TEXT_RUN = 4;
-  private static final long FIRST_RUN_WINDOW_MS = 48L * 60 * 60 * 1000;
+  private static final String CRASH_MARK = " | crash ";
   private static ExitReporter instance;
-  private final SharedPreferences preferences;
+  private final Context context;
+  private final SharedPreferences legacy;
+  private final String identity = BuildConfig.VERSION_NAME + " " + shortCommit(BuildConfig.GIT_COMMIT);
   private Map<String, Object> app = map();
-  private volatile boolean pending;
 
-  private ExitReporter(Context context) {
-    this(context.getSharedPreferences("jevons_preferences", Context.MODE_PRIVATE));
-  }
-
-  /**
-   * What an earlier process queued and did not get to send is pending from the start (review
-   * finding 9): collect() sets it only when it finds new exits, and a start that finds none
-   * would otherwise never send the queue it inherited.
-   */
-  ExitReporter(SharedPreferences preferences) {
-    this.preferences = preferences;
-    pending = !queued().isEmpty();
+  ExitReporter(Context context, SharedPreferences legacy) {
+    this.context = context;
+    this.legacy = legacy;
+    app = map("app_version", BuildConfig.VERSION_NAME, "app_commit", BuildConfig.GIT_COMMIT,
+        "previous_app_version", "", "previous_app_commit", "");
   }
 
   /** Called once per process, from the Application. Returns at once; the reading is off-thread. */
@@ -51,11 +55,15 @@ final class ExitReporter {
     if (instance != null)
       return instance;
     Context app = context.getApplicationContext();
-    ExitReporter reporter = new ExitReporter(app);
+    ExitReporter reporter = new ExitReporter(app,
+        app.getSharedPreferences("jevons_preferences", Context.MODE_PRIVATE));
     instance = reporter;
     // The identity is read synchronously so the first report already carries it.
     reporter.recordRun();
-    new Thread(() -> reporter.collect(app), "exit-reporter").start();
+    new Thread(() -> {
+      reporter.claimRun();
+      reporter.collect();
+    }, "exit-reporter").start();
     return reporter;
   }
 
@@ -68,91 +76,191 @@ final class ExitReporter {
     return new LinkedHashMap<>(app);
   }
 
-  boolean hasPending() {
-    return pending;
-  }
-
-  /** The queue, oldest first: what the next send carries. */
-  synchronized List<Object> queued() {
-    try {
-      return list(decode(preferences.getString(QUEUE, "[]")));
-    } catch (Exception unreadable) {
-      return new ArrayList<>();
-    }
-  }
-
-  /** The first {@code count} queued exits reached the daemon; new ones may have joined since. */
-  synchronized void sent(int count) {
-    List<Object> queue = queued();
-    queue = queue.subList(Math.min(count, queue.size()), queue.size());
-    preferences.edit().putString(QUEUE, json(queue)).apply();
-    pending = !queue.isEmpty();
-  }
-
-  private synchronized void recordRun() {
-    List<Object> runs = runs();
-    Map<String, Object> last = runs.isEmpty() ? map() : obj(runs.get(runs.size() - 1));
-    long now = System.currentTimeMillis();
-    long started = now - (android.os.SystemClock.elapsedRealtime() - android.os.Process.getStartElapsedRealtime());
-    runs.add(map("t", started, "version", BuildConfig.VERSION_NAME, "commit", BuildConfig.GIT_COMMIT));
-    if (runs.size() > MAX_RUNS)
-      runs = new ArrayList<>(runs.subList(runs.size() - MAX_RUNS, runs.size()));
-    preferences.edit().putString(RUNS, json(runs)).apply();
-    app = map("app_version", BuildConfig.VERSION_NAME, "app_commit", BuildConfig.GIT_COMMIT,
-        "previous_app_version", s(last, "version"), "previous_app_commit", s(last, "commit"));
-  }
-
-  private List<Object> runs() {
-    try {
-      return new ArrayList<>(list(decode(preferences.getString(RUNS, "[]"))));
-    } catch (Exception unreadable) {
-      return new ArrayList<>();
-    }
-  }
-
-  private void collect(Context context) {
+  /**
+   * Names this process's build in the summary the platform keeps with its record, and finds the
+   * build before it in the newest record there already is.
+   */
+  private void recordRun() {
+    String before = "";
     try {
       ActivityManager manager = context.getSystemService(ActivityManager.class);
-      List<ApplicationExitInfo> exits =
-          manager.getHistoricalProcessExitReasons(context.getPackageName(), 0, HISTORY);
-      // A first run has no last report: the platform keeps weeks of history, and only the
-      // recent part says anything about the build now installed.
-      long since = preferences.getLong(LAST_REPORTED, System.currentTimeMillis() - FIRST_RUN_WINDOW_MS);
-      List<ApplicationExitInfo> fresh = new ArrayList<>();
+      List<ApplicationExitInfo> newest = manager.getHistoricalProcessExitReasons(context.getPackageName(), 0, 1);
+      if (!newest.isEmpty())
+        before = build(newest.get(0));
+    } catch (RuntimeException unavailable) {
+      // No build before this one is known.
+    }
+    if (before.isEmpty()) {
+      // The first start after an earlier build, which kept a list of its runs instead.
+      List<Object> runs = legacyRuns();
+      if (!runs.isEmpty())
+        before = s(obj(runs.get(runs.size() - 1)), "version") + " " + shortCommit(s(obj(runs.get(runs.size() - 1)), "commit"));
+    }
+    String[] parts = before.trim().split(" ", 2);
+    synchronized (this) {
+      app = map("app_version", BuildConfig.VERSION_NAME, "app_commit", BuildConfig.GIT_COMMIT,
+          "previous_app_version", parts[0], "previous_app_commit", parts.length > 1 ? parts[1] : "");
+    }
+  }
+
+  /** Puts this build's name in the summary the platform keeps with this process's record. */
+  private void claimRun() {
+    try {
+      context.getSystemService(ActivityManager.class)
+          .setProcessStateSummary(identity.getBytes(StandardCharsets.US_ASCII));
+    } catch (RuntimeException unavailable) {
+      // Its record will not name the build.
+    }
+  }
+
+  /**
+   * An uncaught exception is about to end this process: the platform keeps its head with the
+   * record of the death. Called by the logger's handler; never throws.
+   */
+  static void crashed(Throwable problem) {
+    ExitReporter reporter = instance;
+    if (reporter == null)
+      return;
+    try {
+      String head = crashSummary(reporter.identity, problem);
+      reporter.context.getSystemService(ActivityManager.class)
+          .setProcessStateSummary(head.getBytes(StandardCharsets.US_ASCII));
+    } catch (RuntimeException unavailable) {
+      // The line in the log is the other record.
+    }
+  }
+
+  /** {@code identity | crash Class: message}, ASCII and within the platform's 128 bytes. */
+  static String crashSummary(String identity, Throwable problem) {
+    StringBuilder out = new StringBuilder(identity).append(CRASH_MARK)
+        .append(problem == null ? "?" : problem.getClass().getSimpleName())
+        .append(problem == null || problem.getMessage() == null ? "" : ": " + problem.getMessage());
+    StringBuilder ascii = new StringBuilder();
+    for (int i = 0; i < out.length() && ascii.length() < SUMMARY_BYTES; i++) {
+      char c = out.charAt(i);
+      ascii.append(c >= 0x20 && c < 0x7f ? c : '.');
+    }
+    return ascii.toString();
+  }
+
+  /** The build a record's summary names ({@code version commit}), empty when it names none. */
+  static String build(ApplicationExitInfo info) {
+    return buildOf(info.getProcessStateSummary());
+  }
+  static String buildOf(byte[] summary) {
+    if (summary == null)
+      return "";
+    String text = new String(summary, StandardCharsets.US_ASCII);
+    int crash = text.indexOf(CRASH_MARK);
+    return (crash < 0 ? text : text.substring(0, crash)).trim();
+  }
+  /** What an uncaught exception left in a record's summary, empty when none. */
+  static String crashOf(byte[] summary) {
+    if (summary == null)
+      return "";
+    String text = new String(summary, StandardCharsets.US_ASCII);
+    int crash = text.indexOf(CRASH_MARK);
+    return crash < 0 ? "" : text.substring(crash + CRASH_MARK.length());
+  }
+  private static String shortCommit(String commit) {
+    return commit == null ? "" : commit.length() > 7 ? commit.substring(0, 7) : commit;
+  }
+
+  private void collect() {
+    try {
+      ActivityManager manager = context.getSystemService(ActivityManager.class);
+      List<ApplicationExitInfo> exits = new ArrayList<>(
+          manager.getHistoricalProcessExitReasons(context.getPackageName(), 0, HISTORY));
+      exits.sort(Comparator.comparingLong(ApplicationExitInfo::getTimestamp));
+      // Earlier builds reported up to a cursor and queued what they had not sent.
+      long reported = legacy.getLong(LAST_REPORTED, 0);
+      List<Object> runs = legacyRuns();
+      List<PadLog.Row> rows = new ArrayList<>(legacyQueue(legacy));
       for (ApplicationExitInfo info : exits)
-        if (info.getTimestamp() > since)
-          fresh.add(info);
-      if (fresh.isEmpty())
-        return;
-      fresh.sort(Comparator.comparingLong(ApplicationExitInfo::getTimestamp));
-      List<Object> runs = runs();
-      List<Object> added = new ArrayList<>();
-      long newest = since;
-      for (ApplicationExitInfo info : fresh) {
-        added.add(describe(info, runs));
-        newest = Math.max(newest, info.getTimestamp());
-      }
-      synchronized (this) {
-        List<Object> queue = queued();
-        queue.addAll(added);
-        if (queue.size() > MAX_QUEUE)
-          queue = new ArrayList<>(queue.subList(queue.size() - MAX_QUEUE, queue.size()));
-        // One write: an exit is either queued and marked reported, or neither.
-        preferences.edit().putString(QUEUE, json(queue)).putLong(LAST_REPORTED, newest).apply();
-        pending = true;
-      }
+        if (info.getTimestamp() > reported)
+          rows.add(row(describe(info, runs)));
+      write(rows, legacy);
     } catch (RuntimeException problem) {
       HostLog.e("ExitReporter", "exit reasons: " + problem);
     }
   }
 
+  /**
+   * Hands the rows to the logger, and deletes the preferences keys earlier builds used once the
+   * last of them is committed (at once when there are none). Rows already written are skipped by
+   * their identity, so a start that dies in between does it again harmlessly.
+   */
+  static void write(List<PadLog.Row> rows, SharedPreferences legacy) {
+    Runnable done = () -> legacy.edit().remove(QUEUE).remove(LAST_REPORTED).remove(RUNS).apply();
+    if (rows.isEmpty()) {
+      done.run();
+      return;
+    }
+    for (int i = 0; i < rows.size(); i++) {
+      PadLog.Row row = rows.get(i);
+      HostLog.submit(i < rows.size() - 1 ? row : new PadLog.Row(row.source(), row.line(), row.at(), row.key(), done));
+    }
+  }
+
+  /** A described exit as a row whose key is its identity: {@code "id":"pid@time of death"}. */
+  static PadLog.Row row(Map<String, Object> exit) {
+    String id = s(exit, "id");
+    return new PadLog.Row(PadLog.EXIT, json(HostLog.redactValue(exit)),
+        (long) n(exit, "at", System.currentTimeMillis()), "\"id\":" + org.json.JSONObject.quote(id), null);
+  }
+
+  private List<Object> legacyRuns() {
+    try {
+      return list(decode(legacy.getString(RUNS, "[]")));
+    } catch (Exception unreadable) {
+      return new ArrayList<>();
+    }
+  }
+
+  /** What an earlier build had queued and not sent, as rows (written once: they have their ids). */
+  static List<PadLog.Row> legacyQueue(SharedPreferences legacy) {
+    List<PadLog.Row> rows = new ArrayList<>();
+    try {
+      for (Object item : list(decode(legacy.getString(QUEUE, "[]")))) {
+        Map<String, Object> exit = obj(item);
+        if (!s(exit, "id").isEmpty())
+          rows.add(row(withTime(exit)));
+      }
+    } catch (Exception unreadable) {
+      // Nothing worth keeping in a queue that does not parse.
+    }
+    return rows;
+  }
+
+  /** A queued exit's own time of death, from its id (pid@time) when it has no numeric one. */
+  private static Map<String, Object> withTime(Map<String, Object> exit) {
+    Map<String, Object> out = new LinkedHashMap<>(exit);
+    String id = s(exit, "id");
+    int at = id.indexOf('@');
+    if (at >= 0)
+      try {
+        out.put("at", Long.parseLong(id.substring(at + 1)));
+      } catch (NumberFormatException odd) {
+        // The row is written at the time it is found.
+      }
+    return out;
+  }
+
   private static Map<String, Object> describe(ApplicationExitInfo info, List<Object> runs) {
     int reason = info.getReason();
     long at = info.getTimestamp();
-    Map<String, Object> run = map();
-    for (Object candidate : runs)
-      if (num(obj(candidate).get("t"), Long.MAX_VALUE) <= at)
-        run = obj(candidate);
+    String build = build(info);
+    String[] parts = build.split(" ", 2);
+    String version = parts[0], commit = parts.length > 1 ? parts[1] : "";
+    if (build.isEmpty()) {
+      // An earlier build's process: the run list it kept names the build.
+      Map<String, Object> run = map();
+      for (Object candidate : runs)
+        if (num(obj(candidate).get("t"), Long.MAX_VALUE) <= at)
+          run = obj(candidate);
+      version = s(run, "version");
+      commit = s(run, "commit");
+    }
     String trace = "";
     if (reason == ApplicationExitInfo.REASON_CRASH || reason == ApplicationExitInfo.REASON_CRASH_NATIVE
         || reason == ApplicationExitInfo.REASON_ANR) {
@@ -163,11 +271,14 @@ final class ExitReporter {
         trace = "(trace unreadable: " + unreadable + ")";
       }
     }
-    return map("id", info.getPid() + "@" + at, "reason", reasonName(reason),
+    return map("id", info.getPid() + "@" + at, "at", at, "reason", reasonName(reason),
         "timestamp", formatTime(at), "description", HostLog.redact(str(info.getDescription())),
         "importance", importanceName(info.getImportance()), "status", info.getStatus(),
         "pss_kb", info.getPss(), "rss_kb", info.getRss(), "process", str(info.getProcessName()),
-        "app_version", s(run, "version"), "app_commit", s(run, "commit"),
+        "app_version", version, "app_commit", commit,
+        // What an uncaught exception left in the record: the only account of a crash that came
+        // before the device database was open.
+        "crash", HostLog.redact(crashOf(info.getProcessStateSummary())),
         // Crash and ANR text can quote a URL or a token: the logger's one pass.
         "trace", HostLog.redact(trace));
   }

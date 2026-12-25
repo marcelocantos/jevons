@@ -215,6 +215,12 @@ func NewClient(args *ClientArgs) *Client {
 // CallTool calls a tool and decodes its JSON result into out (which may
 // be nil). Every failure is an *Error.
 func (c *Client) CallTool(ctx context.Context, tool string, args map[string]any, out any) error {
+	return c.CallToolChecked(ctx, tool, args, out, nil)
+}
+
+// CallToolChecked authorizes a remote command after session setup and
+// before each invocation, including a reconnect after a missing session.
+func (c *Client) CallToolChecked(ctx context.Context, tool string, args map[string]any, out any, allowed func() bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.cred.Expired(c.now()) {
@@ -227,6 +233,9 @@ func (c *Client) CallTool(ctx context.Context, tool string, args map[string]any,
 			return err
 		}
 	}
+	if allowed != nil && !allowed() {
+		return ErrThreadUnavailable
+	}
 	resp, err := c.toolsCall(ctx, tool, args)
 	if err != nil {
 		return err
@@ -235,6 +244,9 @@ func (c *Client) CallTool(ctx context.Context, tool string, args map[string]any,
 		c.session = ""
 		if err := c.openSession(ctx); err != nil {
 			return err
+		}
+		if allowed != nil && !allowed() {
+			return ErrThreadUnavailable
 		}
 		if resp, err = c.toolsCall(ctx, tool, args); err != nil {
 			return err

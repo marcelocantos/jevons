@@ -63,6 +63,7 @@ DATABASES = (
     ("applets.db", "internal/service/sync.go", "appletDDL"),
     ("recognition.db", "internal/service/recognition_learning.go", "learnedDDL"),
     ("owner.db", "internal/service/ownerwords.go", "ownerDDL"),
+    ("presence.db", "internal/service/sync.go", "presenceDDL"),
 )
 # sqlite's own tables, and those sqlpipe and sqlift keep, which no migration looks at.
 SERVICE_LABEL = "com.canticode.jevons-standalone"

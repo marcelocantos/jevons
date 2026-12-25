@@ -116,7 +116,7 @@ func TestLocationSignal(t *testing.T) {
 			take(l)
 			select {
 			case <-done:
-			case <-time.After(3 * time.Second):
+			case <-time.After(patience):
 				t.Fatal("no result")
 			}
 			for _, session := range []*session{l, open()} {

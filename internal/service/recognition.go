@@ -74,6 +74,21 @@ type Replacement struct {
 	// Vocabulary false keeps Written out of the terms the recogniser is
 	// told: a plural of a term, say.
 	Vocabulary *bool `json:"vocabulary,omitempty"`
+	// When limits the correction to a context, for a word that is also a
+	// word in its own right (Astro, the web framework, for Astra, a model).
+	// With no When the correction applies wherever the heard words stand.
+	// With one, it applies where any clause holds (voice.luau, in_context).
+	When []ReplacementContext `json:"when,omitempty"`
+}
+
+// A ReplacementContext is one way a correction's context can hold: the
+// word before the heard words is one of After, the word after them is one
+// of Before, or both when both are given. Items are whole words, case
+// ignored; "#" in one is a number, so "#.#" is a version like 6.3. A clause
+// naming neither side never holds.
+type ReplacementContext struct {
+	After  []string `json:"after,omitempty"`
+	Before []string `json:"before,omitempty"`
 }
 
 // recognitionLists are the glossary's terms and the corrections, read again
@@ -209,13 +224,14 @@ func termsOf(glossary []string, replacements []Replacement) []string {
 // and the cached brief, including while a conversation read holds l.mu.
 func (s *Server) briefFor(l *session) voice.Brief {
 	var base *voice.Brief
+	names := s.nicknameTerms.Load()
 	var terms *[]string
 	if s.learning != nil {
 		terms = s.learning.terms.Load()
 	}
 	if l != nil {
 		base = l.brief.Load()
-		if start := l.recognitionStart.Load(); start != nil && start.base == base && start.terms == terms {
+		if start := l.recognitionStart.Load(); start != nil && start.base == base && start.terms == terms && start.names == names {
 			return start.brief
 		}
 	}
@@ -228,9 +244,12 @@ func (s *Server) briefFor(l *session) voice.Brief {
 	if terms != nil {
 		brief.LearnedTerms = *terms
 	}
+	if names != nil && len(*names) > 0 {
+		brief.LearnedTerms = slices.Concat(*names, brief.LearnedTerms)
+	}
 	if l != nil && base != nil {
 		brief = brief.PrepareSoniox()
-		l.recognitionStart.Store(&recognitionStart{base, terms, brief})
+		l.recognitionStart.Store(&recognitionStart{base, terms, names, brief})
 	}
 	return brief
 }
@@ -238,6 +257,7 @@ func (s *Server) briefFor(l *session) voice.Brief {
 type recognitionStart struct {
 	base  *voice.Brief
 	terms *[]string
+	names *[]string
 	brief voice.Brief
 }
 

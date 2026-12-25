@@ -20,6 +20,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+import sandbox
 import schema_rollback as rollback
 
 OLDER = "CREATE TABLE message (pk INTEGER PRIMARY KEY, text TEXT);"
@@ -27,6 +28,11 @@ NEWER = "CREATE TABLE message (pk INTEGER PRIMARY KEY, text TEXT, seen INTEGER);
         "CREATE TABLE secret_card (pk INTEGER PRIMARY KEY, label TEXT);"
 SYNC = "package service\n\n//go:embed chat.sql\nvar chatDDL string\n"
 META = "CREATE TABLE _sqlpipe_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"  # as sqlpipe makes it
+
+
+def setUpModule():
+    # The tool rewrites, replaces and removes a home's databases.
+    sandbox.require()
 
 
 class SchemaRollbackTest(unittest.TestCase):
@@ -411,7 +417,7 @@ class ReadsTheBuildsOwnDDLTest(unittest.TestCase):
             db = sqlite3.connect(":memory:")
             self.addCleanup(db.close)
             text = rollback.ddl(read, source, name)
-            if pattern == "owner.db":
+            if pattern in ("owner.db", "presence.db"):
                 self.assertIsNone(text, "that build has no such database, so a rollback leaves it alone")
                 continue
             db.executescript(text)

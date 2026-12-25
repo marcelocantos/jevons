@@ -31,6 +31,8 @@ final class Speaker extends UtteranceProgressListener implements TextToSpeech.On
   int utterances;
   /** host.voices calls waiting for the engine to start. */
   final List<PadSession.Answer> listing = new ArrayList<>();
+  /** The current utterance's lead-in (LeadIn), while it runs. */
+  android.media.AudioTrack lead;
   /** The voice the current utterance uses, which its answer carries. */
   Map<String, Object> using = Collections.emptyMap();
   /** Voice quality tiers as a module reads them, from the engine's 100 to 500 scale. */
@@ -159,13 +161,26 @@ final class Speaker extends UtteranceProgressListener implements TextToSpeech.On
     }
     // The engine can outlive the hands-free session in either direction.
     // Like AudioHost, let navigation prompts lower ordinary media.
-    engine.setAudioAttributes(new AudioAttributes.Builder()
+    AudioAttributes attributes = new AudioAttributes.Builder()
         .setUsage(session.backgroundAudio() ? AudioAttributes.USAGE_VOICE_COMMUNICATION : AudioAttributes.USAGE_MEDIA)
-        .setContentType(AudioAttributes.CONTENT_TYPE_UNKNOWN).build());
+        .setContentType(AudioAttributes.CONTENT_TYPE_UNKNOWN).build();
+    engine.setAudioAttributes(attributes);
     engine.setSpeechRate(rate(n(options, "rate", NORMAL_RATE)));
     String text = bounded(s(options, "text").trim(), TextToSpeech.getMaxSpeechInputLength());
-    if (engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, speaking) != TextToSpeech.SUCCESS)
-      finish(speaking, map("error", "the text could not be spoken"));
+    String id = speaking;
+    Runnable say = () -> {
+      if (!id.equals(speaking) || engine == null)
+        return;
+      if (engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, id) != TextToSpeech.SUCCESS)
+        finish(id, map("error", "the text could not be spoken"));
+    };
+    // A lead-in (LeadIn) runs first on the voice's own stream; the words start once it has.
+    // (The engine's own silent utterance writes no audio, so it would not wake the output.)
+    long leadMs = LeadIn.millis(n(options, "lead", 0));
+    if (leadMs > 0 && (lead = LeadIn.start(attributes, leadMs)) != null)
+      session.main.postDelayed(say, leadMs);
+    else
+      say.run();
   }
   /** What a speak answers when the engine has no voice installed for its language. */
   static final String NO_LOCAL_VOICE = "no voice for this language is installed on this device";
@@ -246,6 +261,8 @@ final class Speaker extends UtteranceProgressListener implements TextToSpeech.On
       return;
     PadSession.Answer reply = answer;
     speaking = null;
+    LeadIn.release(lead);
+    lead = null;
     session.busyState.speaking(false);
     options = null;
     answer = null;
@@ -260,8 +277,10 @@ final class Speaker extends UtteranceProgressListener implements TextToSpeech.On
   @Override
   public void onStart(String id) {
     session.main.post(() -> {
-      if (id.equals(speaking))
-        session.busyState.speaking(true);
+      if (!id.equals(speaking))
+        return;
+      session.busyState.speaking(true);
+      session.playbackStarted(s(options, "playback"));
     });
   }
   // Count synthesised audio on a muted lab emulator. No speech is saved.

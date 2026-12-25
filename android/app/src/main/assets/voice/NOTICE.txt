@@ -21,3 +21,9 @@ Licence: Apache License, Version 2.0, https://www.apache.org/licenses/LICENSE-2.
 Run by LiteRT (Google, Apache License 2.0), com.google.ai.edge.litert:litert.
 Nothing here is trained on, or contains, the owner's voice: the check fitted to
 the owner's takes is a few hundred numbers kept as a fact of the device.
+
+"Hey Jevons" sound network (PhraseEar.java)
+
+  hey_jevons.bin is not in this repository: the licences of two of the things it was
+  fitted on are not settled. Without it the app sends every voice to the recogniser.
+  scripts/wake_model/ is the recipe to fit one.

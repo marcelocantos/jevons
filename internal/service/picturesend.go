@@ -299,14 +299,12 @@ func (s *Server) sharePictures() {
 	if s == nil || s.pictures == nil {
 		return
 	}
-	for _, l := range s.openSessions() {
-		l.mu.Lock()
+	for l := range s.eachOpenSession() { // l.mu held, session open
 		if l.chat != nil && !l.closed {
 			if err := s.pictures.apply(l.chat.db); err != nil {
 				log.Printf("pictures: %v", err)
 			}
 		}
-		l.mu.Unlock()
 	}
 }
 
@@ -606,7 +604,7 @@ func (l *session) sendPictures(a action) (int, any, error) {
 	if about != "" && cardName(aboutName) == "" {
 		aboutName = l.topicName(about)
 	}
-	text := padMessage(marker, p.dev.Name, about, aboutName, b.Text)
+	text := padMessageWith(marker, p.dev.Name, about, aboutName, b.Text, messageRef(p.dev.ID, b.Key), s.drawingTags(b.Key, about))
 	dir := l.pictureDir
 	var found string
 	var callErr error

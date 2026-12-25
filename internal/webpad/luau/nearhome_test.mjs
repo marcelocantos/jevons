@@ -12,6 +12,8 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { createVM } from '../app/vm.js'
 import { deviceFacts } from './replica.mjs'
+import { follower } from './wallclock.mjs'
+const follow = follower()
 
 const dir = new URL('../../padmod/bundle/', import.meta.url)
 const modules = {}
@@ -47,7 +49,7 @@ async function pad({ phone = true, device = deviceFacts(), chat = new DatabaseSy
   const api = {
     ...device.host,
     chat_query: (sql, args) => chat.prepare(sql).all(...(Array.isArray(args) ? args : [])).map((r) => ({ ...r })),
-    after: () => 1, cancel: () => {}, now: () => p.t, invalidate: () => {},
+    after: () => 1, cancel: () => {}, now: () => follow(p.t), invalidate: () => {},
     region_watch: () => 'off', fix_burst: () => '',
   }
   if (phone) {

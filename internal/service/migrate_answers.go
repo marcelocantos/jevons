@@ -104,7 +104,7 @@ func MigrateAnswers(source string, history io.Reader) ([]MigrationResult, error)
 			for _, q := range set.questions {
 				proofs[key] = q
 			}
-		} else if q, ok := set.resolve(key.Token, "", c.Option, c.Body, false); ok {
+		} else if q, ok := set.resolve(key.Token, "", c.Option, c.Body); ok {
 			proofs[key] = q
 		}
 	}

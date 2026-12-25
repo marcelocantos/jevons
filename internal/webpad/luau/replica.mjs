@@ -8,19 +8,36 @@
 // writes what the service would: the `thread` row, a `message` row for each
 // message, and the one-row page a bundle before those tables reads.
 
+import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { declaredNames, under } from './policy.mjs'
+
+// The Mac's clock for a voice setting a test gives no time for: ten days ahead of any pad's.
+const MAC_NOW = Date.now() + 10 * 86400_000
+
+const chatSchema = readFileSync(new URL('../../service/chat.sql', import.meta.url), 'utf8')
 
 // The service's side of it (internal/service/messages.go): the thread's row
 // and one row per message, by its item id, changed only where it differs,
 // with the number that only goes up. A page that says no thread is named
-// (configured: false), one that is not a page at all (a string), and
-// {old: true} are a service from before these tables: only the one JSON row.
-export function conversationReplica(page, { old = false, db = new DatabaseSync(':memory:') } = {}) {
-  db.exec('CREATE TABLE IF NOT EXISTS conversation(pk INTEGER PRIMARY KEY, value TEXT)')
+// (configured: false), or one that is not a page at all (a string).
+export function conversationReplica(page, { db = new DatabaseSync(':memory:') } = {}) {
   // Where the owner's messages landed (internal/service/forward.go).
   db.exec(`CREATE TABLE IF NOT EXISTS landing (pk INTEGER PRIMARY KEY, owner_message TEXT NOT NULL UNIQUE, t3_message_id TEXT NOT NULL DEFAULT '',
     landed_at INTEGER NOT NULL DEFAULT 0, refused TEXT NOT NULL DEFAULT '', trying_since INTEGER NOT NULL DEFAULT 0, problem TEXT NOT NULL DEFAULT '')`)
+  // What the pad answered itself, as the service shares it (internal/service/commandnotes.go).
+  db.exec(chatSchema.match(/CREATE TABLE command_note \([^;]+;/)[0].replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS'))
+  // The drafts the owner parked, as the service shares them (internal/service/parkeddrafts.go).
+  db.exec(chatSchema.match(/CREATE TABLE parked_draft \([^;]+;/)[0].replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS'))
+  // What the Mac can do for voice, and its answers to the pad's wishes for a reply's spoken form
+  // (internal/service/voicefacts.go).
+  db.exec(chatSchema.match(/CREATE TABLE capability \([^;]+;/)[0].replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS'))
+  db.exec(chatSchema.match(/CREATE TABLE speech_outcome \([^;]+;/)[0].replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS'))
+  // The pictures the messages name (internal/service/replyimages.go).
+  db.exec(chatSchema.match(/CREATE TABLE reply_image \([^;]+;/)[0].replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS'))
+  // The Mac's answers to the pad's Open on Mac for a web address (internal/service/browse.go).
+  db.exec(chatSchema.match(/CREATE TABLE browse_open \([^;]+;/)[0].replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS'))
+  db.exec(chatSchema.match(/CREATE TABLE open_on_mac \([^;]+;/)[0].replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS'))
   let rows = false
   const declare = () => {
     if (rows) return
@@ -29,7 +46,7 @@ export function conversationReplica(page, { old = false, db = new DatabaseSync('
       running INTEGER NOT NULL DEFAULT 0, editable INTEGER NOT NULL DEFAULT 0, idle_since INTEGER NOT NULL DEFAULT 0, messages_rev INTEGER NOT NULL DEFAULT 0)`)
     db.exec(`CREATE TABLE IF NOT EXISTS message (pk INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, item_id TEXT NOT NULL, position INTEGER NOT NULL, message_id TEXT NOT NULL DEFAULT '',
       sender TEXT NOT NULL, at TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', text TEXT, truncated INTEGER NOT NULL DEFAULT 0, live INTEGER NOT NULL DEFAULT 0,
-      edited INTEGER NOT NULL DEFAULT 0, original TEXT NOT NULL DEFAULT '', revises TEXT NOT NULL DEFAULT '', pictures TEXT NOT NULL DEFAULT '', rev INTEGER NOT NULL DEFAULT 0,
+      edited INTEGER NOT NULL DEFAULT 0, original TEXT NOT NULL DEFAULT '', revises TEXT NOT NULL DEFAULT '', pictures TEXT NOT NULL DEFAULT '', rev INTEGER NOT NULL DEFAULT 0, cards TEXT NOT NULL DEFAULT '', images TEXT NOT NULL DEFAULT '',
       UNIQUE (thread_id, item_id))`)
     db.exec('CREATE TABLE IF NOT EXISTS voice_settings (pk INTEGER PRIMARY KEY CHECK (pk = 1), value TEXT NOT NULL)')
   }
@@ -37,7 +54,7 @@ export function conversationReplica(page, { old = false, db = new DatabaseSync('
   let wrote = new Map()
   let wroteThread
   const facts = (p) => {
-    if (old || typeof p !== 'object' || p === null || p.configured !== true || typeof p.thread_id !== 'string') {
+    if (typeof p !== 'object' || p === null || p.configured !== true || typeof p.thread_id !== 'string') {
       // That service has none of these tables.
       if (rows) {
         db.exec('DROP TABLE thread; DROP TABLE message; DROP TABLE voice_settings')
@@ -62,14 +79,14 @@ export function conversationReplica(page, { old = false, db = new DatabaseSync('
       if (wrote.get(m.id) === enc) continue
       if (!changed) { changed = true; rev++ }
       wrote.set(m.id, enc)
-      db.prepare(`INSERT INTO message (thread_id, item_id, position, message_id, sender, at, run_id, text, truncated, live, edited, original, revises, pictures, rev)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      db.prepare(`INSERT INTO message (thread_id, item_id, position, message_id, sender, at, run_id, text, truncated, live, edited, original, revises, pictures, rev, cards, images)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(thread_id, item_id) DO UPDATE SET position = excluded.position, message_id = excluded.message_id, sender = excluded.sender, at = excluded.at,
           run_id = excluded.run_id, text = excluded.text, truncated = excluded.truncated, live = excluded.live, edited = excluded.edited, original = excluded.original,
-          revises = excluded.revises, pictures = excluded.pictures, rev = excluded.rev`)
+          revises = excluded.revises, pictures = excluded.pictures, rev = excluded.rev, cards = excluded.cards, images = excluded.images`)
         .run(p.thread_id, m.id, Number(m.position ?? 0), m.message_id ?? '', String(m.from ?? 'other'), m.at ?? '', m.run ?? '',
           typeof m.text === 'string' ? m.text : null, m.truncated ? 1 : 0, m.live ? 1 : 0, m.edited ? 1 : 0, m.original ?? '', m.edits ?? m.revises ?? '',
-          Array.isArray(m.pictures) ? m.pictures.join('\n') : '', rev)
+          Array.isArray(m.pictures) ? m.pictures.join('\n') : '', rev, m.cards ?? '', Array.isArray(m.images) ? m.images.join('\n') : '')
     }
     for (const id of [...wrote.keys()]) {
       if (now.has(id)) continue
@@ -82,12 +99,18 @@ export function conversationReplica(page, { old = false, db = new DatabaseSync('
         editable = excluded.editable, idle_since = excluded.idle_since, messages_rev = excluded.messages_rev`)
       .run(p.thread_id, p.title ?? '', p.active_run ?? '', p.running ? 1 : 0, p.edits ? 1 : 0, Number(p.idle_since ?? 0), rev)
     if (p.voice !== undefined) {
-      db.prepare('INSERT INTO voice_settings (pk, value) VALUES (1, ?) ON CONFLICT(pk) DO UPDATE SET value = excluded.value').run(JSON.stringify(p.voice))
+      // The service says when each value was chosen (remembered.go). A page that does not say is a
+      // choice made on the Mac just now, later than anything the pad chose in the test.
+      let voice = p.voice
+      if (voice && typeof voice === 'object' && voice.at === undefined) {
+        const at = {}
+        for (const k of Object.keys(voice)) if (k !== 'rev') at[k] = MAC_NOW + Number(voice.rev ?? 0)
+        voice = { ...voice, at }
+      }
+      db.prepare('INSERT INTO voice_settings (pk, value) VALUES (1, ?) ON CONFLICT(pk) DO UPDATE SET value = excluded.value').run(JSON.stringify(voice))
     }
   }
   const set = (p) => {
-    db.prepare('INSERT INTO conversation(pk,value) VALUES(1,?) ON CONFLICT(pk) DO UPDATE SET value=excluded.value')
-      .run(typeof p === 'string' ? p : JSON.stringify(p))
     facts(p)
   }
   if (page !== undefined) set(page)
@@ -100,7 +123,7 @@ export function conversationReplica(page, { old = false, db = new DatabaseSync('
   }
   const refuse = (pk, id, why) => db.prepare('INSERT INTO landing (pk, owner_message, refused) VALUES (?, ?, ?) ON CONFLICT(pk) DO UPDATE SET refused = excluded.refused').run(pk, id, why)
   const trouble = (pk, id, why) => db.prepare('INSERT INTO landing (pk, owner_message, trying_since, problem) VALUES (?, ?, 1, ?) ON CONFLICT(pk) DO UPDATE SET problem = excluded.problem').run(pk, id, why)
-  return { db, set, query, land, refuse, trouble, owns: (sql) => /conversation|landing|\bthread\b|\bmessage\b|voice_settings/.test(sql) }
+  return { db, set, query, land, refuse, trouble, owns: (sql) => /conversation|landing|\bthread\b|\bmessage\b|voice_settings|\bcommand_note\b|\bparked_draft\b|\bcapability\b|\bspeech_outcome\b|\breply_image\b|\bbrowse_open\b|\bopen_on_mac\b/.test(sql) }
 }
 
 // The device's own database (facts.luau), with the service's landings beside
@@ -111,8 +134,12 @@ export function conversationReplica(page, { old = false, db = new DatabaseSync('
 // now gives the time a landing is stamped with, in milliseconds: a test that
 // sets the pad's clock passes the same one, so the two agree however long
 // the test takes to run.
+// The replica lives as long as the device: a pad started again on the same
+// device (opts.device) sees where its messages landed, as a real one does.
+const replicas = new WeakMap()
 export function deviceFacts(onMessage, db = new DatabaseSync(':memory:'), { now = () => Date.now() } = {}) {
-  const replica = conversationReplica()
+  const replica = replicas.get(db) ?? conversationReplica()
+  replicas.set(db, replica)
   const query = (sql, args) => db.prepare(sql).all(...(Array.isArray(args) ? args : [])).map((r) => ({ ...r }))
   let seen = db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'owner_message'").get()
     ? db.prepare('SELECT COALESCE(MAX(pk), 0) AS pk FROM owner_message').get().pk : 0

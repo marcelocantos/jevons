@@ -18,17 +18,63 @@ public final class MainActivity extends Activity {
   static final String WINDOW_ENV = "JEVONS_WINDOW_DP";
   PadSession session;
   PadViews views;
+  // Two windows can overlap. A foreground self-update reopens the app (ApkUpdate.replaced) while
+  // Android's own package-update screen opens it again, clearing the task: the first window is
+  // stopped and destroyed after the second has started. Only the window holding the session
+  // (session.ui is its views) may stop it, background it or take its views away; a superseded
+  // window's late stop once left the window in front drawing nothing new and the microphone
+  // refused until the owner swiped the app away (2026-12-24). A window in front that finds it
+  // has lost the session takes it back.
+  private boolean resumed;
+  private boolean holds() {
+    return session.ui == views;
+  }
+  private void superseded(String what) {
+    HostLog.i("MainActivity", "a newer window holds the session: this one's " + what + " is its own");
+  }
+  /** The window the owner is using holds the session; returns whether it had to take it. */
+  private boolean reclaim(String why) {
+    if (holds() || isFinishing() || isDestroyed())
+      return false;
+    HostLog.w("MainActivity", "the window in front had lost the session (" + why + "): it takes it back");
+    session.attach(views);
+    session.attachActivity(this);
+    session.start();
+    if (session.shown < PadSession.SHOWN_STARTED) {
+      session.shown = PadSession.SHOWN_STARTED;
+      session.surface.lifecycle("started");
+    }
+    if (resumed) {
+      session.lifecycle(PadSession.ACTIVE);
+      if (session.shown < PadSession.SHOWN_RESUMED) {
+        session.shown = PadSession.SHOWN_RESUMED;
+        session.surface.lifecycle("resumed");
+      }
+    }
+    views.reconcile();
+    return true;
+  }
+  // An activity Android destroys for a change of configuration (rotation, fold, window size,
+  // light or dark, font size) is the host rebuilding its window, not the owner leaving and
+  // returning: the module is told nothing of it but the new size. The old activity says no
+  // pause or stop (isChangingConfigurations), the next finds the session as far along as it
+  // was left (PadSession.shown) and says no start or resume, and the session, with any
+  // microphone it has open, is never stopped in between.
   @Override
   public void onCreate(Bundle saved) {
     super.onCreate(saved);
     // The bars, the window's padding and the keyboard are SystemUi's (session.attachActivity):
     // the module says how the window is to be, and it is padded as before until it does.
     Object retained = getLastNonConfigurationInstance();
-    session = retained instanceof PadSession ? (PadSession) retained : ((JevonsApp) getApplication()).acquire();
+    boolean tookOver = retained instanceof PadSession;
+    session = tookOver ? (PadSession) retained : ((JevonsApp) getApplication()).acquire();
+    if (tookOver)
+      HostLog.i("MainActivity", "configuration changed: the window is rebuilt, the session goes on ("
+          + (session.shown == PadSession.SHOWN_RESUMED ? "in front" : "not in front") + ")");
     views = new PadViews(this, session);
     session.attach(views);
     session.attachActivity(this);
-    acceptLaunch(getIntent(), saved == null && !(retained instanceof PadSession));
+    acceptLaunch(getIntent(), saved == null && !tookOver);
   }
   @Override
   public Object onRetainNonConfigurationInstance() {
@@ -37,28 +83,63 @@ public final class MainActivity extends Activity {
   @Override
   protected void onStart() {
     super.onStart();
+    reclaim("start");
     SecretShots.SHARED.visible(true);
     session.start();
-    session.surface.lifecycle("started");
+    if (session.shown < PadSession.SHOWN_STARTED) {
+      session.shown = PadSession.SHOWN_STARTED;
+      session.surface.lifecycle("started");
+    }
   }
   @Override
   protected void onResume() {
     super.onResume();
+    resumed = true;
+    reclaim("resume");
     session.lifecycle(PadSession.ACTIVE);
-    session.surface.lifecycle("resumed");
+    if (session.shown < PadSession.SHOWN_RESUMED) {
+      session.shown = PadSession.SHOWN_RESUMED;
+      session.surface.lifecycle("resumed");
+    }
     // Whatever the platform took away while the activity was out of sight comes back.
     views.reconcile();
   }
   @Override
   protected void onPause() {
+    resumed = false;
+    if (!holds()) {
+      superseded("pause");
+      super.onPause();
+      return;
+    }
     session.keys.release(session.now());
-    session.lifecycle(PadSession.INACTIVE);
-    session.surface.lifecycle("paused");
+    if (isChangingConfigurations()) {
+      // The window is being rebuilt, not left. What it says of its fields from here on is
+      // its own taking apart, not the owner's.
+      views.handingOver();
+    } else {
+      session.lifecycle(PadSession.INACTIVE);
+      session.shown = PadSession.SHOWN_STARTED;
+      session.surface.lifecycle("paused");
+    }
     super.onPause();
   }
   @Override
   protected void onStop() {
+    if (isChangingConfigurations()) {
+      super.onStop();
+      return;
+    }
+    if (!holds()) {
+      superseded("stop");
+      super.onStop();
+      return;
+    }
+    // The app is no longer what the owner sees: an approval that was up is cancelled, its
+    // screen and any prompt over it. Nothing is asked of a fingerprint from behind.
+    StepUp.dismiss();
     session.lifecycle(PadSession.BACKGROUND);
+    session.shown = PadSession.SHOWN_STOPPED;
     session.surface.lifecycle("stopped");
     session.stop();
     SecretShots.SHARED.visible(false);
@@ -76,10 +157,21 @@ public final class MainActivity extends Activity {
   }
   @Override
   protected void onDestroy() {
+    // The window is going, for a rotation or a fold as for an end: an approval's screen is in
+    // it, so the approval is cancelled now, while its window can still be taken down, and so
+    // is the key's window. Neither is left to leak or to be closed after it has gone.
+    StepUp.dismiss();
+    StepUpConfirm.hideKey();
+    views.closeMenu();
     session.detachActivity(this);
-    session.ui = null;
-    if (isChangingConfigurations())
+    if (holds())
+      session.ui = null;
+    else
+      superseded("end");
+    if (isChangingConfigurations()) {
+      views.handingOver();
       views.keepState();
+    }
     views.dismiss();
     // A configuration change hands the session to the next activity (onRetain...). An
     // activity the owner swiped away, or the system ended, leaves it running behind with no
@@ -99,7 +191,8 @@ public final class MainActivity extends Activity {
   @Override
   protected void onUserLeaveHint() {
     super.onUserLeaveHint();
-    session.surface.lifecycle("user_leave_hint");
+    if (holds())
+      session.surface.lifecycle("user_leave_hint");
   }
   private void acceptLaunch(Intent intent, boolean cold) {
     // A pairing code is taken off the intent before anything else sees it, so it never
@@ -192,7 +285,8 @@ public final class MainActivity extends Activity {
               .toString());
     } else if (intent.hasExtra(CARS_ENV)) {
       // The owner's cars, from the owner's Mac as a pairing code comes. They go to the module,
-      // which keeps them in the Keystore; each is blanked from every log line from here on.
+      // which keeps them in the device's facts as hashes, never as addresses; each is blanked
+      // from every log line from here on.
       // Any app could send the extra: the worst a forged list does is car mode beside a
       // device of the sender's choosing while charging wirelessly, which shows and sends
       // nothing the app would not otherwise.
@@ -223,6 +317,8 @@ public final class MainActivity extends Activity {
   public boolean dispatchTouchEvent(MotionEvent event) {
     // Observed, never consumed. The chat sheet is a separate window and
     // watches its own touches; this covers whatever is not in that window.
+    if (event.getActionMasked() == MotionEvent.ACTION_DOWN)
+      reclaim("touch");
     if (session.blockTouch()) return true;
     session.surface.observePointer(event,
         getWindow() == null ? null : getWindow().getDecorView());
@@ -231,6 +327,10 @@ public final class MainActivity extends Activity {
   @Override
   public void onWindowFocusChanged(boolean focused) {
     super.onWindowFocusChanged(focused);
+    if (focused)
+      reclaim("focus");
+    else if (!holds())
+      return;
     session.surface.lifecycle(focused ? "focus_gained" : "focus_lost");
     if (focused)
       session.retryListen();

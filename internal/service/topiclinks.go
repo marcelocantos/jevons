@@ -4,10 +4,12 @@
 package service
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
-	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -19,9 +21,13 @@ import (
 //	"links": [{"label": "Read the review", "url": "https://example.com/review"}]
 //
 // label is a non-empty string. url is an absolute http or https URL with a
-// host. Order is kept: the first surviving entry is the result button, and
+// host, or the address of a thing in another app, app:gmail/thread/<id>
+// (applinks.go). An entry may add "open": true, which makes selecting the topic open
+// that page on the pad; the url must then be https with no credentials. Order is kept: the first surviving entry is the result button, and
 // the rest are listed under it. A topic whose state is result_ready or done
 // has at least one. Anything else is dropped and logged, and is not stored.
+//
+// A topic may also carry "link": "https://..." on its own; it joins the list.
 //
 // The clerk's live topic validation runs CheckTopicFile on the topics file.
 
@@ -30,18 +36,22 @@ func prepareTopicLinks(topic record) []string {
 	if id == "" {
 		id = "?"
 	}
-	raw, present := topic["links"]
-	if !present || raw == nil {
-		delete(topic, "links")
-		return nil
-	}
-	items, problem := linkItems(raw)
-	if problem != "" {
-		delete(topic, "links")
-		return []string{id + ": links " + problem}
-	}
-	var kept []record
+	var items []any
 	var problems []string
+	if raw := topic["links"]; raw != nil {
+		list, problem := linkItems(raw)
+		if problem != "" {
+			problems = append(problems, id+": links "+problem)
+		}
+		items = list
+	}
+	// A lone "link": "https://..." is a link too: written that way it was
+	// dropped without a word, and the pad's card had nothing to tap.
+	if raw, ok := topic["link"].(string); ok && strings.TrimSpace(raw) != "" && !linksTo(items, strings.TrimSpace(raw)) {
+		items = append(slices.Clip(items), record{"label": "Open page", "url": raw})
+	}
+	delete(topic, "link")
+	var kept []record
 	for i, item := range items {
 		link, why := oneTopicLink(item)
 		if why != "" {
@@ -56,6 +66,17 @@ func prepareTopicLinks(topic record) []string {
 		topic["links"] = kept
 	}
 	return problems
+}
+
+func linksTo(items []any, url string) bool {
+	for _, item := range items {
+		if m, ok := item.(map[string]any); ok {
+			if have, _ := m["url"].(string); strings.TrimSpace(have) == url {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func linkItems(raw any) ([]any, string) {
@@ -85,13 +106,31 @@ func oneTopicLink(item any) (record, string) {
 	}
 	raw, _ := m["url"].(string)
 	raw = strings.TrimSpace(raw)
-	if why := webLinkProblem(raw); why != "" {
+	if isAppLink(raw) {
+		if why := appLinkProblem(raw); why != "" {
+			return nil, "is not an app link a pad can open (" + why + ")"
+		}
+	} else if why := webLinkProblem(raw); why != "" {
 		// Says why, never what: a refused link can carry credentials
 		// (ftp://user:secret@host) and this line reaches the service log
 		// (logsafe.go).
 		return nil, "is not an http(s) url (" + why + ")"
 	}
-	return record{"label": label, "url": raw}, ""
+	link := record{"label": label, "url": raw}
+	// open: true makes selecting the topic open the page on the pad (use it
+	// sparingly: a tap on the link works as it always did). Only an https
+	// address opens; for another the link stays and open is dropped.
+	if open, present := m["open"]; present {
+		if b, isBool := open.(bool); !isBool {
+			return nil, "has an open that is not true or false"
+		} else if b {
+			if _, problem := openURLProblem(raw); problem != "" {
+				return nil, "cannot open on selection (" + problem + ")"
+			}
+			link["open"] = true
+		}
+	}
+	return link, ""
 }
 
 // webLinkProblem is why raw is not a link a pad may open, in the service's
@@ -156,6 +195,8 @@ func CheckTopics(topics []record) error {
 func CheckTopicFile(path string) error {
 	var file struct {
 		Topics []record
+		Focus  json.RawMessage
+		Links  record
 	}
 	if err := readShared(path, &file); err != nil {
 		return err
@@ -165,10 +206,18 @@ func CheckTopicFile(path string) error {
 			return err
 		}
 		for _, problem := range prepareTopicLinks(topic) {
-			fmt.Fprintf(os.Stderr, "topics: %s\n", problem)
+			fmt.Fprintf(ErrWriter(), "topics: %s\n", problem)
 		}
 	}
-	return CheckTopics(file.Topics)
+	for _, problem := range launchApps(file.Links, file.Topics) {
+		fmt.Fprintf(ErrWriter(), "topics: %s\n", problem)
+	}
+	_, focus := topicFocus(file.Topics, file.Focus)
+	var misplaced []error
+	for _, problem := range focus {
+		misplaced = append(misplaced, errors.New(problem))
+	}
+	return errors.Join(append(misplaced, CheckTopics(file.Topics))...)
 }
 
 func logTopicProblems(topic record) {

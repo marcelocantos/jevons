@@ -1,0 +1,346 @@
+#!/Library/Developer/CommandLineTools/usr/bin/python3 -I
+# Copyright 2026 Marcelo Cantos
+# SPDX-License-Identifier: Apache-2.0
+"""Check what a push of HEAD would publish, without logging matches.
+
+Scanned, all of the one commit HEAD names when the check starts: every file
+in that commit's tree (not the working tree, which can differ from what is
+pushed), and for every outgoing commit its message and the lines it adds,
+so a term added in one commit and removed in a later one is still found.
+
+With --action, a hit asks the owner's fingerprint on a pad (Jevons step-up,
+docs/design/step-up.md) and passes only on that approval. The approval is of
+that commit: push that commit, by its hash.
+
+Run it before the push, not inside a pre-push hook. A hit waits up to ten
+minutes for the owner, and git runs pre-push with the connection to the
+remote already open: GitHub drops an idle SSH connection well before that,
+so the push would fail after the approval was spent.
+
+Nothing in the caller's environment chooses what is trusted. The interpreter
+is the system's, by its path, in isolated mode (no PYTHONPATH, no user site).
+The account's home is the password database's, not HOME: the term list, the
+service's binary and its LaunchAgent are found from it. The Jevons service
+that is asked is the installed one, whose home is read from its LaunchAgent
+(as scripts/install_service.py reads it), not JEVONS_HOME. Git and the
+service's binary are run by their paths with an environment made here
+(CHILD_ENV), so no GIT_*, PATH, TMPDIR, XDG_*, DYLD_* or Go variable of the
+caller's reaches them. What the caller does choose is the directory it runs
+in, and so the repository and commit: the approval names both."""
+
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import pwd
+import re
+import secrets
+import stat
+import subprocess
+import sys
+
+USAGE = ("Run confidential-check [--action push|tag|release] in a Git worktree. Requires "
+         "~/.config/confidential-terms (600). Exit 0 clean, or hits the owner approved with a "
+         "fingerprint for exactly this action and commit; 1 hits (refused, unanswered, or nothing "
+         "could ask); 2 incomplete. Without --action a hit is only reported. It reads the commit "
+         "HEAD names, not the working tree. Run it before the push, never as a pre-push hook.")
+ACTIONS = ("push", "tag", "release")
+# The step-up's own bounds (internal/service/stepup.go): a requester that
+# exceeds them is refused, so the words are cut to fit here.
+SUMMARY_BYTES = 200
+DETAIL_LINES = 15
+DETAIL_BYTES = 512
+# How `jevons stepup request --wait` ends (internal/cmd/jevons/stepup.go).
+REFUSED, LAPSED, UNAVAILABLE = 3, 4, 5
+# The account's home as the password database has it. HOME is the caller's
+# to set, and would choose the term list, the binary and the service.
+HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+TERMS = HOME / ".config/confidential-terms"
+# The installed Jevons service's own binary (scripts/install_service.py), by
+# its path: a `jevons` earlier on PATH must not be what answers "approved".
+JEVONS = HOME / ".local/bin/jevons-standalone"
+# The installed service's LaunchAgent, which names the home it serves.
+PLIST = HOME / "Library/LaunchAgents/com.canticode.jevons-standalone.plist"
+# Git by its path: the system's, which the fixed environment below cannot
+# point elsewhere.
+GIT = "/usr/bin/git"
+# Everything a child process is given. Nothing is inherited.
+CHILD_ENV = {"HOME": str(HOME), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}
+
+
+def service_home():
+    """The installed service's home, from its LaunchAgent, or None with why.
+
+    Never JEVONS_HOME: whoever sets that would choose which service answers
+    "approved", and a lab with an emulator's finger, or a stand-in, would do.
+    """
+    # The LaunchAgent names which service answers "approved", so it is read
+    # only if it is this account's own regular file that nobody else may
+    # write: not a link to one elsewhere, and not one another account or a
+    # group could have edited. It is opened once, without following a link or
+    # waiting on a pipe, and the checks are of the file that was opened, so it
+    # cannot be swapped between the check and the read.
+    try:
+        fd = os.open(PLIST, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as err:
+        if err.errno == errno.ELOOP:
+            return None, "the Jevons service's LaunchAgent plist is a symlink, which is not trusted"
+        return None, "the Jevons service is not installed (its LaunchAgent cannot be read)"
+    with os.fdopen(fd, "rb") as agent:
+        info = os.fstat(agent.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o022:
+            return None, ("the Jevons service's LaunchAgent is not a regular file of this account "
+                          "that only it can write")
+        try:
+            home = plistlib.loads(agent.read()).get("EnvironmentVariables", {}).get("JEVONS_HOME")
+        except (OSError, ValueError, AttributeError, plistlib.InvalidFileException):
+            return None, "the Jevons service is not installed (its LaunchAgent cannot be read)"
+    if not isinstance(home, str) or not os.path.isabs(home):
+        return None, "the Jevons service's LaunchAgent names no home"
+    try:
+        info = os.lstat(home)
+    except OSError:
+        return None, "the Jevons service's home is not there"
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+        return None, "the Jevons service's home is not a private directory of this account"
+    return home, None
+
+
+def plain(text, limit):
+    """Text as one line the step-up accepts, cut to limit bytes."""
+    text = " ".join("".join(c if c.isprintable() else "?" for c in text).split())
+    while len(text.encode()) > limit:
+        text = text[:-1]
+    return text.rstrip()
+
+
+def step_up(action, found, head):
+    """Ask the owner's fingerprint for these hits; True only on approval.
+
+    found is [(where, [terms])] and head the commit that was scanned. The
+    terms reach the service on stdin, never in an argument another process
+    could list, and are never printed here.
+    """
+    top = os.path.basename(os.getcwd())
+    repo = re.sub(r"[^A-Za-z0-9._-]", "_", top) or "repo"
+    lines = sorted(f"{where}\0{term}" for where, terms in found for term in terms)
+    digest = hashlib.sha256("\n".join(lines).encode()).hexdigest()
+    terms = sorted({term for _, terms in found for term in terms})
+    places = "1 place" if len(found) == 1 else f"{len(found)} places"
+    detail = [{"label": "Repository", "text": plain(top, DETAIL_BYTES)},
+              {"label": "Action", "text": action},
+              {"label": "Commit", "text": head[:12]},
+              {"label": "Terms", "text": plain(", ".join(terms), DETAIL_BYTES)}]
+    room = DETAIL_LINES - len(detail)
+    shown = found if len(found) <= room else found[:room - 1]
+    for where, hit in shown:
+        detail.append({"label": "Found", "text": plain(f"{where}: {', '.join(hit)}", DETAIL_BYTES)})
+    if len(shown) < len(found):
+        detail.append({"label": "Found", "text": f"and {len(found) - len(shown)} more"})
+    request = {
+        # What exactly is approved: this action on this repository at this
+        # commit with exactly these hits. Anything else is another request.
+        "subject": f"repo={repo};head={head};hits={digest};for={action}",
+        "summary": plain(f"{action.capitalize()} {top}: {places} with {', '.join(terms)}", SUMMARY_BYTES),
+        "detail": detail,
+    }
+    jevons = str(JEVONS)
+    if not os.access(jevons, os.X_OK):
+        print(f"confidential-check: hits, and no jevons command to ask the owner with (~/.local/bin/{JEVONS.name})", file=sys.stderr)
+        return False
+    home, why = service_home()
+    if home is None:
+        print(f"confidential-check: hits, and nothing to ask the owner with: {why}", file=sys.stderr)
+        return False
+    print(f"confidential-check: {places} hold a listed term; asking the owner's fingerprint "
+          f"on a pad to {action}", file=sys.stderr)
+    try:
+        # The service is named here, by the home its LaunchAgent gives it.
+        result = subprocess.run([jevons, "stepup", "request", "--action", "publish", "--wait"],
+                                input=json.dumps(request).encode(), stdout=subprocess.PIPE,
+                                env=CHILD_ENV | {"JEVONS_HOME": home})
+    except OSError:
+        print("confidential-check: hits, and the jevons command could not be run", file=sys.stderr)
+        return False
+    if result.returncode == 0 and result.stdout.strip() == b"approved":
+        print(f"confidential-check: the owner approved this {action} of {repo} at {head} "
+              "with a fingerprint (used once; any other action or commit asks again). "
+              "Publish that commit by its hash.")
+        return True
+    why = {REFUSED: "the owner refused", LAPSED: "the owner did not answer",
+           UNAVAILABLE: "no pad can approve with a fingerprint"}.get(
+               result.returncode, "the Jevons service could not ask")
+    print(f"confidential-check: not approved: {why}", file=sys.stderr)
+    return False
+
+
+def git(*args, data=None, allowed=(0,)):
+    # Git can include patterns or file contents in diagnostics. Keep them private.
+    result = subprocess.run([GIT, *args], input=data, capture_output=True, env=CHILD_ENV)
+    if result.returncode not in allowed or result.stderr:
+        raise ValueError(f"git {args[0]} failed or warned, scan incomplete")
+    return result.stdout
+
+
+def main():
+    if not sys.flags.isolated:
+        # Run as `python3 confidential-check`, the interpreter takes PYTHONPATH
+        # and the rest from whoever runs it, and with them this script's own
+        # modules.
+        raise ValueError("run it by its path (its first line starts Python isolated), or with python3 -I")
+    action = None
+    if sys.argv[1:]:
+        if sys.argv[1:] in (["--help"], ["--help-agent"]):
+            print(__doc__, USAGE)
+            return 0
+        if len(sys.argv) != 3 or sys.argv[1] != "--action" or sys.argv[2] not in ACTIONS:
+            raise ValueError("expected no arguments, or --action push|tag|release")
+        action = sys.argv[2]
+
+    with TERMS.open("rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.getuid():
+            raise ValueError("~/.config/confidential-terms must be a regular file with mode 600")
+        terms = [line.rstrip(b"\r\n") for line in source
+                 if line.strip() and not line.lstrip().startswith(b"#")]
+    if any(b"\0" in term for term in terms):
+        raise ValueError("invalid term list")
+    if not terms:
+        # The owner cleared the list on 2026-12-23: a present, empty, mode-600
+        # file means nothing is confidential. A missing file still fails above.
+        print("confidential-check: clean (no terms listed)")
+        return 0
+
+    os.chdir(git("rev-parse", "--show-toplevel").removesuffix(b"\n"))
+    # The one commit everything below is of: what HEAD names now. The subject
+    # the owner approves names it, so it is what is scanned, whatever the
+    # working tree or HEAD become while the check runs.
+    head = git("rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+    if not re.fullmatch(r"[0-9a-f]{40,64}", head):
+        raise ValueError("HEAD is not a commit")
+    # Scan the messages a push would publish: commits not reachable from any
+    # remote-tracking ref. History already on a remote is public and was
+    # scrubbed forward, not rewritten, so it is not scanned again. Without
+    # remote-tracking refs, fall back to the upstream or origin's default.
+    if git("for-each-ref", "--count=1", "refs/remotes/").strip():
+        span = [head, "--not", "--remotes"]
+    else:
+        base = "@{upstream}"
+        if subprocess.run([GIT, "rev-parse", "--verify", "--quiet", base], env=CHILD_ENV,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+            ref = git("symbolic-ref", "-q", "refs/remotes/origin/HEAD", allowed=(0, 1))
+            base = os.fsdecode(ref.strip()) or "refs/remotes/origin/master"
+        span = [f"{base}..{head}"]
+    # One Git process for the entire range. NUL separates both fields and records.
+    log = git("log", "--no-show-signature", "--no-notes", "-z", "--format=%H%x00%B",
+              *span, "--")
+    fields = log.removesuffix(b"\0").split(b"\0") if log else []
+    if len(fields) % 2:
+        raise ValueError("invalid git log output")
+    folded = [term.decode().casefold() for term in terms]
+    found = []  # (where, [terms]): what a step-up shows the owner
+    for i in range(0, len(fields), 2):
+        message = fields[i + 1].decode(errors="replace").casefold()
+        held = [term for term in folded if term in message]
+        if held:
+            print("commit", fields[i].decode(), file=sys.stderr)
+            found.append((f"commit {fields[i].decode()[:12]}", held))
+
+    # What the outgoing commits add, each against its parents: a term one
+    # commit adds and a later one removes is published all the same. A line of
+    # a merge counts when no parent had it. Renames are not followed, so a
+    # moved file is read whole. The marker, random for this run, starts each
+    # commit: no file's text can pass for it.
+    marker = "commit-" + secrets.token_hex(16) + "-"
+    patches = git("log", "--no-show-signature", "--no-notes", "--no-color", "--no-ext-diff", "--no-textconv",
+                  "--text", "--no-renames", "--diff-merges=combined", "-U0", "-p",
+                  f"--format={marker}%H", *span, "--")
+    commit = path = None
+    parents = 0  # the columns before a hunk's line; 0 outside a hunk
+    added = {}  # (commit, path) -> [terms], in the order found
+    for line in patches.split(b"\n"):
+        text = line.decode(errors="replace")
+        if text.startswith(marker):
+            commit, path, parents = text[len(marker):], None, 0
+        elif text.startswith(("diff --git ", "diff --cc ", "diff --combined ")):
+            path, parents = None, 0
+        elif parents == 0 and text.startswith("+++ "):
+            path = text[4:].removeprefix("b/")
+        elif text.startswith("@@"):
+            parents = len(text) - len(text.lstrip("@")) - 1
+        elif commit and path is not None and parents and text.startswith("+" * parents):
+            body = text[parents:].casefold()
+            for term in folded:
+                if term in body and term not in added.setdefault((commit, path), []):
+                    added[commit, path].append(term)
+    if patches and commit is None:
+        raise ValueError("invalid git log output")
+    # The files of that commit, not of the working tree. Pass patterns on
+    # stdin. -a also searches binary files, -o bounds output on enormous
+    # lines. NUL separates path and number even for unusual names.
+    matches = git("grep", "--no-color", "--no-textconv", "--no-heading", "--no-break", "--no-column",
+                  "-a", "-z", "-n", "-o", "-i", "-F", "-f", "-", head, "--",
+                  data=b"\n".join(terms) + b"\n", allowed=(0, 1))
+    record = re.compile(rb"([^\0]+)\0([0-9]+)\0([^\n]*)\n")
+    tree = head.encode() + b":"
+    pos = 0
+    previous = None
+    still = {}  # path -> the terms its file holds at that commit
+    while pos < len(matches):
+        match = record.match(matches, pos)
+        if not match:
+            raise ValueError("invalid git grep output")
+        pos = match.end()
+        path, number, text = match.groups()
+        if not path.startswith(tree):
+            raise ValueError("invalid git grep output")
+        path = path[len(tree):]
+        # -o prints each match alone: the text is the term as the file spells it.
+        term = text.decode(errors="replace").casefold()
+        if previous == (path, number):
+            if term not in found[-1][1]:
+                found[-1][1].append(term)
+            still[os.fsdecode(path)].add(term)
+            continue
+        previous = path, number
+        name = os.fsdecode(path)
+        still.setdefault(name, set()).add(term)
+        found.append((f"{name}:{int(number)}", [term]))
+        if any(term in name.casefold() for term in folded):
+            name = "[redacted path]"
+        elif not name.isprintable():
+            name = repr(name)
+        print(f"{name}:{int(number)}", file=sys.stderr)
+    # A term a commit adds to a file that still holds it at that commit is
+    # already found there, by its line: it is one place, not two.
+    for (commit, path), held in added.items():
+        held = [term for term in held if term not in still.get(path, ())]
+        if not held:
+            continue
+        name = path
+        if any(term in name.casefold() for term in folded):
+            name = "[redacted path]"
+        elif not name.isprintable():
+            name = repr(name)
+        print(f"commit {commit} adds to {name}", file=sys.stderr)
+        found.append((f"commit {commit[:12]} adds to {path}", held))
+
+    if not found:
+        print(f"confidential-check: clean (the files of {head[:12]}, and the messages and added lines of {len(fields)//2} outgoing commits)")
+        return 0
+    if action and step_up(action, found, head):
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except UnicodeError:
+        print("confidential-check: invalid text encoding", file=sys.stderr)
+        sys.exit(2)
+    except (OSError, ValueError) as error:
+        print(f"confidential-check: {error}", file=sys.stderr)
+        sys.exit(2)
