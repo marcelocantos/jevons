@@ -53,6 +53,8 @@ const modules = {
   json: source('json'),
   transcript: source('transcript'),
   facts: source('facts'),
+  viewstate: source('viewstate'),
+  onscreen: source('onscreen'),
   park: source('park'),
   voice: source('voice'),
   soundturn: source('soundturn'),

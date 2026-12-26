@@ -233,13 +233,13 @@ func TestAnEnrolledKeyWhoseAttestationIsRevokedIsDropped(t *testing.T) {
 	f.enrolApproved(t, "pippa", pippa)
 	asked := f.ask(t, "repo=app;head=1")
 	f.book.recheck()
-	if len(f.book.keys()) != 2 || len(f.warnings("revoked")) != 0 {
+	if len(f.book.heldKeys()) != 2 || len(f.warnings("revoked")) != 0 {
 		t.Fatal("a key no list revokes was dropped")
 	}
 	// The batch certificate both chains hang from is revoked.
 	f.book.policy.status.copy.Entries["2"] = stepUpStatusEntry{Status: "REVOKED", Reason: "KEY_COMPROMISE"}
 	f.book.recheck()
-	if keys := f.book.keys(); len(keys) != 0 {
+	if keys := f.book.heldKeys(); len(keys) != 0 {
 		t.Fatalf("still enrolled: %+v", keys)
 	}
 	got := f.warnings("revoked")
@@ -262,7 +262,7 @@ func TestAnEnrolledKeyWhoseAttestationIsRevokedIsDropped(t *testing.T) {
 	}
 	// It is kept: the next process finds no key either.
 	f.open(t)
-	if len(f.book.keys()) != 0 || len(f.warnings("revoked")) != 2 {
+	if len(f.book.heldKeys()) != 0 || len(f.warnings("revoked")) != 2 {
 		t.Fatal("the drop was not kept")
 	}
 }

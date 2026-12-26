@@ -282,7 +282,9 @@ await check('Send asks for the fingerprint on the service\'s own words for this 
   h.person({ status: 'verified' })
   h.message()
   h.vm.call('card', MESSAGE)
+  const before = Date.now()
   h.vm.call('tap', 'outbound.send.m1abc')
+  const after = Date.now()
   assert.deepEqual(h.answers(), [], 'nothing is written before the fingerprint')
   assert.equal(h.touch(), 1)
   const [a] = h.answers()
@@ -292,8 +294,8 @@ await check('Send asks for the fingerprint on the service\'s own words for this 
     'summary=Send Imogen a Signal message of 55 bytes', 'detail=' + sha(DETAIL)])
   assert.match(lines[5], /^nonce=o[0-9A-Za-z]+$/)
   // Ninety seconds on the pad's own clock: as long as a tap lives.
-  const life = Number(/^expires=(\d+)$/.exec(lines[6])[1]) - Date.now()
-  assert.ok(life > 80_000 && life <= 90_000, `it lives ${life} ms`)
+  const expires = Number(/^expires=(\d+)$/.exec(lines[6])[1])
+  assert.ok(expires >= before + 89_000 && expires <= after + 91_000, `expires at ${expires}, tap was between ${before} and ${after}`)
   assert.equal(h.signed[0].shown, DETAIL, 'the host is handed the lines the digest is of')
   assert.equal(JSON.parse(h.signed[0].shown)[2].block, BODY, 'and they hold the words themselves, for the host to draw')
   assert.ok(all(h.vm.call('card', MESSAGE), 'progress').some((p) => /Telling the Mac/.test(p.title)))
@@ -452,6 +454,12 @@ await check('the card says how it ended: sent, or not sent and why', async () =>
   card = h.vm.call('card', MESSAGE)
   assert.ok(texts(card).includes('Nothing was sent. The Mac could not reach Signal. Try again.'))
   assert.deepEqual(rows(card)[0], ['Send again with fingerprint', 'Don\'t send'])
+  // A draft whose earlier words may have gone says so, beside its Send.
+  const before = 'An earlier send of this may or may not have gone, and the Signal sender cannot say. Check Signal before you send this, or they may get both.'
+  for (const status of ['draft', 'changes']) {
+    h.message({ status, problem: before, changes: status === 'changes' ? 'Shorter.' : '' })
+    assert.ok(texts(h.vm.call('card', MESSAGE)).includes(before), status)
+  }
   h.message({ status: 'sending' })
   card = h.vm.call('card', MESSAGE)
   assert.ok(all(card, 'progress').some((p) => p.title === 'Sending…'))

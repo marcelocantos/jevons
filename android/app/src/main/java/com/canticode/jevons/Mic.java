@@ -423,10 +423,22 @@ final class Mic {
       this.closed = closed;
     }
 
+    private int limit = TAP_FRAMES;
+
+    // A paused listen deliberately has no reader while its last words settle. An ordinary
+    // abandoned tap keeps its short limit. The paused one can wait through a link outage.
+    synchronized void holdForContinuation() {
+      limit = MendedLink.MAX_KEPT_BYTES / FRAME_BYTES;
+    }
+
+    synchronized boolean drained() {
+      return ended && head == null && queue.isEmpty();
+    }
+
     synchronized void give(byte[] frame) {
       if (ended)
         return;
-      if (queue.size() >= TAP_FRAMES) {
+      if (queue.size() >= limit) {
         // Nobody is reading: the listen ends as a failed microphone, not with a gap in its words.
         ended = true;
       } else {

@@ -23,12 +23,13 @@ import tempfile
 import time
 from pathlib import Path
 
+import android_early_tap as early
+
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("resume", ROOT / "scripts" / "android_resume_journey.py")
 base = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(base)
 
-CHAT_DB = "files/jevons-replica/chat.db"
 FAILURES = ("Not attached", "An image was not attached", "this device has no")
 
 
@@ -75,14 +76,9 @@ def logs():
 
 def pull_handles():
     """Handles the service accepted, from the chat replica's ack rows."""
-    out = subprocess.run(
-        ["adb", "-s", base.adb_serial, "exec-out", "run-as", base.PACKAGE, "cat", CHAT_DB],
-        capture_output=True, timeout=60)
-    if out.returncode != 0 or not out.stdout:
-        raise AssertionError("the chat replica could not be read")
-    folder = Path(tempfile.mkdtemp(prefix="jevons-attach-db-"))
-    path = folder / "chat.db"
-    path.write_bytes(out.stdout)
+    path = early.pull_db(base, early.CHAT_DB, Path(tempfile.mkdtemp(prefix="jevons-attach-db-")))
+    if not path.exists():
+        raise AssertionError("the pad's database could not be read")
     try:
         con = sqlite3.connect(path)
         names = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")]

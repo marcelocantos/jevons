@@ -16,6 +16,7 @@
 -- device is that answer. Nothing else is kept.
 
 local facts = require("facts")
+local viewstate = require("viewstate")
 local S = require("state")
 
 local M = {}
@@ -90,9 +91,33 @@ function M.is_open(): boolean
 	return open
 end
 
+function M.view_fact(): string
+	return if confirming then "devices:" .. confirming else "devices"
+end
+
+-- Put back the question, which still needs the owner's tap. No request is
+-- written here. While the device list is unavailable, keep waiting for it.
+function M.restore_view(value: string): boolean
+	if not open then
+		open = true
+		M.read()
+	end
+	local target = string.match(value, "^devices:(.+)$")
+	if target == nil then return true end
+	if #list == 0 then return false end
+	for _, d in list do
+		if d.id == target and not d.self then
+			confirming = target
+			break
+		end
+	end
+	return true
+end
+
 function M.close()
 	open = false
 	confirming = nil
+	viewstate.replaced("sheet")
 end
 
 local function nameOf(id: string): string
@@ -165,6 +190,7 @@ end
 
 function M.action(id: string, _value: any): boolean
 	if id == OPEN then
+		viewstate.replaced("sheet")
 		open = true
 		confirming = nil
 		M.read()

@@ -540,6 +540,15 @@ func outboundApproversWords(keys []OutboundApprover, installed []OutboundListed)
 type outboundFile struct {
 	Name, Type string
 	Data       []byte
+	digest     string
+}
+
+// kept is the digest the file is kept by: of its name, its type and its bytes.
+func (f *outboundFile) kept() string {
+	if f.digest == "" {
+		f.digest = outboundFileDigest(f)
+	}
+	return f.digest
 }
 
 // outboundContact is a person a message may go to. Status is resolving
@@ -552,6 +561,9 @@ type outboundFile struct {
 // known, with Changed, and the message's own card and prompt say so.
 type outboundContact struct {
 	ID, Channel string
+	// Rev counts the changes to anything an approval of a message to them
+	// rests on. The store counts (outboundContactTable); nothing here sets it.
+	Rev int `json:"-"`
 	// Name is what the owner is shown and approves: the sender's own record
 	// of the account (their name in the owner's Signal contacts, or the
 	// name they were verified under) when it has one that can stand in a
@@ -687,8 +699,15 @@ type outboundDraft struct {
 	SentBy        string
 	// Nonce and Expires are the approval the last send was handed over
 	// with: how it ended is asked of the sender by that nonce.
-	Nonce    string           `json:",omitempty"`
-	Expires  int64            `json:",omitempty"`
+	Nonce   string `json:",omitempty"`
+	Expires int64  `json:",omitempty"`
+	// Checking says that send may or may not have left, and the sender has
+	// not yet said which: nothing more is sent of this message until it has,
+	// or cannot (settleLocked).
+	Checking bool `json:",omitempty"`
+	// Earlier is what is known of a send before the words as they stand now:
+	// sent (it went), maybe (it may have, and the sender cannot say), or "".
+	Earlier  string           `json:",omitempty"`
 	Answered map[string]int64 `json:",omitempty"`
 	// Delivery is how a sent message got on once Signal had it, by the
 	// sender's record of the person's delivery receipt: waiting (none yet),
@@ -702,6 +721,8 @@ type outboundDraft struct {
 	// Dismissed says the owner put away the card of a message that was sent
 	// and not yet seen to arrive.
 	Dismissed bool `json:",omitempty"`
+	// sentOn is SentBy's name, in a view.
+	sentOn string
 }
 
 // alias is the name a person was asked for by.
@@ -790,22 +811,6 @@ func outboundDeliveryPace(age time.Duration) (listen, gap time.Duration) {
 	return 0, 5 * time.Minute
 }
 
-type outboundState struct {
-	Contacts map[string]*outboundContact
-	Drafts   map[string]*outboundDraft
-	// Proposed is when each proposal of the last day made a draft (Unix
-	// ms), for outboundProposeHourly.
-	Proposed []int64 `json:",omitempty"`
-	// Approvers is what the Signal sender said of which devices approve
-	// there, when it was last asked.
-	Approvers outboundApprovers
-	// OwnKeyChanged is when the sender first refused Note to Self because the
-	// owner's own key changed (Unix ms), 0 once it answers for it again: a
-	// notice stands meanwhile (ownKeyNotice). OwnKeyAsked is when it was last
-	// asked.
-	OwnKeyChanged, OwnKeyAsked int64 `json:",omitempty"`
-}
-
 // OutboundListed is a device whose fingerprint the Signal sender takes, as
 // the sender says it: its name there and its key's name (the SHA-256 of
 // the key, hex).
@@ -862,24 +867,24 @@ func runOutboundSignal(ctx context.Context, verb string, request []byte) ([]byte
 }
 
 type outboundBook struct {
-	mu      sync.Mutex
-	path    string
-	state   outboundState
-	version int
-	results map[string]map[string]string // device, then item id: why its answer was not taken
-	send    outboundSender
+	factBook
+	// facts are the rows the operation under way has read (outbound_store.go):
+	// only between lock and unlock.
+	facts outboundFacts
+	send  outboundSender
 	// verify says why this device's signed challenge does not approve the
 	// action with exactly these words ("" when it does), and enrolled which
-	// devices can approve at all.
+	// devices can approve at all. An error, here and below, is that step-up's
+	// facts cannot be read.
 	verify   func(device, text, signature, action string, w outboundWords, now time.Time) string
-	enrolled func(device string) bool
+	enrolled func(device string) (bool, error)
 	name     func(device string) string
 	changed  func()
 	now      func() time.Time
 	// approvers is the enrolled devices' keys: the list the sender should
 	// hold. keyOf is one device's enrolled key's name, or "".
-	approvers func() []OutboundApprover
-	keyOf     func(device string) string
+	approvers func() ([]OutboundApprover, error)
+	keyOf     func(device string) (string, error)
 	// pause waits between asking the sender how a send ended.
 	pause func(time.Duration)
 	// asked is when the sender was last asked which devices approve, and
@@ -904,55 +909,98 @@ type outboundBook struct {
 	// delivery is the question to the sender about the sent messages that
 	// are watched: one for all of them.
 	delivery outboundWatch
+	// out is the sends handed to the sender whose answer is not back, by
+	// draft, looking the same for the people it is asked about, and settling
+	// the sends it is asked the end of, by nonce.
+	out, looking map[string]bool
+	settling     map[string]*outboundSettling
+	// unresumed says resume could not read the store: the sweep does it.
+	unresumed bool
+}
+
+// outboundSettling is one question of how a send ended: whether it is being
+// asked, and once the sender could not answer, when it is asked again.
+type outboundSettling struct {
+	asking bool
+	again  time.Time
+}
+
+// outboundSettleEvery is how long after the sender could not be asked how a
+// send ended it is asked again.
+const outboundSettleEvery = 5 * time.Minute
+
+// later begins an operation that has an answer of the sender's to take in,
+// which is given once: a store that cannot be read is tried again for a few
+// seconds first. When it says false nothing is begun, and the sweep sees to
+// what was left without its answer.
+func (b *outboundBook) later() bool {
+	for try := range 5 {
+		if try > 0 {
+			b.pause(time.Second)
+		}
+		if b.begin() == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func openOutboundBook(path string) (*outboundBook, error) {
-	b := &outboundBook{path: path, now: time.Now, pause: time.Sleep, results: map[string]map[string]string{},
-		state: outboundState{Contacts: map[string]*outboundContact{}, Drafts: map[string]*outboundDraft{}}}
-	if path == "" {
-		return b, nil
-	}
-	raw, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return b, nil
-	}
+	store, err := openTrustStore(path)
 	if err != nil {
+		return nil, fmt.Errorf("outbound: %w", err)
+	}
+	b, err := openOutboundBookInStore(store, "")
+	if err != nil {
+		_ = store.close()
 		return nil, err
 	}
-	if err := json.Unmarshal(raw, &b.state); err != nil {
-		return nil, errors.New("outbound.json cannot be read: " + err.Error())
-	}
-	if b.state.Contacts == nil {
-		b.state.Contacts = map[string]*outboundContact{}
-	}
-	if b.state.Drafts == nil {
-		b.state.Drafts = map[string]*outboundDraft{}
-	}
-	// A send that was under way when the service stopped may or may not
-	// have left. It is never sent again without the owner.
-	for _, d := range b.state.Drafts {
-		if d.Status == "sending" {
-			d.Status, d.Problem = "unsure", "The Mac restarted while this was being sent. Check Signal before sending it again."
+	b.ownsStore = true
+	return b, nil
+}
+
+// openOutboundBookInStore opens the book the store holds, with what an
+// outbound.json at legacyPath ("" is none) holds taken into it.
+func openOutboundBookInStore(store *trustStore, legacyPath string) (*outboundBook, error) {
+	b := &outboundBook{factBook: factBook{store: store, title: "outbound", version: 1}, facts: newOutboundFacts(store), now: time.Now, pause: time.Sleep,
+		out: map[string]bool{}, looking: map[string]bool{}, settling: map[string]*outboundSettling{}}
+	b.sets = b.facts.each
+	if legacyPath != "" {
+		if err := b.takeLegacyOutbound(legacyPath); err != nil {
+			return nil, fmt.Errorf("outbound.json: %w", err)
 		}
 	}
-	for _, c := range b.state.Contacts {
+	// A store that cannot be read is no empty book.
+	if err := b.begin(); err != nil {
+		return nil, err
+	}
+	defer b.unlock()
+	// A send that was under way when the service stopped may or may not
+	// have left. It is never sent again without the owner, nor before the
+	// sender has been asked how it ended (resume).
+	for _, d := range b.facts.draft.all() {
+		if d.Status == "sending" {
+			d.Status, d.Problem, d.Checking = "unsure", "The Mac restarted while this was being sent. Check Signal before sending it again.", d.Nonce != ""
+		}
+	}
+	for _, c := range b.facts.contact.all() {
 		if c.Status == "resolving" {
 			c.Status, c.Problem = "unresolved", "The Mac restarted before Signal answered. Propose the message again."
 		}
 	}
-	return b, nil
+	return b, b.keep()
 }
 
 // teachLocked works out again what each message that waits would teach,
 // before the pads are shown it: who a name means may have changed under it. A
 // message on its way keeps what was signed.
 func (b *outboundBook) teachLocked() {
-	for _, d := range b.state.Drafts {
+	for _, d := range b.facts.draft.all() {
 		if !d.waits() || d.Status == "sending" {
 			continue
 		}
 		d.Teaches = nil
-		c := b.state.Contacts[d.Contact]
+		c := b.contact(d.Contact)
 		if b.names == nil || c == nil || c.Own || !c.Lines || c.Address == "" || !outboundName(c.Name) {
 			continue
 		}
@@ -970,17 +1018,12 @@ func (b *outboundBook) teachLocked() {
 	}
 }
 
-// commitLocked saves the state and tells the sessions. A state that cannot
-// be saved is still told: the pads show what the service holds.
+// commitLocked writes what the operation changed, in one transaction, and
+// tells the sessions. A change that cannot be saved is still told: the pads show what the service holds.
 func (b *outboundBook) commitLocked() error {
 	b.teachLocked()
 	b.version++
-	var err error
-	if b.path != "" {
-		if err = save(b.path, b.state); err != nil {
-			log.Printf("outbound: not kept: %v", err)
-		}
-	}
+	err := b.keep()
 	if b.changed != nil {
 		b.changed()
 	}
@@ -988,16 +1031,8 @@ func (b *outboundBook) commitLocked() error {
 }
 
 func (b *outboundBook) noteLocked(device, id, problem string) {
-	if b.results[device] == nil {
-		b.results[device] = map[string]string{}
-	}
-	if b.results[device][id] == problem {
+	if !noteTrustRefusal(&b.facts.result, device, id, problem) {
 		return
-	}
-	if problem == "" {
-		delete(b.results[device], id)
-	} else {
-		b.results[device][id] = problem
 	}
 	b.version++
 	if b.changed != nil {
@@ -1090,12 +1125,49 @@ type OutboundReply struct {
 	Outbound bool
 }
 
+// problemLocked is what is to be said of a draft as it stands: what became of
+// its last send, and whether words of it may be with the person already. The
+// second is made here each time and never kept as words, so nothing that
+// changes the draft can take it away.
+func (b *outboundBook) problemLocked(d *outboundDraft) string {
+	earlier := ""
+	switch {
+	case !d.waits() || d.Status == "sending":
+	case d.Checking:
+		went := "it went"
+		if d.Status != "unsure" {
+			earlier, went = "The words before this change may or may not have gone. ", "they did"
+		}
+		switch s := b.settling[d.Nonce]; {
+		case b.send == nil:
+			earlier += "Nobody can say whether " + went + ": the Signal sender is not set up on the Mac. Nothing more of this is sent until it can."
+		case s != nil && !s.again.IsZero():
+			earlier += "The Signal sender could not be asked whether " + went + ". It is asked again every few minutes, and nothing more of this is sent until it answers."
+		default:
+			earlier += "The Signal sender is being asked whether " + went + ", and nothing more of this is sent until it answers."
+		}
+	case d.Earlier == "sent":
+		earlier = "The words before this change were sent after all. Send this only if they should get both."
+	case d.Earlier == "maybe" && d.Status != "unsure":
+		earlier = "An earlier send of this may or may not have gone, and the Signal sender cannot say. Check Signal before you send this, or they may get both."
+	}
+	return strings.TrimSpace(d.Problem + " " + earlier)
+}
+
+// changing is said of a draft before its words or its state are changed:
+// that a send of it may have gone outlasts what is said of that send.
+func (d *outboundDraft) changing() {
+	if d.Status == "unsure" && !d.Checking && d.Earlier == "" {
+		d.Earlier = "maybe"
+	}
+}
+
 func (b *outboundBook) infoLocked(d *outboundDraft) *OutboundDraftInfo {
-	info := &OutboundDraftInfo{ID: d.ID, Rev: d.Rev, Status: d.Status, Problem: d.Problem, Changes: d.Changes, Edited: d.Edited, At: d.At, Asked: d.Asked}
+	info := &OutboundDraftInfo{ID: d.ID, Rev: d.Rev, Status: d.Status, Problem: b.problemLocked(d), Changes: d.Changes, Edited: d.Edited, At: d.At, Asked: d.Asked}
 	if d.Status == "sent" {
 		info.Delivery = d.Delivery
 	}
-	if c := b.state.Contacts[d.Contact]; c != nil {
+	if c := b.contact(d.Contact); c != nil {
 		info.To, info.Addressee, info.AddresseeDetail, info.Own = c.Name, c.Status, c.Problem, c.Own
 	}
 	return info
@@ -1418,6 +1490,12 @@ var (
 	errOutboundFrom   = errors.New("who asks (from) is at most 64 bytes of text that shows: no control or invisible characters")
 )
 
+// outboundUnread is said in place of an answer when trust.db cannot be read:
+// never that there is no such draft, person or device.
+func outboundUnread(err error) error {
+	return fmt.Errorf("the Mac could not read its record of messages and approvals, so nothing was done; try again: %w", err)
+}
+
 func (b *outboundBook) command(c OutboundCommand) OutboundReply {
 	reply := OutboundReply{Outbound: true}
 	fail := func(err error) OutboundReply { reply.Problem = err.Error(); return reply }
@@ -1465,19 +1543,21 @@ func (b *outboundBook) command(c OutboundCommand) OutboundReply {
 				return fail(err)
 			}
 		}
-		b.mu.Lock()
-		defer b.mu.Unlock()
+		if err := b.begin(); err != nil {
+			return fail(outboundUnread(err))
+		}
+		defer b.unlock()
 		// The same proposal again, while the first still waits untouched, is
 		// that one: no second card, and no second lookup spent.
 		request := outboundRequestKey(c, file)
-		for _, d := range b.state.Drafts {
+		for _, d := range b.facts.draft.all() {
 			if d.Status == "draft" && d.Rev == 1 && !d.Edited && d.Request == request {
 				reply.Draft = b.infoLocked(d)
 				return reply
 			}
 		}
 		waiting := 0
-		for _, d := range b.state.Drafts {
+		for _, d := range b.facts.draft.all() {
 			if d.waits() {
 				waiting++
 			}
@@ -1489,19 +1569,24 @@ func (b *outboundBook) command(c OutboundCommand) OutboundReply {
 		// answers a few dozen of those a day: an hour's proposals, and a
 		// day's, are held well under that, so one loop cannot spend them.
 		now := b.now().UnixMilli()
-		b.state.Proposed = slices.DeleteFunc(b.state.Proposed, func(at int64) bool { return now-at >= (24*time.Hour).Milliseconds() || at > now })
-		hour := 0
-		for _, at := range b.state.Proposed {
-			if now-at < time.Hour.Milliseconds() {
-				hour++
+		hour, day := 0, 0
+		for _, p := range b.facts.proposed.all() {
+			switch age := now - p.At; {
+			case age >= (24*time.Hour).Milliseconds() || age < 0:
+				b.facts.proposed.drop(p.Draft)
+			case age < time.Hour.Milliseconds():
+				hour, day = hour+1, day+1
+			default:
+				day++
 			}
 		}
 		if hour >= outboundProposeHourly {
 			return fail(fmt.Errorf("%d messages were proposed in the last hour, the most there may be; propose again later", outboundProposeHourly))
 		}
-		if len(b.state.Proposed) >= outboundProposeDaily {
+		if day >= outboundProposeDaily {
 			return fail(fmt.Errorf("%d messages were proposed in the last day, the most there may be; propose again when the first of them is a day old", outboundProposeDaily))
 		}
+		restore := b.snapshot()
 		contact := b.contactLocked(c)
 		d := &outboundDraft{ID: "m" + strings.ToLower(rand.Text()[:12]), Rev: 1, Contact: contact.ID, Body: c.Body, File: file, Note: c.Note, From: c.From,
 			Asked: c.ToName, Called: c.Spoken, Picked: picked, Request: request, Status: "draft", At: now}
@@ -1512,12 +1597,11 @@ func (b *outboundBook) command(c OutboundCommand) OutboundReply {
 			d.Asked, d.Called = "", cmp.Or(c.Spoken, c.ToName)
 			contact.Pinned = contact.Status == "resolving"
 		}
-		b.state.Drafts[d.ID] = d
-		b.state.Proposed = append(b.state.Proposed, now)
+		b.facts.draft.add(d)
+		b.facts.proposed.add(&outboundProposed{Draft: d.ID, At: now})
 		b.wrongPersonLocked(contact)
 		if err := b.commitLocked(); err != nil {
-			delete(b.state.Drafts, d.ID)
-			b.state.Proposed = b.state.Proposed[:len(b.state.Proposed)-1]
+			restore()
 			return fail(errors.New("the Mac could not keep the draft"))
 		}
 		reply.Draft = b.infoLocked(d)
@@ -1527,12 +1611,14 @@ func (b *outboundBook) command(c OutboundCommand) OutboundReply {
 		}
 	case "revise":
 		file, err := outboundReadFile(c.File)
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		d := b.state.Drafts[c.ID]
+		if err := b.begin(); err != nil {
+			return fail(outboundUnread(err))
+		}
+		defer b.unlock()
+		d := b.draft(c.ID)
 		own := false
-		if d != nil && b.state.Contacts[d.Contact] != nil {
-			own = b.state.Contacts[d.Contact].Own
+		if d != nil && b.contact(d.Contact) != nil {
+			own = b.contact(d.Contact).Own
 		}
 		if own {
 			c.From = OutboundFrom(c.From)
@@ -1561,6 +1647,7 @@ func (b *outboundBook) command(c OutboundCommand) OutboundReply {
 		}
 		// Other words are another revision: an approval of the old ones
 		// names their digest and their revision, and approves nothing now.
+		restore := b.snapshot()
 		d.Body, d.File, d.Rev, d.Status, d.Problem, d.Changes, d.Edited = c.Body, file, d.Rev+1, "draft", "", "", false
 		// Who asks, and the note, are the reviser's: another agent's words
 		// never stand on the card under the name, or beside the note, of the
@@ -1569,30 +1656,43 @@ func (b *outboundBook) command(c OutboundCommand) OutboundReply {
 			d.Note = c.Note
 		}
 		d.From = c.From
-		_ = b.commitLocked()
+		if b.commitLocked() != nil {
+			restore()
+			return fail(errors.New("the Mac could not keep the new words, so the draft is as it was; try again"))
+		}
 		reply.Draft = b.infoLocked(d)
 	case "withdraw":
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		d := b.state.Drafts[c.ID]
+		if err := b.begin(); err != nil {
+			return fail(outboundUnread(err))
+		}
+		defer b.unlock()
+		d := b.draft(c.ID)
 		if d == nil || d.Status == "sending" || d.Status == "sent" {
 			return fail(errors.New("no draft of that id can be withdrawn"))
 		}
+		restore := b.snapshot()
 		d.Status, d.SettledAt = "withdrawn", b.now().UnixMilli()
-		_ = b.commitLocked()
+		if b.commitLocked() != nil {
+			restore()
+			return fail(errors.New("the Mac could not keep that, so the draft still waits; try again"))
+		}
 		reply.Draft = b.infoLocked(d)
 	case "status":
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		d := b.state.Drafts[c.ID]
+		if err := b.begin(); err != nil {
+			return fail(outboundUnread(err))
+		}
+		defer b.unlock()
+		d := b.draft(c.ID)
 		if d == nil {
 			return fail(errors.New("no such draft"))
 		}
 		reply.Draft = b.infoLocked(d)
 	case "list":
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		for _, d := range b.state.Drafts {
+		if err := b.begin(); err != nil {
+			return fail(outboundUnread(err))
+		}
+		defer b.unlock()
+		for _, d := range b.facts.draft.all() {
 			reply.Drafts = append(reply.Drafts, *b.infoLocked(d))
 		}
 		slices.SortFunc(reply.Drafts, func(x, y OutboundDraftInfo) int { return int(x.At - y.At) })
@@ -1602,24 +1702,36 @@ func (b *outboundBook) command(c OutboundCommand) OutboundReply {
 		}{Keys: []OutboundApprover{}}
 		// As the sender reads them: each by a name that can stand at its
 		// prompt.
-		b.mu.Lock()
-		reply.Approvers.Keys = append(reply.Approvers.Keys, b.wantedLocked()...)
-		b.mu.Unlock()
+		b.lock()
+		wanted, err := b.wantedLocked()
+		b.unlock()
+		if err != nil {
+			// An empty list would be installed as nobody.
+			reply.Approvers = nil
+			return fail(outboundUnread(err))
+		}
+		reply.Approvers.Keys = append(reply.Approvers.Keys, wanted...)
 	case "approvers-signed":
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		a := b.state.Approvers
+		if err := b.begin(); err != nil {
+			return fail(outboundUnread(err))
+		}
+		defer b.unlock()
+		wanted, err := b.wantedLocked()
+		if err != nil {
+			return fail(outboundUnread(err))
+		}
+		a := b.metaLocked().Approvers
 		if !a.Known {
 			return fail(errors.New("the Signal sender has not said which devices approve there; it may not be set up on this Mac"))
 		}
 		reply.First = len(a.Installed) == 0
-		reply.Adds = len(outboundAdded(a.Installed, outboundListedOf(b.wantedLocked()))) > 0
+		reply.Adds = len(outboundAdded(a.Installed, outboundListedOf(wanted))) > 0
 		if s := b.signedLocked(); s != nil {
 			reply.Signed = s.request
 		}
 	case "approvers-asked":
-		b.mu.Lock()
-		defer b.mu.Unlock()
+		b.lock()
+		defer b.unlock()
 		if b.signed != nil {
 			b.signed = nil
 			b.version++
@@ -1702,9 +1814,9 @@ func (b *outboundBook) nickname(c OutboundCommand, reply *OutboundReply) error {
 	}
 	if err == nil && c.Op != "nicknames" {
 		// The messages that wait say what approving them would change now.
-		b.mu.Lock()
+		b.lock()
 		_ = b.commitLocked()
-		b.mu.Unlock()
+		b.unlock()
 	}
 	all, listed := b.names.all()
 	if err = cmp.Or(err, listed); err != nil {
@@ -1785,13 +1897,15 @@ func nicknameNoticeKey(alias string) string {
 // put it back. One stands for each name, about the latest change of it, and
 // it never says less than the one it replaces: a second change could
 // otherwise take down the warning of the first. Each is a new occurrence, so
-// one that was dismissed or snoozed hides no later change.
+// one that was dismissed or snoozed hides no later change. The title has the
+// name in it: under one title for all of them, dismissing the first of three
+// showed the owner the next, and Dismiss looked broken (2026-12-25).
 func nicknameNotice(alias string, before []string, c OutboundCommand) NoticeChange {
 	by := cmp.Or(c.From, "A command on the Mac")
 	if c.From != "" {
 		by += " (its own word, not checked)"
 	}
-	notice := NoticeChange{Op: "raise", Source: nicknameNoticeSource, Severity: "info", Title: "Who a name means changed", Key: nicknameNoticeKey(c.Spoken), Anew: true}
+	notice := NoticeChange{Op: "raise", Source: nicknameNoticeSource, Severity: "info", Title: "Who \"" + alias + "\" means changed", Key: nicknameNoticeKey(c.Spoken), Kind: noticeEvent, Anew: true}
 	if c.Op == "nickname-remove" {
 		notice.Body = "\"" + alias + "\" no longer means anyone to Jevons."
 	} else {
@@ -1813,7 +1927,7 @@ func nicknameNotice(alias string, before []string, c OutboundCommand) NoticeChan
 // proposed with, now that they approved it and it was sent, as the prompt
 // they approved said it.
 func (b *outboundBook) learnLocked(d *outboundDraft) {
-	c := b.state.Contacts[d.Contact]
+	c := b.contact(d.Contact)
 	if b.names == nil || c == nil || c.Own || c.Address == "" || !outboundName(c.Name) {
 		return
 	}
@@ -1837,7 +1951,7 @@ func (b *outboundBook) learnLocked(d *outboundDraft) {
 // Signal could not name reused: what waits on them stays as it was.
 func (b *outboundBook) contactLocked(c OutboundCommand) *outboundContact {
 	own := c.ToName == OutboundSelfName
-	for _, k := range b.state.Contacts {
+	for _, k := range b.facts.contact.all() {
 		if own && k.Own && k.Status != "unresolved" {
 			b.lookupLocked(k, "")
 			return k
@@ -1849,7 +1963,7 @@ func (b *outboundBook) contactLocked(c OutboundCommand) *outboundContact {
 	}
 	contact := &outboundContact{ID: "c" + strings.ToLower(rand.Text()[:12]), Channel: "signal", Name: c.ToName, Given: c.ToName, NumberGiven: c.ToNumber, Address: c.ToAddress,
 		Status: "resolving", Own: own, At: b.now().UnixMilli()}
-	b.state.Contacts[contact.ID] = contact
+	b.facts.contact.add(contact)
 	b.lookupLocked(contact, "")
 	return contact
 }
@@ -1866,7 +1980,7 @@ func (b *outboundBook) wrongPersonLocked(c *outboundContact) {
 	default:
 		return
 	}
-	for _, d := range b.state.Drafts {
+	for _, d := range b.facts.draft.all() {
 		if d.Contact != c.ID || d.Status != "draft" && d.Status != "changes" || d.Asked == "" || outboundNames(c.Name, d.Asked) {
 			continue
 		}
@@ -1990,15 +2104,23 @@ func (b *outboundBook) lookupLocked(contact *outboundContact, note string) {
 	byNumber, _ := ask["number"].(string)
 	byName, _ := ask["name"].(string)
 	request, _ := json.Marshal(ask)
+	b.looking[id] = true
 	b.work.Go(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		out, err := b.send(ctx, "lookup", request)
 		cancel()
 		said := outboundAnswerOf(out)
 		found, refused := said.Found, said.Refused
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		c := b.state.Contacts[id]
+		read := b.later()
+		if !read {
+			b.lock()
+		}
+		defer b.unlock()
+		delete(b.looking, id)
+		if !read {
+			return // the sweep says so of one still being looked up
+		}
+		c := b.contact(id)
 		if c == nil {
 			return
 		}
@@ -2035,14 +2157,14 @@ func (b *outboundBook) lookupLocked(contact *outboundContact, note string) {
 			log.Printf("outbound: contact %s: the sender answered with another account; kept the one it had", c.ID)
 		case valid:
 			// Two proposals that turn out to name one account are one person.
-			for _, other := range b.state.Contacts {
+			for _, other := range b.facts.contact.all() {
 				if other != c && other.Address == found.ACI {
-					for _, d := range b.state.Drafts {
+					for _, d := range b.facts.draft.all() {
 						if d.Contact == c.ID {
 							d.Contact = other.ID
 						}
 					}
-					delete(b.state.Contacts, c.ID)
+					b.facts.contact.drop(c.ID)
 					c = other
 					break
 				}
@@ -2134,13 +2256,13 @@ func (b *outboundBook) lookupLocked(contact *outboundContact, note string) {
 // no pin a key could differ from.
 func (b *outboundBook) ownKeyLocked(answered, own bool, refused string) bool {
 	switch {
-	case refused == "own_identity_changed" && b.state.OwnKeyChanged == 0:
-		b.state.OwnKeyChanged = b.now().UnixMilli()
-		b.state.OwnKeyAsked = b.state.OwnKeyChanged
+	case refused == "own_identity_changed" && b.metaLocked().OwnKeyChanged == 0:
+		b.metaLocked().OwnKeyChanged = b.now().UnixMilli()
+		b.metaLocked().OwnKeyAsked = b.metaLocked().OwnKeyChanged
 		log.Printf("outbound: the Signal sender says the owner's own key changed: Note to Self is refused until install-self is run")
 		return true
-	case (answered || own && refused == "no_policy") && b.state.OwnKeyChanged != 0:
-		b.state.OwnKeyChanged, b.state.OwnKeyAsked = 0, 0
+	case (answered || own && refused == "no_policy") && b.metaLocked().OwnKeyChanged != 0:
+		b.metaLocked().OwnKeyChanged, b.metaLocked().OwnKeyAsked = 0, 0
 		log.Printf("outbound: the notice that the owner's own key changed is over")
 		return true
 	}
@@ -2152,17 +2274,19 @@ func (b *outboundBook) ownKeyLocked(answered, own bool, refused string) bool {
 // sender's forty lookups of a day, so it is asked every few hours.
 func (b *outboundBook) askOwnKeyLocked() bool {
 	now := b.now().UnixMilli()
-	if b.send == nil || b.state.OwnKeyChanged == 0 || now-b.state.OwnKeyAsked < outboundOwnKeyEvery.Milliseconds() {
+	if b.send == nil || b.metaLocked().OwnKeyChanged == 0 || now-b.metaLocked().OwnKeyAsked < outboundOwnKeyEvery.Milliseconds() {
 		return false
 	}
-	b.state.OwnKeyAsked = now
+	b.metaLocked().OwnKeyAsked = now
 	b.work.Go(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		out, _ := b.send(ctx, "lookup", []byte(`{"self":true}`))
 		cancel()
 		said := outboundAnswerOf(out)
-		b.mu.Lock()
-		defer b.mu.Unlock()
+		if !b.later() {
+			return // asked again in a few hours, or by the next message there
+		}
+		defer b.unlock()
 		if b.ownKeyLocked(said.Found != nil && said.Found.Trusted && said.Found.TrustedAs == OutboundSelfName, true, said.Refused) {
 			_ = b.commitLocked()
 		}
@@ -2177,16 +2301,19 @@ const outboundInstallSelf = "sudo -u signalhelper /usr/local/libexec/signal-help
 // ownKeyNotice is the notice that the owner's own key changed, or none. Its
 // command is typed on the Mac and never run by a tap: it holds sudo
 // (noticeHeld), and it wants a password there anyway.
-func (b *outboundBook) ownKeyNotice() map[string]contextTopic {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.state.OwnKeyChanged == 0 {
-		return nil
+func (b *outboundBook) ownKeyNotice() (map[string]contextTopic, error) {
+	if err := b.begin(); err != nil {
+		return nil, err
 	}
-	n := NoticeChange{Op: "raise", Source: "signal", Key: "own-key", Severity: "warning", Title: "Your Signal key changed", Run: []string{outboundInstallSelf}}
+	defer b.unlock()
+	if b.metaLocked().OwnKeyChanged == 0 {
+		return nil, nil
+	}
+	n := NoticeChange{Op: "raise", Source: "signal", Key: "own-key", Severity: "warning", Title: "Your Signal key changed",
+		Kind: noticeState, Revision: strconv.FormatInt(b.metaLocked().OwnKeyChanged, 10), Run: []string{outboundInstallSelf}}
 	n.Body = "The key of your own Signal account is not the one Note to Self was set up with, so agents cannot send there. Relinking Signal on your phone or setting it up again changes it. If you did neither, find out why before you accept the new key.\n\n" +
 		"To accept it, run install-self at the Mac: the button below types the command there, and you press Return and give your password. This card goes when Jevons next asks, within three hours, or at the next message to Note to Self."
-	return map[string]contextTopic{"notice:" + n.Source + "/" + n.Key: toolTopic(n, b.state.OwnKeyChanged)}
+	return map[string]contextTopic{"notice:" + n.Source + "/" + n.Key: toolTopic(n, b.metaLocked().OwnKeyChanged)}, nil
 }
 
 // outboundSelfProblem is why the sender will not write to the owner's own
@@ -2241,17 +2368,22 @@ type outboundAnswer struct {
 // verifies or changes who approves. The sender checks that signature again
 // itself.
 func (b *outboundBook) answer(device string, a outboundAnswer) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	if b.begin() != nil {
+		return // it stays in the pad's rows and is read again at its next sync
+	}
+	defer b.unlock()
 	now := b.now()
-	if b.enrolled == nil || !b.enrolled(device) {
+	if b.enrolled == nil {
+		return
+	}
+	if can, err := b.enrolled(device); err != nil || !can {
 		return
 	}
 	if a.ID == outboundApproversID {
 		b.answerApproversLocked(device, a, now)
 		return
 	}
-	if c := b.state.Contacts[a.ID]; c != nil {
+	if c := b.contact(a.ID); c != nil {
 		if c.Answered[device] >= a.At {
 			return
 		}
@@ -2280,7 +2412,7 @@ func (b *outboundBook) answer(device string, a outboundAnswer) {
 		_ = b.commitLocked()
 		return
 	}
-	d := b.state.Drafts[a.ID]
+	d := b.draft(a.ID)
 	if d == nil || d.Answered[device] >= a.At {
 		return
 	}
@@ -2318,11 +2450,12 @@ func (b *outboundBook) answer(device string, a outboundAnswer) {
 		d.Status, d.Problem, d.SettledAt = "declined", "", now.UnixMilli()
 	case "changes":
 		if text := strings.TrimSpace(a.Text); text != "" && outboundAside(text, outboundBodyBytes) {
+			d.changing()
 			d.Status, d.Changes, d.Problem = "changes", text, ""
 		}
 	case "edit":
 		err := outboundBody(a.Text, d.File)
-		if c := b.state.Contacts[d.Contact]; c != nil && c.Own {
+		if c := b.contact(d.Contact); c != nil && c.Own {
 			err = outboundSelfBody(d.From, a.Text, d.File)
 		}
 		if err != nil {
@@ -2332,14 +2465,23 @@ func (b *outboundBook) answer(device string, a outboundAnswer) {
 		if a.Text != d.Body {
 			// The owner's own words now. Any approval of the old ones named
 			// their digest, and this is another revision.
+			d.changing()
 			d.Body, d.Rev, d.Edited, d.Status, d.Problem, d.Changes = a.Text, d.Rev+1, true, "draft", "", ""
 		}
 	case "send":
+		if d.Checking {
+			// Whatever it says now: an earlier send of it may have left.
+			b.noteLocked(device, d.ID, "Still checking with Signal whether the last send of this went through. Nothing more is sent until that is known: try again in a few minutes.")
+			if b.settling[d.Nonce] != nil {
+				b.settleLocked(d) // the sender could not be asked last time
+			}
+			return
+		}
 		if d.Status == "changes" {
 			b.noteLocked(device, d.ID, "You asked for changes to this message. Nothing is sent until the new draft is here.")
 			return
 		}
-		c := b.state.Contacts[d.Contact]
+		c := b.contact(d.Contact)
 		if c == nil || !c.ready() {
 			b.noteLocked(device, d.ID, "This person has to be verified before anything is sent to them.")
 			return
@@ -2357,12 +2499,12 @@ func (b *outboundBook) answer(device string, a outboundAnswer) {
 // rejectLocked is the owner saying this is not who it should be: they are
 // forgotten, and what waited for them is declined.
 func (b *outboundBook) rejectLocked(c *outboundContact, now time.Time) {
-	for _, d := range b.state.Drafts {
+	for _, d := range b.facts.draft.all() {
 		if d.Contact == c.ID && d.waits() && d.Status != "sending" {
 			d.Status, d.Problem, d.SettledAt = "declined", "You did not trust the person it was for.", now.UnixMilli()
 		}
 	}
-	delete(b.state.Contacts, c.ID)
+	b.facts.contact.drop(c.ID)
 }
 
 // trustLocked hands the owner's signed verification to the sender, which
@@ -2382,9 +2524,12 @@ func (b *outboundBook) trustLocked(device string, c *outboundContact, a outbound
 		}
 		said := outboundAnswerOf(out)
 		word, refused := said.Word, said.Refused
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		c := b.state.Contacts[id]
+		if !b.later() {
+			log.Printf("outbound: what the Signal sender said to verifying contact %s (%q %q) could not be kept: its card stays, to verify again", id, word, refused)
+			return
+		}
+		defer b.unlock()
+		c := b.contact(id)
 		if c == nil {
 			return
 		}
@@ -2443,19 +2588,36 @@ func (b *outboundBook) sendLocked(device string, d *outboundDraft, c *outboundCo
 		request["file"] = map[string]string{"name": d.File.Name, "type": d.File.Type, "data": base64.StdEncoding.EncodeToString(d.File.Data)}
 	}
 	raw, _ := json.Marshal(request)
-	d.Status, d.Problem, d.SentBy = "sending", "", device
+	signed, err := ParseStepUp(a.Challenge)
+	if err != nil {
+		// It verified, so it parses. Nothing is sent whose ending could not be
+		// asked for.
+		b.noteLocked(device, d.ID, "The fingerprint approval was not for this, so nothing was done.")
+		return
+	}
+	if b.facts.decision.get(signed.Nonce) != nil {
+		// Spent, whatever became of the send. The sender takes none twice either.
+		b.noteLocked(device, d.ID, "That fingerprint approval was already used. Try again.")
+		return
+	}
 	// The approval this send goes with: how it ended can be asked of the
-	// sender by its nonce, once it can no longer begin.
-	if signed, err := ParseStepUp(a.Challenge); err == nil {
-		d.Nonce, d.Expires = signed.Nonce, signed.Expires
-	}
-	if b.path != "" {
-		if err := save(b.path, b.state); err != nil {
-			d.Status, d.Problem = "failed", "The Mac could not record the send, so nothing was sent. Try again."
-			return
-		}
-	}
+	// sender by its nonce, once it can no longer begin. It is kept with the
+	// message as sending, in one transaction, or nothing is sent.
+	restore := b.snapshot()
+	d.changing()
+	d.Status, d.Problem, d.SentBy, d.Nonce, d.Expires = "sending", "", device, signed.Nonce, signed.Expires
+	b.facts.decision.add(&outboundDecision{Nonce: signed.Nonce, Message: d.ID, MessageRev: d.Rev, Contact: c.ID, ContactRev: c.Rev, Device: device,
+		At: b.now().UnixMilli(), Expires: signed.Expires, Challenge: a.Challenge, Signature: a.Signature, Detail: stepUpDetailText(w.Detail)})
 	id, send := d.ID, b.send
+	if err := b.keep(); err != nil {
+		log.Printf("outbound: draft %s: the approval could not be kept, so it is not sent: %v", id, err)
+		restore()
+		d := b.draft(id) // d was of the facts put aside
+		d.changing()
+		d.Status, d.Problem = "failed", "The Mac could not record the send, so nothing was sent. Try again."
+		return
+	}
+	b.out[id] = true
 	b.work.Go(func() {
 		var out []byte
 		err := error(os.ErrNotExist)
@@ -2465,9 +2627,18 @@ func (b *outboundBook) sendLocked(device string, d *outboundDraft, c *outboundCo
 			cancel()
 		}
 		said := outboundAnswerOf(out)
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		d := b.state.Drafts[id]
+		read := b.later()
+		if !read {
+			// Left as sending: the sweep has the sender asked how it ended.
+			log.Printf("outbound: draft %s: what the Signal sender said of it (%q %q) could not be kept", id, said.Word, said.Refused)
+			b.lock()
+		}
+		defer b.unlock()
+		delete(b.out, id)
+		if !read {
+			return
+		}
+		d := b.draft(id)
 		if d == nil {
 			return
 		}
@@ -2479,7 +2650,7 @@ func (b *outboundBook) sendLocked(device string, d *outboundDraft, c *outboundCo
 		case errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission):
 			d.Status, d.Problem = "failed", "Nothing was sent: the Signal sender is not set up on the Mac."
 		default:
-			d.Status, d.Problem = "unsure", outboundUnsure
+			d.Status, d.Problem, d.Checking = "unsure", outboundUnsure, true
 			// No answer: the sender may have been waiting its turn, and may
 			// have sent since. It is asked how the approval ended.
 			b.settleLocked(d)
@@ -2493,7 +2664,7 @@ const outboundUnsure = "Signal may or may not have taken it. Check Signal before
 
 // refusedLocked is a send the sender said it did not make, with why.
 func (b *outboundBook) refusedLocked(d *outboundDraft, refused string, err error) {
-	c := b.state.Contacts[d.Contact]
+	c := b.contact(d.Contact)
 	b.ownKeyLocked(false, c != nil && c.Own, refused)
 	switch refused {
 	case "identity_changed":
@@ -2549,13 +2720,30 @@ func (b *outboundBook) refusedLocked(d *outboundDraft, refused string, err error
 // settleLocked asks the sender how the approval of an unsure send ended,
 // once that approval has lapsed: from then the sender can no longer begin
 // it, so a send it has no record of was never made. "sent" corrects the
-// card; a refusal says nothing was sent; only a send the sender itself is
-// unsure of (begun, with no ending) stays for the owner to check.
+// card; a refusal says nothing was sent; a send the sender itself is unsure
+// of (begun, with no ending) stays for the owner to check. While it cannot be
+// asked, nothing is known: the draft stays as being checked, says so
+// (problemLocked), and the sweep asks again.
 func (b *outboundBook) settleLocked(d *outboundDraft) {
-	if b.send == nil || d.Nonce == "" {
+	if d.Nonce == "" {
+		// From before approvals were kept: there is nothing to ask by.
+		if d.Checking {
+			d.Checking = false
+			d.changing()
+			if d.Status != "unsure" {
+				d.Earlier = cmp.Or(d.Earlier, "maybe")
+			}
+		}
+		return
+	}
+	if b.send == nil {
 		return
 	}
 	id, nonce, rev, send := d.ID, d.Nonce, d.Rev, b.send
+	if s := b.settling[nonce]; s != nil && s.asking {
+		return
+	}
+	b.settling[nonce] = &outboundSettling{asking: true}
 	wait := time.UnixMilli(d.Expires).Sub(b.now()) + time.Second
 	request, _ := json.Marshal(map[string]string{"nonce": nonce})
 	b.work.Go(func() {
@@ -2572,38 +2760,72 @@ func (b *outboundBook) settleLocked(d *outboundDraft) {
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 			out, _ := send(ctx, "outcome", request)
 			cancel()
-			if said = outboundAnswerOf(out); said.Outcome != "" || said.Refused == "not_found" {
+			if said = outboundAnswerOf(out); said.Outcome != "" || said.Refused == "not_found" || said.Refused == "malformed" {
 				break
 			}
 		}
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		d := b.state.Drafts[id]
-		if d == nil || d.Status != "unsure" || d.Nonce != nonce || d.Rev != rev {
+		read := b.later()
+		if !read {
+			b.lock()
+		}
+		defer b.unlock()
+		answered := read && (said.Outcome != "" || said.Refused == "not_found" || said.Refused == "malformed")
+		if answered {
+			delete(b.settling, nonce)
+		} else {
+			b.settling[nonce] = &outboundSettling{again: b.now().Add(outboundSettleEvery)}
+		}
+		if !read {
+			return
+		}
+		d := b.draft(id)
+		if d == nil || d.Nonce != nonce || !d.Checking && d.Status != "unsure" {
+			delete(b.settling, nonce)
+			return
+		}
+		defer func() { _ = b.commitLocked() }()
+		if !answered {
+			// It stays as it is, and says so.
+			if d.Checking {
+				log.Printf("outbound: draft %s: the Signal sender could not be asked how its send ended; it is asked again in %s", id, outboundSettleEvery)
+			}
+			return
+		}
+		d.Checking = false
+		sent := said.Outcome == "sent" || said.Outcome == "delivered" || said.Outcome == "read"
+		unknown := said.Outcome == "unknown" || said.Outcome == "attempt" || said.Refused == "malformed"
+		if d.Status != "unsure" || d.Rev != rev {
+			// The owner has changed it since, or put it away. If the words
+			// before went, a send of these would be a second message.
+			switch {
+			case sent:
+				d.Earlier = "sent"
+			case unknown:
+				d.Earlier = cmp.Or(d.Earlier, "maybe")
+			}
+			log.Printf("outbound: draft %s is %s, and the send before it was changed: %s", d.ID, d.Status, cmp.Or(said.Outcome, said.Refused))
 			return
 		}
 		switch {
 		case said.Outcome == "sent":
 			b.sentLocked(d)
-		case said.Outcome == "delivered" || said.Outcome == "read":
+		case sent:
 			// A sender from before receipts were asked about, reading a
 			// ledger that holds one (it was rolled back), answers with the
 			// receipt's row. A receipt is only ever recorded for a message
 			// that left: it was sent, and it has arrived.
 			b.sentLocked(d)
 			d.Delivery, d.DeliveredAt = "delivered", b.now().UnixMilli()
-		case said.Outcome == "unknown" || said.Outcome == "attempt":
+		case said.Refused == "malformed":
+			d.Problem = "Signal may or may not have taken it, and the Signal sender on the Mac is too old to say. Check Signal before sending it again."
+		case unknown:
 			d.Problem = "Signal may or may not have taken it: the Signal sender began sending it and cannot say how that ended. Check Signal before sending it again."
 		case said.Refused == "not_found":
 			d.Status, d.Problem = "failed", "Nothing was sent: the Signal sender never began it. Try again."
-		case said.Outcome != "":
-			b.refusedLocked(d, said.Outcome, nil)
 		default:
-			// The sender could not be asked. It stays for the owner.
-			return
+			b.refusedLocked(d, said.Outcome, nil)
 		}
 		log.Printf("outbound: draft %s is %s, by the sender's record", d.ID, d.Status)
-		_ = b.commitLocked()
 	})
 }
 
@@ -2613,8 +2835,8 @@ func (b *outboundBook) settleLocked(d *outboundDraft) {
 // has passed.
 func (b *outboundBook) sentLocked(d *outboundDraft) {
 	d.Status, d.Problem, d.SettledAt = "sent", "", b.now().UnixMilli()
-	d.Delivery, d.DeliveredAt, d.Dismissed = "waiting", 0, false
-	if c := b.state.Contacts[d.Contact]; c != nil && c.Own {
+	d.Delivery, d.DeliveredAt, d.Dismissed, d.Checking, d.Earlier = "waiting", 0, false, false, ""
+	if c := b.contact(d.Contact); c != nil && c.Own {
 		// Signal copies what this account sends to the phone, and no receipt
 		// is expected for that. Nobody has checked that one never comes, so
 		// the log says what was assumed.
@@ -2642,7 +2864,7 @@ func (b *outboundBook) sentLocked(d *outboundDraft) {
 // already late stays late, for the owner to put away.
 func (b *outboundBook) askDeliveriesLocked() {
 	var watched []*outboundDraft
-	for _, d := range b.state.Drafts {
+	for _, d := range b.facts.draft.all() {
 		if !d.watched() {
 			continue
 		}
@@ -2680,17 +2902,24 @@ func (b *outboundBook) askDeliveriesLocked() {
 		out, err := send(ctx, "outcome", request)
 		cancel()
 		said := outboundAnswerOf(out)
-		b.mu.Lock()
-		defer b.mu.Unlock()
+		read := b.later()
+		if !read {
+			b.lock()
+		}
+		defer b.unlock()
 		b.delivery.asking = false
 		now := b.now()
+		if !read {
+			b.delivery.next = now.Add(outboundDeliveryRetry)
+			return
+		}
 		// A sender from before batches refuses any request that names
 		// `nonces` as malformed. One that knows them says bad_nonces for a
 		// batch it cannot use, which is no reason to stop watching.
 		cannot := said.Refused == "malformed" || errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission)
 		changed := false
 		for nonce, id := range asked {
-			d := b.state.Drafts[id]
+			d := b.draft(id)
 			if d == nil || d.Nonce != nonce || !d.watched() {
 				continue
 			}
@@ -2707,7 +2936,7 @@ func (b *outboundBook) askDeliveriesLocked() {
 		}
 		// When it is asked next, by the newest message still in flight.
 		newest := int64(0)
-		for _, d := range b.state.Drafts {
+		for _, d := range b.facts.draft.all() {
 			if d.watched() {
 				newest = max(newest, d.SettledAt)
 			}
@@ -2740,16 +2969,27 @@ func (b *outboundBook) askDeliveriesLocked() {
 // restart mid-send among them), whether what was sent has arrived, and
 // which devices approve at the sender.
 func (b *outboundBook) resume() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, d := range b.state.Drafts {
-		if d.Status == "unsure" {
+	if b.begin() != nil {
+		b.mu.Lock()
+		b.unresumed = true
+		b.mu.Unlock()
+		return
+	}
+	defer b.unlock()
+	b.resumeLocked()
+}
+
+func (b *outboundBook) resumeLocked() {
+	b.unresumed = false
+	for _, d := range b.facts.draft.all() {
+		if d.Status == "unsure" || d.Checking {
 			b.settleLocked(d)
 		}
 	}
 	b.askDeliveriesLocked()
 	b.askApproversLocked()
 	b.askWaitingLocked(0)
+	_ = b.commitLocked()
 }
 
 // askWaitingLocked asks again about each of the owner's contacts who waits to
@@ -2760,7 +3000,7 @@ func (b *outboundBook) resume() {
 // then every outboundOpenEvery.
 func (b *outboundBook) askWaitingLocked(every time.Duration) bool {
 	now, asked := b.now().UnixMilli(), false
-	for _, c := range b.state.Contacts {
+	for _, c := range b.facts.contact.all() {
 		if c.Status != "unverified" || c.Lines || !c.InContacts || !outboundName(c.KnownAs) || now-c.Looked < every.Milliseconds() || !b.wantedByLocked(c.ID) {
 			continue
 		}
@@ -2773,7 +3013,7 @@ func (b *outboundBook) askWaitingLocked(every time.Duration) bool {
 
 // wantedByLocked says a message still waits for the owner on this person.
 func (b *outboundBook) wantedByLocked(contact string) bool {
-	for _, d := range b.state.Drafts {
+	for _, d := range b.facts.draft.all() {
 		if d.Contact == contact && d.waits() {
 			return true
 		}
@@ -2818,11 +3058,15 @@ func outboundDeviceNames(keys []OutboundApprover) []OutboundApprover {
 
 // wantedLocked is the list the sender should hold: the devices enrolled to
 // approve in Jevons, each by a name that can stand at a prompt.
-func (b *outboundBook) wantedLocked() []OutboundApprover {
+func (b *outboundBook) wantedLocked() ([]OutboundApprover, error) {
 	if b.approvers == nil {
-		return nil
+		return nil, nil
 	}
-	return outboundDeviceNames(b.approvers())
+	keys, err := b.approvers()
+	if err != nil {
+		return nil, err
+	}
+	return outboundDeviceNames(keys), nil
 }
 
 func outboundListedOf(keys []OutboundApprover) []OutboundListed {
@@ -2870,14 +3114,22 @@ func (b *outboundBook) askApproversLocked() {
 		out, err := send(ctx, "approvers", nil)
 		cancel()
 		said := outboundAnswerOf(out)
-		b.mu.Lock()
-		defer b.mu.Unlock()
+		read := b.later()
+		if !read {
+			b.lock()
+		}
+		defer b.unlock()
 		b.asking = false
+		if !read {
+			// Asked again in a minute, not in outboundApproversEvery.
+			b.asked = b.now().Add(time.Minute - outboundApproversEvery)
+			return
+		}
 		if said.Approvers == nil {
 			// Not set up or busy: what was last known stands. A sender that
 			// ended with an error and no answer is too old, and the card says so.
-			if said.Refused == "" && outboundSenderSilent(err) && b.state.Approvers.Problem != outboundSenderOld {
-				b.state.Approvers.Problem = outboundSenderOld
+			if said.Refused == "" && outboundSenderSilent(err) && b.metaLocked().Approvers.Problem != outboundSenderOld {
+				b.metaLocked().Approvers.Problem = outboundSenderOld
 				_ = b.commitLocked()
 			}
 			return
@@ -2888,7 +3140,7 @@ func (b *outboundBook) askApproversLocked() {
 				return
 			}
 		}
-		a := &b.state.Approvers
+		a := &b.metaLocked().Approvers
 		if a.Known && outboundSameList(a.Installed, list) {
 			return
 		}
@@ -2908,7 +3160,7 @@ func (b *outboundBook) askApproversLocked() {
 // signature over exactly the list Jevons holds now, which the sender takes
 // only if this device already approves there.
 func (b *outboundBook) answerApproversLocked(device string, a outboundAnswer, now time.Time) {
-	s := &b.state.Approvers
+	s := &b.metaLocked().Approvers
 	if s.Answered[device] >= a.At {
 		return
 	}
@@ -2923,7 +3175,11 @@ func (b *outboundBook) answerApproversLocked(device string, a outboundAnswer, no
 			s.Notice = ""
 		}
 	case "approvers":
-		wanted := b.wantedLocked()
+		wanted, err := b.wantedLocked()
+		if err != nil {
+			b.noteLocked(device, outboundApproversID, "The Mac could not read its record of who approves (trust.db), so nothing was changed. Try again.")
+			return
+		}
 		w := outboundApproversWords(wanted, s.Installed)
 		if why := b.verify(device, a.Challenge, a.Signature, stepUpSignalApprovers, w, now); why != "" {
 			b.noteLocked(device, outboundApproversID, why)
@@ -2955,19 +3211,22 @@ func (b *outboundBook) answerApproversLocked(device string, a outboundAnswer, no
 				cancel()
 			}
 			said := outboundAnswerOf(out)
-			b.mu.Lock()
-			defer b.mu.Unlock()
+			if !b.later() {
+				log.Printf("outbound: what the Signal sender said to changing who approves (%q %q) could not be kept: it is asked what it holds later", said.Word, said.Refused)
+				return
+			}
+			defer b.unlock()
 			switch {
 			case said.Word == "installed":
 				log.Printf("outbound: the Signal sender's approving devices were changed on device %s", device)
 			case said.Refused == "signature":
-				b.state.Approvers.Problem = "Nothing was changed: this device's fingerprint does not approve at the Signal sender yet, so it cannot change who does. Use a device that already approves there."
+				b.metaLocked().Approvers.Problem = "Nothing was changed: this device's fingerprint does not approve at the Signal sender yet, so it cannot change who does. Use a device that already approves there."
 			case said.Refused == "keys":
-				b.state.Approvers.Problem = "Nothing was changed: the Signal sender would not take that list of devices."
+				b.metaLocked().Approvers.Problem = "Nothing was changed: the Signal sender would not take that list of devices."
 			case said.Refused == "adds_key":
-				b.state.Approvers.Problem = "Nothing was changed: that list has a device the Signal sender does not take yet, and a fingerprint alone never adds one. Adding a device is finished at the Mac."
+				b.metaLocked().Approvers.Problem = "Nothing was changed: that list has a device the Signal sender does not take yet, and a fingerprint alone never adds one. Adding a device is finished at the Mac."
 			default:
-				b.state.Approvers.Problem = outboundSenderProblem(said.Refused, err, "Nothing was changed.")
+				b.metaLocked().Approvers.Problem = outboundSenderProblem(said.Refused, err, "Nothing was changed.")
 			}
 			// What the sender holds now is read from the sender.
 			b.askApproversLocked()
@@ -3054,15 +3313,31 @@ func outboundSenderSilent(err error) bool {
 // sent message that is not watched leaves the pads once it has been up a
 // while: the sessions are told when what is shown changes.
 func (b *outboundBook) sweep() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	if b.begin() != nil {
+		return // said once, and tried again at the next
+	}
+	defer b.unlock()
+	if b.unresumed {
+		b.resumeLocked()
+	}
 	now := b.now().UnixMilli()
 	changed, shown := false, 0
 	named := map[string]bool{}
-	for id, d := range b.state.Drafts {
+	for _, d := range b.facts.draft.all() {
+		id := d.ID
+		if d.Status == "sending" && !b.out[id] {
+			// The sender's answer came while the store could not be read.
+			d.Status, d.Problem, d.Checking = "unsure", outboundUnsure, d.Nonce != ""
+			b.settleLocked(d)
+			changed = true
+			log.Printf("outbound: draft %s is unsure: the answer to sending it was lost", id)
+		}
+		if s := b.settling[d.Nonce]; d.Checking && s != nil && !s.asking && !b.now().Before(s.again) {
+			b.settleLocked(d)
+		}
 		// A card that is still up is never dropped from under the owner.
 		if !d.shows(now) && now-d.SettledAt > outboundKept.Milliseconds() {
-			delete(b.state.Drafts, id)
+			b.facts.draft.drop(id)
 			changed = true
 			continue
 		}
@@ -3085,16 +3360,25 @@ func (b *outboundBook) sweep() {
 		named[d.Contact] = true
 	}
 	b.askDeliveriesLocked()
-	for id, c := range b.state.Contacts {
-		if !named[id] && c.Status != "verified" && c.Status != "changed" {
-			delete(b.state.Contacts, id)
+	for _, c := range b.facts.contact.all() {
+		if !named[c.ID] && c.Status != "verified" && c.Status != "changed" {
+			b.facts.contact.drop(c.ID)
+			changed = true
+		} else if c.Status == "resolving" && !b.looking[c.ID] {
+			c.Status, c.Problem = "unresolved", "The Mac could not keep Signal's answer about this person. Propose the message again."
+			changed = true
+		}
+	}
+	for _, r := range b.facts.result.all() {
+		if r.Item != outboundApproversID && b.draft(r.Item) == nil && b.contact(r.Item) == nil {
+			b.facts.result.drop(r.ID)
 			changed = true
 		}
 	}
 	// A person still to be verified, or a contact a message waits for, whom the sender last placed most of a
 	// day ago is asked about again: it trusts nobody, and sends nothing, on a record more than
 	// a day old, and the owner should not spend a fingerprint to find out.
-	for _, c := range b.state.Contacts {
+	for _, c := range b.facts.contact.all() {
 		if (c.Status == "unverified" || c.Status == "known" && b.wantedByLocked(c.ID)) && named[c.ID] && c.Looked > 0 && now-c.Looked > outboundLookedFresh.Milliseconds() {
 			c.Looked = now
 			b.lookupLocked(c, c.Problem)
@@ -3129,6 +3413,9 @@ func (b *outboundBook) sweep() {
 
 // outboundView is what one device's rows are written from.
 type outboundView struct {
+	// err is a book that could not be read: the rest is then empty, and says
+	// nothing of what is there.
+	err      error
 	version  int
 	drafts   []outboundDraft
 	contacts []outboundContact
@@ -3136,9 +3423,7 @@ type outboundView struct {
 	// shown who a message is for or what it says.
 	can bool
 	// now is when the view was made (ms).
-	now     int64
-	results map[string]string
-	names   map[string]string // device id to name, for "sent on"
+	now int64
 	// approvers is the card about who approves at the Signal sender, or
 	// nil when there is nothing to say of it.
 	approvers *outboundApproversView
@@ -3146,6 +3431,8 @@ type outboundView struct {
 	// with how it is getting on: the pads' outbound_delivery rows. It
 	// outlasts the card, which goes when the message arrives.
 	progress []outboundProgress
+	// refused is why this device's last answers were not taken.
+	refused []trustRefusal
 }
 
 // outboundProgress is one outbound_delivery row: the draft's id, the state
@@ -3179,10 +3466,10 @@ type outboundApproversView struct {
 	noticeAt, at int64
 }
 
-func (b *outboundBook) approversViewLocked(device string) *outboundApproversView {
-	a := b.state.Approvers
+func (b *outboundBook) approversViewLocked(device string) (*outboundApproversView, error) {
+	a := b.metaLocked().Approvers
 	if b.send == nil {
-		return nil
+		return nil, nil
 	}
 	// A sender that ended without an answer, and has never given a list, is
 	// setup that is not finished (too old): the owner is told so, with the
@@ -3190,13 +3477,16 @@ func (b *outboundBook) approversViewLocked(device string) *outboundApproversView
 	// Mac's. A Mac with no sender at all, or one that has not answered yet,
 	// has nothing to say.
 	if !a.Known && a.Problem == "" {
-		return nil
+		return nil, nil
 	}
-	wanted := b.wantedLocked()
+	wanted, err := b.wantedLocked()
+	if err != nil {
+		return nil, err
+	}
 	v := &outboundApproversView{installed: slices.Clone(a.Installed), wanted: outboundListedOf(wanted), notice: a.Notice, noticeAt: a.NoticeAt, problem: a.Problem, at: a.NoticeAt}
 	v.differs = !outboundSameList(v.installed, v.wanted)
 	if !v.differs && v.notice == "" && v.problem == "" {
-		return nil
+		return nil, nil
 	}
 	for _, k := range v.installed {
 		if !slices.Contains(v.wanted, k) {
@@ -3210,7 +3500,9 @@ func (b *outboundBook) approversViewLocked(device string) *outboundApproversView
 	}
 	own := ""
 	if b.keyOf != nil {
-		own = b.keyOf(device)
+		if own, err = b.keyOf(device); err != nil {
+			return nil, err
+		}
 	}
 	v.can = own != "" && slices.ContainsFunc(v.installed, func(k OutboundListed) bool { return k.Key == own })
 	if s := b.signedLocked(); s != nil {
@@ -3224,37 +3516,48 @@ func (b *outboundBook) approversViewLocked(device string) *outboundApproversView
 	if v.differs && len(v.installed) > 0 && len(wanted) > 0 {
 		v.words = outboundApproversWords(wanted, v.installed)
 	}
-	return v
+	return v, nil
 }
 
 func (b *outboundBook) view(device string) outboundView {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	if err := b.begin(); err != nil {
+		return outboundView{err: err}
+	}
+	defer b.unlock()
 	now := b.now().UnixMilli()
-	v := outboundView{version: b.version, now: now, can: b.enrolled != nil && b.enrolled(device), results: map[string]string{}, names: map[string]string{}}
-	v.approvers = b.approversViewLocked(device)
-	for id, why := range b.results[device] {
-		v.results[id] = why
+	v := outboundView{version: b.version, now: now, refused: refusalsFor(&b.facts.result, device)}
+	// Who approves is step-up's to say, and when it cannot be read this is no
+	// view either: a device not known to approve has its cards taken away.
+	if b.enrolled != nil {
+		v.can, v.err = b.enrolled(device)
+	}
+	if v.err == nil {
+		v.approvers, v.err = b.approversViewLocked(device)
+	}
+	if v.err != nil {
+		return outboundView{err: v.err}
 	}
 	shownContacts := map[string]bool{}
-	for _, d := range b.state.Drafts {
+	for _, d := range b.facts.draft.all() {
 		if state := d.progress(); state != "" {
 			at := d.SettledAt
 			if state == "delivered" {
 				at = d.DeliveredAt
 			}
-			v.progress = append(v.progress, outboundProgress{id: d.ID, state: state, problem: d.Problem, watched: d.watched(), at: at})
+			v.progress = append(v.progress, outboundProgress{id: d.ID, state: state, problem: b.problemLocked(d), watched: d.watched(), at: at})
 		}
 		if d.shows(now) {
-			v.drafts = append(v.drafts, *d)
-			shownContacts[d.Contact] = true
+			shown := *d
+			shown.Problem = b.problemLocked(d)
 			if d.SentBy != "" && b.name != nil {
-				v.names[d.SentBy] = b.name(d.SentBy)
+				shown.sentOn = b.name(d.SentBy)
 			}
+			v.drafts = append(v.drafts, shown)
+			shownContacts[d.Contact] = true
 		}
 	}
-	for id, c := range b.state.Contacts {
-		if shownContacts[id] {
+	for _, c := range b.facts.contact.all() {
+		if shownContacts[c.ID] {
 			v.contacts = append(v.contacts, *c)
 		}
 	}
@@ -3280,7 +3583,7 @@ func outboundTopics(v outboundView) map[string]contextTopic {
 	}
 	if a := v.approvers; a != nil {
 		t := contextTopic{Title: "Signal approvers", Badge: "Check", Summary: "Which devices' fingerprints approve Signal messages needs your attention.",
-			Purpose: "answer", Severity: "warning", Action: "outbound", Raised: a.at}
+			Purpose: "answer", Severity: "warning", Action: "outbound", Raised: a.at, Kind: noticeState, Revision: strconv.FormatInt(a.at, 10)}
 		items[outboundTopicPrefix+outboundApproversID] = elsewhere(t)
 	}
 	byID := map[string]outboundContact{}
@@ -3290,7 +3593,7 @@ func outboundTopics(v outboundView) map[string]contextTopic {
 		// owner's contacts, and the message's own card says it is asking.
 		if c.Status == "unverified" || c.Status == "changed" || c.Status == "unresolved" {
 			t := contextTopic{Title: "New person to message", Badge: "Verify?", Summary: "Check who this is before Jevons may send them anything.",
-				Purpose: "answer", Severity: "warning", Action: "outbound", Raised: c.At}
+				Purpose: "answer", Severity: "warning", Action: "outbound", Raised: c.At, Kind: noticeState, Revision: c.Status}
 			if c.Status == "changed" {
 				t.Title, t.Summary = "Safety number changed", "Someone you verified has a new Signal safety number. Nothing is sent to them until you check it."
 			}
@@ -3307,7 +3610,7 @@ func outboundTopics(v outboundView) map[string]contextTopic {
 	}
 	for _, d := range v.drafts {
 		t := contextTopic{Title: "Message to send", Badge: "Send?", Summary: "A message waits for you to read and approve.",
-			Purpose: "answer", Severity: "warning", Action: "outbound", Raised: d.At}
+			Purpose: "answer", Severity: "warning", Action: "outbound", Raised: d.At, Kind: noticeState}
 		if c, ok := byID[d.Contact]; ok && c.Status == "unresolved" && d.Status == "draft" {
 			t.Badge, t.Summary = "Who?", "Signal could not tell who this message is for, so it cannot be sent. Ask for changes with a number, or don't send."
 			if c.Own {
@@ -3340,6 +3643,14 @@ func outboundTopics(v outboundView) map[string]contextTopic {
 			t.Badge, t.Summary, t.Severity = "Waiting", "You asked for changes to a message. A new draft will follow.", "info"
 		case "sending":
 			t.Badge, t.Summary, t.Severity = "Sending", "The message is being sent.", "info"
+		}
+		// What it says now is its state: a message put away as sent still says
+		// it was not delivered. Being sent and sent are one, in a moment.
+		t.Revision = t.Badge
+		if d.Status == "sending" {
+			t.Revision = "Sent"
+		} else if d.Delivery == "undelivered" {
+			t.Revision = "Undelivered"
 		}
 		items[outboundTopicPrefix+d.ID] = elsewhere(t)
 	}

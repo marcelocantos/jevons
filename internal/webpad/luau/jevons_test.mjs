@@ -88,8 +88,8 @@ async function check(name, fn) {
 
 const HostNames = ['request', 'refresh', 'after', 'cancel', 'invalidate', 'event', 'keyboard',
   'viewport', 'pan', 'pref', 'set_pref', 'open_connection', 'now', 'log', 'pencil', 'connection',
-  'retry', 'screen', 'set_daemon_token', 'clipboard', 'measure_text', 'set_pad_token',
-  'keychain_get', 'keychain_set', 'keychain_delete', 'watch', 'open', 'can_open', 'journal',
+  'retry', 'screen', 'set_daemon_token', 'clipboard', 'measure_text', 'pair', 'unpair',
+  'watch', 'open', 'can_open', 'journal',
   'set_journal', 'facts', 'permission', 'capture_keys', 'haptic', 'measure', 'field', 'audio', 'stop_listening', 'stop_audio', 'stop_speaking', 'device_schema', 'device_exec', 'device_query']
 
 // The Mac's recognition capability row (internal/service/voicefacts.go), and the app told the
@@ -131,7 +131,9 @@ function makeHost(state) {
       case 'after': return ++timer
       case 'request': state.requests.push(args); return null
       case 'open': state.opens?.push(args[0]); return null
-      case 'set_pad_token': return true
+      // The host pairs (Pairing.java, Pairing.swift): it is told by which way, never a code.
+      case 'pair': (state.pairs ??= []).push({ via: args[0].via, asked: args[0], done: args[1], stored: args[2] }); return null
+      case 'unpair': state.paired = false; return true
       case 'pref': return state.prefs[args[0]] ?? null
       case 'set_pref': state.prefs[args[0]] = args[1]; return null
       case 'log': state.logs.push(String(args[0])); return null
@@ -143,12 +145,25 @@ function makeHost(state) {
 // An unpaired app first tries to pair as one of the owner's tailnet devices;
 // a 404 says this service does not, and the code sheet follows.
 function declineTailnet(vm, state) {
-  for (const r of state.requests) {
-    if (r[1] === '/v1/pad/pair/tailnet' && !r.answered) {
-      r.answered = true
-      vm.invoke(r[3], false, null, 404)
-    }
+  for (const p of state.pairs ?? []) {
+    if (p.via === 'tailnet' && !p.answered) refusePair(vm, p, 404)
   }
+}
+const pairBy = (state, via) => (state.pairs ?? []).findLast((p) => p.via === via && !p.answered)
+// What the host says of a pairing, whole: the token is in use before Luau hears of it.
+function acceptPair(vm, state, p, id, name) {
+  p.answered = true
+  state.paired = true
+  vm.invoke(p.done, { status: 'paired', device: { id, name } })
+}
+function refusePair(vm, p, http, reason = '') {
+  p.answered = true
+  vm.invoke(p.done, { status: 'failed', http, reason })
+}
+// What the owner types is the host's: Luau hears that the field is filled.
+function typeCode(vm) {
+  vm.call('on_action', 'pairing.code', true)
+  vm.call('on_action', 'pairing.submit')
 }
 
 function find(node, id) {
@@ -160,6 +175,53 @@ function find(node, id) {
   }
   return null
 }
+
+await check('every foreground view withdraws a covered watch and returning cannot restart it', async () => {
+  for (const cover of ['call', 'sheet']) {
+    const state = { requests: [], prefs: {}, logs: [], paired: true }
+    const base = makeHost(state)
+    let calling = false
+    const vm = await createVM({
+      hostNames: [...HostNames, 'owner_call', 'request_id', 'system_ui'],
+      host: (name, args) => {
+        if (name === 'owner_call') return { id: 'call-1', answered: calling, locked: true }
+        if (name === 'request_id') return 'test-watch'
+        if (name === 'permission') return vm.invoke(args[2], { state: 'granted' })
+        return base(name, args)
+      },
+    })
+    vm.load({ ...closure('jevons'), probe: `
+      local app = require("jevons")
+      local pairing = require("pairing")
+      local sheet = pairing.sheet
+      function app.cover(active)
+        pairing.sheet = if active then function() return { id = "test-cover", node = { type = "navigation", title = "Cover", children = {} } } end else sheet
+      end
+      return app
+    ` }, 'probe')
+    try {
+      vm.call('init', { platform: 'android', capabilities: { camera_view: true, permission: true } })
+      vm.call('on_status', { state: 'connected' })
+      vm.invoke(state.requests.find(r => r[1] === '/v1/thread')[3], true,
+        { configured: true, thread_id: 'thread-1', messages: [], next: -1 }, 200)
+      vm.call('on_action', 'watch.open')
+      vm.call('view')
+      vm.call('on_action', 'watch.start', null, 'gesture')
+      assert.ok(find(vm.call('view'), 'watch.camera'), 'the watch started')
+      if (cover === 'call') calling = true
+      else vm.call('cover', true)
+      assert.ok(find(vm.call('view'), cover === 'call' ? 'ownerCallScreen' : 'test-cover'))
+      const row = state.facts.host.device_query("SELECT state, ended_by, image FROM camera_watch WHERE name = 'watch'")[0]
+      assert.deepEqual({ ...row }, { state: 'off', ended_by: 'covered', image: '' }, cover)
+      calling = false
+      vm.call('cover', false)
+      vm.call('on_action', 'watch.camera.ready')
+      assert.equal(find(vm.call('view'), 'watch.camera'), null, cover)
+    } finally {
+      vm.close()
+    }
+  }
+})
 
 await check('the Jevons bundle is only what its entry requires, and no drawing module', () => {
   const mods = closure('jevons')
@@ -235,7 +297,6 @@ await check('a cold 401 replaces the unpaired chat and pairing opens the convers
   const base = makeHost(state), post = []
   const replica = conversationReplica({configured:true,thread_id:'scratch',title:'Overseer',messages:[{id:'i',from:'agent',position:0,text:'Paired chat ready.'}],next:0})
   const host = (name, args) => {
-    if (name === 'set_pad_token') state.paired = true
     if (name === 'request_id') return 'r-' + ++state.count
     if (name === 'after' && !args[0]) post.push(args[1])
     if (name === 'chat_info') return { state:'live' }
@@ -249,12 +310,18 @@ await check('a cold 401 replaces the unpaired chat and pairing opens the convers
   vm.call('view')
   vm.call('on_status', {state:'pairing_required'})
   declineTailnet(vm, state)
-  vm.call('on_action', 'pairing.code', 'TESTCODE')
-  vm.call('on_status', {state:'pairing_required'})
-  assert.equal(find(vm.call('view'),'pairing.code').value,'TESTCODE')
+  const field = find(vm.call('view'), 'pairing.code')
+  assert.equal(field.type, 'secret_field', 'the host keeps what is typed')
+  assert.equal(field.value, undefined)
   vm.call('on_action','pairing.submit')
-  const pair = state.requests.find(r => r[1] === '/v1/pad/pair')
-  vm.invoke(pair[3], true, {token:'synthetic',device:{id:'lab',name:'Test'}}, 200)
+  assert.match(find(vm.call('view'), 'pairingError').text, /Enter the code/)
+  assert.equal(pairBy(state, 'field'), undefined, 'an empty field asks for no pairing')
+  vm.call('on_action', 'pairing.code', true)
+  vm.call('on_status', {state:'pairing_required'})
+  assert.ok(find(vm.call('view'),'pairing.code'), 'a late 401 leaves the field, and what the host holds in it')
+  vm.call('on_action','pairing.submit')
+  assert.deepEqual(pairBy(state, 'field').asked, { via: 'field' })
+  acceptPair(vm, state, pairBy(state, 'field'), 'lab', 'Test')
   vm.call('on_status',{state:'connected'})
   vm.call('view')
   for (let i=0; post.length && i<12; i++) vm.invoke(post.shift())
@@ -266,7 +333,8 @@ await check('a cold 401 replaces the unpaired chat and pairing opens the convers
 
 // 🎯T1461: on a freshly wiped Android device the Keystore takes about half a second to store
 // the token, and the pad stops a handler after 250 ms. Storing the token is a host call that
-// answers through a callback, so the handler never waits for the Keystore.
+// answers through a callback, so the handler never waits for the Keystore. The host stores it; the
+// module is told of the pairing first, and how the Keystore answered later.
 const WATCHDOG = 'module exceeded its execution time limit'
 
 async function pairingSheetVM(state, hostFor) {
@@ -278,33 +346,24 @@ async function pairingSheetVM(state, hostFor) {
   vm.call('view')
   vm.call('on_status', { state: 'pairing_required' })
   declineTailnet(vm, state)
-  vm.call('on_action', 'pairing.code', 'TESTCODE')
-  vm.call('on_action', 'pairing.submit')
+  typeCode(vm)
   return vm
 }
 
-await check('pairing hands the token over without waiting for the Keychain, and says later if it was not kept (🎯T1461)', async () => {
+await check('the host pairs without waiting for the Keychain, and it is said later if the token was not kept (🎯T1461)', async () => {
   const state = { requests: [], prefs: {}, logs: [], paired: false }
-  let stored = null
-  const vm = await pairingSheetVM(state, (name, args) => {
-    if (name !== 'set_pad_token') return undefined
-    // A host that waited for the Keychain here would use the handler's whole 250 ms.
-    if (!(args[1] instanceof LuauFn)) throw new Error('set_pad_token must take a callback: the Keychain is slow on a wiped device and a handler has 250 ms')
-    state.paired = true
-    stored = args[1]
-    return true
-  })
+  const vm = await pairingSheetVM(state, () => undefined)
   assert.ok(find(vm.call('view'), 'pairingBusy'), 'the sheet shows it is pairing')
-  const pair = state.requests.find(r => r[1] === '/v1/pad/pair')
-  vm.invoke(pair[3], true, { token: 'synthetic', device: { id: 'lab', name: 'Test' } }, 200)
-  assert.ok(stored, 'the token was handed to the host')
+  const pair = pairBy(state, 'field')
+  assert.ok(pair.stored instanceof LuauFn, 'the Keychain answers later, by its own callback')
+  acceptPair(vm, state, pair, 'lab', 'Test')
   const done = vm.call('view')
   assert.equal(find(done, 'pairing.code'), null, 'the sheet is gone before the Keychain has answered')
   const draft = find(done, 'chat.draft')
   assert.equal(draft.disabled, true, 'the composer cannot take input until the thread is known')
   assert.equal(draft.placeholder, 'Connecting…')
   assert.equal(JSON.stringify(done).includes('Paired as'), false, 'a ready-looking status must not show while the composer is disabled')
-  vm.invoke(stored, { stored: false })
+  vm.invoke(pair.stored, { stored: false })
   assert.match(JSON.stringify(vm.call('view')), /until the app quits/, 'a Keychain that refused the token is said')
   vm.close()
 })
@@ -313,7 +372,6 @@ await check('a tap while the composer cannot take input is kept, and nothing is 
   const state = { requests: [], prefs: {}, logs: [], paired: false, fields: [] }
   const base = makeHost(state)
   const vm = await createVM({ hostNames: HostNames, host: (name, args) => {
-    if (name === 'set_pad_token') state.paired = true
     if (name === 'field') state.fields.push(args)
     return base(name, args)
   }, variant: 'wasm' })
@@ -322,10 +380,8 @@ await check('a tap while the composer cannot take input is kept, and nothing is 
   vm.call('view')
   vm.call('on_status', { state: 'pairing_required' })
   declineTailnet(vm, state)
-  vm.call('on_action', 'pairing.code', 'TESTCODE')
-  vm.call('on_action', 'pairing.submit')
-  const pair = state.requests.find(r => r[1] === '/v1/pad/pair')
-  vm.invoke(pair[3], true, { token: 'synthetic', device: { id: 'lab', name: 'Test' } }, 200)
+  typeCode(vm)
+  acceptPair(vm, state, pairBy(state, 'field'), 'lab', 'Test')
   const held = vm.call('view')
   const disabled = find(held, 'chat.draft')
   assert.equal(disabled.disabled, true)
@@ -366,7 +422,6 @@ await check('an over-budget callback says it failed and leaves the composer usab
         if (left === 0) throw new Error(WATCHDOG)
         left -= 1
       }
-      if (name === 'set_pad_token') state.paired = true
       if (name === 'after') state.timers.push(args[1])
       return base(name, args)
     }, variant: 'wasm' })
@@ -375,10 +430,8 @@ await check('an over-budget callback says it failed and leaves the composer usab
     vm.call('view')
     vm.call('on_status', { state: 'pairing_required' })
     declineTailnet(vm, state)
-    vm.call('on_action', 'pairing.code', 'TESTCODE')
-    vm.call('on_action', 'pairing.submit')
-    const pair = state.requests.find(r => r[1] === '/v1/pad/pair')
-    vm.invoke(pair[3], true, { token: 'synthetic', device: { id: 'lab', name: 'Test' } }, 200)
+    typeCode(vm)
+    acceptPair(vm, state, pairBy(state, 'field'), 'lab', 'Test')
     vm.call('view')
     vm.call('on_action', 'chat.draft', 'kept words')
     const thread = state.requests.find(r => r[0] === 'GET' && r[1] === '/v1/thread')
@@ -433,13 +486,17 @@ await check('an over-budget callback says it failed and leaves the composer usab
 await check('a pairing handler the pad stops never leaves the sheet on Pairing… for good (🎯T1461)', async () => {
   for (const kept of [false, true]) {
     const state = { requests: [], prefs: {}, logs: [], paired: false }
-    const vm = await pairingSheetVM(state, (name, args) => {
-      if (name !== 'set_pad_token') return undefined
-      if (kept) state.paired = true // the token was kept, and then the handler was stopped
-      throw new Error(WATCHDOG)
+    let stop = false
+    const vm = await pairingSheetVM(state, (name) => {
+      if (stop && name === 'event') throw new Error(WATCHDOG)
+      return undefined
     })
-    const pair = state.requests.find(r => r[1] === '/v1/pad/pair')
-    assert.throws(() => vm.invoke(pair[3], true, { token: 'synthetic', device: { id: 'lab', name: 'Test' } }, 200), /execution time limit/)
+    if (kept) {
+      // The host has the token, and then the handler told of it is stopped.
+      stop = true
+      assert.throws(() => acceptPair(vm, state, pairBy(state, 'field'), 'lab', 'Test'), /execution time limit/)
+      stop = false
+    }
     vm.call('on_module_failure', { handler: 'callback', message: WATCHDOG, rejected: false, running: 'test' })
     const tree = vm.call('view')
     assert.equal(find(tree, 'pairingBusy'), null, 'no Pairing… left running')
@@ -481,7 +538,7 @@ for (const entry of ['jevons']) {
   })
 }
 
-await check('the topic the owner chooses moves to the front and stays there across a restart, and a question\'s facts sit with it under one fold at most (🎯T1457)', async () => {
+await check('the topic the owner chooses moves to the front and stays there across a restart, and a question\'s facts sit with it and no card folds its detail (🎯T1457)', async () => {
   const device = new DatabaseSync(':memory:')
   const deviceRows = (sql, args) => device.prepare(sql).all(...(Array.isArray(args) ? args : [])).map(r => ({ ...r }))
   const state = { requests: [], prefs: {}, logs: [], paired: true }
@@ -489,7 +546,8 @@ await check('the topic the owner chooses moves to the front and stays there acro
   const walk = { id: 'walk', title: 'Sunday walk', state: 'waiting_on_owner', ask: 'Which meeting point?', ask_hash: 'w1',
     detail: 'The loop is about 3 km.\n\n**Boathouse:** the kiosk is here.\n\n**Bridge:** quieter, no kiosk.\n\nOne more line.\n\nAnd another.',
     options: [{ label: 'Boathouse at eleven', send: 'Boathouse.' }, { label: 'Bridge at eleven', send: 'Bridge.' }] }
-  const topics = [walk, { id: 'lunch', title: 'Lunch', state: 'in_progress', summary: 'Working on a roast.' }, { id: 'dessert', title: 'Dessert', state: 'result_ready', summary: 'Three options.' }]
+  const topics = [walk, { id: 'lunch', title: 'Lunch', state: 'in_progress', summary: 'Working on a roast.' }, { id: 'dessert', title: 'Dessert', state: 'result_ready', summary: 'Three options.',
+    detail: 'Crumble first.\n\nThen the tart.\n\nThen the fool.\n\nThe last line of a long detail.' }]
   const host = (name, args) => {
     if (name !== 'chat_query') return base(name, args)
     if (CONVERSATION.test(String(args[0]))) return base(name, args)
@@ -562,6 +620,11 @@ await check('the topic the owner chooses moves to the front and stays there acro
   assert.ok(!view.includes('topics.detail.more'), 'no More hides them')
   assert.ok(!/topics\.detail\.\d/.test(view), 'no fold of its own inside them')
   assert.ok(!view.includes('Less'), 'no Less')
+  // A card that asks nothing is the same: whole, with nothing to tap open.
+  vm.call('on_action', 'topics.pick.dessert', null)
+  const whole = JSON.stringify(vm.call('view'))
+  for (const line of ['Crumble first.', 'The last line of a long detail.']) assert.ok(whole.includes(line), `the whole detail is shown: ${line}`)
+  assert.ok(!whole.includes('"More"') && !whole.includes('topics.detail.more'), 'no More')
   vm.close()
 })
 
@@ -855,6 +918,43 @@ await check('Android opens settings for the installed Jevons package, including 
   }
 })
 
+await check('leaving Settings cancels the private car test, including a late spoken command', async () => {
+  const state = { requests: [], prefs: { jevonsVoiceRecognition: 'hosted' }, logs: [], paired: true, width: 360 }
+  const base = makeHost(state)
+  const audio = []
+  const host = (name, args) => {
+    if (name === 'request_id') return 'private-check'
+    if (name === 'listen' || name === 'stop_listening') { audio.push([name, args[0]]); return null }
+    return base(name, args)
+  }
+  const vm = await createVM({ hostNames: [...HostNames, 'listen', 'request_id', 'prepare_listen'], host, variant: 'wasm' })
+  vm.load(closure('jevons'), 'jevons')
+  vm.call('init', { platform: 'android', capabilities: { speech: true, speak: true, speech_hosted: true,
+    speech_confirmed: true, speech_direct: true, speech_resume: true, speech_outage_check: true } })
+  vm.call('on_status', { state: 'connected' })
+  vm.invoke(state.requests.find(r => r[1] === '/v1/thread')[3], true,
+    { configured: true, thread_id: 'scratch', messages: [], next: -1 }, 200)
+  const view = () => vm.call('view')
+  view()
+  recognition(state, vm, { available: true, provider: 'soniox', name: 'Soniox' })
+  vm.call('on_action', 'jevons.settings', null)
+  view()
+  vm.call('on_action', 'voice.settings', null)
+  assert.ok(find(view(), 'voice.outage'))
+  vm.call('on_action', 'voice.outage', null)
+  assert.equal(audio.at(-1)[1].check, 'private-check')
+  vm.call('on_speech', { check: 'private-check', started: true })
+  assert.match(JSON.stringify(view()), /Speak now/)
+  vm.call('on_action', 'settings.back', null)
+  view()
+  assert.deepEqual(audio.at(-1), ['stop_listening', { now: true }])
+  vm.call('on_speech', { check: 'private-check', text: 'Send this now Jevons mic off', final: true, confirmed: true })
+  vm.call('on_action', 'voice.settings', null)
+  assert.doesNotMatch(JSON.stringify(view()), /Send this now|Cancel check/)
+  assert.equal(state.requests.filter(r => r[1] === 'owner_message').length, 0)
+  vm.close()
+})
+
 await check('a lost Mac is visible above a cached conversation until it reconnects', async () => {
   for (const platform of ['android', 'ios']) {
     const state = { requests: [], prefs: { jevonsVoiceRecognition: 'hosted' }, logs: [], paired: true }
@@ -913,35 +1013,62 @@ await check('a cached Jevons bundle can retry while offline without losing the p
   vm.close()
 })
 
-await check('a jevons://pair link fills the pairing sheet and pairs nothing by itself', async () => {
+await check('a jevons://pair link opens the pairing sheet and pairs nothing by itself', async () => {
   const state = { requests: [], prefs: {}, logs: [], paired: false }
   const vm = await createVM({ hostNames: HostNames, host: makeHost(state), variant: 'wasm' })
   vm.load(closure('jevons'), 'jevons')
   vm.call('init', { pad_id: 'test', platform: 'ios', read_only: false, host_version: 'test', prefs: {}, capabilities: {} })
-  vm.call('on_open_url', 'jevons://pair?code=ABCD-EFGH')
+  vm.call('on_pairing', { via: 'link', filled: true })
   vm.call('on_action', 'pairing.open', null) // a late status response
   const tree = vm.call('view')
   assert.equal(tree.root.sheet.id, 'pairing')
-  assert.equal(find(tree.root.sheet, 'pairing.code').value, 'ABCD-EFGH')
-  assert.ok(!state.requests.some((r) => r[1] === '/v1/pad/pair'), 'nothing redeemed before the owner taps Pair')
-  const footer = JSON.stringify(tree.root.sheet)
-  assert.ok(footer.includes('jevons pad pair'), 'the sheet names the Jevons command')
+  assert.match(find(tree.root.sheet, 'pairingLink').text, /code came with the link/)
+  assert.equal(find(tree.root.sheet, 'pairing.code'), null, 'nothing to type')
+  assert.equal(state.pairs, undefined, 'nothing redeemed before the owner taps Pair')
   vm.call('on_action', 'pairing.submit', null)
-  const pair = state.requests.find((r) => r[1] === '/v1/pad/pair')
-  assert.ok(pair, 'Pair redeems the code')
-  assert.equal(pair[2].code, 'ABCD-EFGH')
-  for (const [status, message, guidance] of [
-    [0, 'offline', /Tailscale/],
-    [502, '<html>Bad Gateway</html>', /Tailscale/],
-    [403, 'old server advice', /jevons pad pair/],
+  assert.deepEqual(pairBy(state, 'link')?.asked, { via: 'link' }, "Pair redeems the host's code")
+  for (const [status, reason, guidance] of [
+    [0, '', /Tailscale/],
+    [502, '', /Tailscale/],
+    [429, 'Too many tries. Wait a minute.', /Wait a minute/],
   ]) {
-    vm.invoke(state.requests.at(-1)[3], false, message, status)
+    refusePair(vm, pairBy(state, 'link'), status, reason)
     const sheet = vm.call('view').root.sheet
     assert.match(find(sheet, 'pairingError').text, guidance)
-    assert.equal(find(sheet, 'pairing.code').value, 'ABCD-EFGH')
-    assert.doesNotMatch(JSON.stringify(sheet), /<html>|old server advice/i)
+    assert.ok(find(sheet, 'pairingLink'), "the link's code can be tried again")
     vm.call('on_action', 'pairing.submit', null)
   }
+  // The service has judged that code: the owner is asked for another.
+  refusePair(vm, pairBy(state, 'link'), 403, 'old server advice')
+  const sheet = vm.call('view').root.sheet
+  assert.match(find(sheet, 'pairingError').text, /jevons pad pair/)
+  assert.doesNotMatch(JSON.stringify(sheet), /old server advice/i)
+  assert.equal(find(sheet, 'pairingLink'), null)
+  assert.equal(find(sheet, 'pairing.code').type, 'secret_field')
+  assert.ok(JSON.stringify(sheet).includes('jevons pad pair” and enter'), 'the sheet names the Jevons command')
+  vm.close()
+})
+
+await check('an app from before the host did the pairing is told to update, and its link is never repeated', async () => {
+  for (const url of ['jevons://pair?code=ABCD-EFGH', 'jevons-env://pair?code=ABCD-EFGH']) {
+    const state = { requests: [], prefs: {}, logs: [], paired: false }
+    const vm = await createVM({ hostNames: HostNames.filter((n) => n !== 'pair' && n !== 'unpair'), host: makeHost(state), variant: 'wasm' })
+    vm.load(closure('jevons'), 'jevons')
+    vm.call('init', { pad_id: 'test', platform: 'android', capabilities: {} })
+    vm.call('on_open_url', url)
+    const sheet = vm.call('view').root.sheet
+    assert.match(find(sheet, 'pairingError').text, /Update the app/)
+    assert.equal(find(sheet, 'pairing.submit').disabled, true)
+    assert.doesNotMatch(JSON.stringify([sheet, state.logs, state.requests]), /ABCD/)
+    vm.close()
+  }
+  // Nor is what any unknown link carried.
+  const state = { requests: [], prefs: {}, logs: [], paired: true }
+  const vm = await createVM({ hostNames: HostNames, host: makeHost(state), variant: 'wasm' })
+  vm.load(closure('jevons'), 'jevons')
+  vm.call('init', { pad_id: 'test', platform: 'android', capabilities: {} })
+  vm.call('on_open_url', 'jevons://x?code=ABCD-EFGH')
+  assert.match(state.logs.join(), /ignored a link.*jevons:\/\/x$/)
   vm.close()
 })
 
@@ -1086,17 +1213,14 @@ await check('a held address opens a menu with Open on Mac and Copy, and says how
 await check("the owner's tailnet device pairs by itself, with no sheet and no tap", async () => {
   const state = { requests: [], prefs: {}, logs: [], paired: false }
   const base = makeHost(state)
-  const vm = await createVM({ hostNames: HostNames, host: (name, args) => {
-    if (name === 'set_pad_token') state.paired = true
-    return base(name, args)
-  }, variant: 'wasm' })
+  const vm = await createVM({ hostNames: HostNames, host: base, variant: 'wasm' })
   vm.load(closure('jevons'), 'jevons')
   vm.call('init', { pad_id: 'test', platform: 'ios', read_only: false, host_version: 'test', prefs: {}, capabilities: {} })
   vm.call('on_status', { state: 'pairing_required' })
-  const asked = state.requests.find((r) => r[1] === '/v1/pad/pair/tailnet')
+  const asked = pairBy(state, 'tailnet')
   assert.ok(asked, 'an unpaired app asks to pair over the tailnet first')
   assert.equal(find(vm.call('view'), 'pairing.code'), null, 'no sheet while it does')
-  vm.invoke(asked[3], true, { token: 'synthetic', device: { id: 'pippa', name: 'iPad' } }, 200)
+  acceptPair(vm, state, asked, 'pippa', 'iPad')
   const held = vm.call('view')
   assert.equal(find(held, 'pairing.code'), null)
   assert.equal(find(held, 'chat.draft').placeholder, 'Connecting…')
@@ -1113,18 +1237,15 @@ await check('a code a device tool delivered pairs at once, and an expired one sa
   for (const ok of [true, false]) {
     const state = { requests: [], prefs: {}, logs: [], paired: false }
     const base = makeHost(state)
-    const vm = await createVM({ hostNames: HostNames, host: (name, args) => {
-      if (name === 'set_pad_token') state.paired = true
-      return base(name, args)
-    }, variant: 'wasm' })
+    const vm = await createVM({ hostNames: HostNames, host: base, variant: 'wasm' })
     vm.load(closure('jevons'), 'jevons')
     vm.call('init', { pad_id: 'test', platform: 'android', read_only: false, host_version: 'test', prefs: {}, capabilities: {} })
-    vm.call('on_open_url', 'jevons-env://pair?code=ABCDEFGHJK')
-    const pair = state.requests.find((r) => r[1] === '/v1/pad/pair')
-    assert.ok(pair && pair[2].code === 'ABCDEFGHJK', 'redeemed with no tap')
+    vm.call('on_pairing', { via: 'delivered', filled: true })
+    const pair = pairBy(state, 'delivered')
+    assert.deepEqual(pair?.asked, { via: 'delivered' }, 'redeemed with no tap')
     assert.equal(find(vm.call('view'), 'pairing.code'), null, 'no sheet')
     if (ok) {
-      vm.invoke(pair[3], true, { token: 'synthetic', device: { id: 'fold', name: 'Fold' } }, 200)
+      acceptPair(vm, state, pair, 'fold', 'Fold')
       const held = vm.call('view')
       assert.equal(find(held, 'chat.draft').placeholder, 'Connecting…')
       assert.equal(JSON.stringify(held).includes('Paired as'), false)
@@ -1132,7 +1253,7 @@ await check('a code a device tool delivered pairs at once, and an expired one sa
       vm.invoke(thread[3], true, { configured: true, thread_id: 'scratch', messages: [], next: 0 }, 200)
       assert.match(JSON.stringify(vm.call('view')), /Paired as Fold/)
     } else {
-      vm.invoke(pair[3], false, null, 410)
+      refusePair(vm, pair, 410)
       const tree = JSON.stringify(vm.call('view'))
       assert.match(tree, /expired or was already used/, 'the failure says the code expired')
       assert.equal(find(vm.call('view'), 'pairing.code'), null, 'and offers no stale code to tap')
@@ -1146,9 +1267,24 @@ await check('a delivered code is ignored once the device is paired', async () =>
   const vm = await createVM({ hostNames: HostNames, host: makeHost(state), variant: 'wasm' })
   vm.load(closure('jevons'), 'jevons')
   vm.call('init', { pad_id: 'test', platform: 'android', read_only: false, host_version: 'test', prefs: {}, capabilities: {} })
-  vm.call('on_open_url', 'jevons-env://pair?code=ABCDEFGHJK')
-  assert.ok(!state.requests.some((r) => r[1] === '/v1/pad/pair'), 'no pairing request')
+  vm.call('on_pairing', { via: 'delivered', filled: true })
+  assert.equal(state.pairs, undefined, 'no pairing request')
   vm.close()
+})
+
+await check('a pairing link with no code leaves a paired device alone, and pairs one that is not', async () => {
+  for (const [paired, status, sheet] of [[true, 'connected', false], [true, null, false], [true, 'pairing_required', true], [false, null, true]]) {
+    const state = { requests: [], prefs: {}, logs: [], paired }
+    const vm = await createVM({ hostNames: HostNames, host: makeHost(state), variant: 'wasm' })
+    vm.load(closure('jevons'), 'jevons')
+    vm.call('init', { pad_id: 'test', platform: 'ios', read_only: false, host_version: 'test', prefs: {}, capabilities: {} })
+    if (status) vm.call('on_status', { state: status })
+    const before = (state.pairs ?? []).length
+    vm.call('on_pairing', { via: 'link', filled: false })
+    assert.equal((state.pairs ?? []).length > 0, sheet, `paired ${paired}, ${status}`)
+    if (!sheet) assert.equal((state.pairs ?? []).length, before)
+    vm.close()
+  }
 })
 
 await check('a pairing in flight holds a bundle swap, a refused token does not block a delivered code, and a transient failure retries the tailnet', async () => {
@@ -1156,17 +1292,17 @@ await check('a pairing in flight holds a bundle swap, a refused token does not b
   const vm = await createVM({ hostNames: HostNames, host: makeHost(state), variant: 'wasm' })
   const mods = closure('jevons')
   mods.probe = `local app = require("jevons")
-    return { init = app.init, on_status = app.on_status, on_open_url = app.on_open_url, busy = app.busy, view = app.view, on_action = app.on_action }`
+    return { init = app.init, on_status = app.on_status, on_pairing = app.on_pairing, busy = app.busy, view = app.view, on_action = app.on_action }`
   vm.load(mods, 'probe')
   vm.call('init', { pad_id: 'test', platform: 'android', read_only: false, host_version: 'test', prefs: {}, capabilities: {} })
   // The stored token was revoked: the service says pairing is required.
   vm.call('on_status', { state: 'pairing_required' })
   declineTailnet(vm, state)
-  vm.call('on_open_url', 'jevons-env://pair?code=ABCDEFGHJK')
-  const pair = state.requests.find((r) => r[1] === '/v1/pad/pair')
+  vm.call('on_pairing', { via: 'delivered', filled: true })
+  const pair = pairBy(state, 'delivered')
   assert.ok(pair, 'a refused token does not block a delivered code')
   assert.equal(vm.call('busy'), true, 'a pairing in flight holds a swap')
-  vm.invoke(pair[3], true, { token: 'synthetic', device: { id: 'fold', name: 'Fold' } }, 200)
+  acceptPair(vm, state, pair, 'fold', 'Fold')
   assert.equal(vm.call('busy'), false)
   vm.close()
 
@@ -1175,11 +1311,10 @@ await check('a pairing in flight holds a bundle swap, a refused token does not b
   vm2.load(closure('jevons'), 'jevons')
   vm2.call('init', { pad_id: 'test', platform: 'ios', read_only: false, host_version: 'test', prefs: {}, capabilities: {} })
   vm2.call('on_status', { state: 'pairing_required' })
-  const first = s2.requests.filter((r) => r[1] === '/v1/pad/pair/tailnet')
-  vm2.invoke(first[0][3], false, null, 503)
+  refusePair(vm2, pairBy(s2, 'tailnet'), 503)
   vm2.call('on_action', 'pairing.cancel', null)
   vm2.call('on_action', 'pairing.open', null)
-  assert.equal(s2.requests.filter((r) => r[1] === '/v1/pad/pair/tailnet').length, 2, 'tailnet tried again after a transient failure')
+  assert.equal(s2.pairs.filter((p) => p.via === 'tailnet').length, 2, 'tailnet tried again after a transient failure')
   vm2.close()
 })
 
@@ -1189,13 +1324,13 @@ await check('a code delivered on a cold start with a revoked token is used once 
     const vm = await createVM({ hostNames: HostNames, host: makeHost(state), variant: 'wasm' })
     vm.load(closure('jevons'), 'jevons')
     vm.call('init', { pad_id: 'test', platform: 'android', read_only: false, host_version: 'test', prefs: {}, capabilities: {} })
-    vm.call('on_open_url', 'jevons-env://pair?code=ABCDEFGHJK')
-    assert.ok(!state.requests.some((r) => r[1] === '/v1/pad/pair'), 'held until the service answers')
+    vm.call('on_pairing', { via: 'delivered', filled: true })
+    assert.equal(state.pairs, undefined, 'held until the service answers')
     vm.call('on_status', { state: verdict })
-    const sent = state.requests.filter((r) => r[1] === '/v1/pad/pair')
+    const sent = (state.pairs ?? []).filter((p) => p.via === 'delivered')
     assert.equal(sent.length, verdict === 'pairing_required' ? 1 : 0, verdict)
     if (verdict === 'pairing_required') {
-      assert.ok(!state.requests.some((r) => r[1] === '/v1/pad/pair/tailnet'), 'the delivered code goes first')
+      assert.equal(pairBy(state, 'tailnet'), undefined, 'the delivered code goes first')
     }
     vm.close()
   }
@@ -1879,13 +2014,13 @@ await check('a command the pad takes is answered in the conversation, here and o
   // Another device has the service's copy and no row of its own.
   const other = await openComposer({ configured: true, thread_id: 'scratch', edits: true, messages: [
     { id: 'm1', from: 'agent', position: 40, text: 'Earlier reply', at: '2026-12-22T07:00:00.000Z', run: 'r1', message_id: 'm1' }], next: -1 })
-  other.replica.db.prepare('INSERT INTO command_note (id, thread_id, said, reply, at, position, updated) VALUES (?,?,?,?,?,?,?)')
+  other.replica.db.prepare('INSERT INTO command_note_shared (id, thread_id, said, reply, at, position, updated) VALUES (?,?,?,?,?,?,?)')
     .run('n1', 'scratch', 'This is my home', 'Saved home.', Date.now(), 40.0002, Date.now())
   const vm2 = await other.start()
   const seen = everyText(vm2.call('view'))
   assert.ok(seen.includes('This is my home') && seen.includes('Saved home.'), 'the other device shows it too')
   // A revised reply is the one shown.
-  other.replica.db.prepare('UPDATE command_note SET reply = ?, updated = updated + 1').run("Couldn’t save home: no precise fix.")
+  other.replica.db.prepare('UPDATE command_note_shared SET reply = ?, updated = updated + 1').run("Couldn’t save home: no precise fix.")
   vm2.call('on_chat', { state: 'live' })
   const revised = everyText(vm2.call('view'))
   assert.ok(revised.includes("Couldn’t save home: no precise fix.") && !revised.includes('Saved home.'))
@@ -2071,13 +2206,12 @@ await check('a refused message sent again is not a second correction', async () 
   vm.close()
 })
 
-async function topicFixture(notifications = false, modules = shipped) {
+async function topicFixture(notifications = false, modules = shipped, wall = Date.now) {
   const shade = new Map(), reads = [], opens = [], calls = [], answerCbs = [], hooks = {}
   // Time passing on the device moves both its clocks: the wall clock (Date.now, which the VM's
   // os.time reads) and the uptime (host.now). An uptime that ran ahead of the wall clock would be
   // a clock put back, which clock.luau follows (clock_test.mjs).
   let elapsed = 0
-  const wall = Date.now
   Date.now = () => wall() + elapsed * 1000
   const device = new DatabaseSync(':memory:')
   const deviceRows = (sql, args) => device.prepare(sql).all(...(Array.isArray(args) ? args : [])).map(r => ({ ...r }))
@@ -2154,6 +2288,84 @@ async function topicFixture(notifications = false, modules = shipped) {
   }
   return { measured, faults, start, chat, device, deviceRows, settle, tick, requests, shade, reads, queries, opens, state, replica, calls, answerCbs, hooks, advance: seconds => { elapsed += seconds } }
 }
+
+await check('a nested topic choice and its unsent confirmation survive restart for the same question', async () => {
+  const { start, chat, deviceRows, advance } = await topicFixture()
+  const options = [{ label: 'Outside', send: 'Outside', then: [{
+    ask: 'Which park?', options: [{ label: 'West Park', send: 'West Park', confirm: true }],
+  }] }]
+  const update = (hash, version) => {
+    const asks = [{ id: 'route', ask: 'Where will we walk?', ask_hash: hash, options }]
+    chat.prepare("UPDATE topic SET ask='', options='[]', asks=? WHERE id='walk'").run(JSON.stringify(asks))
+    chat.prepare('UPDATE topic_source SET version=?').run(version)
+  }
+  update('walk-a', 'one')
+  const a = await start()
+  a.call('on_action', 'topics.pick.walk', null)
+  assert.ok(find(a.call('view'), 'topics.ask.walk#route#0#1'))
+  a.call('on_action', 'topics.ask.walk#route#0#1', null)
+  assert.ok(find(a.call('view'), 'topics.ask.walk#route#1#1'))
+  a.call('on_action', 'topics.ask.walk#route#1#1', null)
+  assert.ok(find(a.call('view'), 'topics.confirm.yes'))
+  a.close()
+  advance(11)
+
+  const b = await start()
+  assert.ok(find(b.call('view'), 'topics.ask.walk#route#1#1'))
+  assert.ok(find(b.call('view'), 'topics.confirm.yes'))
+  assert.deepEqual(deviceRows('SELECT topic_id FROM owner_message'), [])
+  b.close()
+
+  update('walk-b', 'two')
+  const c = await start()
+  assert.ok(find(c.call('view'), 'topics.ask.walk#route#0#1'))
+  assert.equal(find(c.call('view'), 'topics.confirm.yes'), null)
+  assert.deepEqual(deviceRows('SELECT topic_id FROM owner_message'), [])
+  c.close()
+})
+
+await check('a plain answer that waits for its confirmation is asked again after a restart, for the same question only', async () => {
+  const { start, chat, deviceRows, advance } = await topicFixture()
+  const update = (hash, version) => {
+    chat.prepare("UPDATE topic SET ask_hash=?, options=? WHERE id='walk'").run(hash, JSON.stringify([{ label: 'Park', send: 'At the park.', confirm: true }]))
+    chat.prepare('UPDATE topic_source SET version=?').run(version)
+  }
+  update('w1', 'one')
+  const a = await start()
+  a.call('on_action', 'topics.pick.walk', null)
+  assert.ok(find(a.call('view'), 'topics.option.walk#1'), 'the answer is drawn')
+  a.call('on_action', 'topics.option.walk#1', null)
+  assert.ok(find(a.call('view'), 'topics.confirm.yes'), 'the answer asks first')
+  a.close()
+  advance(11)
+
+  // A cold start: nothing of the app before is in memory, only its rows.
+  const b = await start()
+  assert.ok(find(b.call('view'), 'topics.confirm.yes'), 'asked again')
+  assert.deepEqual(deviceRows('SELECT topic_id FROM owner_message'), [], 'and nothing was answered for the owner')
+  b.call('on_action', 'topics.confirm.yes', null)
+  assert.deepEqual(deviceRows('SELECT topic_id, text FROM owner_message'), [{ topic_id: 'walk', text: 'At the park.' }], 'Yes answers it')
+  b.close()
+
+  // The question changed while the app was away: the old confirmation is not a question any more.
+  const again = await topicFixture()
+  const set = (hash, version, label) => {
+    again.chat.prepare("UPDATE topic SET ask_hash=?, options=? WHERE id='walk'").run(hash, JSON.stringify([{ label, send: 'At the park.', confirm: true }]))
+    again.chat.prepare('UPDATE topic_source SET version=?').run(version)
+  }
+  set('w1', 'one', 'Park')
+  const c = await again.start()
+  c.call('on_action', 'topics.pick.walk', null)
+  c.call('view')
+  c.call('on_action', 'topics.option.walk#1', null)
+  assert.ok(find(c.call('view'), 'topics.confirm.yes'))
+  c.close()
+  set('w2', 'two', 'The other park')
+  const e = await again.start()
+  assert.equal(find(e.call('view'), 'topics.confirm.yes'), null)
+  assert.deepEqual(again.deviceRows('SELECT topic_id FROM owner_message'), [])
+  e.close()
+})
 
 await check('a draft that could not be kept is quoted to the owner and to nobody else', async () => {
   const { start, chat, settle, deviceRows, faults, advance } = await topicFixture()
@@ -2443,11 +2655,9 @@ await check('pairing logs the device by id, not by the name the owner gave it', 
   const events = []
   const vm = await pairingSheetVM(state, (name, args) => {
     if (name === 'event') { events.push(args); return null }
-    if (name === 'set_pad_token') { state.paired = true; return true }
     return undefined
   })
-  const pair = state.requests.find(r => r[1] === '/v1/pad/pair')
-  vm.invoke(pair[3], true, { token: 'synthetic', device: { id: 'lab', name: OWNER_WORDS } }, 200)
+  acceptPair(vm, state, pairBy(state, 'field'), 'lab', OWNER_WORDS)
   const paired = events.find(([kind]) => kind === 'client.paired')
   assert.ok(paired, 'pairing is logged')
   assert.deepEqual(paired[2], { device: 'lab' })
@@ -2466,6 +2676,73 @@ await check('a persistent try-it question has a play mark and uses ordinary answ
   assert.match(view, /It works/)
   assert.match(view, /Still wrong/)
   assert.match(view, /Snooze this topic/)
+  vm.close()
+})
+
+await check('a try card with checks shows each with its own ask, trial and three answers, answered and changed one by one', async () => {
+  const { start, chat, deviceRows, settle, state } = await topicFixture()
+  const answers = id => ['Yes, it works', 'Still wrong', 'Assume it works, check later'].map(label => ({ label, send: `${id}: ${label}` }))
+  const asks = [
+    { id: 'voice', ask: 'Did “go to lava” work by voice?', detail: 'Say [go to lava](jevons:settings/voice).', check: true, ask_hash: 'hv', options: answers('voice') },
+    { id: 'minimap', ask: 'Does the minimap read well?', detail: 'Open the minimap and look.', check: true, ask_hash: 'hm', options: answers('minimap') },
+  ]
+  chat.prepare("UPDATE topic SET purpose='try', ask='', ask_hash='c1', options='null', asks=? WHERE id='walk'").run(JSON.stringify(asks))
+  const vm = await start()
+  vm.call('on_action', 'topics.pick.walk', null)
+  settle(vm)
+  const view = () => vm.call('view')
+  const button = (check, i) => find(view(), `topics.ask.walk#${check}#0#${i}`)
+  const words = () => JSON.stringify(view())
+  // Both checks at once, each with its trial and all three answers whole.
+  for (const text of ['Did “go to lava” work by voice?', 'Does the minimap read well?', 'go to lava', 'Open the minimap']) assert.match(words(), new RegExp(text), text)
+  for (const check of ['voice', 'minimap']) for (const [i, o] of answers(check).entries()) assert.equal(button(check, i + 1).label, o.send)
+  const sent = () => deviceRows('SELECT ask_hash, option, text FROM owner_message ORDER BY pk').map(r => [r.ask_hash, r.option, r.text])
+  const picked = (check, i) => /✓/.test(JSON.stringify(button(check, i).content))
+  const served = (answer, version) => {
+    asks[0].answer = answer
+    chat.prepare("UPDATE topic SET asks=? WHERE id='walk'").run(JSON.stringify(asks))
+    chat.prepare('UPDATE topic_source SET version=?').run(version)
+    vm.call('on_chat', { state: 'live' })
+    settle(vm)
+  }
+  const landed = (n) => {
+    const row = deviceRows('SELECT pk, id FROM owner_message ORDER BY pk')[n]
+    chat.prepare('INSERT INTO landing (pk, owner_message, t3_message_id) VALUES (?, ?, ?)').run(row.pk, row.id, 't3-' + n)
+  }
+
+  vm.call('on_action', 'topics.ask.walk#voice#0#2', null)
+  settle(vm)
+  assert.deepEqual(sent(), [['hv', 'Still wrong', 'voice: Still wrong']])
+  // As on a one-question try card: the card makes way for the message box, on this topic.
+  assert.ok(state.fields.some(f => f[0] === 'chat.draft' && f[1]?.command === 'focus'), 'the draft opens')
+  assert.ok(!find(view(), 'topics.ask.walk#voice#0#1'), 'the card is put away')
+  vm.call('on_action', 'topics.pick.walk', null)
+  settle(vm)
+  assert.ok(picked('voice', 2), 'the answer shows')
+  // The other check is not held by the first one's tap being on its way.
+  assert.ok(!button('minimap', 1).disabled)
+
+  // It reached the thread; the daemon says so, and the owner changes their mind.
+  landed(0)
+  served('Still wrong', 'two')
+  assert.ok(picked('voice', 2))
+  vm.call('on_action', 'topics.ask.walk#voice#0#2', null)
+  settle(vm)
+  assert.equal(sent().length, 1, 'the same answer is not sent again')
+  vm.call('on_action', 'topics.ask.walk#voice#0#1', null)
+  settle(vm)
+  assert.deepEqual(sent()[1], ['hv', 'Yes, it works', 'voice: Yes, it works'])
+  assert.ok(picked('voice', 1) && !picked('voice', 2), 'the changed answer shows at once')
+  // Another pad changes it after this one's tap landed: that is what shows.
+  landed(1)
+  served('Still wrong', 'three')
+  assert.ok(picked('voice', 2) && !picked('voice', 1), 'the daemon’s newer answer')
+
+  // The last check resolves the card.
+  vm.call('on_action', 'topics.ask.walk#minimap#0#1', null)
+  settle(vm)
+  assert.equal(sent()[2][2], 'minimap: Yes, it works')
+  assert.ok(!find(view(), 'topics.ask.walk#minimap#0#1'), 'the card has closed')
   vm.close()
 })
 
@@ -2959,8 +3236,10 @@ await check('a pad whose clock is slow dates a pick, a snooze and a touch one pa
 })
 
 await check('a pad whose clock is fast dates by it; put right, it withdraws what it wrote then and is dated now', async () => {
-  const { start, chat, device, deviceRows, calls } = await topicFixture()
-  const true0 = Date.now()
+  // A whole second of wall time, with matching uptime, makes the first
+  // stamp exact. Each further choice in that second adds one millisecond.
+  const true0 = Math.floor(Date.now() / 1000) * 1000
+  const { start, chat, device, deviceRows, calls } = await topicFixture(false, shipped, () => true0)
   chat.prepare("UPDATE topic_selected SET at=?").run(true0 - 5000)
   // Two hours fast: the pad knows no better, and dates its rows by its clock. The service takes none.
   await withClock(2 * HOUR, async () => {
@@ -2982,14 +3261,14 @@ await check('a pad whose clock is fast dates by it; put right, it withdraws what
   assert.deepEqual(deviceRows('SELECT * FROM topic_selection'), [])
   assert.ok(calls.some(c => c.includes('client.clock') && c.includes('withdrew 3 topic choices')), 'the log says what was withdrawn')
   assert.equal(chipOrder(vm.call('view'))[0], 'lunch', 'the service\'s selection shows, not the pick it never took')
-  // What it does now is dated now, and the service takes it.
-  const near = (at, what) => assert.ok(Math.abs(at - Date.now()) < 5000, `${what}: ${at - Date.now()} ms from now`)
+  // The pick and touch are successive choices. The snooze comes after both.
   vm.call('on_action', 'topics.pick.walk', null)
-  near(deviceRows('SELECT at FROM topic_pick')[0].at, 'the pick')
-  near(deviceRows("SELECT selected_at AS at FROM topic_selection WHERE topic_id = 'walk'")[0].at, 'the touch')
+  const pickAt = deviceRows('SELECT at FROM topic_pick')[0].at
+  const touchAt = deviceRows("SELECT selected_at AS at FROM topic_selection WHERE topic_id = 'walk'")[0].at
+  assert.deepEqual([pickAt, touchAt].sort((a, b) => a - b), [true0, true0 + 1])
   vm.call('on_action', 'topics.when.walk', null)
   vm.call('on_action', 'topics.until.1h.walk', null)
-  near(deviceRows("SELECT at FROM snooze_wish WHERE topic_id = 'walk'")[0].at, 'the snooze')
+  assert.equal(deviceRows("SELECT at FROM snooze_wish WHERE topic_id = 'walk'")[0].at, true0 + 2)
   // A second choice in the same instant keeps its order.
   vm.call('on_action', 'topics.pick.lunch', null)
   const first = deviceRows('SELECT at FROM topic_pick')[0].at
@@ -3000,7 +3279,8 @@ await check('a pad whose clock is fast dates by it; put right, it withdraws what
 })
 
 await check('a clock put right while the app runs: the pick made when it was fast no longer stands, and the next is dated now', async () => {
-  const { start, chat, deviceRows, settle } = await topicFixture()
+  const true0 = Math.floor(Date.now() / 1000) * 1000
+  const { start, chat, deviceRows, settle } = await topicFixture(false, shipped, () => true0)
   const real = Date.now
   let offset = 2 * HOUR
   Date.now = () => real() + offset
@@ -3017,7 +3297,7 @@ await check('a clock put right while the app runs: the pick made when it was fas
     assert.deepEqual(deviceRows('SELECT * FROM topic_pick'), [], 'the pick dated two hours ahead is withdrawn')
     assert.equal(chipOrder(vm.call('view'))[0], 'lunch', 'and the service\'s selection shows')
     vm.call('on_action', 'topics.pick.walk', null)
-    assert.ok(Math.abs(deviceRows('SELECT at FROM topic_pick')[0].at - real()) < 5000, 'the next pick is dated now')
+    assert.equal(deviceRows('SELECT at FROM topic_pick')[0].at, true0, 'the next pick is dated now')
     vm.close()
   } finally {
     Date.now = real
@@ -3025,7 +3305,8 @@ await check('a clock put right while the app runs: the pick made when it was fas
 })
 
 await check('an uptime that stopped while the device slept (iOS) does not date a pick hours ago', async () => {
-  const { start, chat, deviceRows } = await topicFixture()
+  const true0 = Math.floor(Date.now() / 1000) * 1000
+  const { start, chat, deviceRows } = await topicFixture(false, shipped, () => true0)
   const real = Date.now
   let slept = 0
   Date.now = () => real() + slept
@@ -3036,8 +3317,7 @@ await check('an uptime that stopped while the device slept (iOS) does not date a
     // Another device chose an hour ago.
     chat.prepare("UPDATE topic_selected SET at=?").run(Date.now() - HOUR)
     vm.call('on_action', 'topics.pick.walk', null)
-    const at = deviceRows('SELECT at FROM topic_pick')[0].at
-    assert.ok(Math.abs(at - Date.now()) < 5000, `the pick is dated ${(Date.now() - at) / 1000} s ago`)
+    assert.equal(deviceRows('SELECT at FROM topic_pick')[0].at, true0 + slept, 'the pick is dated after the sleep')
     vm.close()
   } finally {
     Date.now = real
@@ -3259,6 +3539,54 @@ await check('a card a tool raised is a topic like any other: words sent while th
   vm.close()
 })
 
+await check('opening and closing a card changes nothing the chat is laid out by', async () => {
+  // (The owner, 2026-12-25: "Why does opening a card change the vertical scroll position of the chat view
+  // slightly?" The next message's divider was a row that came and went at the transcript's end.) A host
+  // holds the end, or the row being read, through a change of height; where no height changes there is
+  // nothing to hold, wherever the reader is. So what gives the rows their heights is compared: everything
+  // but the words of a line that cannot wrap, and what only colours it.
+  const { start, chat, settle } = await topicFixture()
+  chat.exec("UPDATE topic_selected SET topic_id='', at=0, how=''")
+  const vm = await start()
+  const paint = new Set(['id', 'color', 'opacity', 'background', 'align', 'frame_align', 'to_end_token', 'on_end_token'])
+  const shape = (node) => {
+    if (Array.isArray(node)) return node.map(shape)
+    if (!node || typeof node !== 'object') return node
+    return Object.fromEntries(Object.entries(node)
+      .filter(([k]) => !paint.has(k) && !(k === 'text' && node.lines === 1))
+      .map(([k, v]) => [k, shape(v)]))
+  }
+  const now = () => {
+    settle(vm)
+    const view = vm.call('view')
+    const stage = find(view, 'chat.stage')
+    return { view, transcript: shape(find(view, 'chatTranscript')), around: shape(stage.children[0]), status: shape(find(view, 'statusSlot')) }
+  }
+  const same = (a, b, what) => {
+    assert.deepEqual(b.transcript, a.transcript, what + ': the transcript is as tall as it was')
+    assert.deepEqual(b.around, a.around, what + ': and so is what stands with it')
+    assert.deepEqual(b.status, a.status, what + ': and the line under it')
+  }
+  const opened = now()
+  assert.ok(find(opened.view, 'topics.panel'), 'the question opened itself')
+  vm.call('on_action', 'topics.pick.walk', null)
+  const shut = now()
+  assert.ok(!find(shut.view, 'topics.panel'), 'no card')
+  assert.ok(!find(shut.view, 'chat.topicline.next'), 'and no divider')
+  same(opened, shut, 'the card that opened itself, put away')
+  for (const id of ['walk', 'lunch']) {
+    vm.call('on_action', 'topics.pick.' + id, null)
+    const open = now()
+    assert.ok(find(open.view, 'topics.panel') && find(open.view, 'chat.topicline.next'), id + ' is open, with its divider')
+    same(shut, open, id + ' opened')
+    vm.call('on_action', 'topics.pick.' + id, null)
+    const closed = now()
+    assert.ok(!find(closed.view, 'topics.panel'), id + ' is shut')
+    same(shut, closed, id + ' closed')
+  }
+  vm.close()
+})
+
 await check('words sent with no card selected record none', async () => {
   const { start, chat, deviceRows, settle } = await topicFixture()
   chat.exec("UPDATE topic_selected SET topic_id='', at=0, how=''")
@@ -3305,8 +3633,9 @@ await check('a refused answer explains the next step on the card, including afte
   onlyTheCard()
   vm.close()
   vm = await start()
-  vm.call('on_action', 'topics.pick.walk', null)
-  assert.ok(JSON.stringify(vm.call('view')).includes(reason), 'keep the reason on the question')
+  const reopened = vm.call('view')
+  assert.ok(find(reopened, 'topics.option.walk#1'), 'the restored choice opens the question after restart')
+  assert.ok(JSON.stringify(reopened).includes(reason), 'keep the reason on the question')
   onlyTheCard()
   vm.call('on_action', 'topics.option.walk#1', null)
   settle(vm)
@@ -4004,18 +4333,63 @@ await check('a private request marks its chip, says how long the agent waits, an
   assert.ok(find(vm.call('view'), 'topics.dismiss.' + ended), 'the ended topic can be dismissed')
   vm.call('on_action', 'topics.dismiss.' + ended, null)
   assert.equal(find(vm.call('view'), 'topics.dismiss.' + ended), null)
-  // So can the notice of who a name means, which nothing else ends; no other notice has the button.
-  let from = ended, seq = 6
-  for (const [id, can] of [['notice:signal/own-key', false], ['notice:signal/nickname-kit_bo', true]]) {
-    f.chat.exec(`UPDATE topic SET id='${id}',title='signal · Who a name means changed',badge='Who a name means changed' WHERE id='${from}';
-      UPDATE topic_source SET version='${id}'; UPDATE topic_selected SET topic_id='${id}',at=${Date.now() + seq * 60000}`)
+  vm.close()
+})
+
+await check('every kind of card can be dismissed from the card itself', async () => {
+  // The owner, 2026-12-25: "I have no way to dismiss it without talking to you".
+  // Every source a card can come from is read from the service's own list, so
+  // a new one is held to this without being added here.
+  const go = readFileSync(new URL('../../service/contexttopics.go', import.meta.url), 'utf8')
+  const sources = [...go.match(/var contextSources = map\[string\]string\{([\s\S]*?)\n\}/)[1].matchAll(/^\s*"([^"]+)":/gm)].map(m => m[1])
+  assert.ok(sources.includes('notice:') && sources.length >= 10, `sources: ${sources}`)
+  const actions = { 'context:send/': 'message:x', 'context:private/': 'private', 'context:nearhome/': 'nearhome:x',
+    'context:applet/': 'applet:x', 'context:location/': 'location:x', 'context:stepup/': 'stepup', 'context:outbound/': 'outbound' }
+  const cards = sources.map(prefix => ({ id: prefix + (prefix === 'notice:' ? 'car/abc/low' : 'mabc'), ephemeral: 1, action: actions[prefix] ?? '' }))
+  cards.push({ id: 'notice:signal/own-key', ephemeral: 1, action: '' }, { id: 'context:pad/abc/update', ephemeral: 1, action: 'pad:update' },
+    { id: 'lunch', ephemeral: 0, action: '' })
+  const f = await topicFixture()
+  const vm = await f.start({})
+  let was = 'lunch', seq = 2
+  for (const card of cards) {
+    f.chat.exec(`UPDATE topic SET id='${card.id}',title='A card',badge='A card',ephemeral=${card.ephemeral},action='${card.action}' WHERE id='${was}';
+      UPDATE topic_source SET version='${seq}'; UPDATE topic_selected SET topic_id='${card.id}',at=${Date.now() + seq * 60000}`)
+    was = card.id
     vm.call('on_chat', { state: 'live', seq: seq++ }); f.settle(vm)
-    assert.ok(JSON.stringify(vm.call('view')).includes('No value was saved.'), id + ' is open')
-    assert.equal(!!find(vm.call('view'), 'topics.dismiss.' + id), can, id)
-    from = id
+    const panel = find(vm.call('view'), 'topics.panel')
+    assert.ok(panel, card.id + ' is open')
+    const button = find(panel, 'topics.dismiss.' + card.id)
+    assert.ok(button && button.title === 'Dismiss', card.id + ' has Dismiss')
+    assert.equal(JSON.stringify(panel).split('"title":"Dismiss"').length - 1, 1, card.id + ' has one Dismiss')
   }
-  vm.call('on_action', 'topics.dismiss.' + from, null)
-  assert.equal(find(vm.call('view'), 'topics.dismiss.' + from), null)
+  // One tap is the whole act: the device writes its wish, keyed by the card and
+  // the words it was on, for the service to keep for every pad.
+  vm.call('on_action', 'topics.dismiss.lunch', null)
+  const wish = f.deviceRows('SELECT topic_id, choice, ask_hash FROM snooze_wish', [])
+  assert.deepEqual(wish.map(r => [r.topic_id, r.choice]), [['lunch', 'dismiss']])
+  assert.ok(wish[0].ask_hash, 'the wish names the revision')
+  assert.equal(find(vm.call('view'), 'topics.panel'), null, 'the card closes')
+  // A warning about who approves takes a fingerprint, which its own card asks.
+  const warning = 'context:stepup/key-abc'
+  f.chat.exec(`UPDATE topic SET id='${warning}',action='stepup',ephemeral=1 WHERE id='${was}';
+    UPDATE topic_source SET version='w'; UPDATE topic_selected SET topic_id='${warning}',at=${Date.now() + 900000000}`)
+  vm.call('on_chat', { state: 'live', seq: seq++ }); f.settle(vm)
+  assert.equal(find(vm.call('view'), 'topics.dismiss.' + warning), null)
+  assert.ok(find(vm.call('view'), 'stepup.card.key-abc'), 'it says how it is dismissed')
+  vm.close()
+})
+
+await check('a card’s car/low link asks the service for a sample low-charge card', async () => {
+  // The try card carries the trial: its words hold the link, and a tap writes
+  // the one row the service answers (carlow.go).
+  const f = await topicFixture()
+  f.chat.exec("UPDATE topic SET summary='Tap [[car/low]], then Dismiss the card it raises.' WHERE id='walk'")
+  const vm = await f.start({})
+  vm.call('on_action', 'topics.pick.walk', null)
+  const panel = JSON.stringify(find(vm.call('view'), 'topics.panel'))
+  assert.match(panel, /Try the low-charge card\]\(https:\/\/jevons\.invalid\/car\/low\)/, panel)
+  vm.call('on_link', { url: 'https://jevons.invalid/car/low', hold: false })
+  assert.equal(f.deviceRows('SELECT at FROM car_sample', []).length, 1)
   vm.close()
 })
 
@@ -4395,7 +4769,7 @@ await check('unpairing gives back an inverter network and the passphrase with it
   }
   const vm = await createVM({ hostNames: [...HostNames, 'wifi_leave', 'wifi_network', 'wifi_module', 'pad_state'], host })
   vm.load(shipped, 'jevons')
-  vm.call('init', { pad_id: 'lab', platform: 'android', capabilities: { local_wifi: true } })
+  vm.call('init', { pad_id: 'lab', platform: 'android', capabilities: { local_wifi: true, wifi_module_key: true } })
   vm.call('on_action', 'inverterwifi.open')
   const before = leaves
   vm.call('on_action', 'pairing.unpair')

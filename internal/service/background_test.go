@@ -8,19 +8,24 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 // A component's goroutines end with it: stop cancels their context, waits for
 // each, and refuses new ones; calling it again, or on nothing, is harmless.
 func TestBackgroundStopWaitsForWhatItStartedAndRefusesMore(t *testing.T) {
+	synctest.Test(t, backgroundStopWaitsForWhatItStartedAndRefusesMore)
+}
+
+func backgroundStopWaitsForWhatItStartedAndRefusesMore(t *testing.T) {
 	g := newBackground()
 	var finished atomic.Int32
 	started := make(chan struct{})
 	if !g.start(func(ctx context.Context) {
 		close(started)
 		<-ctx.Done()
-		time.Sleep(50 * time.Millisecond) // work that still has to finish after the cancel
+		time.Sleep(time.Second) // fake time advances only once stop is waiting
 		finished.Add(1)
 	}) {
 		t.Fatal("a running background refused work")
@@ -57,14 +62,14 @@ func TestAStoppedTerminalBookEndsAnOpenInFlightAndWritesNothingAfter(t *testing.
 	pad.ask(t, "r1", "go-live", "", 1, terminalDigest(goLive, true, ""), time.Now())
 	select {
 	case <-began:
-	case <-time.After(5 * time.Second):
+	case <-time.After(patience):
 		t.Fatal("the open never began")
 	}
 	done := make(chan struct{})
 	go func() { s.terminal.stop(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(patience):
 		t.Fatal("stop did not return: the open in flight was not cancelled")
 	}
 	if !cancelled.Load() {
@@ -98,14 +103,14 @@ func TestAStoppedPlayBookEndsALaunchInFlightAndWritesNothingAfter(t *testing.T) 
 	pad.ask(t, "r1", "kitebuggy", now, now)
 	select {
 	case <-began:
-	case <-time.After(5 * time.Second):
+	case <-time.After(patience):
 		t.Fatal("the launch never began")
 	}
 	done := make(chan struct{})
 	go func() { pad.s.play.stop(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(patience):
 		t.Fatal("stop did not return: the launch in flight was not cancelled")
 	}
 	pad.l.mu.Lock()

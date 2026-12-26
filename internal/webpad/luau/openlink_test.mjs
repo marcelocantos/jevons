@@ -36,9 +36,11 @@ return app`
 
 const chat = new DatabaseSync(':memory:')
 const schema = readFileSync(new URL('../../service/chat.sql', import.meta.url), 'utf8')
-for (const name of ['open_request', 'command_note']) chat.exec(schema.match(new RegExp(`CREATE TABLE ${name} \\([^;]+;`))[0])
+for (const name of ['open_request', 'command_note_shared']) chat.exec(schema.match(new RegExp(`CREATE TABLE ${name} \\([^;]+;`))[0])
 const device = deviceFacts()
-let t = 1_000_000
+let t = 0
+const epoch = Math.floor(Date.now() / 1000) * 1000
+Date.now = () => epoch + t * 1000
 const opened = []
 const timers = []
 // The host answers after the call returns, as it does on a device (the main thread, a moment later).
@@ -133,6 +135,7 @@ const long = 'https://Example.com/' + 'a-long-path/'.repeat(30) + '?next=https%3
 const asked = (id, url, opts) => ask(id, url, { state: 'asked', deadline: Date.now() + 600_000, ...opts })
 let had = opened.length
 assert.equal(card(), null)
+t += 1 // Leave room for the wall clock's increasing stamps from previous requests.
 asked('a1', long)
 sync(); sync()
 vm.call('lifecycle', 'background'); vm.call('lifecycle', 'active'); settle()
@@ -140,8 +143,8 @@ assert.equal(opened.length, had, 'an asked link opened with no tap')
 assert.equal(outcome('a1'), undefined)
 assert.equal(find(card(), 'openlink.address').text, long, 'the whole address, as it would be opened')
 assert.equal(find(card(), 'openlink.site').text, 'example.com')
-// The timer is the time left plus 0.1 s, on a wall clock that may be up to a second behind.
-assert.ok(timers.at(-1) > 590 && timers.at(-1) < 601.2, 'the card goes at its deadline')
+// The timer is the time left plus 0.1 s.
+assert.equal(timers.at(-1), 600.1, 'the card goes at its deadline')
 // The buttons stand apart, and a tap for another request answers nothing.
 assert.ok(find(card(), 'openlink.buttons').spacing >= 16)
 vm.call('tap', 'openlink.open.a0'); settle()
@@ -175,8 +178,7 @@ assert.equal(card(), null)
 chat.prepare("UPDATE open_request SET state = 'opened'").run()
 asked('a3', 'https://example.com/3', { deadline: Date.now() + 1500 }); sync()
 assert.ok(card())
-// The pad's clock is told in whole seconds here.
-await new Promise((r) => setTimeout(r, 2600))
+t += 2
 vm.call('tap', 'openlink.open.a3'); settle()
 assert.equal(opened.length, had)
 assert.equal(outcome('a3'), undefined)

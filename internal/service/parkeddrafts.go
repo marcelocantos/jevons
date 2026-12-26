@@ -179,11 +179,11 @@ func (l *session) writeParkedDrafts() error {
 		return nil
 	}
 	drafts, version := l.parked.snapshot()
-	if version == l.parkedWritten || !l.hasTable(l.chat, "parked_draft") {
+	if version == l.parkedWritten || !l.hasTable(l.chat, "parked_draft_shared") {
 		return nil
 	}
 	var gone []string
-	for row := range l.chat.db.Rows("SELECT id FROM parked_draft") {
+	for row := range l.chat.db.Rows("SELECT id FROM parked_draft_shared") {
 		if err := row.Err(); err != nil {
 			return err
 		}
@@ -192,7 +192,7 @@ func (l *session) writeParkedDrafts() error {
 		}
 	}
 	for _, id := range gone {
-		if err := l.chat.db.Exec("DELETE FROM parked_draft WHERE id = ?", id); err != nil {
+		if err := l.chat.db.Exec("DELETE FROM parked_draft_shared WHERE id = ?", id); err != nil {
 			return err
 		}
 	}
@@ -201,9 +201,9 @@ func (l *session) writeParkedDrafts() error {
 		if d.Gone {
 			goneFlag = 1
 		}
-		if err := l.chat.db.Exec(`INSERT INTO parked_draft (id, thread_id, text, about, about_name, parked_at, gone, updated, device_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		if err := l.chat.db.Exec(`INSERT INTO parked_draft_shared (id, thread_id, text, about, about_name, parked_at, gone, updated, device_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(id) DO UPDATE SET gone = excluded.gone, updated = excluded.updated, device_id = excluded.device_id
-			WHERE excluded.updated > parked_draft.updated`, id, d.Thread, d.Text, d.About, d.AboutName, d.ParkedAt, goneFlag, d.Updated, d.Device); err != nil {
+			WHERE excluded.updated > parked_draft_shared.updated`, id, d.Thread, d.Text, d.About, d.AboutName, d.ParkedAt, goneFlag, d.Updated, d.Device); err != nil {
 			return err
 		}
 	}

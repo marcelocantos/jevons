@@ -4,9 +4,10 @@ go 1.26.0
 
 require github.com/marcelocantos/sqlpipe/go/sqlpipe v0.0.0
 
-require golang.org/x/image v0.45.0
-
-require gopkg.in/yaml.v3 v3.0.1 // indirect
+require (
+	golang.org/x/image v0.45.0
+	gopkg.in/yaml.v3 v3.0.1
+)
 
 require (
 	github.com/coder/websocket v1.8.15

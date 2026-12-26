@@ -5,12 +5,10 @@ package service
 
 import (
 	"errors"
-	"fmt"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"github.com/marcelocantos/jevons/internal/voice"
 )
@@ -106,7 +104,7 @@ func TestARelayThatFailsTakesBackTheLevelItCrossed(t *testing.T) {
 	s.speaker = speakerFunc(func() error { mu.Lock(); defer mu.Unlock(); return fail })
 	setMonth(t, s, func(u *usage) { u.Characters = googleFreeChars + 263_000 })
 
-	if status, _, _ := s.relaySpeech(t.Context(), "d", voice.Google{}.DefaultVoice(), words(5000), "", false); status != 503 {
+	if status, _ := s.relaySpeech(t.Context(), "d", voice.Google{}.DefaultVoice(), words(5000), false); status != 503 {
 		t.Fatalf("a relay Google failed answered %d", status)
 	}
 	if n, ok := notice(t, s, "google-budget"); !ok || n.Severity != "info" {
@@ -115,7 +113,7 @@ func TestARelayThatFailsTakesBackTheLevelItCrossed(t *testing.T) {
 	mu.Lock()
 	fail = nil
 	mu.Unlock()
-	if status, _, _ := s.relaySpeech(t.Context(), "d", voice.Google{}.DefaultVoice(), words(5000), "", false); status != 200 {
+	if status, _ := s.relaySpeech(t.Context(), "d", voice.Google{}.DefaultVoice(), words(5000), false); status != 200 {
 		t.Fatalf("a relay Google made answered %d", status)
 	}
 	if n, ok := notice(t, s, "google-budget"); !ok || n.Severity != "warning" {
@@ -129,6 +127,7 @@ func TestARelayThatFailsTakesBackTheLevelItCrossed(t *testing.T) {
 func TestARefundedReplyTakesBackTheRunawaySignItRaised(t *testing.T) {
 	s := recognitionServer(t)
 	setSpeechKey(s, serviceGoogle)
+	stepVoiceClock(s)
 	reply := func() *speechCharge {
 		t.Helper()
 		c, status, why := s.chargeSpeech(&speechAsk{Device: "d", Words: words(10), Reply: true})
@@ -170,9 +169,7 @@ func TestARefundedReplyTakesBackTheRunawaySignItRaised(t *testing.T) {
 	// The owner's message answers the replies: the sign that said they went
 	// unanswered no longer holds and goes with them (a refund of a later run
 	// has no earlier sign to bring back).
-	time.Sleep(2 * time.Millisecond)
 	s.ownerTurn()
-	time.Sleep(2 * time.Millisecond)
 	s.projectVoiceBudget()
 	if n, ok := notice(t, s, "runaway-unanswered"); ok {
 		t.Fatalf("the sign stays after the owner's message: %+v", n)
@@ -251,174 +248,10 @@ func TestASonioxRefundUnwindsTheStopItAnnounced(t *testing.T) {
 	}
 }
 
-// A direct grant's charge is settled once, by what the pad's own fetch came
-// to, whatever became of the utterance: a failure the pad reports is given
-// back (and Google's 429 is noted) even when the utterance was superseded
-// and no relay followed; a clip made is kept; a report for a charge a relay
-// took over, or one already settled, changes nothing.
-func TestADirectGrantIsSettledByThePadsReport(t *testing.T) {
-	s := recognitionServer(t)
-	setSpeechKey(s, serviceGoogle)
-	c, l, _ := pairedClient(t, s)
-	advance := paceClock(s)
-	var mu sync.Mutex
-	var fail error
-	s.speaker = speakerFunc(func() error { mu.Lock(); defer mu.Unlock(); return fail })
-	chosen := voice.Google{}.DefaultVoice()
-	n := utf8.RuneCountInString(voice.SampleText)
-	charged := func() int {
-		t.Helper()
-		u, err := s.usageAt(time.Now())
-		if err != nil {
-			t.Fatal(err)
-		}
-		return u.Characters
-	}
-	// A grant is named by the pad's own id; its report and its relay name it.
-	var id string
-	grants := 0
-	grant := func() {
-		t.Helper()
-		advance(time.Hour)
-		s.voice.mu.Lock()
-		s.voice.cappedUntil = time.Time{}
-		s.voice.mu.Unlock()
-		s.forgetSamples()
-		grants++
-		id = fmt.Sprint("grant-", grants)
-		c.call("POST", "voice/credential", []byte(`{"kind":"speech","sample":true,"voice":"`+chosen+`","grant":"`+id+`"}`), 200)
-	}
-	perform := func(path string, body func(*action)) (int, any) {
-		t.Helper()
-		var a action
-		a.Method, a.Path = "POST", path
-		body(&a)
-		l.mu.Lock()
-		status, result, err := l.perform(a)
-		l.mu.Unlock()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return status, result
-	}
-	report := func(outcome string, code int) {
-		t.Helper()
-		l.mu.Lock()
-		s.grants.reportSpeech(l.user.dev.ID, id, outcome != "failed", code)
-		l.mu.Unlock()
-	}
-	relay := func() int {
-		t.Helper()
-		status, _ := perform("/v1/speech/sample", func(a *action) { a.Body.Voice, a.Body.Grant = chosen, id })
-		return status
-	}
-
-	// The pad's fetch hit Google's per-minute limit and the utterance was
-	// superseded, so no relay follows: the report alone gives the charge back
-	// and says the minute is spent.
-	grant()
-	if charged() != n {
-		t.Fatalf("a direct grant charged %d, want %d", charged(), n)
-	}
-	report("failed", 429)
-	if charged() != 0 {
-		t.Fatalf("a failed fetch the pad reported kept %d characters", charged())
-	}
-	if s.speechCappedWords(time.Now()) == "" {
-		t.Fatal("Google's 429, reported by the pad, was not noted")
-	}
-	report("failed", 429) // reported again: nothing left to give back
-	if charged() != 0 {
-		t.Fatalf("a repeated report changed the count: %d", charged())
-	}
-
-	// A fetch that failed with no status: given back, no cap.
-	grant()
-	report("failed", 0)
-	if charged() != 0 || s.speechCappedWords(time.Now()) != "" {
-		t.Fatalf("a failure with no status: %d charged, capped %q", charged(), s.speechCappedWords(time.Now()))
-	}
-
-	// A clip Google made, then stopped: kept, once.
-	grant()
-	report("made", 0)
-	report("failed", 0)
-	if charged() != n {
-		t.Fatalf("a made clip: %d charged, want %d", charged(), n)
-	}
-	s.setCharged(t, 0)
-
-	// The relay came first and took the charge over: a failure reported after
-	// does not give it back twice, nor does a made one keep it twice.
-	grant()
-	if relay() != 200 || charged() != n {
-		t.Fatalf("a relayed retry: %d charged, want %d", charged(), n)
-	}
-	report("failed", 0)
-	if charged() != n {
-		t.Fatalf("a late report undid the relay's charge: %d", charged())
-	}
-	s.setCharged(t, 0)
-
-	// A relay arriving late, past what the host's fallback would take, still takes the
-	// charge over rather than charging the words twice.
-	grant()
-	s.grants.mu.Lock()
-	for k, p := range s.grants.spoken {
-		p.at = time.Now().Add(-spokenFor / 2)
-		s.grants.spoken[k] = p
-	}
-	s.grants.mu.Unlock()
-	if relay() != 200 || charged() != n {
-		t.Fatalf("a late relay charged %d, want %d", charged(), n)
-	}
-	s.setCharged(t, 0)
-
-	// A charge nobody settled in spokenFor is kept, by the next grant's sweep.
-	grant()
-	s.grants.mu.Lock()
-	for k, p := range s.grants.spoken {
-		p.at = time.Now().Add(-spokenFor - time.Minute)
-		s.grants.spoken[k] = p
-	}
-	s.grants.mu.Unlock()
-	s.grants.pend("d2", "other", &speechCharge{s: s, characters: 0})
-	if charged() != n {
-		t.Fatalf("an unreported charge: %d, want it kept (%d)", charged(), n)
-	}
-	s.grants.mu.Lock()
-	left := len(s.grants.spoken)
-	s.grants.mu.Unlock()
-	if left != 1 {
-		t.Fatalf("%d charges pending after the sweep, want only the new one", left)
-	}
-}
-
 // setCharged puts the month's Google characters at n.
 func (s *Server) setCharged(t *testing.T, n int) {
 	t.Helper()
 	setMonth(t, s, func(u *usage) { u.Characters = n })
-}
-
-// The pad's report names the grant. It does not name the reply: the reply
-// is only what the grant was for.
-func TestAReplysDirectGrantIsSettledByItsReport(t *testing.T) {
-	s := recognitionServer(t)
-	setSpeechKey(s, serviceGoogle)
-	c, l, _ := pairedClient(t, s)
-	l.mu.Lock()
-	l.messages = []record{{"from": "agent", "id": "m1", "text": "The square is blue.\n\nMore."}}
-	l.mu.Unlock()
-	body := `{"kind":"speech","thread":"` + s.config.Thread + `","message":"m1","grant":"r1"}`
-	c.call("POST", "voice/credential", []byte(body), 200)
-	n := utf8.RuneCountInString("The square is blue.")
-	if u, _ := s.usageAt(time.Now()); u.Characters != n || u.Unanswered != 1 {
-		t.Fatalf("the grant charged %d characters, %d unanswered", u.Characters, u.Unanswered)
-	}
-	s.grants.reportSpeech(l.user.dev.ID, "r1", false, 500)
-	if u, _ := s.usageAt(time.Now()); u.Characters != 0 || u.Unanswered != 0 {
-		t.Fatalf("a failed reply fetch kept %d characters, %d unanswered", u.Characters, u.Unanswered)
-	}
 }
 
 // A raise row counts only for the month it names, and only if the Mac first

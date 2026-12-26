@@ -123,7 +123,11 @@ async function open(caps = MIC, hosted = true) {
   assert.equal(seen(h).line, 'Sending…')
   for (let i = 0; i < 160 && h.vm.call('listening'); i++) beat(h)
   assert.equal(posts(h), 0, 'an ending that never came is not sent')
-  assert.doesNotMatch(seen(h).line ?? '', /missing|Not sent|did not arrive/, 'and nothing is said of it')
+  // Once recovery has given up, the owner is told and what was heard is kept: a failure is never
+  // silent. Not in the words they were shown for a mere drop, which recovery still mends unsaid.
+  assert.match(seen(h).line ?? '', /^Transcription did not finish, so this was not sent\./)
+  assert.doesNotMatch(seen(h).line ?? '', /may be missing/)
+  assert.deepEqual(h.rows('SELECT text FROM parked_draft WHERE gone = 0').map((r) => r.text), ['half a thought'])
   // The next thing said is a message of its own, with nothing to tap or clear first.
   h.vm.call('act', 'voice.talk')
   h.vm.call('speech', { started: true })

@@ -31,29 +31,47 @@ enum MacLab {
 
     static let code = readLine() ?? ""
 
+    /// Everything this run keeps (preferences, pairing, bundle cache, databases) lives under
+    /// names of its own, taken from LAB_RUN: a run never clears, reads or replaces what another
+    /// run, or an older build, left in the lab's container. The two launches of one journey share
+    /// a LAB_RUN and so share what they keep.
+    static let runName: String = {
+        let given = ProcessInfo.processInfo.environment["LAB_RUN"] ?? ""
+        guard given.count >= 16, given.allSatisfy(\.isHexDigit) else {
+            refuse("LAB_RUN must name this run (16 or more hex digits)")
+        }
+        return given
+    }()
+
+    /// The run's own folder, in the container's temporary directory (the system clears it).
+    static let data: URL = {
+        let root = FileManager.default.temporaryDirectory
+        guard root.pathComponents.contains("com.canticode.jevons.maclab") else {
+            refuse("expected a dedicated Jevons lab container")
+        }
+        return root.appendingPathComponent("lab-run-" + runName, isDirectory: true)
+    }()
+
+    /// This run's stand-in for one of the app's own directories.
+    static func directory(_ kind: FileManager.SearchPathDirectory) -> URL {
+        let name = kind == .cachesDirectory ? "caches" : kind == .documentDirectory ? "documents" : "support"
+        let url = data.appendingPathComponent(name, isDirectory: true)
+        do { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }
+        catch { refuse("could not make the run's folder: \(error.localizedDescription)") }
+        return url
+    }
+
+    static let defaults: UserDefaults = {
+        guard let own = UserDefaults(suiteName: "com.canticode.jevons.maclab.run-" + runName) else {
+            refuse("could not make the run's preferences")
+        }
+        return own
+    }()
+
     static func prepare() {
         _ = origin
-        if !code.isEmpty {
-            UserDefaults.standard.removePersistentDomain(forName: "com.canticode.jevons.maclab")
-            PadToken.save(nil)
-            PadBundle.discardCache()
-            // A fresh daemon starts at sequence zero. Keep its two launches
-            // together, but never reuse another test daemon's replica cursor.
-            let files = FileManager.default
-            guard let support = files.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
-                  support.pathComponents.contains("com.canticode.jevons.maclab") else {
-                refuse("expected a dedicated Jevons lab container")
-            }
-            for name in ["jevons-chat.db", "jevons-device.db"] {
-                for suffix in ["", "-shm", "-wal"] {
-                    let url = support.appendingPathComponent(name + suffix)
-                    if files.fileExists(atPath: url.path) {
-                        do { try files.removeItem(at: url) }
-                        catch { refuse("could not reset the lab database: \(error.localizedDescription)") }
-                    }
-                }
-            }
-        }
+        // A missing or malformed LAB_RUN stops the lab here, before it pairs.
+        _ = directory(.applicationSupportDirectory)
     }
 
     static func output(_ line: String) {
@@ -247,7 +265,8 @@ enum MacLab {
             if !code.isEmpty {
                 await wait("pairing.code")
                 await screenshot("live-pairing")
-                runtime.action("pairing.code", code)
+                SecretFields.shared.labType(code)
+                runtime.action("pairing.code", true)
                 runtime.action("pairing.submit", nil)
                 await wait("chat.draft")
                 if let scene = Presenter.activeScene {
@@ -346,19 +365,12 @@ enum MacLab {
             exit(0)
         }
         if !code.isEmpty {
-            // (The reader's pass starts against a service that answers: what it checks comes after pairing.)
-            if ProcessInfo.processInfo.environment["LAB_READER"] != "1" {
-                for _ in 0..<120 {
-                    if model.connectionFailed && frames["retryConnection"] != nil { break }
-                    try? await Task.sleep(for: .milliseconds(100))
-                }
-                guard model.connectionFailed, runtime.chrome.tree.root == nil else { fail("missing cold offline state") }
-                await screenshot("offline")
-                guard let retry = frames["retryConnection"], click(retry.midX, retry.midY, 1) else { fail("missing Retry") }
-            }
+            // A fresh install has no pairing and loads its built-in pad, which asks for one
+            // without trying the service: reachable or not, pairing is the first screen.
             await wait("pairing.code")
             await screenshot("pairing")
-            runtime.action("pairing.code", code)
+            SecretFields.shared.labType(code)
+            runtime.action("pairing.code", true)
             runtime.action("pairing.submit", nil)
             await wait("chat.draft")
             // The reader's pass (ios/lab_reader.py), at an iPad's width on a
@@ -526,14 +538,16 @@ enum MacLab {
                 }
                 guard model.devices.ahead.noted != nil else { fail("the service did not take the note that dictation is likely") }
             }
-            if ProcessInfo.processInfo.environment["LAB_VOICE"] == "refused" {
-                // The lab's provider refuses this dictation (lab_voice.py
-                // --refuse-voice): the grant made at the tap holds its
-                // seconds, the host gives them back and the relay takes over,
-                // told the seconds of audio it gets at once.
+            let voiceLab = ProcessInfo.processInfo.environment["LAB_VOICE"]
+            if voiceLab == "refused" || voiceLab == "access_refused" {
+                // The lab's provider refuses this dictation. The host
+                // releases the grant and can relay a rejected start.
                 let tenth: [String: Any] = ["type": "audio", "data": Data(count: 3200).base64EncodedString()]
                 guard DirectSpeechPipe.backlogSeconds(Array(repeating: tenth, count: 11)) == 2,
-                      DirectSpeechPipe.backlogSeconds(Array(repeating: tenth, count: DirectSpeechPipe.maxWaiting + DirectSpeechPipe.maxReplay)) == 25
+                      // The largest backlog holds a whole sealed recording.
+                      DirectSpeechPipe.backlogSeconds(Array(repeating: tenth, count: DirectSpeechPipe.maxWaiting + DirectSpeechPipe.maxReplay))
+                        == (DirectSpeechPipe.maxWaiting + DirectSpeechPipe.maxReplay + 9) / 10,
+                      DirectSpeechPipe.maxWaiting >= RecoveringStream.sealFrames
                 else { fail("the relay's backlog is not the seconds kept") }
                 // Audio past what the link can keep ends the listen with
                 // words, never silently, and nothing more is taken.
@@ -556,6 +570,22 @@ enum MacLab {
                 runtime.action("jevons.settings.done", nil)
                 try? await Task.sleep(for: .seconds(2))
                 runtime.action("voice.talk", nil)
+                if voiceLab == "access_refused" {
+                    let why = "Soniox refused the dictation credential (403)"
+                    for _ in 0..<120 {
+                        let status = find(runtime.chrome.tree.root?.m, "voiceStatus")?["text"] as? String
+                        if status?.contains(why) == true {
+                            output("credential refusal visible")
+                            // The host tells the service the grant went unused after the pad
+                            // says why; leave it time to, as an app that stays open would.
+                            try? await Task.sleep(for: .seconds(5))
+                            output("finished")
+                            exit(0)
+                        }
+                        try? await Task.sleep(for: .milliseconds(100))
+                    }
+                    fail("credential refusal did not appear in the voice status")
+                }
                 try? await Task.sleep(for: .seconds(3))
                 runtime.action("voice.talk", nil)
                 try? await Task.sleep(for: .seconds(8))

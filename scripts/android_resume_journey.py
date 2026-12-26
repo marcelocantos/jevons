@@ -62,29 +62,91 @@ def shell(*args, **kw):
 DUMP_FILE = "/sdcard/jevons-journey-ui.xml"
 
 
-def nodes():
-    """The accessibility nodes on screen, or [] while the platform has no window to dump."""
-    shell("uiautomator", "dump", DUMP_FILE, check=False)
-    text = adb("exec-out", "cat", DUMP_FILE, check=False)
+class ScreenUnread(AssertionError):
+    """The screen could not be read, so nothing can be said about what is or is not on it."""
+
+
+READ_TIMEOUT = 10.0
+READ_PAUSE = 1.0
+
+
+def screen_xml():
+    """The screen as uiautomator writes it, or "" while the platform has no window to dump: the file
+    is then still the dump before it, which after a force-stop is the screen of the dead process."""
+    if "dumped to" not in shell("uiautomator", "dump", DUMP_FILE, check=False):
+        return ""
+    return adb("exec-out", "cat", DUMP_FILE, check=False)
+
+
+def parsed(text):
+    """The nodes of one dump, or None when it is not a screen that was read: a failed dump, a dump
+    cut short, or a window with nothing in it. None is never "nothing is on screen"."""
     if "<hierarchy" not in text:
-        return []
-    return list(ET.fromstring(text).iter("node"))
+        return None
+    try:
+        found = list(ET.fromstring(text).iter("node"))
+    except ET.ParseError:
+        return None
+    return found or None
+
+
+def nodes():
+    """The accessibility nodes of a screen that was read; never an empty list. A screen that cannot
+    be read is tried again for READ_TIMEOUT and then raises ScreenUnread, so that code which looks
+    for something missing never takes an unread screen for an empty one."""
+    deadline = time.monotonic() + READ_TIMEOUT
+    while True:
+        found = parsed(screen_xml())
+        if found is not None:
+            return found
+        if time.monotonic() >= deadline:
+            raise ScreenUnread(f"the screen could not be read within {READ_TIMEOUT:.0f}s")
+        time.sleep(READ_PAUSE)
 
 
 def visible_text(found):
     return [n.get("text") or n.get("content-desc") for n in found if n.get("text") or n.get("content-desc")]
 
 
+def accepted(match):
+    """Whether what a predicate gave says "seen". None, False and an empty list, tuple, set, dict or
+    string say "not yet": `any(...)` that found nothing and a search that came back empty are not
+    sightings. A node counts even though ElementTree calls a node without children false."""
+    if match is None or match is False:
+        return False
+    if isinstance(match, (list, tuple, set, frozenset, dict, str, bytes)) and len(match) == 0:
+        return False
+    return True
+
+
 def wait_for(description, predicate, timeout=UI_TIMEOUT):
+    """Waits for the predicate to see what it wants on a screen that was read. The predicate is never
+    asked about an unread screen, so "X is gone" cannot pass because the dump failed."""
     deadline = time.monotonic() + timeout
-    found = []
+    found = None
     while time.monotonic() < deadline:
-        found = nodes()
+        try:
+            found = nodes()
+        except ScreenUnread:
+            continue
         match = predicate(found)
-        if match is not None:
+        if accepted(match):
             return match
         time.sleep(1)
+    if found is None:
+        raise AssertionError(f"{description}: the screen could not be read within {timeout:.0f}s")
     raise AssertionError(f"{description}: not seen within {timeout:.0f}s; on screen: {visible_text(found)}")
+
+
+def wait_until(description, check, timeout=UI_TIMEOUT):
+    """Waits for something that is not on the screen (a log line, which app is in front)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        match = check()
+        if accepted(match):
+            return match
+        time.sleep(1)
+    raise AssertionError(f"{description}: not so within {timeout:.0f}s")
 
 
 def with_description(found, wanted):

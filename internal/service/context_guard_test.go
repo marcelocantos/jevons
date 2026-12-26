@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -629,6 +630,7 @@ func TestRelayReplayPacedOnce(t *testing.T) {
 		p[0] = byte(i)
 		ls.keepForReplay(p)
 	}
+	began := time.Now()
 	if !ls.fallBack() || ls.fallBack() {
 		t.Fatal("expected exactly one retry")
 	}
@@ -641,27 +643,78 @@ func TestRelayReplayPacedOnce(t *testing.T) {
 	if !ls.done || ls.text != "AAAA message." {
 		t.Fatalf("replay: %q", ls.text)
 	}
+	f.paced(t, began, 4)
 }
 
-// A provider that accepts 100 ms frames near real time, with jitter,
-// and rejects reordered, missing or duplicated audio.
+// A provider that rejects reordered, missing or duplicated audio, and notes
+// when the last frame came. The gap between two frames is not judged here: a
+// stalled process is meant to catch up, so on a busy machine some gaps are
+// short. TestPacedWriterSpacing holds the spacing, on a clock that cannot
+// stall.
 type pacedFixture struct {
 	*speechFixture
 	last  time.Time
 	count int
 }
 
+// paced reports how long after began the last of the frames was written. No
+// stall can shorten it: a frame never goes before it is due.
+func (f *pacedFixture) paced(t *testing.T, began time.Time, frames int) {
+	t.Helper()
+	if took, least := f.last.Sub(began), time.Duration(frames-1)*75*time.Millisecond; f.count != frames || took < least {
+		t.Fatalf("%d of %d frames in %v: audio must go near real time, at least %v", f.count, frames, took, least)
+	}
+}
+
 func (f *pacedFixture) Open(context.Context, string, voice.Brief) (voice.Stream, error) {
 	return f, nil
 }
 func (f *pacedFixture) WriteAudio(ctx context.Context, p []byte) error {
-	if time.Since(f.last) < 75*time.Millisecond || int(p[0]) != f.count {
+	if int(p[0]) != f.count {
 		return context.Canceled
 	}
 	f.last = time.Now()
 	f.count++
 	return f.speechFixture.WriteAudio(ctx, p)
 }
+
+// A write can finish late when the network stalls or the thread is
+// descheduled. The fixture sees the first packet only when it arrives.
+type delayedWrite struct{ *pacedFixture }
+
+func (f delayedWrite) WriteAudio(ctx context.Context, pcm []byte) error {
+	if f.count == 0 {
+		<-time.NewTimer(40 * time.Millisecond).C
+	}
+	return f.pacedFixture.WriteAudio(ctx, pcm)
+}
+
+// Exercise the real writer under virtual time. Forty milliseconds of lag
+// must neither bunch up the next writes nor move the entire stream later.
+func TestRelayCatchesUpWithoutBunchingFrames(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const frames = 8
+		f := delayedWrite{&pacedFixture{speechFixture: &speechFixture{results: make(chan voice.Result, frames+1)}}}
+		audio := make(chan []byte, frames+1)
+		for i := range frames {
+			pcm := make([]byte, frameBytes)
+			pcm[0] = byte(i)
+			audio <- pcm
+		}
+		audio <- nil
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		start := time.Now()
+		writePaced(ctx, cancel, f, audio, false)
+		if f.count != frames || len(f.results) != frames+1 {
+			t.Fatalf("provider accepted %d of %d frames, %d results including stop", f.count, frames, len(f.results))
+		}
+		if elapsed := time.Since(start); elapsed != (frames-1)*90*time.Millisecond {
+			t.Fatalf("late write moved the end to %s", elapsed)
+		}
+	})
+}
+
 func TestDelayedRelayBatch(t *testing.T) {
 	s := recognitionServer(t)
 	f := &pacedFixture{speechFixture: &speechFixture{results: make(chan voice.Result, 64)}}
@@ -676,6 +729,7 @@ func TestDelayedRelayBatch(t *testing.T) {
 		mic.write(t, "INSERT INTO mic(pk,value) VALUES(?,?)", i+2, encoded(record{"type": "audio", "data": base64.StdEncoding.EncodeToString(p)}))
 	}
 	mic.write(t, "INSERT INTO mic(pk,value) VALUES(?,?)", frames+2, `{"type":"stop"}`)
+	began := time.Now()
 	c.sync("mic", mic)
 	for deadline := time.Now().Add(patience); time.Now().Before(deadline); {
 		c.sync("words", words)
@@ -684,6 +738,9 @@ func TestDelayedRelayBatch(t *testing.T) {
 			if !strings.Contains(got, strings.Repeat("A", frames)+" message.") {
 				t.Fatalf("lost buffered audio: %.300s", got)
 			}
+			// The answer comes after the end of the audio, so the writer
+			// is done with the fixture.
+			f.paced(t, began, frames)
 			return
 		}
 		time.Sleep(20 * time.Millisecond)

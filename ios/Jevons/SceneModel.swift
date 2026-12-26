@@ -25,7 +25,9 @@ final class SceneModel: ObservableObject {
     let runtime: PadRuntime
     let devices = DeviceServices()
     private(set) var client: DaemonClient
+    /// The service's tables in the pad's database, and the database they had until 2026-12-25.
     private var chat: PadReplica?
+    private var oldChat: URL?
     /// Refusals in a row, and the pause before the next try. A replica is a
     /// copy the service can always give again: after `rebuildAfter`
     /// refusals it is thrown away and converges from empty (the Fold
@@ -43,6 +45,7 @@ final class SceneModel: ObservableObject {
     private var records = BundleRecords()
     private var cleared = ""
     private var hold = BundleHold()
+    private let pairing = Pairing()
     private var pairingRequests = 0
     private var pairingSince: Int64 = 0
     #if targetEnvironment(simulator) && JEVONS_SIM_LAB
@@ -61,24 +64,32 @@ final class SceneModel: ObservableObject {
         return "\(UIDevice.current.model)-\(vendor)".lowercased()
     }()
 
+    /// The kind this device pairs under, unless its code was made with a name.
+    static let deviceName: String = {
+        #if targetEnvironment(macCatalyst)
+        return "Mac"
+        #else
+        return UIDevice.current.model
+        #endif
+    }()
+
     init() {
         #if JEVONS_MAC_LAB
         MacLab.prepare()
         #endif
         client = DaemonClient(PadToken.load())
+        ModuleLeftovers.retire(macSecrets: MacSecrets.folder) { HostLog.w("keychain", $0) }
         var capabilities = DeviceCapabilities.current()
         capabilities["chat_replica"] = true
         capabilities["device_watch"] = true
         #if targetEnvironment(macCatalyst)
         let platform = "mac" // 🎯T105: a mouse, a trackpad and a keyboard
-        let deviceName = "Mac"
         #else
         let platform = "ios"
-        let deviceName = UIDevice.current.model
         #endif
         runtime = PadRuntime(env: [
             "platform": platform,
-            "device_name": deviceName,
+            "device_name": Self.deviceName,
             "read_only": false,
             "pad_id": Self.padID,
             "host_version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev",
@@ -190,13 +201,15 @@ final class SceneModel: ObservableObject {
                     }
                 }
                 guard client.padToken != nil else {
-                    runtime.setStatus(["state": "pairing_required"])
+                    pairingRequired()
                     return
                 }
                 if !connected {
                     var status = try await client.status()
                     runtime.deviceSync?.connect(client)
                     connected = true
+                    // The stored token works: a code delivered meanwhile is not needed.
+                    pairing.drop(.delivered)
                     if pairedHash.isEmpty { pairedHash = status["bundle_hash"] as? String ?? "" }
                     followServedBundle()
                     status["state"] = "connected"
@@ -218,7 +231,7 @@ final class SceneModel: ObservableObject {
             } catch {
                 guard !Task.isCancelled else { return }
                 if (error as? DaemonClient.Failure)?.status == 401 {
-                    runtime.setStatus(["state": "pairing_required"])
+                    pairingRequired()
                     return
                 }
                 connectionFailed = true
@@ -231,16 +244,17 @@ final class SceneModel: ObservableObject {
     }
 
     private func openStorage() throws {
+        #if JEVONS_MAC_LAB
+        let dir = MacLab.directory(.applicationSupportDirectory)
+        #else
         let dir = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                appropriateFor: nil, create: true)
-        if chat == nil {
-            // No table list: the replica takes every table the service has,
-            // so a table the service adds never stops this app syncing.
-            chat = try PadReplica(path: dir.appendingPathComponent("jevons-chat.db").path, tables: [])
-        }
+        #endif
         if runtime.deviceSync == nil {
             let device = try DeviceSync(pad: Self.padID, directory: dir)
             runtime.deviceSync = device
+            chat = device.service
+            oldChat = dir.appendingPathComponent("jevons-chat.db")
             // From here the host's lines go into pad_log, those that waited first.
             HostLog.attach { [weak device] lines in
                 MainActor.assumeIsolated { device?.log("host", lines) }
@@ -253,9 +267,12 @@ final class SceneModel: ObservableObject {
         guard chatTask == nil else { return }
         chatTask = Task {
             defer { if !Task.isCancelled { chatTask = nil } }
+            if let oldChat {
+                while !Task.isCancelled && chat.importOld(oldChat) { await Task.yield() }
+            }
             while !Task.isCancelled {
                 do {
-                    let changed = try await client.pull(chat, kind: .chat, session: chat.session)
+                    let changed = try await client.pull(chat, kind: .sync, session: chat.session)
                     chatRefusals = 0
                     chatQuiet = 1
                     if changed || runtime.chatReplica == nil || !wakes.isEmpty {
@@ -293,6 +310,9 @@ final class SceneModel: ObservableObject {
                                                : "chat replica refused a message; converging again: ")
                                       + String(describing: error),
                                     detail: ["state": chat.state.name, "seq": chat.seq, "refusals": chatRefusals])
+                        // (The event above leaves only a mark. This is what the device's log can be read for.)
+                        HostLog.w("replica", "chat replica refused a message (\(chatRefusals), \(chat.state.name)); "
+                                  + (rebuild ? "rebuilding it" : "converging again"))
                         if rebuild {
                             chatRefusals = 0
                             rebuildChat(chat)
@@ -314,7 +334,7 @@ final class SceneModel: ObservableObject {
                             poll?.cancel()
                             connected = false
                             runtime.chatReplica = nil
-                            runtime.setStatus(["state": "pairing_required"])
+                            pairingRequired()
                             return
                         }
                         try? await Task.sleep(for: .seconds(chatQuiet))
@@ -459,17 +479,12 @@ final class SceneModel: ObservableObject {
 }
 
 extension SceneModel {
-    /// Throws the chat replica away and opens an empty one in its place; the
+    /// Drops the pad's copy of the service's tables, and nothing of its own; the
     /// next sync converges it from the service.
-    fileprivate func rebuildChat(_ old: PadReplica) {
-        let path = old.path
-        if runtime.chatReplica === old { runtime.chatReplica = nil }
-        chat = nil
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            try? FileManager.default.removeItem(atPath: path + suffix)
-        }
+    fileprivate func rebuildChat(_ chat: PadReplica) {
+        runtime.chatReplica = nil
         do {
-            chat = try PadReplica(path: path, tables: [])
+            try chat.rebuild()
         } catch {
             reportEvent(kind: "client.error", summary: "chat replica could not be rebuilt: \(error)", detail: [:])
         }
@@ -477,11 +492,22 @@ extension SceneModel {
 }
 
 extension SceneModel: PadHostServices {
-    func request(method: String, path: String, body: Any?) async -> (ok: Bool, result: Any, status: Int) {
-        guard method == "POST", path == "/v1/pad/pair" || path == "/v1/pad/pair/tailnet",
-              let body = body as? [String: Any] else {
-            return (false, "Only pairing uses the bootstrap connection.", 400)
-        }
+    /// A pairing code from outside the app: in its launch environment, or in a jevons://pair
+    /// link. It is kept here, and the module hears only that one came.
+    func offerPairing(_ via: Pairing.Via, _ code: String) {
+        // A paired device that the service has just answered needs no delivered code.
+        if via == .delivered, connected { return }
+        let held = pairing.keep(via, code)
+        HostLog.secret(Pairing.tidy(code))
+        if !held, via == .delivered { return }
+        runtime.pairingOffered(via.rawValue, filled: held)
+    }
+
+    func pair(via name: String, stored: @escaping @MainActor (Bool) -> Void) async -> [String: Any] {
+        guard let via = Pairing.Via(rawValue: name) else { return Pairing.Outcome.noCode.told }
+        let code = pairing.code(via, typed: via == .field ? SecretFields.shared.pairingCode : nil)
+        guard via == .tailnet || !code.isEmpty else { return Pairing.Outcome.noCode.told }
+        HostLog.secret(code)
         if pairingRequests == 0 { pairingSince = BundleFollow.elapsed }
         pairingRequests += 1
         observeHold()
@@ -490,12 +516,31 @@ extension SceneModel: PadHostServices {
             if pairingRequests == 0 { pairingSince = 0 }
             Task { followServedBundle() }
         }
-        do {
-            let reply = try await client.pair(body, path: String(path.dropFirst()))
-            pairedHash = (reply as? [String: Any])?["bundle_hash"] as? String ?? ""
-            return (true, reply, 200)
+        let outcome = await client.pair(code, pad: Self.padID, name: Self.deviceName)
+        pairing.ended(via, code, outcome)
+        if let token = outcome.token {
+            // Kept whatever became of the module that asked: the code is spent.
+            SecretFields.shared.clearPairing()
+            setPadToken(token, stored: stored)
+            pairedHash = outcome.bundleHash
         }
-        catch { return (false, "Could not pair.", (error as? DaemonClient.Failure)?.status ?? 0) }
+        return outcome.told
+    }
+
+    func unpair() { setPadToken(nil) { _ in } }
+
+    /// Puts up an interface that can pair this device. One kept from before pairing was this
+    /// host's (2026-12-25) knows no host.pair; the one in the app does.
+    private func pairable() {
+        guard runtime.bundle != nil, !runtime.hears("on_pairing") else { return }
+        HostLog.i("bundle", "the running interface cannot pair this device; the app's own is used")
+        do { _ = runtime.load(try PadBundle.packaged(), origin: "installed") }
+        catch { HostLog.w("bundle", "Cannot read the packaged bundle: \(error)") }
+    }
+
+    private func pairingRequired() {
+        pairable()
+        runtime.setStatus(["state": "pairing_required"])
     }
 
     func reportEvent(kind: String, summary: String, detail: [String: Any]) {
@@ -528,7 +573,8 @@ extension SceneModel: PadHostServices {
         ["url": DaemonClient.origin.absoluteString, "failed": connectionFailed, "has_pad_token": client.padToken != nil]
     }
 
-    func setPadToken(_ token: String?, stored: @escaping @MainActor (Bool) -> Void) {
+    /// The token is in use at once; the Keychain write is on its own queue.
+    private func setPadToken(_ token: String?, stored: @escaping @MainActor (Bool) -> Void) {
         PadToken.saveLater(token, done: stored)
         download?.cancel()
         download = nil
@@ -540,12 +586,6 @@ extension SceneModel: PadHostServices {
         runtime.chatReplicaRefused = false
         retryConnection()
     }
-    func openConnection() {
-        runtime.action("connection.open", nil)
-    }
-    func keychainValue(_ name: String) -> String? { ModuleKeychain.load(name) }
-    func setKeychainValue(_ name: String, _ value: String?) { ModuleKeychain.save(name, value) }
-
     /// The iPad clipboard: an image (long edge at most maxPixels, as PNG
     /// base64) or text. iOS may ask the owner to allow the paste.
     func readClipboard(maxPixels: CGFloat) async -> [String: Any] {

@@ -65,7 +65,7 @@ func TestNoteToSelfIsSentUnderALineThatSaysAnAgentWroteIt(t *testing.T) {
 	}
 	// Asked again it is the same contact; and a person's message has no from.
 	shows(p.proposeSelf("", "Again."), "[From an agent, not typed by you]\nAgain.")
-	if n := len(p.s.outbound.state.Contacts); n != 1 {
+	if n := p.s.outbound.store.count(t, "SELECT count(*) FROM outbound_contact_fact"); n != 1 {
 		t.Errorf("%d contacts", n)
 	}
 	q := newOutboundPad(t)

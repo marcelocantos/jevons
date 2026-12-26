@@ -16,7 +16,7 @@ const api = {
   chat_query: (sql, args) => sql.includes('FROM ack') ? acks : [],
 }
 const vm = await createVM({hostNames: Object.keys(api), host: (name, args) => api[name](...args)})
-vm.load({json:source('json'), exchange:source('exchange'), facts:source('facts'), clock:source('clock'), probe:`
+vm.load({json:source('json'), exchange:source('exchange'), facts:source('facts'), clock:source('clock'), state:source('state'), probe:`
 local ex = require("exchange")
 local answers = {}
 return {

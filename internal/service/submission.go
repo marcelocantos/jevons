@@ -4,6 +4,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,7 +23,7 @@ func (s *Server) storageProblem() {
 	if s.topics == nil {
 		return
 	}
-	n := NoticeChange{Source: "jevons", Key: "storage", Title: "Check service storage", Severity: "critical", Body: "Messages and settings may not be saved. Restore the owner database before sending again."}
+	n := NoticeChange{Source: "jevons", Key: "storage", Title: "Check service storage", Severity: "critical", Kind: noticeState, Body: "Messages and settings may not be saved. Restore the owner database before sending again."}
 	id := "notice:jevons/storage"
 	if err := s.topics.replaceContext(id, false, map[string]contextTopic{id: toolTopic(n, time.Now().UnixMilli())}); err != nil {
 		log.Print("storage notice could not be saved")
@@ -49,12 +50,12 @@ func (w *ownerWords) read(id string) (ownerWord, error) {
  m.resends,m.written_at,m.accepted_at,m.attempted_at,m.request_id,m.uploads,m.t3_message_id,m.landed_at,m.refused,
  m.replaced,m.withdrawn, EXISTS(SELECT 1 FROM owner_words AS earlier
  WHERE earlier.id=m.revises AND earlier.replaced=0 AND earlier.withdrawn=0
- AND earlier.t3_message_id='' AND earlier.refused=''),m.passed,m.trying_since,m.binding
+ AND earlier.t3_message_id='' AND earlier.refused=''),m.passed,m.trying_since,m.binding,m.late_t3_message_id
  FROM owner_words AS m WHERE m.id=?`, id) {
 		if err := r.Err(); err != nil {
 			return ownerWord{}, err
 		}
-		return ownerWord{id: id, thread: r.Text(0), text: r.Text(1), pictures: r.Text(2), revises: r.Text(3), was: r.Text(4), topic: r.Text(5), askHash: r.Text(6), option: r.Text(7), resends: r.Text(8), writtenAt: r.Int64(9), accepted: r.Int64(10), attempted: r.Int64(11), request: r.Text(12), uploads: r.Text(13), what: landing{T3: r.Text(14), At: r.Int64(15), Refused: r.Text(16)}, replaced: r.Int64(17) != 0, withdrawn: r.Int64(18) != 0, awaited: r.Int64(19) != 0, passed: r.Int64(20) != 0, since: r.Int64(21), binding: r.Text(22)}, nil
+		return ownerWord{id: id, thread: r.Text(0), text: r.Text(1), pictures: r.Text(2), revises: r.Text(3), was: r.Text(4), topic: r.Text(5), askHash: r.Text(6), option: r.Text(7), resends: r.Text(8), writtenAt: r.Int64(9), accepted: r.Int64(10), attempted: r.Int64(11), request: r.Text(12), uploads: r.Text(13), what: landing{T3: r.Text(14), At: r.Int64(15), Refused: r.Text(16)}, replaced: r.Int64(17) != 0, withdrawn: r.Int64(18) != 0, awaited: r.Int64(19) != 0, passed: r.Int64(20) != 0, since: r.Int64(21), binding: r.Text(22), lateT3: r.Text(23)}, nil
 	}
 	return ownerWord{}, errors.New("submission missing")
 }
@@ -63,31 +64,58 @@ func (m ownerWord) receipt(id string) receipt {
 	return receipt{ID: id, Body: m.text, Was: m.was, EditOf: m.revises, Pictures: pictureRefs(m.pictures)}
 }
 
-// record answers with when the message landed, as every pad is told it.
-func (s *Server) record(m ownerWord, t3 string) (int64, error) {
-	if t3 == "" {
-		return 0, errors.New("missing receipt")
+// record keeps the receipt and returns the submission's current outcome.
+func (s *Server) record(id string, accepted landing) (landing, error) {
+	if accepted.T3 == "" {
+		return landing{}, errors.New("missing receipt")
 	}
-	if err := s.words.settle(m.id, landing{T3: t3}); err != nil {
-		return 0, err
+	if accepted.At == 0 {
+		accepted.At = time.Now().UnixMilli()
 	}
-	kept, err := s.words.read(m.id)
+	// The row can change during a T3 call, even if the caller holds submission.
+	// Check its current state in the same write that records the receipt.
+	if err := s.words.change(id, `UPDATE owner_words SET
+ late_t3_message_id=CASE WHEN replaced!=0 OR withdrawn!=0 OR t3_message_id!='' THEN ?1 ELSE late_t3_message_id END,
+ t3_message_id=CASE WHEN replaced=0 AND withdrawn=0 AND t3_message_id='' THEN ?1 ELSE t3_message_id END,
+ landed_at=CASE WHEN replaced=0 AND withdrawn=0 AND t3_message_id='' THEN ?2 ELSE landed_at END,
+ refused=CASE WHEN replaced=0 AND withdrawn=0 AND t3_message_id='' THEN '' ELSE refused END,
+ trying_since=CASE WHEN replaced=0 AND withdrawn=0 AND t3_message_id='' THEN 0 ELSE trying_since END
+ WHERE id=?3 AND t3_message_id!=?1 AND late_t3_message_id!=?1`, accepted.T3, accepted.At, id); err != nil {
+		return landing{}, err
+	}
+	kept, err := s.words.read(id)
 	if err != nil {
-		return 0, err
+		return landing{}, err
 	}
+	// The transcript tells what T3 received. A withdrawal or replacement
+	// can close the submission while its words still reach the agent.
 	s.history.Lock()
-	s.keepReceipt(t3, m)
+	s.keepReceipt(accepted.T3, kept)
 	s.history.Unlock()
-	return kept.what.At, nil
+	if kept.lateT3 == accepted.T3 && kept.uploads != "" && kept.thread == s.config.Thread {
+		i := pictureIntent{ID: id, T3: accepted.T3, At: time.UnixMilli(kept.writtenAt)}
+		if err := i.name(pictureRefs(kept.pictures)); err != nil {
+			return landing{}, err
+		}
+		s.pictures.mu.Lock()
+		s.pictures.claim(i)
+		s.pictures.mu.Unlock()
+	}
+	return kept.what, nil
 }
 
 func (s *Server) restoreSubmissions() error {
-	for r := range s.ownerDB.Rows("SELECT t3_message_id,text,was,revises,pictures,thread_id FROM owner_words WHERE t3_message_id!='' ORDER BY pk") {
+	for r := range s.ownerDB.Rows(`SELECT t3_message_id,late_t3_message_id,text,was,revises,pictures,thread_id
+ FROM owner_words WHERE t3_message_id!='' OR late_t3_message_id!='' ORDER BY pk`) {
 		if err := r.Err(); err != nil {
 			return err
 		}
-		m := ownerWord{text: r.Text(1), was: r.Text(2), revises: r.Text(3), pictures: r.Text(4), thread: r.Text(5)}
-		s.keepReceipt(r.Text(0), m)
+		m := ownerWord{text: r.Text(2), was: r.Text(3), revises: r.Text(4), pictures: r.Text(5), thread: r.Text(6)}
+		for _, id := range [...]string{r.Text(0), r.Text(1)} {
+			if id != "" {
+				s.keepReceipt(id, m)
+			}
+		}
 	}
 	return s.restoreDetails()
 }
@@ -116,10 +144,16 @@ func (l *session) prove(m ownerWord) (id string, err error) {
 	return
 }
 
+const defaultSubmissionTimeout = 12 * time.Second
+
+func (s *Server) submissionTimeout() time.Duration {
+	return cmp.Or(time.Duration(s.submissionCallLimit.Load()), defaultSubmissionTimeout)
+}
+
 // prove looks for m in the conversation. No error and no id means the whole
 // of the time it could be in was read and it is not there.
 func (s *Server) prove(parent context.Context, client *conversation.Client, m ownerWord) (string, error) {
-	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
+	ctx, cancel := context.WithTimeout(parent, s.submissionTimeout())
 	defer cancel()
 	var before *int
 	for {
@@ -156,7 +190,7 @@ func (s *Server) observeSubmissions(page conversation.Page) {
 	var found []ownerWord
 	var ids []string
 	s.words.mu.Lock()
-	for r := range s.ownerDB.Rows(`SELECT id FROM owner_words WHERE thread_id=? AND t3_message_id='' AND attempted_at>0 AND topic_id=''`, page.Thread.ThreadID) {
+	for r := range s.ownerDB.Rows(`SELECT id FROM owner_words WHERE thread_id=? AND t3_message_id='' AND late_t3_message_id='' AND attempted_at>0 AND topic_id=''`, page.Thread.ThreadID) {
 		if r.Err() != nil {
 			s.words.mu.Unlock()
 			s.storageProblem()
@@ -180,7 +214,7 @@ func (s *Server) observeSubmissions(page conversation.Page) {
 		}
 	}
 	for _, m := range found {
-		if _, err := s.record(m, m.what.T3); err != nil {
+		if _, err := s.record(m.id, m.what); err != nil {
 			s.storageProblem()
 			return
 		}
@@ -197,12 +231,12 @@ func (s *Server) saveQuestion(c answer) error {
 	if len(encoded(c)) > journalRecordMax-maxMessageBytes {
 		return errJournalTooLarge
 	}
-	meta := answer{questionID: c.questionID, Badge: c.Badge, Aliases: c.Aliases, Correction: c.Correction}
+	meta := answer{questionID: c.questionID, Badge: c.Badge, Question: c.Question, Aliases: c.Aliases, Correction: c.Correction}
 	return s.words.change(c.Message, "UPDATE owner_words SET question=?,attempted_at=?,refused='' WHERE id=?", encoded(meta), time.Now().UnixMilli(), c.Message)
 }
 
 func (s *Server) restoreDetails() error {
-	for r := range s.ownerDB.Rows(`SELECT id,question,device_id,device_name,option,text,speaker,written_at,t3_message_id,refused,wire_text,uploads,pictures
+	for r := range s.ownerDB.Rows(`SELECT id,question,device_id,device_name,option,text,speaker,written_at,t3_message_id,refused,wire_text,uploads,pictures,late_t3_message_id
  FROM owner_words WHERE thread_id=? AND (question!='' OR wire_text!='') ORDER BY pk`, s.config.Thread) {
 		if err := r.Err(); err != nil {
 			return err
@@ -226,7 +260,7 @@ func (s *Server) restoreDetails() error {
 			s.answers.put(c)
 		} else {
 			body := r.Text(5)
-			i := pictureIntent{ID: r.Text(0), Text: r.Text(10), T3: r.Text(8), At: time.UnixMilli(r.Int64(7)), Body: &body}
+			i := pictureIntent{ID: r.Text(0), Text: r.Text(10), T3: cmp.Or(r.Text(8), r.Text(13)), At: time.UnixMilli(r.Int64(7)), Body: &body}
 			if err := i.name(pictureRefs(r.Text(12))); err != nil {
 				return err
 			}
@@ -343,8 +377,8 @@ func (s *Server) replaceAnswer(prior, next answer) error {
 	if !w.present() {
 		return errMissingOwner
 	}
-	meta := answer{questionID: next.questionID, Aliases: next.Aliases, Badge: next.Badge}
-	err := w.db.Tx(func(tx *sqlpipe.Tx) error {
+	meta := answer{questionID: next.questionID, Aliases: next.Aliases, Badge: next.Badge, Question: next.Question}
+	err := inTx(w.db, func(tx *sqlpipe.Tx) error {
 		if err := tx.Exec("UPDATE owner_words SET successor=?,replaced=1 WHERE id=? AND successor='' AND t3_message_id=''", next.Message, prior.Message); err != nil {
 			return err
 		}

@@ -75,9 +75,9 @@ Rules:
    moves an identity to another row.** The 2026-12-14 fault was rows keyed
    by list position, so ids moved between rows, combined with sqlpipe
    applying a diff's inserts before its deletes (sqlpipe change 3).
-3. **Each table has exactly one writer.** The pad masters the device
-   database and the service masters the chat database. A side never
-   writes the other side's tables. It writes its own fact about them.
+3. **Each table has exactly one writer.** The pad writes the up tables and
+   the service the down tables ("Topology"). A side never writes the other
+   side's tables. It writes its own fact about them.
 4. **No acks, timeouts or retries between pad and service.** A bubble's
    state is a query over facts. Retries live only where Jevons talks to a
    system that is not sqlpipe (T3, Soniox, Google TTS), and their state is
@@ -151,11 +151,10 @@ memory and thus doesn't persist anywhere, let alone across devices."
   credentials (the pairing token, short-lived voice keys), held by the
   host and never by Luau or sqlpipe, and the sqlpipe databases
   themselves.
-  The keystore is not a Luau key-value store either: no module writes it
-  (`host.keychain_set` in the bundle fails the gate, whatever the baseline
-  says), and one may only read and delete what an earlier bundle kept there,
-  to move it into a fact. Something that must survive a bundle reload is a
-  fact: a row in the device's own database, with the time it was made and
+  The keystore is not a Luau key-value store either: no host function reaches
+  it (the `credentials` check fails the gate on one). Something that must
+  survive a bundle reload is a fact: a row in the device's own database, with
+  the time it was made and
   the time it lapses when it lapses. Car mode's choice to leave or enter
   (`car_override`, 2026-12-23; first kept in the keystore, which was this
   fault) and the cars the Mac names (`car_listed`, as keyed hashes) are such
@@ -188,7 +187,7 @@ memory and thus doesn't persist anywhere, let alone across devices."
 The owner, 2026-12-21: "Anything received from a device should be
 considered ephemeral. And if it needs to be persistent, it should be
 replicated on a core table that the server owns." A pad can be wiped at any
-moment, and the service's copy of its database is in memory.
+moment, and the service drops its copy of the pad's tables at every start.
 
 - **What lasts is written to a table or file of the service's own before
   the service acts on it or tells the pad.** The owner's words are in
@@ -223,7 +222,7 @@ agent hears neither.
   place when the outcome is known later ("Saving home…", then "Saved
   home.").
 - The service keeps the notes a week in `command-notes.json` (`kept`, in
-  `padTables`) and writes them to every pad's chat database (`command_note`),
+  `padTables`) and writes them to every pad's chat database (`command_note_shared`),
   as it does reactions. Nothing goes to T3.
 - The transcript merges them with the thread's messages by position
   (`acknowledge.luau`, `transcript.luau`), so replies that are spoken are
@@ -246,7 +245,7 @@ delivered.
   place, and a failed write leaves them in the box.
 - The service keeps the latest row of each id in `parked-drafts.json` (`kept`,
   in `padTables`) and writes them to every pad's chat database
-  (`parked_draft`). A parked draft stays until the owner decides, 180 days at
+  (`parked_draft_shared`). A parked draft stays until the owner decides, 180 days at
   most; one that is gone stays a week as the fact that it is. Nothing goes
   to T3.
 - A pad reads its own rows and the service's together, the later `updated` of
@@ -291,13 +290,13 @@ chooses a single successor across both pads. A withdrawal leaves a
 durable record. The service keeps the bytes of a picture while any
 submission that can still use it refers to them.
 
-On upgrade the service takes a SQLite snapshot in
-`owner.before-submissions` before migrating `owner.db`. The original
+The original
 journals and chat databases supply earlier outcomes. An import marker
 is written after conversion. If the owner store disappears the service
-shows a storage notice and stops taking submissions. Restore from a
-verified backup with the service stopped. Do not remove the creation
-marker to make a new, empty store.
+shows a storage notice and stops taking submissions. That the store was
+made is a row of `trust.db` (`service_store`). Restore from a verified
+backup with the service stopped. Do not remove that row to make a new,
+empty store.
 
 For rollback stop the service and preserve the current store, journals
 and picture directories. Install the gated Step A build with
@@ -389,27 +388,113 @@ Slice 4 removes the remaining request rows and their `ack` rows.
 
 ## Topology
 
-There are two databases per paired device. Both already exist, and the
-transport stays as it is.
+The owner, 2026-12-25: "it doesn't need to be two databases. We already
+implemented the ability to express multiple different channels in either
+direction off a single database." So there is **one database per paired
+device**, held at both ends, and **one address**, `POST /v1/pipe/sync`.
 
-| Database | Written by | Stored | Replica | Pipe |
-|---|---|---|---|---|
-| device (`jevons-device`) | the pad | on the pad's disk | in the service's memory, rebuilt by converge | `POST /v1/pipe/device` |
-| chat (`chat-<device digest>.db`) | the service | on the service's disk | on the pad's disk (`jevons-replica`) | `POST /v1/pipe/chat` |
+| End | File | Holds |
+|---|---|---|
+| the pad | `jevons-device.db` | the pad's own tables (it writes them) and the service's (copies) |
+| the service | `chat-<device digest>.db` | the service's tables (it writes them) and that pad's (copies) |
 
-sqlpipe's `Peer` (one database with each side owning some tables) would do
-the same job. Two directed master/replica pipes already work, so the
-migration keeps them. Moving to `Peer` later would change no table.
+Each file carries two sqlpipe channels: a Master for the tables its own side
+writes and a Replica for the other side's, on one connection, each with its
+own sequence key (sqlpipe v0.41.0 and later, `tests/test_channels.cpp`; the
+pin is v0.46.0).
+
+Where a document says "the device database" it means the pad's own tables in
+this file, and "the chat database" the service's: until 2026-12-25 they were
+two files.
+
+| Channel | Direction | Tables | Keys (Master, Replica) |
+|---|---|---|---|
+| up | pad to service | "The pad's facts" below, with `pad_state` and `pad_log` | `seq` on the pad, `up_seq` on the service |
+| down | service to pad | "The service's facts" below | `seq` on the service, `down_seq` on the pad |
+
+- **Who sees what.** A pad's rows go up to the Mac and nowhere else: there is
+  one file per device on the service, and nothing copies a row of an up table
+  into another device's file. What every device shares (topics, the
+  conversation, topic order, reactions, notes, parked drafts, settings that
+  are global) is a down table, which the service writes in every device's
+  file. A choice made on one pad reaches the others only through the service's
+  own table for it: `topic_selection` (up) to `topic_choice` (down), `setting`
+  to `remembered`, `reaction` to `message_reaction`, `command_note` to
+  `command_note_shared`, `parked_draft` to `parked_draft_shared`.
+- **A name belongs to one side.** One database has one table of a name, so no
+  up table shares a name with a down table
+  (`TestNoTableIsWrittenByBothSides`). The service's copies of command notes
+  and parked drafts were renamed for this.
+- **Neither end has a list compiled in.** Each side says which tables it
+  writes, in the header `X-Jevons-Tables`: the pad with everything it sends up
+  (so a service that has restarted needs nothing it once knew), the service in
+  every answer to a message that opens a round of the down channel, or to none.
+  A pad that still has rows opens with what it holds, never asking first, and
+  a replica that is missing one of the names matches no schema and stops
+  (`TestAPadBehindByATableAndAColumnCatchesUpInOneSync`). The receiver opens
+  its Replica over exactly those names, so a table either side adds never
+  stops an installed app syncing.
+- **A replica is never opened without that list.** sqlpipe reads an empty
+  filter as every table, and a replica of every table that adopts the other
+  side's schema drops what the other side does not have: on the pad, the
+  owner's drafts. `PadChannels.h` and `link.claim` open none until they have
+  names, and refuse a name the receiving side writes itself.
+- **The names received are kept** in the same file (`_jevons_incoming` on the
+  pad, `_device_table` on the service), which is how each end tells its own
+  tables from its copies after a restart.
+- **Rebuilding.** A down channel that cannot be made to agree drops the
+  tables it brought, those only, and converges from empty. The file is never
+  deleted: it holds the pad's own facts.
+- **What a device says stays ephemeral on the service.** The service drops a
+  pad's tables from the file when it opens and when it closes it, with
+  `secure_delete` on, and the pad gives them again. Nothing acts on rows a
+  pad has not presented since the service started, as when they were in
+  memory.
+
+### The exchange
+
+A request carries messages tagged with the role of their sender (sqlpipe's
+`PeerMessage`), so one address serves both channels, in one request or in
+two at once. A held read (`X-Jevons-Wait`) waits on the down channel alone;
+the pad sends its own rows beside it, and neither waits for the other.
+
+| The pad sends | It means |
+|---|---|
+| `X-Jevons-Tables: a,b,...` and no body | My up channel starts (again) and writes these: converge with me |
+| the same, and messages as master | changes to my tables, or answers to the service's round |
+| messages as replica | my down channel's round, or acknowledgements |
+| nothing, with `X-Jevons-Wait` | tell me when a table of yours changes |
+| nothing at all | which tables do you write? (and anything new) |
+
+### Moving from two databases (2026-12-25)
+
+`jevons-device.db` is the pad's file and stays where it is, so drafts, the
+selected topic, view state, settings and `pad_log` are not moved at all. The
+old replica (`jevons-replica/chat.db`, `jevons-chat.db` on iOS) is copied in
+once, table by table in one transaction, so that the conversation is on the
+screen before the first sync, and then deleted. A copy that fails is logged
+and the tables come from the service instead: everything in it can be
+rebuilt.
+
+`/v1/pipe/chat` and `/v1/pipe/device` are gone. An app from before this
+cannot sync until it is updated; its facts wait in its own database.
+
+An app rolled back to before this opens the same `jevons-device.db`, and
+loses nothing, but takes the service's tables in it for its own.
 
 ## The voice boundary
 
 Rulings by the owner, 2026-12-14: voice audio is the one exception,
 because of its latency requirements.
 
-- **Audio goes direct.** Dictation and speech audio travel on a direct
-  link between the device and the provider (Soniox, Google TTS). The
-  service mints short-lived credentials and hands them to the device
-  outside sqlpipe. A credential is never staged in a replicated database.
+- **Audio goes direct where a short-lived credential exists.** Dictation
+  audio travels on a direct link between the device and Soniox. The service
+  mints a credential that expires for each stream and hands it to the
+  device's native host outside sqlpipe. A credential is never staged in a
+  replicated database and never reaches Luau, and a key of the service's own
+  never leaves the Mac. Google Cloud TTS has no short-lived credential for the
+  key the Mac holds, so a spoken reply is made by the Mac and sent as a clip
+  (`POST /v1/speech`, 2026-12-25).
   A separate worker builds that transport ("Jevons: direct device links
   to voice providers").
 - **Everything around the audio is state.** That covers the dictation
@@ -516,7 +601,7 @@ the pad wrote itself, `clock.choice_ms` for a new choice), and
   whose clock stays fast for good is never heard: the service logs it, and
   its choices reach no other device.
 
-## The pad's facts (device database)
+## The pad's facts (up channel)
 
 | Table | Key | Why this key | Columns | Meaning |
 |---|---|---|---|---|
@@ -524,7 +609,8 @@ the pad wrote itself, `clock.choice_ms` for a new choice), and
 | `owner_message` | rowid; `id` UNIQUE | Written in sequence, sent in that order; the id (`<device>-<generation>-<rowid>`) is what T3 sees. | `thread_id`, `text`, `spoken`, `written_at`, `draft_no`, `topic_id`, `ask_hash`, `option`, `draft_rev`, `resends`, `pictures`, `about`, `about_name`, `voice_reply`, `voice_cancelled`, `voice_run`, `voice_position`, `began_over`, `began_run` | The owner wrote this message. A dictated send (`spoken`) opens its own `voice_reply` in the same insert. It stays empty until this device has a durable verdict for the answer, then names the agent item. Typed and older rows have NULL. The owner can cancel an outstanding answer. The run and position identify its place in the transcript even after the owner bubble leaves the page. `pictures` names its images, one per line, each `<hash>` or, cropped, `<hash>#x,y,w,h` (the part shown, in the kept picture's own pixels; crop.luau, picturecrop.go). `about` and `about_name` are the card selected when it was written, by id and by the badge it had then (empty when none was); a send again copies them from the refused message, so the agent is told the same whenever it is delivered. `draft_rev` is the revision of the conversation's draft that it is (see `thread_draft`): writing the message spends that revision, in the one statement. `resends` is the refused message this one replaces. `draft_no` is an earlier bundle's count. `topic_id`, `ask_hash` and `option` are set when it is a tapped answer to a topic's question. `speaker` is whether this device's speaker (its reply voice) was on as the owner wrote it: 1 on, 0 off (Jevons muted, hands-free muted, the latch off, or a host that cannot speak), NULL when not known (a bundle without it, or a conversation not yet read); a send again takes it as it is then. The service puts 🔇 in the agent's header when it is 0 (below); the pad shows nothing for it. `began_over` and `began_run` are where the transcript stood when the owner began composing it (copied from the draft as it is sent): the highest position then on the page, and the run then going (empty when none); replies at or below that place from runs that had finished are ones the owner could already have heard, and this message overtakes them, while any other reply before it is still owed (voice.luau). NULL for a message not composed here. Columns are appended in deploy order, never reordered. |
 | `owner_revision` | rowid; `id` UNIQUE | As for owner_message. | `thread_id`, `revises` (T3 message id), `was`, `text`, `written_at` | The owner changed the wording of an earlier message. |
 | `attachment` | SHA-256 of the bytes | Identical bytes are one picture in a conversation. Any number of messages can use it. | `owner_message`, `mime`, `name`, `data` BLOB | An image sent with a message. |
-| `thread_draft` | rowid; `thread_id` UNIQUE | What is being written belongs to a conversation, so each has its own row and no other conversation's words can overwrite it. | `rev`, `text`, `voice`, `heard`, `attachments`, `edit_ref`, `edit_was`, `edit_stash`, `edit_note`, `edit_attachments`, `updated_at` (wall ms), `adopted`, `began_over`, `began_run` | What the owner has written there and not sent, written at every change. `rev` only goes up. The row is the composer's text unless an `owner_message` of the same conversation carries its `rev`, which says those words were sent. Nothing else clears it but the owner. `began_over` and `began_run` are where the transcript stood when the words began (the draft went from empty to words) and are NULL while it is empty; the message sent from it copies them. Recovery writes the old draft revision or journal message ID into `adopted` with its words. Replaying that source leaves subsequent edits intact. `attachments` names images as `owner_message.pictures` does; `~x,y,w,h` after one is a crop still open on the pad, so an update or a restart does not lose it. |
+| `attaching` | rowid; `id` UNIQUE | The id is this device's own for the picture, so an update, a restart, a dead link or another conversation on the screen cannot lose it or put it on the wrong message. | `thread_id`, `request` (the device's row that carries its bytes), `size`, `handle` (the service's name for it), `problem` (why it was refused), `gone` (taken off the draft), `at` | A picture accepted onto a conversation's message, from the pick until its draft names it. A picture is accepted only once its bytes are in the request row and this row is written; one that cannot be kept (no room in a sync beside those already on their way, or a write that failed) is refused where the owner sees it and has no row. The draft takes it in one write that also puts its id in `thread_draft.joined`, so a row is either not yet in the draft or in it, never both or neither. For a ready picture taken off the draft, size zero and gone one keep the removal until both the local draft and the replica stop showing that picture. The copy of the bytes the running bundle holds only serves Retry, and is gone after a restart: Retry then says the image has to be attached again. The bytes are not yet a fact of their own: they live in the request row until sqlpipe carries large values (sqlpipe 🎯T164). |
+| `thread_draft` | rowid; `thread_id` UNIQUE | What is being written belongs to a conversation, so each has its own row and no other conversation's words can overwrite it. | `rev`, `text`, `voice`, `heard`, `attachments`, `edit_ref`, `edit_was`, `edit_stash`, `edit_note`, `edit_attachments`, `updated_at` (wall ms), `adopted`, `began_over`, `began_run`, `joined` | What the owner has written there and not sent, written at every change. `rev` only goes up. The row is the composer's text unless an `owner_message` of the same conversation carries its `rev`, which says those words were sent. Nothing else clears it but the owner. `began_over` and `began_run` are where the transcript stood when the words began (the draft went from empty to words) and are NULL while it is empty; the message sent from it copies them. Recovery writes the old draft revision or journal message ID into `adopted` with its words. `joined` holds the ids of the `attaching` rows whose pictures this draft took, one per line, written in the same statement as `attachments`; an id leaves it when its row is deleted. Replaying that source leaves subsequent edits intact. `attachments` names images as `owner_message.pictures` does; `~x,y,w,h` after one is a crop still open on the pad. The open crop can also carry `!` for a picture borrowed from the shared stage and `:x:y` for its viewport. This keeps the rectangle, Cancel behavior and viewport with the conversation across switches and restarts. |
 | `draft` | pk 1 | Superseded by `thread_draft`; read once by its own conversation and blanked. | `thread_id`, `text`, `voice`, `heard`, `attachments` (newline-separated), `edit_key`, `edit_ref`, `edit_was`, `edit_stash`, `edit_note`, `edit_attachments`, `drafts`, `rev`, `updated_at` (wall ms) | What is in the compose box, written when it changes (done, slice 2). `drafts` counts the drafts this device has sent; a row whose `drafts` is below `MAX(owner_message.draft_no)` was already sent, so a kill between the message's write and the draft's never brings sent words back. |
 | `device_view` | rowid 1 | One per device database. | `foreground`, `seen_position`, `notification_permission`, `app_version`, `bundle_version`, `updated_at` | What this device has seen and can do. Whether the topic list is open and the scroll position are in `view_state`. |
 | `topic_pick` | rowid 1 | One per device database: this device's latest selection. | `topic_id` (empty: cleared), `at` (ms), `how` (`tap`, `answer`) | The owner selected or cleared a topic on this device (slice 3). |
@@ -532,7 +618,6 @@ the pad wrote itself, `clock.choice_ms` for a new choice), and
 | `setting` | rowid; `name` UNIQUE | A setting is its name; order does not matter. | `value` JSON, `at` (ms) | The owner's choice on this device: left-handed, mute other media, the device's own voice (done). The voice settings are rows here too, under their preference names, adopted by the service into `voice_settings` by their `at` (done, 2026-12-23). |
 | `snooze_wish` | topic id | One wish per topic; a newer one replaces it. | `topic_id`, `choice`, `at`, `ask_hash` | A snooze covers the current set of questions. Deleting the originating wish wakes it. An empty choice is a timestamped wake from either device. `after:<topic id>` snoozes until that topic is resolved (retired, gone from the file, or `done`), in place of a time (topicdeps.go). |
 | `speech_wish` | rowid; `message` UNIQUE | One wish per reply: asking again for the same reply is the same wish. | `message`, `thread_id`, `at` | The device's own voice wants this reply's spoken words. The service answers in `speech_outcome`; the pad deletes the wish once answered, and gives it up after 15 s with no answer (the Mac away). (done, 2026-12-23) |
-| `speech_fetch` | rowid; `id` UNIQUE | The pad's own id for one fetch of a spoken reply. | `grant_id`, `thread_id`, `message`, `sample`, `voice`, `outcome` (`made`, `failed`), `code`, `at` | How the pad's direct fetch of a reply's audio from Google ended. The service settles the grant it names once (`takeSpeechFetches`), or the device's unnamed slot. A grant that is pending is looked for by its name, whatever time its row carries and however old it is, so a pad whose clock is wrong still settles its own grant (at most 64 pending grants a read, `pendingNamed`); the pad's ids are its own, each used once, so a row can name only the grant it was given. A row that names no grant has only its time to go by: the last 30 minutes of them are read (at most 512), one settles the device's unnamed grant only if it was written no earlier than 5 s before it (`pendingSpeech`), and one dated ahead of the service's clock is not taken ("Device clocks", below). Rows older than a day are pruned by the pad. (done, 2026-12-23) |
 | `dictation` | rowid; `id` UNIQUE | Started in sequence; the voice link's session id is `id`. | `thread_id`, `started_at`, `route` (`direct`, `relay`), `warm_key`, `first_words_ms` (done, 2026-12-15); `ended_at`, `outcome` (`listening`, `stopped`, `failed`, `interrupted`), `problem` (done, slice 2); `topic_id`; `raw`, `raw_final`, `composed`, `model`, `cleanup`, `tokens` (2026-12-25) | A new dictation starts as `listening`, and its row is closed as `stopped` when the listening ends however it ends (a send, a quiet limit, a tap, the app leaving the foreground), so an open row means a microphone still streaming. The budget's silent-dictation sign counts a row with no end only until the next dictation began. Timing-only rows from older pads keep an unknown (NULL) outcome. How it ended is written once, the first end winning; one still open when the next starts was cut off (the app stopped) and is closed as `interrupted`. The service logs each end once (`voice outcome: device … dictation … outcome=… problem=…`), so a dictation that fails on a device is never silent. `topic_id` is the topic selected when it started. `first_words_ms` is from the tap to the first word, written once by the pad from the host's measure; the service logs each one (`voice timing: device … route=… warm_key=… first_words_ms=…`). Never shown to the owner. `raw` is the owner's words as the recogniser wrote them, other voices left out and nothing else done (`raw_final` 0: the listen ended on provisional words); `composed` is what the dictation then left in the draft, before any change by hand; `model` the recogniser; `cleanup` the version of the tidying rules that ran over it (`phrase.luau`, `TIDY`; 0: none); `tokens` JSON `{spans: [[words, from ms, to ms]], doubts: [word]}`. Every transform between the recogniser and the draft has its input (`raw`), its output (`composed`) and its version on the row. The words stay 72 hours on the device; the row stays. |
 | `reaction` | rowid; `message_id` UNIQUE | One emoji on one message. The message's own id, never its place in the list. | `emoji`, `at` (ms) | The owner put this emoji on this message on this device. An empty emoji is them taking it off, and still takes part in latest-wins. |
 | `emoji_use` | rowid; `emoji` UNIQUE | One row per emoji the owner has used. The recent list is a query, most recent first. | `used_at` (ms) | The owner used this emoji. The seed rail is not written. |
@@ -546,6 +631,9 @@ the pad wrote itself, `clock.choice_ms` for a new choice), and
 | `dictation_message` | rowid; (`dictation_id`, `message_id`) UNIQUE | A dictation and the message its words went into, by their own ids. | `ordinal`, `span_from`, `span_to`, `at` | The dictations whose words were in the box when a message (or a new wording of one) was written, in the order heard: `ordinal` from 1, and where each one's words sit, in bytes, in the dictated words of the message (-1: not placed). Written for every dictated message, changed by hand or not: the unchanged ones are the controls. Rows are facts, not a queue: the service copies each, with the dictation's `raw` and `composed` and the words sent, to `dictation_evidence` in its own `owner.db` (`dictationevidence.go`), where the words are kept 30 days, never told to a speech provider. Kept 72 hours here. |
 | `learned_term_removal` | the learned word's id (`pk`) | An id is one learned word and is never used twice, so a removal can only ever name that word. | `learned_at`, `at` | The owner took this learned word out, in Settings. It names the `learned_term` row it was shown (`pk` and `learned_at`) and never the word. The pad hides that row at once; the service removes the word on every device. Kept 90 days. |
 | `applet_status` | rowid; `name` UNIQUE | One row per applet, by its name in the library. | `hash`, `running`, `shown`, `closed`, `status` JSON, `problem`, `at`, `stopped` | How an agent's applet stands on this device (docs/design/applets.md): the source it runs, whether it runs and its sheet is up, the applet's own report and why it stopped. `closed` is the `shown_at` the owner closed here, and `stopped` the `started_at` the owner stopped here (-1: none). The service reads it for `jevons applet list`. |
+| `camera_watch` | rowid; `name` UNIQUE (`watch`) | The one camera watch of this device. | `session`, `state`, `thread`, `started_at`, `ended_at`, `ended_by`, `zoom`, `changes`, `at` | Whether the camera is watching a screen, for which conversation, at what zoom, and why it last ended (docs/design/camera-watch.md). The service reads it for `camera_look`. |
+| `camera_frame` | rowid; `name` UNIQUE (`latest`) | The latest picture kept; `frame` is its own id (`<session>/<seq>`), never reused. | `session`, `seq`, `change`, `score`, `captured_at`, `zoom`, `width`, `height`, `bytes`, `mime`, `text`, `text_read`, `image` | The picture the camera kept at its last change, the words read on it, and the JPEG as base64 until sqlpipe carries blobs (🎯T164). Replaced in place. |
+| `installed_game` | rowid; `package` UNIQUE | A package (on an iPad, a game's scheme) is one build of one game. | `version`, `version_code`, `installer`, `updated`, `at` | The owner's games installed on this device (docs/design/play.md), rewritten from the system and left as they are when a check fails; only packages and schemes in games.luau. The list and an open sheet watch them. |
 | `play_request` | rowid; `id` UNIQUE | One row per tap or "play <game>"; the id is its own. | `game`, `at` | The owner asked to play this game, by its catalogue name, on this device (docs/design/play.md). Never a device. The newest 20 are kept. |
 | `revoke_request` | rowid; `id` UNIQUE | One row per confirmed tap; the id is the tap's own. | `device`, `at` | The owner asked to end this paired device's pairing, by its pairing id as the service listed it (`paired_device`). Never a token. The newest 20 are kept (docs/security/tailnet-pairing.md). |
 | `terminal_request` | rowid; `id` UNIQUE | One row per tap; the id is the tap's own. | `topic_id`, `part`, `n`, `hash`, `at`, `run`, `challenge`, `signature` | The owner tapped Open on Mac under block `n` of the topic's detail (`part` empty) or of a question's (`part`: its id), shown with digest `hash` (docs/design/open-on-mac.md). Never the words. The newest 20 are kept. `challenge` and `signature` are this device's fingerprint approval of the tap (docs/design/step-up.md); a tap without them is never run. |
@@ -554,7 +642,7 @@ the pad wrote itself, `clock.choice_ms` for a new choice), and
 | `pad_state` | (`pad_id`, `step_up_key`) | One step-up key per device. | `value` (JSON: `public_key`, `challenge`, `attestation`, `platform`), `at` | This device's step-up public key, made in its secure hardware for the challenge the service asked (`step_up_device.enrol_challenge`), with the hardware's certificate chain for it on Android (docs/design/step-up.md, "Enrolment"). The host writes it; `pad_state` is not a bundle's to write, so nothing Luau writes is taken as a key. The private key is the host's and is never a row. |
 | `step_up_answer` | rowid; `id` UNIQUE | One row per challenge this device answered. | `decision` (`approve`, `refuse`, `seen`), `signature`, `challenge`, `at` | The owner's decision on step-up challenge `id` on this device; an approval carries the signature the fingerprint released. `seen`, for id `key-<warning>`, is the Dismiss of a warning: `challenge` is the device's own challenge for it and `signature` the fingerprint's over that. The newest 20 are kept. |
 
-## The service's facts (chat database)
+## The service's facts (down channel)
 
 | Table | Key | Why this key | Columns | Meaning |
 |---|---|---|---|---|
@@ -565,7 +653,7 @@ the pad wrote itself, `clock.choice_ms` for a new choice), and
 | `landing` | the owner message's rowid | It answers that one message. | `t3_message_id`, `landed_at`, `refused`, `trying_since`, `problem` | Where the owner's message or revision landed in T3, or why T3 refused it. While T3 has not taken it, `trying_since` says since when and `problem` why. No message waits for another, except an edit for the words it rewords; one that a later message has overtaken says so in `problem`. |
 | `owner_words` | the service's rowid; `id` UNIQUE | The message's own id, as in `owner_message`. | `device_id`, `thread_id`, `text`, `spoken`, `written_at`, `pictures`, `about`, `about_name`, `replaced`, `t3_message_id`, `landed_at`, `refused`, `problem` | Words of the owner's from any device that T3 does not have, or took within the day (ownerwords.go). A pad shows those it has no `owner_message` row for, and can send a refused one again. The service's own table of the same name in `owner.db` also has answers and new wordings, and every column the send needs. |
 | `remembered` | the service's rowid; `(source, key)` UNIQUE | A row of the pad's table `source`, by that table's own key. | `value` (the row as JSON), `at` (ms) | What the owner last chose on this kind of device (remembered.go). A pad with no such row takes it as its own (facts.luau, `restore`). |
-| `topic` | topic id | The feed's own id; display order is `ord`. | `id`, `ord`, `badge`, `title`, `state`, `summary`, `ask`, `ask_hash`, `options` JSON, `detail`, `answered_hash`, `answer_problem`, `snoozed_until`, `icon`, `links` JSON, `kind` (optional), `waits_on` (unused), `expires_at` (ms), `needs_presence` (unused), `wake_problem` | A topic in the Overseer's feed, as every pad sees it. `waits_on` and `needs_presence` are no longer written or read by a pad: what keeps a topic asleep besides a time of its own is its `hold` rows. `wake_problem` is the service's words for a topic that asked to wait for something it cannot check (a kind that failed, or one this build does not know): the topic stays up and its card says them. `expires_at` is when a card parked because its work finished leaves every pad for good (its `auto_park.expires` in the topic file, also its `snoozed_until`); the snoozed list says "goes in 2d". Waking it, picking it or editing the card ends the expiry, and once it has passed the row is deleted. 0 otherwise. |
+| `topic` | topic id | The feed's own id; display order is `ord`. | `id`, `ord`, `badge`, `title`, `state`, `summary`, `ask`, `ask_hash`, `options` JSON, `detail`, `answered_hash`, `answer_problem`, `snoozed_until`, `icon`, `links` JSON, `kind` (optional), `waits_on` (unused), `expires_at` (ms), `needs_presence` (unused), `wake_problem`, `notice_kind` (`event`, `state` or empty), `revision` | A topic in the Overseer's feed, as every pad sees it. `waits_on` and `needs_presence` are no longer written or read by a pad: what keeps a topic asleep besides a time of its own is its `hold` rows. `wake_problem` is the service's words for a topic that asked to wait for something it cannot check (a kind that failed, or one this build does not know): the topic stays up and its card says them. `expires_at` is when a card parked because its work finished leaves every pad for good (its `auto_park.expires` in the topic file, also its `snoozed_until`); the snoozed list says "goes in 2d". Waking it, picking it or editing the card ends the expiry, and once it has passed the row is deleted. 0 otherwise. |
 | `presence_fact` | rowid; (`context`, `source`) UNIQUE | One row per source and context: a source writes only its own. | `context`, `source`, `state` (`present`, `away`, `unknown`), `since` (ms), `confidence` (0 to 1), `signal` | What one source sees of where the owner is (presence.go, design/presence.md): `mac` from `mac_input` today. Written only when the state or the signal changes; there is no heartbeat. The service's presence store (`presence.db`) holds the same table, and every pad's is a copy of it. |
 | `presence` | rowid; `context` UNIQUE | One row per context. | `context`, `state`, `since` (ms), `source`, `confidence` | Each context's state as the resolver derives it from the facts: the surest claim, where only a source allowed to assert a context may say `present`. What a consumer reads: the hold engine keeps a topic that needs a context asleep while it is `away` (docs/design/holds.md). |
 | `hold` | rowid; (`topic`, `kind`, `arg`) UNIQUE | One condition keeping one topic asleep. | `topic`, `kind`, `arg`, `reason`, `back`, `since` (ms), `until` (ms or 0), `waits_for`, `asked` | The service's answer to a card's request to wait (docs/design/holds.md), in words. A pad reads no kind: a topic is asleep while it has a hold whose `until` is 0 or still ahead, and the snoozed list says `reason`. |
@@ -573,7 +661,7 @@ the pad wrote itself, `clock.choice_ms` for a new choice), and
 | `topic_source` | rowid 1 | One per database. | `configured`, `version`, `error`, `snooze_options` JSON, `focus` | The state of the topic feed. `focus` is the topic the Overseer is discussing, from `topics.json`. |
 | `topic_selected` | rowid 1 | One per database: the owner's selection, shared. | `topic_id` (empty: none), `at` (ms), `device_id`, `cleared_by` (`owner`, `agent`), `how` | The latest `topic_pick` from any device, or the agent's clear (slice 3). Every pad shows it as its open topic. `how` is `tap` or `answer` for the owner's picks, and `message` when the service moved the selection to follow the agent's correction of the owner's newest message (`followCorrection`, messagetopic.go): `at` is that message's time, so any later choice of the owner's stands over it, `device_id` is empty, and the agent is not told of it as a pick. A pad takes a `message` row as the selection alone: its card stays shut and the strip as it was. |
 | `topic_choice` | rowid; `topic_id` UNIQUE | One row per topic: the owner's latest choice of it on any device. | `topic_id`, `selected_at` (ms), `device_id` | Shared topic order. The service merges every device's `topic_selection`, keeps the latest per topic, and writes it into every chat database. |
-| `parked_draft` | rowid; `id` UNIQUE | One parked draft. Its own id (`p<ms>r<random>`), never its place in a list. | `thread_id`, `text`, `about`, `about_name` (the card selected then, by id and badge), `parked_at` (ms), `gone`, `updated` (ms), `device_id` (chat copy only) | The words the owner set aside in this conversation. `gone` is brought back or cleared. The latest `updated` of an id stands, on every side. The words and card of a row never change. The pad writes it; the service keeps it in `parked-drafts.json` and writes it to every chat database. Nothing is sent to T3. |
+| `parked_draft_shared` | rowid; `id` UNIQUE | One parked draft. Its own id (`p<ms>r<random>`), never its place in a list. | `thread_id`, `text`, `about`, `about_name` (the card selected then, by id and badge), `parked_at` (ms), `gone`, `updated` (ms), `device_id` (chat copy only) | The words the owner set aside in this conversation. `gone` is brought back or cleared. The latest `updated` of an id stands, on every side. The words and card of a row never change. The pad writes it; the service keeps it in `parked-drafts.json` and writes it to every chat database. Nothing is sent to T3. |
 | `message_reaction` | rowid; `message_id` UNIQUE | One emoji per message, the latest across devices. | `emoji`, `at` (ms), `device_id` | The emoji on this message. Empty means taken off. The service merges every device's `reaction`. Nothing is sent to T3. |
 | `emoji_choice` | rowid; `emoji` UNIQUE | One row per emoji, the latest use across devices. | `used_at` (ms), `device_id` | When the owner last used this emoji. The rail is this query, most recent first. |
 | `capability` | rowid; `name` UNIQUE | A capability is its name. | `name`, `available`, `reason`, `back_at`, `value` JSON | What the service can do now: `recognition` (hosted dictation and its allowance), `speech` (hosted speech, the voice chosen, why not), `voices` (the voice list) and `listening` (whether this pad may keep its microphone open: unavailable, reason `Mac dictation`, while another app on the Mac has the Mac's microphone — raised at once and cleared after 1.5 s free by `macmic.go`'s probe of CoreAudio, read by the pad as a pause of hands-free; a tap overrides it until the Mac stops). Written when it changes (`writeCapability`, also from the five-minute budget projection and the microphone probe). Never a credential. (done, 2026-12-23) |
@@ -582,6 +670,7 @@ the pad wrote itself, `clock.choice_ms` for a new choice), and
 | `usage_limit_source` | rowid 1 | One row for the plan usage feed. | Content revision, pending, problem, problem since (ms) | Whether the feed is available. A failure leaves the last known readings intact. |
 | `car_vehicle` | rowid; `id` UNIQUE | A car is its id: an HMAC of its VIN under a key that stays on the Mac, so the id cannot be worked back to the VIN. | `name` (the car's own), `streaming`, `seen_at` (ms) | One of the owner's cars that streams Fleet Telemetry to the owner's Fly app (teslacar.go, docs/design/tesla.md). The Mac follows that app's `car.db` as its one sqlpipe replica and writes these. |
 | `car_fact` | rowid; (`car`, `field`) UNIQUE | One row per car and Tesla field name; rewritten only when the value changes. | `kind` (`string`, `int`, `float`, `bool`, `enum`, `invalid`), `value`, `at` (the car's time, ms) | The car's latest value of a field the pads use: destination's name, minutes and miles to arrival, traffic delay, battery at arrival, state of charge, range, detailed charge state, time to full, charge limit, gear, name. `invalid` is the car saying there is no value now (no destination). No coordinates ever reach a pad: every location-kind row is dropped on the Mac. |
+| `car_plan` | rowid; `car` UNIQUE | One row per car; rewritten only when the plan for it changes. | `name`, `status` (`learning`, `ready`), `summary`, `days`, `needed`, `level`, `role` (`first`, `then`, empty), `at`, `swap_at`, `wait`, `night`, `target` | Which car to plug in and when (`carplan.go`). Nothing about where a car is. |
 | `car_source` | rowid 1 | One row for the car feed. | `problem`, `problem_since` (ms) | Whether the Mac is following the feed. A failure leaves the last known facts. |
 | `speech_outcome` | rowid; `message` UNIQUE | It answers that one wish. | `message`, `asked_at` (the wish's `at`), `text` (the reply's spoken words), `refused`, `at` | What the device should say for a wish, or why it cannot (`refused`: the conversation changed, no spoken paragraph). The device speaks it with its own voice. (done, 2026-12-23) |
 | `learned_term` | the service's id for the word, never used twice | The word is not the key: a word removed and taught again is a new row, so an old removal cannot name it, and there is no second key for a diff to collide on. | `term`, `uses`, `learned_at`, `last_at` | A word the owner corrected after dictating it, in two messages or more, which is told to the speech provider (🎯T1487). The same rows are in every chat database, so Settings shows one list on every device. `uses` is how many messages corrected it. The evidence stays in the service's `recognition.db`; only words that are told are written here. |
@@ -902,7 +991,7 @@ The service reacts with its own fact: `topic.answered_hash`,
 | `POST /v1/speech/voice` | `setting` (`jevonsVoiceHosted`, done) |
 | `/v1/speech/words` | `speech_wish` → `speech_outcome` (done, 2026-12-23) |
 | `POST /v1/speech`, `/v1/speech/sample` | **Stay requests.** They carry a relayed clip's audio, too large for a row until sqlpipe carries large values; the pinned sqlpipe (v0.44.0) does not. A direct fetch needs neither. |
-| `POST /v1/speech/direct` | `speech_fetch` (done, 2026-12-23) |
+| `POST /v1/speech/direct` | none (`speech_fetch` until 2026-12-25; a pad no longer fetches speech itself) |
 | `POST /v1/pipe/mic`, `/v1/pipe/words` | `dictation` and `transcript`, audio on the direct link. The two paths still serve the relay fallback (see "The voice boundary") |
 | `POST /v1/pad/notification-permission` | `device_view.notification_permission` |
 | `pad_state` `request/<id>` rows, the `ack` table, exchange.luau's 45 s timeout | **Not removed.** What the owner writes (a message, an answer, an edit) and every voice setting, status and wish is rows, never a request. Requests carry only a relayed speech clip and its sample (`/v1/speech`, `/v1/speech/sample`), the picture upload, crop and discard (`/v1/thread/attachment*`) and the notification permission (`/v1/pad/notification-permission`); exchange.luau keeps the outbox, the `ack` table and the 45 s timeout (180 s for a picture) for them. The service answers any other request path with 404 (`requestable`), `/v1/thread/send` and `/v1/thread/edit` included: those are `owner_message` rows only (2026-12-23). An edit's row is posted once; the pad no longer retries it or times it out (turn.luau). |
@@ -914,7 +1003,8 @@ The earlier paths `/v1/chat/open`, `/v1/chat/close`,
 service. They are deleted.
 
 **Stays HTTP, because it is not app state:**
-- pairing (`/v1/pad/pair`, `/v1/pad/pair/tailnet`);
+- pairing (`/v1/pad/pair`, `/v1/pad/pair/tailnet`), by the host itself: neither
+  the code nor the token reaches Luau (docs/design/secret-cards.md, "Pairing");
 - the authentication probe (`GET /v1/status`);
 - the bundle download (`GET /v1/pad/bundle`), which is code, not state;
 - the sqlpipe pipes themselves;
@@ -928,13 +1018,12 @@ themselves, metadata only, are the `secret_card` fact.
 
 ## Schema changes and restarts
 
-- **chat database:** the service migrates it with sqlift when it opens it.
-  The pad's replica adopts every table the master has (rule 5). A replica
-  that cannot adopt or apply throws itself away and converges from empty,
-  since everything in it can be rebuilt.
-- **device database:** the bundle declares the pad's tables and the host
-  applies them with sqlift on load. The service's in-memory replica adopts
-  the pad's schema the same way.
+- **the service's tables:** the service migrates them with sqlift when it
+  opens a device's file. The pad's replica adopts every one of them (rule 5).
+  A replica that cannot adopt or apply drops the tables it brought and
+  converges from empty, since everything in them can be rebuilt.
+- **the pad's tables:** the bundle declares them and the host applies them
+  on load. The service's replica adopts them the same way.
 - **Mixed versions:** changes are additive (rule 5). A new bundle runs
   against an old service, and the reverse, for at least one release.
 - **Service restart:** the master's changeset queue is lost, so replicas
@@ -1056,6 +1145,16 @@ what the Overseer receives, so the answer is recorded as unverified and never
 as the owner having looked. The option is left out of the question's hash, so
 a card written before it keeps its snooze, dismissal or answer. It remains a
 regular question through snooze and restart.
+
+A try card whose `asks` each have a `try` is a card of checks
+(internal/service/checks.go; the Overseer's `scripts/record.md` has the
+shape). The pad shows every check at once with its own trial and three
+answers. Each check is a question of its own, so its answer is the shared
+fact keyed by the card's id and the check's, and the message is the option's
+`send` words, which name the check. Unlike other answers it can be changed
+until the card resolves, when every check has one. "Still wrong" also opens
+the draft, and a build trial with a failed check stays on the pad.
+
 The service reserves `notice:`
 and `context:`. Projected actions are typed destinations. Only a pad's own
 Luau can supply a device control, and a tool may supply only an HTTPS link.

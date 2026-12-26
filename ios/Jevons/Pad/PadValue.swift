@@ -77,6 +77,15 @@ enum PadValue {
         return String(format: "#%02X%02X%02X%02X", v[0], v[1], v[2], v[3])
     }
 
+    /// The colour of words light enough to need a dark surface under them:
+    /// white, or a light hex. Not "primary", which follows the appearance.
+    static func lightWords(_ v: Any?) -> Color? {
+        guard let s = v as? String, let c = s == "white" ? .white : color(hex: s) else { return nil }
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        UIColor(c).getRed(&r, green: &g, blue: &b, alpha: &a)
+        return 0.299 * r + 0.587 * g + 0.114 * b > 0.75 ? c : nil
+    }
+
     static func uiColor(_ v: Any?) -> Color? {
         switch v as? String {
         case "primary": return .primary

@@ -29,16 +29,21 @@ type WhyReport struct {
 	// Asleep is whether the card is asleep now. Until is the end of a
 	// snooze by time (ms), 0 when it has none, and Parked why the service
 	// put it away by itself.
-	Asleep   bool          `json:"asleep"`
-	Until    int64         `json:"snoozed_until,omitempty"`
-	Parked   string        `json:"parked,omitempty"`
-	Problem  string        `json:"problem,omitempty"`
-	Requests []wakeRequest `json:"requests"`
-	Holds    []holdRow     `json:"holds"`
-	Lifted   []liftedRow   `json:"lifted"`
-	Kinds    []WhyKind     `json:"kinds"`
-	Withheld []string      `json:"withheld,omitempty"`
-	Text     string        `json:"text"`
+	Asleep bool `json:"asleep"`
+	// Dismissed is whether the owner put this occurrence away. Kind and
+	// Revision say what brings the card back (notices.md).
+	Dismissed bool          `json:"dismissed,omitempty"`
+	Kind      string        `json:"kind,omitempty"`
+	Revision  string        `json:"revision,omitempty"`
+	Until     int64         `json:"snoozed_until,omitempty"`
+	Parked    string        `json:"parked,omitempty"`
+	Problem   string        `json:"problem,omitempty"`
+	Requests  []wakeRequest `json:"requests"`
+	Holds     []holdRow     `json:"holds"`
+	Lifted    []liftedRow   `json:"lifted"`
+	Kinds     []WhyKind     `json:"kinds"`
+	Withheld  []string      `json:"withheld,omitempty"`
+	Text      string        `json:"text"`
 }
 
 // WhyKind is one kind of condition the card asked for.
@@ -101,6 +106,10 @@ func (f *topicFeed) why(c WhyCommand, now time.Time) (WhyReport, error) {
 		return out, err
 	}
 	out.Name = topicNameIn(topics, id)
+	if w := f.state.Snoozes[id]; w.Dismissed && w.Hash == hash {
+		out.Dismissed = true
+	}
+	out.Kind, out.Revision = f.state.Context[id].Kind, f.state.Context[id].Revision
 	out.Until = f.state.Snoozes[id].timedWake(topic, hash, now.UnixMilli())
 	if out.Until == 0 && !out.Asleep {
 		if until, reason, _ := autoPark(topic, f.state, now.UnixMilli()); until > 0 && id != f.source.Focus {
@@ -218,6 +227,23 @@ func (r WhyReport) words(now time.Time) string {
 		state += " as far as may be said (a condition about where the owner is, is not shown)"
 	}
 	fmt.Fprintf(&b, "%s “%s”: %s\n", r.Topic, r.Name, state)
+	if r.Dismissed {
+		back := "a new question"
+		switch r.Kind {
+		case noticeEvent:
+			back = "another event: this one is gone for good"
+		case noticeState:
+			back = "a change of its state"
+		default:
+			if contextual(r.Topic) {
+				back = "another title, or the same card raised after it is cleared"
+			}
+		}
+		fmt.Fprintf(&b, "  dismissed by the owner; what shows it again is %s\n", back)
+	}
+	if r.Kind != "" {
+		fmt.Fprintf(&b, "  %s, revision %q\n", r.Kind, r.Revision)
+	}
 	if r.Until > 0 {
 		how := "snoozed by time"
 		if r.Parked != "" {

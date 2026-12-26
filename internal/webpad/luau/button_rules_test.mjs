@@ -100,7 +100,7 @@ const problems = (tree) => [...labelProblems(tree), ...decisionProblems(tree), .
 const logs = []
 const host = (name, args) => { if (name === 'log') { logs.push(String(args[0])); return null } return null }
 const mini = {
-  theme: all.theme, icons: all.icons, buttons: all.buttons, phrase: all.phrase, decide: all.decide,
+  theme: all.theme, icons: all.icons, imagerole: all.imagerole, buttons: all.buttons, phrase: all.phrase, decide: all.decide,
   main: `local icons = require("icons")
 local decide = require("decide")
 local app = {}
@@ -347,15 +347,14 @@ function walkHost(state) {
       case 'request_id': return 'id-' + ++state.timer
       case 'chat_info': return { state: 'live' }
       case 'chat_query': return []
-      case 'set_pad_token': return true
       default: return null
     }
   }
 }
 const HostNames = ['request', 'refresh', 'after', 'cancel', 'invalidate', 'event', 'keyboard',
   'viewport', 'pan', 'pref', 'set_pref', 'open_connection', 'now', 'log', 'pencil', 'connection',
-  'retry', 'screen', 'set_daemon_token', 'clipboard', 'measure_text', 'set_pad_token',
-  'keychain_get', 'keychain_set', 'keychain_delete', 'watch', 'open', 'can_open', 'journal',
+  'retry', 'screen', 'set_daemon_token', 'clipboard', 'measure_text', 'pair', 'unpair',
+  'watch', 'open', 'can_open', 'journal',
   'set_journal', 'facts', 'permission', 'capture_keys', 'haptic', 'measure', 'field', 'audio', 'stop_listening', 'stop_audio', 'stop_speaking',
   'chat_info', 'request_id', 'chat_query', 'pad_state']
 

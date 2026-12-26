@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -115,6 +116,9 @@ type Config struct {
 	// build of a game to the thread that works on it (commentary.go,
 	// docs/design/commentary.md). Empty: commentary is off.
 	Commentary CommentaryConfig `json:"commentary,omitempty"`
+	// ReviewCards shows how spyder's open app reviews stand, a card each
+	// (reviewcards.go, docs/design/review-mode.md). Off unless asked for.
+	ReviewCards ReviewCardsConfig `json:"review_cards,omitzero"`
 }
 
 type Server struct {
@@ -122,8 +126,9 @@ type Server struct {
 	// requests and the holds that follow, which its consumers subscribe to
 	// (presence.go, holds.go). presenceFailed is the standing fault of a
 	// presence source's write to it (faultOnce).
-	store          *factStore
-	presenceFailed fault
+	store                *factStore
+	presenceFailed       fault
+	presenceExpiryFailed fault
 	// presencePoll is how often the Mac is asked; zero is macPresencePoll.
 	// A test sets it before UseMacPresence.
 	presencePoll time.Duration
@@ -144,6 +149,7 @@ type Server struct {
 	recognizer interface {
 		Open(context.Context, string, voice.Brief) (voice.Stream, error)
 	}
+	voicePace voicePacing // set by a test before the first listen
 	// granter mints direct recognition credentials (credential.go); tests replace it.
 	granter granter
 	// speaker synthesizes Google speech the Mac asks for (voicebudget.go,
@@ -182,7 +188,9 @@ type Server struct {
 	stopTopics                                   context.CancelFunc
 	stopWatching                                 context.CancelFunc
 	watchers                                     sync.WaitGroup
-	meter                                        sync.Mutex
+	// callsPending: an ask may be owed its card (watchCalls).
+	callsPending atomic.Bool
+	meter        sync.Mutex
 	// told is what has been logged about the usage book (meterLog); meter
 	// guards it.
 	told               meterLog
@@ -191,16 +199,19 @@ type Server struct {
 	byID               map[string]receipt
 	specialistReceipts map[string]map[string]receipt // by thread, then by T3 message ID
 	submission         sync.Mutex
+	// submissionCallLimit stays zero unless a test parks this instance's
+	// T3 call until a competing exchange finishes.
+	submissionCallLimit atomic.Int64
 	// redeliver paces the tries of each message T3 has not answered
 	// (redeliver.go); submission guards it.
 	redeliver map[string]sendRetry
 	// ownerDB is the service's own record of what the owner said and chose
 	// on their devices (owner.sql): words and remembered are its tables.
-	practice   practiceBook
-	ownerDB    *sqlpipe.Database
+	practice practiceBook
+	ownerDB  *sqlpipe.Database
 	// evidence is what the recogniser wrote beside what the owner sent
 	// (dictationevidence.go), in owner.db.
-	evidence *dictationEvidence
+	evidence   *dictationEvidence
 	words      *ownerWords
 	remembered *rememberedFacts
 	// nicknames is what the owner calls people, over the same facts, and
@@ -213,9 +224,10 @@ type Server struct {
 	// pictures is this conversation's staged and sent images (picturesend.go).
 	pictures *pictureBook
 	// pictureSlots is one send of each owner message. pictureMu guards the map.
-	pictureSlots map[string]*pictureSlot
-	pictureMu    sync.Mutex
-	answers      answerBook
+	pictureSlots      map[string]*pictureSlot
+	pictureMu         sync.Mutex
+	beforePictureLock func(*sync.Mutex) // observes the chosen slot in a test
+	answers           answerBook
 	// order is the topic order the owner's devices share (topicorder.go).
 	order *topicOrder
 	// reactions is the emoji on each message, and the emoji the owner
@@ -250,6 +262,8 @@ type Server struct {
 	planUsage planUsage
 	// machine is the latest status heard from Loadmon, guarded by mu.
 	machine machineFacts
+	// plan is which car to plug in and when (carplan.go).
+	plan carPlanState
 	// car is the latest car facts from the Tesla feed (teslacar.go), guarded by mu.
 	car carFacts
 	// carFollowers counts the running car feed followers, so a test can wait
@@ -285,8 +299,11 @@ type Server struct {
 	// stepup is the owner's fingerprint approvals (stepup.go). Always set:
 	// with no device listed it approves nothing. stepupChanged wakes the
 	// watcher that writes it to the open sessions.
+	trust         *trustStore
 	stepup        *stepUpBook
 	stepupChanged chan struct{}
+	// trustNotice is what the owner was last told of trust.db (tendTrust).
+	trustNotice int
 	// outbound is the messages an agent proposed to send to a person and
 	// the people the owner verified (outbound.go). Always set.
 	outbound        *outboundBook
@@ -349,10 +366,13 @@ func Open(root string) (*Server, error) {
 	if s.receipts, err = s.loadReceipts(); err != nil {
 		return nil, err
 	}
-	s.ownerDB, err = openOwnerDB(filepath.Join(root, "owner.db"))
+	if s.trust, err = openTrustStore(filepath.Join(root, "trust.db")); err != nil {
+		return nil, fmt.Errorf("trust.db: %w", err)
+	}
+	s.ownerDB, err = openOwnerDB(filepath.Join(root, "owner.db"), s.trust)
 	missing := errors.Is(err, errMissingOwner)
 	if missing {
-		s.ownerDB, err = openOwnerDB(":memory:")
+		s.ownerDB, err = openOwnerDB(":memory:", nil)
 	}
 	if err != nil {
 		return nil, err
@@ -417,7 +437,7 @@ func Open(root string) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	if s.store, err = openFactStore(filepath.Join(root, "presence.db"), wakeKinds...); err != nil {
+	if s.store, err = openPresence(filepath.Join(root, "presence.db"), wakeKinds...); err != nil {
 		return nil, fmt.Errorf("the service's store: %w", err)
 	}
 	if err = errors.Join(s.topics.followStore(s.store), logPresence(s.store)); err != nil {
@@ -452,6 +472,7 @@ func Open(root string) (*Server, error) {
 		s.terminal.browse = browseOnMac
 		s.terminal.ended = func(token string) (terminalEnd, bool) { return peekTerminalEnd(dir, token) }
 		s.terminal.consumeEnd = func(token string) { consumeTerminalEnd(dir, token) }
+		s.terminal.store = s.store
 		s.terminal.started = func(token string) (string, bool) { return readTerminalStart(dir, token) }
 		// The record of requests is outside dir, which is swept of old files.
 		// One that cannot be read leaves Open on Mac off, not unguarded.
@@ -496,6 +517,7 @@ func Open(root string) (*Server, error) {
 	if s.learning, err = openRecognitionLearning(filepath.Join(root, "recognition.db")); err != nil {
 		return nil, err
 	}
+	s.learning.setOnChange(func() { go s.shareLearnedTerms() })
 	manifest, err := json.Marshal(b)
 	if err != nil {
 		return nil, err
@@ -547,6 +569,7 @@ func Open(root string) (*Server, error) {
 	s.watchers.Go(func() { s.watchRevoked(ctx) })
 	s.watchers.Go(func() { s.watchStepUps(ctx) })
 	s.watchers.Go(func() { s.watchOutbound(ctx) })
+	s.watchers.Go(func() { s.watchCalls(ctx) })
 	s.watchers.Go(func() { s.watchStepUpStatus(ctx) })
 	return s, nil
 }
@@ -582,9 +605,17 @@ func (s *Server) Close() {
 	if s.learning != nil {
 		s.learning.close()
 	}
+	if s.remembered != nil {
+		s.remembered.close()
+	}
 	if s.ownerDB != nil {
 		if err := s.ownerDB.Close(); err != nil {
 			log.Printf("close the owner's database: %v", err)
+		}
+	}
+	if s.trust != nil {
+		if err := s.trust.close(); err != nil {
+			log.Printf("close the trust store: %v", err)
 		}
 	}
 	if s.store != nil {
@@ -656,7 +687,8 @@ func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
 	}
 	// The device is told what every later request will tell it: chat only
 	// once this pairing has its approval (stepup_pairing.go).
-	sendJSON(w, record{"device": s.gateChat(dev, digest(token), false), "token": token, "bundle_hash": s.bundle.Hash})
+	dev, _ = s.gateChat(dev, digest(token), false)
+	sendJSON(w, record{"device": dev, "token": token, "bundle_hash": s.bundle.Hash})
 }
 func (s *Server) authorized(w http.ResponseWriter, r *http.Request) {
 	dev, status := s.paired(r)
@@ -810,6 +842,9 @@ type RunningBundle struct {
 // Inspect only the catalog of the converged replica, once per schema.
 // Never log row data or SQL supplied by a device.
 func (l *session) observeDeviceSchema() {
+	if l.device.sink == nil {
+		return
+	}
 	version, err := l.device.sink.SchemaVersion()
 	if err != nil {
 		log.Printf("device %s schema unavailable: %v", l.user.dev.ID, err)
@@ -1048,7 +1083,7 @@ func (s *Server) openChatMaster(id string) (*link, error) {
 	if _, gone := s.revoked.Load(id); gone {
 		return nil, errRevoked
 	}
-	return openLink(s.chatMasterPath(id), chatDDL, true)
+	return openChat(s.chatMasterPath(id))
 }
 
 // pairedChatPath is the file of the conversation of a device that is paired
@@ -1083,7 +1118,7 @@ func (s *Server) openPairedChatMaster(id string) (*link, error) {
 	if err != nil {
 		return nil, err
 	}
-	return openLink(path, chatDDL, true)
+	return openChat(path)
 }
 
 func (s *Server) newSession(dev Device) (*session, error) {
@@ -1106,11 +1141,9 @@ func (s *Server) newSession(dev Device) (*session, error) {
 	l.commandsChanged = func() { go s.shareCommandNotes() }
 	l.parkedChanged = func() { go s.shareParkedDrafts() }
 	l.carsChanged = func() { go s.shareCars() }
+	l.callsChanged = func() { s.callsPending.Store(true) }
 	l.locationChanged = func() { go s.shareLocation() }
 	var err error
-	if l.device, err = openLink(":memory:", deviceDDL, false); err != nil {
-		return nil, err
-	}
 	// The pad keeps this conversation. A fresh in-memory master starts its
 	// history again, and the pad then refuses the new history and stays on
 	// the copy it already has, retired questions included. The file is this
@@ -1119,6 +1152,8 @@ func (s *Server) newSession(dev Device) (*session, error) {
 		l.Close()
 		return nil, err
 	}
+	// Its other channel, for what the pad writes (channels.go).
+	l.device = l.chat.deviceLink()
 	if s.pictures != nil {
 		if err = s.pictures.apply(l.chat.db); err != nil {
 			log.Printf("pictures: %v", err)
@@ -1194,6 +1229,9 @@ func (s *Server) newSession(dev Device) (*session, error) {
 	}
 	if err = l.writeCar(s.car); err != nil {
 		log.Printf("share car facts: %v", err)
+	}
+	if err = l.writeCarPlan(); err != nil {
+		log.Printf("share car plan: %v", err)
 	}
 	if err = l.writePlayGames(); err != nil {
 		log.Printf("play: %v", err)
@@ -1317,7 +1355,7 @@ func (s *Server) watchThread(ctx context.Context) {
 			s.observeSubmissions(page)
 			requests := map[string]contextTopic{}
 			if n := page.Thread.PendingRequestCount; n > 0 {
-				requests["context:t3/"+s.config.Thread] = contextTopic{Title: "T3 needs your answer", Badge: "T3 request", Purpose: "answer",
+				requests["context:t3/"+s.config.Thread] = contextTopic{Title: "T3 needs your answer", Badge: "T3 request", Purpose: "answer", Kind: noticeState, Revision: strconv.Itoa(n),
 					Summary: fmt.Sprintf("Pending requests in this conversation: %d", n), Thread: "t3-thread://v2/" + s.config.Connection.EnvironmentID + "/" + s.config.Thread}
 			}
 			if err := s.topics.replaceContext("context:t3/", true, requests); err != nil {
@@ -1644,7 +1682,7 @@ const heldReason = "this month's Soniox budget is held by a dictation that has n
 
 func (s *Server) recognitionStatus() record {
 	if s.config.Soniox == "" {
-		return record{"available": false, "reason": "Soniox is not configured"}
+		return record{"available": false, "reason": "Soniox is not configured", "failure": "unavailable"}
 	}
 	s.meter.Lock()
 	defer s.meter.Unlock()
@@ -1654,44 +1692,53 @@ func (s *Server) recognitionStatus() record {
 		return record{"available": false, "reason": "Cannot check the dictation budget"}
 	}
 	if s.budgetSeconds(&u) < 1 {
-		// A held dictation's unused seconds come back only when its host
-		// reports how long it ran; if no report arrives before its grant
-		// expires, they stay charged. So while holds alone use up the
-		// month, say that, and promise no time.
-		held := 0
-		for _, h := range u.Grants {
-			if !h.Held.IsZero() && strings.HasPrefix(h.Day, u.Month) && !h.expired(now) {
-				held += h.Seconds
-			}
-		}
-		if left := (u.limit(sonioxBudget) - u.spent(sonioxBudget.key)) / sonioxPerSecond; held > 0 && left+float64(held) >= 1 {
+		if s.recognitionBudgetHeld(&u, now) {
 			return record{"available": false, "reason": heldReason}
 		}
-		return record{"available": false, "reason": s.budgetReason(sonioxBudget.key, &u), "back_at": nextMonth(now).Unix()}
+		return record{"available": false, "reason": s.budgetReason(sonioxBudget.key, &u), "failure": "unavailable", "back_at": nextMonth(now).Unix()}
 	}
 	return record{"available": true, "provider": "soniox", "name": "Soniox", "model": voice.SonioxModel}
+}
+
+// A held dictation's unused seconds return when its host reports completion.
+func (s *Server) recognitionBudgetHeld(u *usage, now time.Time) bool {
+	held := 0
+	for _, h := range u.Grants {
+		if !h.Held.IsZero() && strings.HasPrefix(h.Day, u.Month) && !h.expired(now) {
+			held += h.Seconds
+		}
+	}
+	left := (u.limit(sonioxBudget) - u.spent(sonioxBudget.key)) / sonioxPerSecond
+	return held > 0 && left+float64(held) >= 1
 }
 
 // reserve charges samples of relayed recognition audio to the month's
 // Soniox budget, and answers "" or, in a sentence for the owner, why not.
 func (s *Server) reserve(samples int) string {
+	return s.reserveRecognition(samples).words
+}
+
+func (s *Server) reserveRecognition(samples int) recognitionProblem {
 	s.meter.Lock()
 	defer s.meter.Unlock()
 	now := time.Now()
 	u, err := s.usageAt(now)
 	if err != nil {
 		log.Printf("voice usage cannot be read: %v", err)
-		return "Jevons cannot read its voice usage record."
+		return recognitionProblem{words: "Jevons cannot read its voice usage record."}
 	}
 	if float64(samples)/voice.SampleRate > s.budgetSecondsExact(&u) {
-		return sentence(s.budgetReason(sonioxBudget.key, &u)) + " Typing still works."
+		if s.recognitionBudgetHeld(&u, now) {
+			return recognitionProblem{words: heldReason}
+		}
+		return recognitionProblem{words: sentence(s.budgetReason(sonioxBudget.key, &u)) + " Typing still works.", failure: "unavailable"}
 	}
 	u.charge(samples, u.Day)
 	if err := s.saveUsage(u, now); err != nil {
 		log.Printf("voice usage not recorded: %v", err)
-		return "Jevons cannot record its voice usage."
+		return recognitionProblem{words: "Jevons cannot record its voice usage."}
 	}
-	return ""
+	return recognitionProblem{}
 }
 
 func (s *Server) usagePath() string { return filepath.Join(s.registry.Root, "voice-usage.json") }

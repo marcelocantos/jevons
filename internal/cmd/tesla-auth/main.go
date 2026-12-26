@@ -19,6 +19,11 @@
 //     private key in the keychain), then reads the config back until Tesla
 //     says the car has it.
 //
+// Two further modes ask Tesla about the cars' config and exit. -status prints
+// what Tesla says of each car, reading only. -reconcile sends the config again
+// to each online, paired car that has not taken it (status.go, reconcile.go);
+// the Jevons service runs it while a car is connected.
+//
 // No secret and no VIN is printed, logged or shown: VINs appear only as a
 // count. The page and the log say what step it is on.
 //
@@ -168,7 +173,27 @@ func realMain() int {
 	flag.BoolVar(&h.supervised, "supervised", false, "run under a restart-on-failure supervisor: Done, Stopped and a sign-in timeout exit 0 so they are not restarted")
 	flag.StringVar(&h.progress, "progress", filepath.Join(os.Getenv("HOME"), ".local/share/tesla-auth/progress"), "file recording how far setup got")
 	configureOnly := flag.Bool("configure", false, "skip sign-in: use the stored refresh token and VINs, wait for pairing and send the telemetry config")
+	statusOnly := flag.Bool("status", false, "read only: print what Tesla says of each car and its telemetry config, then exit")
+	reconcileOnly := flag.Bool("reconcile", false, "send the telemetry config again to each online, paired car that has not taken it, print one JSON report, then exit")
 	flag.Parse()
+
+	if *statusOnly || *reconcileOnly {
+		raw, err := loadSecret(issuepipeService, "vins")
+		if err != nil {
+			return h.die("no VINs in the keychain: %v", err)
+		}
+		if h.vins, err = parseVINs(raw); err != nil {
+			return h.die("the VINs in the keychain are not usable: %v", err)
+		}
+		run := h.status
+		if *reconcileOnly {
+			run = h.reconcileTo
+		}
+		if err := run(os.Stdout); err != nil {
+			return h.die("%v", err)
+		}
+		return 0
+	}
 
 	if *configureOnly {
 		raw, err := loadSecret(issuepipeService, "vins")

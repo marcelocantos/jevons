@@ -77,12 +77,13 @@ type secretBook struct {
 	// answering: the cards with an answer on its way to T3.
 	answering map[string]bool
 	now       func() time.Time
+	validate  func([]conversation.SecretField, map[string]string) bool
 	// failing: the last poll failed, already logged.
 	failing bool
 }
 
 func newSecretBook() *secretBook {
-	return &secretBook{version: 1, cards: map[string]*secretCard{}, answering: map[string]bool{}, now: time.Now}
+	return &secretBook{version: 1, cards: map[string]*secretCard{}, answering: map[string]bool{}, now: time.Now, validate: validSecretValues}
 }
 
 func (b *secretBook) snapshot() (map[string]secretCard, int) {
@@ -216,28 +217,44 @@ func closedStatus(ctx context.Context, t3 secretAsker, thread, item string) stri
 	return ""
 }
 
-// claim takes the card for one answer, or says why not. One answer a card at
-// a time: a second, from this pad or another, does not reach T3 while the
-// first is on its way, nor after it settled the card. The card is looked at
-// and taken under one hold of the lock, so it cannot settle in between.
+// validSecretValues checks that each field is filled, without holding the book.
+func validSecretValues(fields []conversation.SecretField, values map[string]string) bool {
+	if len(values) != len(fields) {
+		return false
+	}
+	for _, f := range fields {
+		if v, ok := values[f.Name]; !ok || strings.TrimSpace(v) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// claim takes the card for one answer. Validation can take time; the card's
+// status and the claim are checked together after it, before anything reaches T3.
 func (b *secretBook) claim(k string, values map[string]string) (int, string) {
+	const settled = "This request is no longer waiting: it was answered, declined or cancelled."
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	c := b.cards[k]
 	if c == nil || c.Card.Status != "pending" {
-		return 410, "This request is no longer waiting: it was answered, declined or cancelled."
+		b.mu.Unlock()
+		return 410, settled
 	}
 	if values != nil {
-		if len(values) != len(c.Card.Fields) {
+		fields := c.Card.Fields // assigned when the card is adopted, never mutated
+		b.mu.Unlock()
+		valid := b.validate(fields, values)
+		b.mu.Lock()
+		if b.cards[k] != c || c.Card.Status != "pending" {
+			b.mu.Unlock()
+			return 410, settled
+		}
+		if !valid {
+			b.mu.Unlock()
 			return 400, "Fill in every field."
 		}
-		for _, f := range c.Card.Fields {
-			v, ok := values[f.Name]
-			if !ok || strings.TrimSpace(v) == "" {
-				return 400, "Fill in every field."
-			}
-		}
 	}
+	defer b.mu.Unlock()
 	if b.answering[k] {
 		return 409, "An answer to this request is already on its way. Wait a moment."
 	}
@@ -333,11 +350,11 @@ func (l *session) writeSecretCards() error {
 		id := privateTopicPrefix + digest(k)
 		switch {
 		case c.Card.Status == "pending":
-			items[id] = contextTopic{Title: "Private request", Badge: "Private input", Purpose: "entry", Action: "private", Raised: c.At}
+			items[id] = contextTopic{Title: "Private request", Badge: "Private input", Purpose: "entry", Action: "private", Raised: c.At, Kind: noticeState, Revision: "pending"}
 		case c.Card.Status == "cancelled" && c.At >= l.secrets.now().Add(-secretKeep).UnixMilli():
 			// A topic of its own: a snooze or a selection of the request is
 			// not one of the news that it ended.
-			items[privateEndedPrefix+digest(k)] = contextTopic{Title: "Private request ended", Badge: "Request ended", Purpose: "warning", Raised: c.At,
+			items[privateEndedPrefix+digest(k)] = contextTopic{Title: "Private request ended", Badge: "Request ended", Purpose: "warning", Raised: c.At, Kind: noticeEvent, Revision: "ended",
 				Summary: "The agent stopped waiting before the request was answered, so no value was saved. If it is still needed, ask the agent to ask again."}
 		}
 		fields, err := json.Marshal(c.Card.Fields)

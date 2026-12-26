@@ -159,7 +159,8 @@ sqlite3_stmt* prepare(JNIEnv* e, Handle* h, jstring sql, jobjectArray args) {
     throwIO(e, std::string("replica prepare: ") + sqlite3_errmsg(h->db) + pad_why(&h->access, rc));
     return nullptr;
   }
-  if (!stmt || (h->replica && !sqlite3_stmt_readonly(stmt))) {
+  // A handle with a replica and no master is a copy; the pad's own database has both.
+  if (!stmt || (h->replica && !h->master && !sqlite3_stmt_readonly(stmt))) {
     sqlite3_finalize(stmt);
     throwIO(e, "expected a read-only replica query");
     return nullptr;
@@ -215,7 +216,12 @@ JNIEXPORT jlong JNICALL Java_com_canticode_jevons_SqlReplica_open(
   // the app being killed, and at worst a power cut costs the last commits,
   // which the next converge restores. Full sync made a model's hundred
   // changesets a hundred flushes on a slow phone.
-  sqlite3_exec(db, "PRAGMA synchronous=NORMAL", nullptr, nullptr, nullptr);
+  if (sqlite3_exec(db, "PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON", nullptr, nullptr, nullptr) != SQLITE_OK) {
+    std::string msg = sqlite3_errmsg(db);
+    sqlite3_close(db);
+    throwIO(e, "cannot configure replica writes: " + msg);
+    return 0;
+  }
   sqldeep_register_sqlite(db);
   std::vector<std::string> names;
   jsize n = tables ? e->GetArrayLength(tables) : 0;
@@ -347,18 +353,68 @@ JNIEXPORT jlong JNICALL Java_com_canticode_jevons_DeviceSync_open(
   if (sqlite3_open(utf8(e, path).c_str(), &db) != SQLITE_OK ||
       !pad_configure(db) ||
       sqlite3_exec(db, "PRAGMA journal_mode=WAL", nullptr, nullptr, nullptr) != SQLITE_OK ||
-      sqlite3_exec(db, "PRAGMA synchronous=NORMAL", nullptr, nullptr, nullptr) != SQLITE_OK ||
+      sqlite3_exec(db, "PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON", nullptr, nullptr, nullptr) != SQLITE_OK ||
       sqlite3_exec(db, utf8(e, ddl).c_str(), nullptr, nullptr, nullptr) != SQLITE_OK) {
     throwIO(e, sqlite3_errmsg(db));
     sqlite3_close(db);
     return 0;
   }
+  sqldeep_register_sqlite(db);
+  char why[512] = "";
   sqlpipe_master* master = nullptr;
-  if (failed(e, sqlpipe_master_new(db, {}, &master))) {
+  if (!pad_channels_ready(db, {why, sizeof why}) || !pad_open_master(db, &master, {why, sizeof why})) {
     sqlite3_close(db);
+    throwIO(e, std::string("device database: ") + why);
     return 0;
   }
   return reinterpret_cast<jlong>(new Handle{db, nullptr, master});
+}
+
+// The Master again, over the pad's tables as they are now (PadChannels.h).
+JNIEXPORT void JNICALL Java_com_canticode_jevons_DeviceSync_remaster(JNIEnv* e, jclass, jlong hp) {
+  Handle* h = handle(hp);
+  char why[512] = "";
+  if (!pad_open_master(h->db, &h->master, {why, sizeof why})) throwIO(e, std::string("device database: ") + why);
+}
+
+// The service's tables in the same database (PadChannels.h): the Replica's own calls are
+// SqlReplica's, on the same handle, once prepare says there is one.
+JNIEXPORT jboolean JNICALL Java_com_canticode_jevons_ServiceTables_prepare(JNIEnv* e, jclass, jlong hp) {
+  Handle* h = handle(hp);
+  char why[512] = "";
+  if (!pad_open_replica(h->db, &h->replica, {why, sizeof why})) {
+    throwIO(e, std::string("the service's tables: ") + why);
+    return JNI_FALSE;
+  }
+  return h->replica ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_canticode_jevons_ServiceTables_follow(JNIEnv* e, jclass, jlong hp, jstring names) {
+  Handle* h = handle(hp);
+  char why[512] = "";
+  int changed = pad_follow(h->db, &h->replica, utf8(e, names).c_str(), why, sizeof why);
+  if (changed < 0) throwIO(e, why);
+  return changed > 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_com_canticode_jevons_ServiceTables_forget(JNIEnv* e, jclass, jlong hp) {
+  Handle* h = handle(hp);
+  char why[512] = "";
+  if (!pad_forget_incoming(h->db, &h->replica, why, sizeof why)) throwIO(e, why);
+}
+
+JNIEXPORT jboolean JNICALL Java_com_canticode_jevons_ServiceTables_importOld(JNIEnv* e, jclass, jlong hp, jstring path) {
+  char why[512] = "";
+  int more = pad_import(handle(hp)->db, utf8(e, path).c_str(), why, sizeof why);
+  if (more < 0) throwIO(e, why);
+  return more > 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL Java_com_canticode_jevons_ServiceTables_scope(JNIEnv* e, jclass, jlong hp) {
+  char* scope = pad_service_scope(handle(hp)->db);
+  jstring out = scope ? jstr(e, reinterpret_cast<const unsigned char*>(scope), static_cast<int>(strlen(scope))) : nullptr;
+  sqlite3_free(scope);
+  return out;
 }
 
 // host.device_schema (PadSchema.h): tables[i] is what statements[i] declares.
@@ -398,6 +454,7 @@ JNIEXPORT jlong JNICALL Java_com_canticode_jevons_DeviceSync_openReader(JNIEnv* 
     sqlite3_close(db);
     return 0;
   }
+  sqldeep_register_sqlite(db);
   return reinterpret_cast<jlong>(new Handle{db});
 }
 
@@ -406,6 +463,10 @@ JNIEXPORT jbyteArray JNICALL Java_com_canticode_jevons_DeviceSync_messages(
   sqlpipe_buf out{};
   // sqlpipe builds insert patchsets in its own attached :memory: database.
   // No Luau runs in this synchronous call on the single writer.
+  if (!handle(hp)->master) {  // the last remaster could not
+    Java_com_canticode_jevons_DeviceSync_remaster(e, nullptr, hp);
+    if (e->ExceptionCheck()) return nullptr;
+  }
   auto* master = handle(hp)->master;
   auto* db = handle(hp)->db;
   struct Restore {

@@ -95,7 +95,7 @@ func (l *session) writeMessageTopics() error {
 	if len(changes) == 0 && len(gone) == 0 {
 		return nil
 	}
-	err := l.chat.db.Tx(func(tx *sqlpipe.Tx) error {
+	err := inTx(l.chat.db, func(tx *sqlpipe.Tx) error {
 		for _, c := range changes {
 			var agent any
 			if c.row.Agent != nil {

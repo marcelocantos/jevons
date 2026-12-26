@@ -12,9 +12,13 @@ import Security
 /// the Mac each item is a file only the owner can read, beside the app's
 /// support files.
 enum MacSecrets {
-    private static var folder: URL? {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("com.canticode.jevons/secrets", isDirectory: true)
+    static var folder: URL? {
+        #if JEVONS_MAC_LAB
+        let support: URL? = MacLab.directory(.applicationSupportDirectory)
+        #else
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        #endif
+        return support?.appendingPathComponent("com.canticode.jevons/secrets", isDirectory: true)
     }
 
     private static func file(_ service: String, _ account: String) -> URL? {
@@ -99,9 +103,8 @@ private enum KeychainItem {
 
 /// This pad's device token from `jevons pad pair`, sent as
 /// `X-Jevons-Pad-Token` on every daemon call.
-/// The pairing screen is a module's; it hands the token to the kernel
-/// (host.set_pad_token), which keeps it here so the kernel's own calls
-/// carry it before any module has loaded.
+/// The host pairs (Pairing) and keeps the token here; no module sees it, and the
+/// kernel's own calls carry it before any module has loaded.
 enum PadToken {
     static let header = "X-Jevons-Pad-Token"
     private static let service = "com.canticode.jevons.pad-token"
@@ -150,19 +153,4 @@ enum PadToken {
             Task { @MainActor in done(stored) }
         }
     }
-}
-
-/// Keychain items modules name for themselves (host.keychain_get/set/
-/// delete). One service for all of them, so no module name reaches an
-/// item the kernel keeps (PadToken).
-enum ModuleKeychain {
-    private static let service = "com.canticode.jevons.module"
-
-    static func load(_ name: String) -> String? { KeychainItem.load(service: service, account: name) }
-    @discardableResult
-    static func save(_ name: String, _ value: String?) -> Bool { KeychainItem.save(service: service, account: name, value) }
-
-    /// One queue for every module item, so a module's writes land in the order it asked and a
-    /// slow Keychain never holds a Luau handler (🎯T1461).
-    static let queue = DispatchQueue(label: "com.canticode.jevons.module-keychain", qos: .userInitiated)
 }

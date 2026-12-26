@@ -42,7 +42,7 @@ async function boot({ chatTables = true } = {}) {
     host,
   })
   vm.load({
-    system: source('system'), state: source('state'), json: source('json'), clock: source('clock'), facts: source('facts'), devices: source('devices'),
+    system: source('system'), state: source('state'), json: source('json'), clock: source('clock'), facts: source('facts'), viewstate: source('viewstate'), devices: source('devices'),
     probe: `
 local devices = require("devices")
 local S = require("state")

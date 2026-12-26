@@ -55,6 +55,36 @@ func TestResolvePresence(t *testing.T) {
 	}
 }
 
+func TestSilentCarClaimExpiresAndNewSnapshotWins(t *testing.T) {
+	p, err := openPresence(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.close() })
+	now := time.Now().UnixMilli()
+	p.now = func() int64 { return now }
+	f := &topicFeed{}
+	if err := f.followStore(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(
+		p.put(presenceFact{Context: presenceCar, Source: sourceCarBluetooth + ":live", State: presenceAway, Since: now, Confidence: 0.6}),
+		p.put(presenceFact{Context: presenceCar, Source: sourceCarBluetooth + ":silent", State: presencePresent, Since: now - 60_000, Confidence: 0.9, Expires: now + 1000}),
+	); err != nil {
+		t.Fatal(err)
+	}
+	before := f.publishLogged()
+	now += 1001
+	if err := p.expirePresence(); err != nil {
+		t.Fatal(err)
+	}
+	after := f.publishLogged()
+	if len(before.Contexts) != 1 || before.Contexts[0].State != presencePresent || len(after.Contexts) != 1 ||
+		after.Contexts[0].State != presenceAway || before.Revision >= after.Revision {
+		t.Fatalf("the expired claim or the snapshot won: before %+v, after %+v", before, after)
+	}
+}
+
 func TestMacFactFollowsTheOwnersHands(t *testing.T) {
 	now := time.UnixMilli(1_800_000_000_000)
 	var fact presenceFact
@@ -125,7 +155,7 @@ func TestMacFactFollowsTheOwnersHands(t *testing.T) {
 // any other subscriber, here one that counts.
 func TestPresenceStoreTellsItsSubscribers(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "presence.db")
-	p, err := openFactStore(path)
+	p, err := openPresence(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +191,7 @@ func TestPresenceStoreTellsItsSubscribers(t *testing.T) {
 	if len(told) != 2 || len(rows.Facts) != 1 || rows.Facts[0] != away {
 		t.Fatalf("an unchanged state told %d times and left %+v", len(told), rows.Facts)
 	}
-	if want := []presenceContext{{presenceMac, presenceAway, 10, sourceMacInput, 0.95}}; !reflect.DeepEqual(rows.Contexts, want) {
+	if want := []presenceContext{{presenceMac, presenceAway, 10, sourceMacInput, 0.95, 0}}; !reflect.DeepEqual(rows.Contexts, want) {
 		t.Fatalf("the resolver wrote %+v, want %+v", rows.Contexts, want)
 	}
 	// Another source may only say away of the Mac, and a surer away holds
@@ -180,7 +210,7 @@ func TestPresenceStoreTellsItsSubscribers(t *testing.T) {
 	if err := p.put(away); err == nil {
 		t.Fatal("a closed store took a fact")
 	}
-	p, err = openFactStore(path)
+	p, err = openPresence(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -409,9 +439,10 @@ func TestCardWaitsForTheOwnerInTheCar(t *testing.T) {
 	// holds of it: one fact a phone, under the phone's own name.
 	says := func(p topicPad, state, signal string, sure float64) {
 		t.Helper()
-		p.dev.write(t, `INSERT INTO presence_report (context, source, state, since, confidence, signal) VALUES ('car', 'car_bluetooth', ?, ?, ?, ?)
-			ON CONFLICT(context, source) DO UPDATE SET state=excluded.state, since=excluded.since, confidence=excluded.confidence, signal=excluded.signal`,
-			state, time.Now().UnixMilli(), sure, signal)
+		now := time.Now()
+		p.dev.write(t, `INSERT INTO presence_report (context, source, state, since, confidence, signal, expires) VALUES ('car', 'car_bluetooth', ?, ?, ?, ?, ?)
+			ON CONFLICT(context, source) DO UPDATE SET state=excluded.state, since=excluded.since, confidence=excluded.confidence, signal=excluded.signal, expires=excluded.expires`,
+			state, now.UnixMilli(), sure, signal, now.Add(presenceLease).UnixMilli())
 		p.sync("device", p.dev)
 		projectTopics(t, f.server)
 	}
@@ -492,7 +523,7 @@ func TestCardWaitsForTheOwnerInTheCar(t *testing.T) {
 // The log says each change of the Mac's state, and nothing of any place a
 // phone reports: where the owner is, is theirs.
 func TestTheLogDoesNotSayWhereTheOwnerIs(t *testing.T) {
-	store, err := openFactStore(":memory:")
+	store, err := openPresence(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}

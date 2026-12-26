@@ -91,21 +91,27 @@ func TestCommandDoneAcrossPadsAndRestart(t *testing.T) {
 	}
 	serveAgain(t, &f, &a, &b)
 	card := lunchQuestion("Where?")
-	card["detail"] = "```sh run\nprintf ready\n```"
+	card["detail"] = "```sh run\nprintf ready\n```\n\n```sh run\nprintf ready\n```"
 	showLunch(t, f, a, card)
-	token := terminalDonePrefix + a.chat.scalar(t, "SELECT hash FROM terminal_block WHERE run=1")
+	token := a.chat.scalar(t, "SELECT completion_ref FROM terminal_block WHERE n=1")
 	words := "Done: `printf ready`"
 	if got := a.replay("done", token, words); got != "200" {
 		t.Fatalf("Done landed as %q", got)
 	}
-	a.check("SELECT done FROM terminal_block WHERE run=1", "1")
-	b.check("SELECT done FROM terminal_block WHERE run=1", "1")
+	a.check("SELECT done FROM terminal_block WHERE n=1", "1")
+	b.check("SELECT done FROM terminal_block WHERE n=1", "1")
+	b.check("SELECT done FROM terminal_block WHERE n=2", "0")
 	if got := b.replay("another-pad", token, words); got != "200" {
 		t.Fatalf("second tap landed as %q", got)
 	}
+	card["detail"] = "```text\noutput\n```\n\n" + card["detail"].(string)
+	showLunch(t, f, a, card)
+	a.check("SELECT done FROM terminal_block WHERE n=2", "1")
+	b.check("SELECT done FROM terminal_block WHERE n=2", "1")
+	b.check("SELECT done FROM terminal_block WHERE n=3", "0")
 	s := serveAgain(t, &f, &a, &b)
 	projectTopics(t, s)
-	a.check("SELECT done FROM terminal_block WHERE run=1", "1")
+	a.check("SELECT done FROM terminal_block WHERE n=2", "1")
 	a.check("SELECT answered_hash FROM topic WHERE id='lunch'", "")
 	if got := a.replay("after-restart", token, words); got != "200" {
 		t.Fatalf("tap after restart landed as %q", got)

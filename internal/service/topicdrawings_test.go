@@ -200,7 +200,7 @@ func (f *fakeOtherapp) calls() int {
 
 func drawingServer(t *testing.T, f *fakeOtherapp) *Server {
 	t.Helper()
-	db, err := openOwnerDB(":memory:")
+	db, err := openOwnerDB(":memory:", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

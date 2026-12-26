@@ -89,15 +89,10 @@ local LOG = "client.voice"
 local GRACE = 30
 -- The most replies waiting to be said when they are all said.
 local BACKLOG_CAP = 3
--- The keystore entries an earlier bundle kept (the cars' addresses, one a
--- line; the owner's choice). They are read once, moved to the device's
--- facts and deleted; no bundle writes them any more.
-local KEY = "cars"
 local ENV = "jevons-env://cars?"
 local FRONT = "jevons://car"
 local DEVICE_EXTRA = "android.bluetooth.device.extra.DEVICE"
 local TOGGLE = "car.device."
-local OVERRIDE_KEY = "car.override"
 local LEAVE = "car.leave"
 local ENTER = "car.enter"
 -- How long an override lasts at most, in milliseconds.
@@ -134,6 +129,8 @@ local CHECKS_STAY = 30
 -- resolvePresence: the surest claim holds).
 local SURE_PRESENT = 0.9
 local SURE_AWAY = 0.6
+local PRESENCE_RENEW = 60
+local PRESENCE_LIFE = 3 * PRESENCE_RENEW * 1000
 -- How long away makes the next time in the car an arrival and not a
 -- reconnection (presence.md), in milliseconds.
 local ARRIVAL_AWAY_MS = 10 * 60 * 1000
@@ -153,10 +150,6 @@ local C: any = {
 	-- A list of cars (a set of addresses, maybe empty) not yet written to the
 	-- facts: it stands in memory (listed) until it is.
 	new_list = nil,
-	-- The keystore has been asked for an earlier bundle's entries, and held
-	-- some.
-	legacy_read = false,
-	legacy_found = false,
 	-- The facts have been read for override and listed_ids.
 	facts_read = false,
 	-- The owner's choice could not be written yet.
@@ -522,22 +515,16 @@ local function adopt_listed(given: { [string]: boolean }): boolean
 	return true
 end
 
+-- The host holds the list it told until it hears that car_listed has it (an
+-- earlier version's is in the keystore until then, and nothing else has it).
 local function write_list()
 	if C.new_list ~= nil and facts.ready() and adopt_listed(C.new_list) then
 		C.new_list = nil
+		local h: any = host
+		if h.cars_kept then
+			h.cars_kept()
+		end
 	end
-end
-
--- An earlier bundle kept the cars' addresses and the owner's choice in the
--- keystore. Once they are in the facts they are deleted there.
-local function forget_legacy()
-	if not host.keychain_delete then
-		return
-	end
-	for _, name in { KEY, OVERRIDE_KEY } do
-		host.keychain_delete(name, function(_r: any) end)
-	end
-	C.legacy_found = false
 end
 
 -- Reads this device's facts once they can be read: the owner's choice, if it
@@ -574,44 +561,6 @@ local function read_facts()
 	end
 	C.listed_ids = if next(ids) ~= nil then ids else nil
 	write_list()
-	if C.legacy_found and C.new_list == nil and not C.unsaved then
-		forget_legacy()
-	end
-end
-
--- Asks the keystore, once, for what an earlier bundle kept there, then goes
--- on. A list and a choice made since stand over it.
-local function read_legacy(next_step: () -> ())
-	if C.legacy_read or not host.keychain_get then
-		C.legacy_read = true
-		next_step()
-		return
-	end
-	host.keychain_get(KEY, function(r: any)
-		local given = parse(type(r) == "table" and r.value)
-		if next(given) ~= nil then
-			C.legacy_found = true
-			if C.new_list == nil then
-				C.new_list = given
-				C.listed = given
-			end
-		end
-		host.keychain_get(OVERRIDE_KEY, function(o: any)
-			local value = type(o) == "table" and o.value
-			local kind, at = string.match(type(value) == "string" and value or "", "^(%a+) (%d+)$")
-			local when = tonumber(at)
-			if (kind == "off" or kind == "on") and when and facts.now_ms() - when < OVERRIDE_LIFE then
-				C.legacy_found = true
-				if C.override == nil then
-					-- The earlier bundle made it only with a car there.
-					C.override, C.override_at, C.override_car = kind, when, true
-					C.unsaved = true
-				end
-			end
-			C.legacy_read = true
-			next_step()
-		end)
-	end)
 end
 
 -- How much of the aside is left to see: all of it while it is read, then
@@ -733,16 +682,14 @@ end
 
 -- This phone's fact of the owner being in a car (presence.md): its own row,
 -- which the service copies into the presence store under this device's
--- name. Written only when the state differs from the row, so a connection
--- that has not changed costs nothing to keep or to sync. False when it
--- could not be written: the next reading tries again.
+-- name. A connected phone renews its lease while it can still see the car.
 local function write_report(state: string, signal: string, sure: number): boolean
-	if C.reported == state .. "/" .. signal then
-		return true
-	end
 	local now = facts.now_ms()
+	local present = state == "present"
+	local renewed = C.reported == state .. "/" .. signal
+	if renewed and (not present or C.report_heartbeat) then return true end
 	local arrived = false
-	if state == "present" then
+	if present and not renewed then
 		local before = facts.query("SELECT state, since FROM presence_report WHERE context = 'car' AND source = 'car_bluetooth'", {})
 		local row = before and before[1]
 		if row and row.state == "away" and now - row.since >= ARRIVAL_AWAY_MS then
@@ -756,16 +703,27 @@ local function write_report(state: string, signal: string, sure: number): boolea
 		end
 	end
 	local ok = facts.exec(
-		[[INSERT INTO presence_report (context, source, state, since, confidence, signal) VALUES ('car', 'car_bluetooth', ?, ?, ?, ?)
-			ON CONFLICT(context, source) DO UPDATE SET state = excluded.state, since = excluded.since,
-				confidence = excluded.confidence, signal = excluded.signal
-			WHERE presence_report.state <> excluded.state OR presence_report.signal <> excluded.signal]],
-		{ state, now, sure, signal }
+		[[INSERT INTO presence_report (context, source, state, since, confidence, signal, expires) VALUES ('car', 'car_bluetooth', ?, ?, ?, ?, ?)
+			ON CONFLICT(context, source) DO UPDATE SET state = excluded.state,
+				since = CASE WHEN presence_report.state <> excluded.state OR presence_report.signal <> excluded.signal THEN excluded.since ELSE presence_report.since END,
+				confidence = excluded.confidence, signal = excluded.signal, expires = excluded.expires
+			WHERE presence_report.state <> excluded.state OR presence_report.signal <> excluded.signal OR presence_report.expires <> excluded.expires]],
+		{ state, now, sure, signal, if present then now + PRESENCE_LIFE else 0 }
 	)
 	if ok then
 		C.reported = state .. "/" .. signal
 	elseif not facts.unsupported() then
 		log("car presence not written yet", {})
+	end
+	if C.report_heartbeat then host.cancel(C.report_heartbeat) end
+	C.report_heartbeat = nil
+	if present then
+		C.report_heartbeat = host.after(PRESENCE_RENEW, function()
+			C.report_heartbeat = nil
+			if C.readable and car_connected() then
+				write_report("present", "bluetooth", SURE_PRESENT)
+			end
+		end)
 	end
 	-- (With the mode already up, by hand, nothing else would call.)
 	if ok and arrived and C.on and M.changed then M.changed() end
@@ -826,10 +784,9 @@ local function evaluate()
 		facts.when_ready(evaluate)
 		return
 	end
-	if not C.legacy_read then
-		return
-	end
 	read_facts()
+	-- A list that could not be written (no id for an address yet, a refused write).
+	write_list()
 	if C.unsaved and facts.ready() then
 		save_override()
 	end
@@ -1075,7 +1032,7 @@ local function hook()
 	end
 end
 
--- Reads what an earlier bundle kept in the keystore, once, and starts watching.
+-- Starts watching.
 function M.start()
 	hook()
 	if type(host.power) == "function" then
@@ -1087,7 +1044,6 @@ function M.start()
 	end
 	if not can("bluetooth") then
 		-- No car to find; the owner's choice, entered by hand, still holds.
-		C.legacy_read = true
 		evaluate()
 		return
 	end
@@ -1095,7 +1051,7 @@ function M.start()
 		return
 	end
 	C.asked = true
-	read_legacy(watch)
+	watch()
 end
 
 -- The launch environment brought the cars (jevons-env://cars?addresses=
@@ -1128,7 +1084,7 @@ function M.open_url(url: string): boolean
 		read_connections()
 	else
 		hook()
-		read_legacy(watch)
+		watch()
 	end
 	evaluate()
 	return true
@@ -1430,10 +1386,15 @@ end
 -- What Jevons is doing now: the one word, and with a pause, what holds it
 -- (it stands for as long as the pause does). Only ever the state, never
 -- what led to it.
+function M.voice_notice(text: string?)
+	if C.on then say(text) end
+end
+
 local function standing(): (string, string?)
 	local now = phase()
 	local c = S.chat
 	if now == "listening" then
+		if c and c.turn and c.turn.full then return "Recording stopped", "Keeping the draft" end
 		return "Listening", nil
 	elseif now == "speaking" then
 		-- (Until it is heard, a reply is still being thought about.)

@@ -20,7 +20,7 @@ type evidencePad struct {
 
 func openEvidence(t *testing.T) *dictationEvidence {
 	t.Helper()
-	db, err := openOwnerDB(filepath.Join(t.TempDir(), "owner.db"))
+	db, err := openOwnerDB(filepath.Join(t.TempDir(), "owner.db"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +120,7 @@ func TestDictationEvidenceIsKeptWithItsControls(t *testing.T) {
 // when it is opened again.
 func TestDictationEvidenceOutlastsThePad(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "owner.db")
-	db, err := openOwnerDB(path)
+	db, err := openOwnerDB(path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +135,7 @@ func TestDictationEvidenceOutlastsThePad(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err = openOwnerDB(path)
+	db, err = openOwnerDB(path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

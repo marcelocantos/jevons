@@ -24,8 +24,8 @@ import time
 from pathlib import Path
 
 WORDS = "earlytap"
-CHAT_DB = "files/jevons-replica/chat.db"
 DEVICE_DB = "no_backup/jevons-device.db"
+CHAT_DB = DEVICE_DB  # (one database; until 2026-12-25 the service's tables had their own)
 TIME_LIMIT = "execution time limit"
 
 

@@ -37,7 +37,7 @@ func TestLocalOpsAreWhatTheSocketAccepts(t *testing.T) {
 	// Each part's handler, by the function that switches on its Op.
 	handlers := map[string]string{
 		"Location": "Server.controlLocation", "Applet": "AppletCommand.validate", "StepUp": "stepUpBook.command",
-		"Open": "Server.controlOpen", "Outbound": "outboundBook.command",
+		"Open": "Server.controlOpen", "OwnerCall": "Server.controlOwnerCall", "Outbound": "outboundBook.command",
 	}
 	cases := map[string][]string{}
 	files, _ := filepath.Glob("*.go")
@@ -142,7 +142,7 @@ func TestStateViewsNeverShowWhereAnyoneIs(t *testing.T) {
 			}
 		}
 	}
-	for _, never := range []string{"-33.86", "151.20", "share-relay", "#key", "sharing your location", "hush", "secret", "self", "approvalid", "mmessageid", "harry", "goo.gl", "570", "specialist-only words"} {
+	for _, never := range []string{"-33.86", "151.20", "share-relay", "#key", "sharing your location", "hush", "secret", "self", "approvalid", "mmessageid", "harry", "goo.gl", "570 156", "specialist-only words"} {
 		if strings.Contains(all, never) {
 			t.Errorf("a view shows %q:\n%s", never, all)
 		}

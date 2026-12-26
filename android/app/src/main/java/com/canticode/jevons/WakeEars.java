@@ -173,6 +173,10 @@ final class WakeEars {
      * first: the stretch's first segment, whose sound is the clip kept for a near-miss.
      */
     boolean carries(String readings, boolean first);
+
+    /** A recognised phrase with following words, never a near miss or a stand-alone command. */
+    boolean continuing(String readings);
+
     /** The account of a stretch that is over, after its words were heard: only while asked for (note). */
     void noted(Map<String, Object> account);
   }
@@ -1035,11 +1039,22 @@ final class WakeEars {
         heard.heard(now, s.busy || held, true);
       // Talk or noise may go on for as long as the stretch may last. What follows the phrase is
       // taken for a moment, and then the phrase is acted on.
-      if (phrase && current == s)
+      if (current != s || s.ended || s.busy || held) return;
+      boolean continuing = !said.found() && heard.continuing(now);
+      int timer = said.follow(continuing);
+      if (timer != 0) {
+        if (!said.found()) {
+          s.from = mark;
+          s.to = ends;
+        }
         main.postDelayed(() -> {
-          if (current == s && !s.ended)
-            conclude(s, said.result(""));
+          if (current != s || s.ended || s.busy || held) return;
+          String words = said.due(timer);
+          if (!words.isEmpty()) conclude(s, words);
         }, FOLLOW_MS);
+      } else if (!said.found() && !continuing) {
+        s.from = s.to = 0;
+      }
     }
     @Override
     public void onEvent(int type, Bundle params) {}

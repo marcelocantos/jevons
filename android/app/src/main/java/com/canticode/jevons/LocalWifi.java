@@ -363,11 +363,15 @@ final class LocalWifi {
     }
   }
 
+  /** The passphrase every "Solar-WiFi" module's own network has until it is changed (GoodWe's manual). */
+  private static final String MODULE_KEY = "12345678";
+
   /**
-   * host.wifi_join({ssid | prefix, passphrase?, timeout?}, cb): asks the system for an
+   * host.wifi_join({ssid | prefix, timeout?}, cb): asks the system for an
    * inverter's Wi-Fi network by name or by the start of its name, which must be "Solar-WiFi".
    * The system shows its own sheet to choose and approve it. cb({joined = true, gateway}) with
-   * datagrams ready, or {error}. gateway is "" unless it is another host on that subnet.
+   * datagrams ready, or {error}. gateway is "" unless it is another host on that subnet. The
+   * network's passphrase is this host's ({@link #MODULE_KEY}): one a module names is ignored.
    */
   void join(Map<String, Object> options, PadSession.Answer answer) {
     // The system's sheet for the network would come over an approval's screen: not while one is up.
@@ -376,7 +380,7 @@ final class LocalWifi {
       return;
     }
     leave(false);
-    String ssid = s(options, "ssid"), prefix = s(options, "prefix"), pass = s(options, "passphrase");
+    String ssid = s(options, "ssid"), prefix = s(options, "prefix");
     if (!moduleNetwork(ssid, prefix)) {
       answer.error("not allowed");
       return;
@@ -399,8 +403,7 @@ final class LocalWifi {
       wanted.setSsid(ssid);
     else
       wanted.setSsidPattern(new PatternMatcher(prefix, PatternMatcher.PATTERN_PREFIX));
-    if (!pass.isEmpty())
-      wanted.setWpa2Passphrase(pass);
+    wanted.setWpa2Passphrase(MODULE_KEY);
     NetworkRequest request = new NetworkRequest.Builder()
                                  .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                                  .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)

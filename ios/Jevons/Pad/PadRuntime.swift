@@ -7,25 +7,19 @@ import SwiftUI
 /// What the runtime needs from the rest of the app.
 @MainActor
 protocol PadHostServices: AnyObject {
-    /// One JSON request to the daemon. `result` is the decoded body, or
-    /// the error text when ok is false.
-    func request(method: String, path: String, body: Any?) async -> (ok: Bool, result: Any, status: Int)
+    /// Trades a pairing code this host holds, or the device's place on the owner's tailnet, for
+    /// the pad's token (Pairing). `told` is all Luau hears; `stored` is told later, false when
+    /// the Keychain refused the token and it lasts this session only (🎯T1461).
+    func pair(via: String, stored: @escaping @MainActor (Bool) -> Void) async -> [String: Any]
+    /// Forgets this pad's token.
+    func unpair()
     func reportEvent(kind: String, summary: String, detail: [String: Any])
     func reportBundle(hash: String, ok: Bool, module: String?, error: String?)
-    func openConnection()
     /// {url, failed, has_pad_token}: the public service connection.
     var connectionInfo: [String: Any] { get }
     func retryConnection()
     /// {width, height, safe = {top, leading, bottom, trailing}} in points.
     var screenInfo: [String: Any] { get }
-    /// Takes (or, with nil, removes) this pad's device token: every daemon call carries it from
-    /// now on. The Keychain write is the host's own work on its own queue, never the Luau
-    /// handler's (🎯T1461); `stored` is told later, false when the Keychain refused the token and
-    /// it lasts this session only.
-    func setPadToken(_ token: String?, stored: @escaping @MainActor (Bool) -> Void)
-    /// A Keychain item a module names (host.keychain_*). Never logged.
-    func keychainValue(_ name: String) -> String?
-    func setKeychainValue(_ name: String, _ value: String?)
     /// {image = {data, mime, width, height}} or {text} or {}.
     func readClipboard(maxPixels: CGFloat) async -> [String: Any]
     /// Takes a photo with the device camera: {image = {data, mime, width,
@@ -47,6 +41,10 @@ protocol PadHostServices: AnyObject {
     func share(items: [[String: Any]], anchor: CGPoint?) async -> [String: Any]
     /// {saved = true}.
     func saveFile(_ media: [String: Any]) async -> [String: Any]
+    /// An image into the device's photos: {saved = true}.
+    func saveImage(_ media: [String: Any]) async -> [String: Any]
+    /// A picture the service keeps, by its path there: {image = media}.
+    func fetchImage(_ path: String) async -> [String: Any]
     /// types: MIME patterns ("image/*"): {files = {media, ...}}.
     func openFile(types: [String], multiple: Bool) async -> [String: Any]
     /// Fire and forget; an unknown kind does nothing. at in canvas points.
@@ -168,13 +166,16 @@ final class PadRuntime {
     private var audioAccess = AudioAccess()
 
     static let hostFunctions = [
-        "request", "after", "cancel", "invalidate", "event", "keyboard",
-        "pref", "set_pref", "open_connection", "now", "log",
+        "after", "cancel", "invalidate", "event", "keyboard",
+        "pref", "set_pref", "now", "log",
         "connection", "retry", "screen",
         "clipboard", "clipboard_peek", "take_photo", "measure_text",
-        "set_pad_token", "keychain_get", "keychain_set", "keychain_delete",
+        // Pairing: this host holds the code and the token, and the module hears what came of it.
+        "pair", "unpair",
         // Device capabilities
         "set_clipboard", "pick_photo", "scan_document", "share", "save_file", "open_file",
+        // A picture the service keeps, a display list as a picture, and one into the photos.
+        "fetch_image", "draw_image", "save_image",
         // Screenshots to attach
         "capture_view", "latest_screenshot", "read_screenshot", "screenshot_access",
         "haptic", "motion", "play_audio", "stop_audio", "listen", "stop_listening", "prepare_listen",
@@ -278,6 +279,7 @@ final class PadRuntime {
             pendingURL = nil
             call("on_open_url", [u])
         }
+        tellPairing()
         // A bundle that arrives later still hears the device's standing
         // facts (a screen already attached) and notifications opened
         // before any bundle ran.
@@ -413,6 +415,28 @@ final class PadRuntime {
         afterEvent(pull: true)
     }
 
+    /// The ways a pairing code came that no bundle has been told of yet, and whether there was one.
+    private var untold: [(via: String, filled: Bool)] = []
+
+    /// A pairing code came to the host: the module hears only that (app.on_pairing).
+    func pairingOffered(_ via: String, filled: Bool) {
+        untold.removeAll { $0.via == via }
+        untold.append((via, filled))
+        tellPairing()
+    }
+
+    private func tellPairing() {
+        // One that cannot hear it is replaced when this device has to pair (SceneModel.pairable).
+        guard !untold.isEmpty, hears("on_pairing") else { return }
+        let told = untold
+        untold = []
+        for t in told { call("on_pairing", [["via": t.via, "filled": t.filled]]) }
+        afterEvent(pull: true)
+    }
+
+    /// Whether the running bundle has app.<name>.
+    func hears(_ name: String) -> Bool { vm?.hasAppFunction(name) == true }
+
     /// The owner tapped, held or pressed something while the app is in
     /// front: audio a failed handler took away may start again.
     private func ownerGesture() {
@@ -534,6 +558,15 @@ final class PadRuntime {
     }
 
     // MARK: Calling into Luau
+
+    /// Where a module's preferences are read and dropped: in the Mac lab, the run's own.
+    private static var preferences: UserDefaults {
+        #if JEVONS_MAC_LAB
+        return MacLab.defaults
+        #else
+        return .standard
+        #endif
+    }
 
     @discardableResult
     private func call(_ name: String, _ args: [Any]) -> Any? {
@@ -672,19 +705,23 @@ final class PadRuntime {
             i < args.count && !(args[i] is NSNull) ? args[i] : nil
         }
         switch name {
-        case "request":
-            guard let method = arg(0) as? String, let path = arg(1) as? String else {
-                throw HostError(message: "request(method, path, body, cb)")
-            }
-            let body = arg(2)
-            let cb = arg(3) as? LuauFunction
+        case "pair":
+            // host.pair({via}, cb, stored): cb once with what came of it, stored({stored}) once
+            // the Keychain has answered. Neither ever carries a code or a token.
+            let ask = arg(0) as? [String: Any]
+            let cb = arg(1) as? LuauFunction, kept = arg(2) as? LuauFunction
             let owner = vm
             Task { @MainActor [weak self] in
                 guard let self, let host = self.host else { return }
-                let r = await host.request(method: method, path: path, body: body)
-                if let cb, let owner { self.callback(cb, on: owner, [r.ok, r.result, r.status]) }
+                let told = await host.pair(via: ask?["via"] as? String ?? "") { [weak self] stored in
+                    if let self, let kept, let owner { self.callback(kept, on: owner, [["stored": stored]]) }
+                }
+                if let cb, let owner { self.callback(cb, on: owner, [told]) }
             }
             return nil
+        case "unpair":
+            host?.unpair()
+            return true
         case "after":
             guard let seconds = PadValue.num(arg(0)), let fn = arg(1) as? LuauFunction else {
                 throw HostError(message: "after(seconds, fn)")
@@ -723,20 +760,17 @@ final class PadRuntime {
             return nil
         case "pref":
             guard let key = arg(0) as? String else { return nil }
-            return UserDefaults.standard.object(forKey: key)
+            return Self.preferences.object(forKey: key)
         case "set_pref":
             // Only a delete: app state is a fact on sqlpipe (docs/sqlpipe-model.md,
             // "Two kinds of state"), and a module that still writes one (an old
             // bundle) loses only the write, and is told so in the log.
             guard let key = arg(0) as? String else { return nil }
             if arg(1) == nil {
-                UserDefaults.standard.removeObject(forKey: key)
+                Self.preferences.removeObject(forKey: key)
             } else {
                 HostLog.e("pref", "host.set_pref(\(key)) only deletes: not stored")
             }
-            return nil
-        case "open_connection":
-            host?.openConnection()
             return nil
         case "now":
             return CACurrentMediaTime()
@@ -747,37 +781,6 @@ final class PadRuntime {
             return nil
         case "screen":
             return surface.screen(host?.screenInfo ?? [:])
-        case "set_pad_token":
-            // host.set_pad_token(token, cb): cb({stored}) once the Keychain has answered.
-            let cb = arg(1) as? LuauFunction
-            let owner = vm
-            host?.setPadToken(arg(0) as? String) { [weak self] stored in
-                if let self, let cb, let owner { self.callback(cb, on: owner, [["stored": stored]]) }
-            }
-            return true
-        case "keychain_get":
-            guard let name = arg(0) as? String, !name.isEmpty else { throw HostError(message: "keychain_get(name, cb)") }
-            // Without a callback it waits for the Keychain, which a handler must not: kept for
-            // modules written before the callback form.
-            guard let cb = arg(1) as? LuauFunction, let owner = vm else { return host?.keychainValue(name) }
-            ModuleKeychain.queue.async {
-                let value = ModuleKeychain.load(name)
-                Task { @MainActor [weak self] in self?.callback(cb, on: owner, [value.map { ["value": $0] } ?? [:]]) }
-            }
-            return nil
-        case "keychain_set", "keychain_delete":
-            let deleting = name == "keychain_delete"
-            guard let item = arg(0) as? String, !item.isEmpty else { throw HostError(message: "\(name)(name, \(deleting ? "" : "value, ")cb)") }
-            let value = deleting ? nil : arg(1) as? String
-            guard let cb = arg(deleting ? 1 : 2) as? LuauFunction, let owner = vm else {
-                host?.setKeychainValue(item, value)
-                return nil
-            }
-            ModuleKeychain.queue.async {
-                let stored = ModuleKeychain.save(item, value)
-                Task { @MainActor [weak self] in self?.callback(cb, on: owner, [["stored": stored]]) }
-            }
-            return nil
         case "clipboard":
             // host.clipboard({max_pixels}, cb): cb({image = …} | {text} | {})
             guard let cb = (arg(1) ?? arg(0)) as? LuauFunction else { throw HostError(message: "clipboard(opts, cb)") }
@@ -923,6 +926,24 @@ final class PadRuntime {
             let media = (arg(0) as? [String: Any]) ?? [:]
             interactive("save_file", cb) { await $0.saveFile(media) }
             return nil
+        case "save_image":
+            // host.save_image(media, cb): cb({saved = true} | {error}). iOS asks once, the
+            // first time, to let the app add to the photos.
+            guard let cb = arg(1) as? LuauFunction else { throw HostError(message: "save_image(media, cb)") }
+            let media = (arg(0) as? [String: Any]) ?? [:]
+            interactive("save_image", cb) { await $0.saveImage(media) }
+            return nil
+        case "fetch_image":
+            // host.fetch_image(path, cb): cb({image = media} | {error})
+            guard let path = arg(0) as? String, let cb = arg(1) as? LuauFunction else { throw HostError(message: "fetch_image(path, cb)") }
+            interactive("fetch_image", cb) { await $0.fetchImage(path) }
+            return nil
+        case "draw_image":
+            // host.draw_image({width, height, ops, scale?, background?, filename?}, cb): a
+            // display list as a PNG, scale pixels to a point (2): cb({image = media} | {error})
+            guard let spec = arg(0) as? [String: Any], let cb = arg(1) as? LuauFunction else { throw HostError(message: "draw_image(spec, cb)") }
+            interactive("draw_image", cb) { _ in await DrawnImage.make(spec) }
+            return nil
         case "open_file":
             // host.open_file({types, multiple?}, cb): cb({files} | {cancelled} | {error})
             guard let cb = (arg(1) ?? arg(0)) as? LuauFunction else { throw HostError(message: "open_file({types, multiple?}, cb)") }
@@ -991,7 +1012,10 @@ final class PadRuntime {
             ownMicrophone()
             return nil
         case "stop_listening":
-            if declares("speech") || declares("speech_hosted") { host?.stopListening() }
+            if declares("speech") || declares("speech_hosted") {
+                if PadValue.bool((arg(0) as? [String: Any])?["now"]) { host?.interruptListening() }
+                else { host?.stopListening() }
+            }
             surface.holds.disown(Self.microphone)
             return nil
         case "prepare_listen":

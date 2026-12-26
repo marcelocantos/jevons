@@ -32,7 +32,12 @@ enum SavedClips {
     /// nothing else.
     static func purgeInBackground() {
         Task.detached(priority: .utility) {
-            guard let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+            #if JEVONS_MAC_LAB
+            let support: URL? = MacLab.directory(.applicationSupportDirectory)
+            #else
+            let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            #endif
+            guard let root = support,
                   let removed = purge(under: root) else { return }
             HostLog.i("voice", "deleted \(removed) saved voice clips")
         }

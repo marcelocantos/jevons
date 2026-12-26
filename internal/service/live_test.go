@@ -329,7 +329,11 @@ func TestLiveAndroid(t *testing.T) {
 		x, y              int
 	}
 	screen := func() []node {
-		adb("shell", "uiautomator", "dump", "/sdcard/live-ui.xml")
+		// A dump that failed leaves the file of the dump before it: that is another screen, so it
+		// is read as no screen and the wait goes round again.
+		if !strings.Contains(adb("shell", "uiautomator", "dump", "/sdcard/live-ui.xml"), "dumped to") {
+			return nil
+		}
 		xml := adb("exec-out", "cat", "/sdcard/live-ui.xml")
 		var nodes []node
 		for _, part := range strings.Split(xml, "<node ")[1:] {

@@ -39,15 +39,32 @@ var holdDDL string
 //go:embed wake.sql
 var wakeDDL string
 
+//go:embed setting.sql
+var settingDDL string
+
+//go:embed commentary.sql
+var commentaryDDL string
+
+//go:embed trust.sql
+var trustDDL string
+
 // presenceDDL is the whole of the service's store (presence.db, factStore):
 // what is true (presence, the cards and their requests) and what follows
 // from it (holds). It keeps the name it had when presence was all the store
 // held, because scripts/schema_rollback.py finds a build's DDL for
 // presence.db by this name, in this build and in the ones before it.
-var presenceDDL = presenceFactsDDL + "\n" + holdDDL + "\n" + wakeDDL
+var presenceDDL = presenceFactsDDL + "\n" + holdDDL + "\n" + wakeDDL + "\n" + settingDDL + "\n" + commentaryDDL
 
-// A pad is given the presence rows and the holds, never the requests.
-var chatDDL = geoDDL + "\n" + chatBaseDDL + "\n" + noticeDDL + "\n" + appletDDL + "\n" + presenceFactsDDL + "\n" + holdDDL
+// deviceTableDDL is the names of the tables in this file that are copies of
+// the device's own. They are dropped whenever the file is opened or closed:
+// what a device says is ephemeral here. The name begins with "_", as nothing
+// published does (publishedTables).
+const deviceTableDDL = `CREATE TABLE _device_table (pk INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);`
+
+// The service's tables in a device's database. A pad is given the presence
+// rows and the holds, never the requests. scripts/schema_rollback.py reads
+// this name and those in it from this file.
+var chatDDL = geoDDL + "\n" + chatBaseDDL + "\n" + noticeDDL + "\n" + appletDDL + "\n" + presenceFactsDDL + "\n" + holdDDL + "\n" + deviceTableDDL
 
 const micDDL = "CREATE TABLE mic (pk INTEGER PRIMARY KEY, value TEXT NOT NULL);"
 const wordsDDL = "CREATE TABLE words (pk INTEGER PRIMARY KEY, value TEXT NOT NULL);"
@@ -75,6 +92,14 @@ type link struct {
 	// crash of the whole service, not an error (a request that held a revoked
 	// device's session past its Close did exactly that, 2026-12-24).
 	closed bool
+	// tables is what this link's channel carries, by name, sorted.
+	tables []string
+	// twoWay is a device's database, which holds both channels (openChat). up
+	// is that database on the link of the device's own channel, and published
+	// the tables the service writes in it (claim).
+	twoWay    bool
+	up        *sqlpipe.Database
+	published []string
 }
 
 // errLinkClosed is what a closed link answers.
@@ -114,31 +139,64 @@ func openServiceDB(path, ddl string) (*sqlpipe.Database, error) {
 	return db, nil
 }
 
+// txDB is a database a transaction can be run in.
+type txDB interface {
+	Exec(sql string, args ...any) error
+	Tx(fn func(*sqlpipe.Tx) error) error
+}
+
+// inTx runs fn in a transaction of db, and leaves none open: every write of
+// the service goes through it. sqlpipe rolls back when fn fails, and its
+// v0.46.0 returns a COMMIT that fails (another connection was reading, the
+// disk was full) as it is. SQLite then keeps the transaction open, so this
+// connection reads back as kept what the caller was told failed, no later
+// transaction can begin, and the next plain write commits it. A ROLLBACK
+// that finds nothing open changes nothing, so its answer says nothing.
+func inTx(db txDB, fn func(*sqlpipe.Tx) error) error {
+	atCommit := false
+	err := db.Tx(func(tx *sqlpipe.Tx) error {
+		err := fn(tx)
+		atCommit = err == nil
+		return err
+	})
+	if err != nil && atCommit {
+		_ = db.Exec("ROLLBACK")
+	}
+	return err
+}
+
+// openLink opens a database with one channel: a source for a side that writes
+// it, a sink for one that copies it whole. A device's database, which has two,
+// is openChat's.
 func openLink(path, ddl string, source bool) (*link, error) {
 	db, err := openServiceDB(path, ddl)
 	if err != nil {
 		return nil, err
 	}
-	p := &link{db: db}
+	var p *link
 	if source {
-		p.source, err = sqlpipe.NewMaster(db, sqlpipe.MasterConfig{})
-		p.watch = &chatWatch{Database: db}
-		p.db = p.watch
+		p, err = newSource(db)
 	} else {
-		// A replica takes the master's schema, every table included, so a
-		// pad whose bundle declares a new table keeps syncing (a replica
-		// that refused, or tracked a fixed list, stopped: 2026-12-14).
-		// Installed pad masters speak protocol 9. Offer it on uploads until
-		// those hosts are upgraded, including when the service starts a round.
-		p.sink, err = sqlpipe.NewReplica(db, sqlpipe.ReplicaConfig{
-			SchemaPolicy: sqlpipe.SchemaAdopt, ProtocolVersion: sqlpipe.PartialDiffProtocolVersion,
-		})
+		p = &link{db: db}
+		p.sink, err = newSink(db, "", nil)
 	}
 	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	return p, nil
+}
+
+// newSink copies the tables of filter (nil: every table) from the other side.
+// A replica takes the master's schema, every table included, so a pad whose
+// bundle declares a new table keeps syncing (a replica that refused, or
+// tracked a fixed list, stopped: 2026-12-14). Protocol 9 is what the hosts'
+// uploads have always been offered.
+func newSink(db *sqlpipe.Database, key string, filter *sqlpipe.TableFilter) (*sqlpipe.Replica, error) {
+	return sqlpipe.NewReplica(db, sqlpipe.ReplicaConfig{
+		SeqKey: key, TableFilter: filter,
+		SchemaPolicy: sqlpipe.SchemaAdopt, ProtocolVersion: sqlpipe.PartialDiffProtocolVersion,
+	})
 }
 func (p *link) close() {
 	if p == nil || p.closed {
@@ -153,6 +211,15 @@ func (p *link) close() {
 	if p.sink != nil {
 		_ = p.sink.Close()
 		p.sink = nil
+	}
+	switch {
+	case p.up != nil: // the database is the service's channel's to close
+		p.up, p.db = nil, closedDB{}
+		return
+	case p.twoWay:
+		if err := dropDeviceTables(p.watch.Database); err != nil {
+			log.Printf("a device's own rows stay in its file until it is next opened: %v", err)
+		}
 	}
 	if err := p.db.Close(); err != nil {
 		// sqlite keeps a database open while a statement on it is.
@@ -172,6 +239,23 @@ func batch(out []sqlpipe.OutMessage) []byte {
 }
 
 func unpack(data []byte) ([]sqlpipe.Message, error) {
+	parts, err := split(data)
+	if err != nil {
+		return nil, err
+	}
+	msgs := make([]sqlpipe.Message, 0, len(parts))
+	for _, part := range parts {
+		msg, err := sqlpipe.Deserialize(part)
+		if err != nil {
+			return nil, err
+		}
+		msgs = append(msgs, msg)
+	}
+	return msgs, nil
+}
+
+// split cuts a batch into its messages, each with its own length before it.
+func split(data []byte) ([][]byte, error) {
 	if len(data) == 0 {
 		return nil, nil
 	}
@@ -180,7 +264,7 @@ func unpack(data []byte) ([]sqlpipe.Message, error) {
 	}
 	count := binary.LittleEndian.Uint32(data)
 	data = data[4:]
-	var msgs []sqlpipe.Message
+	var parts [][]byte
 	for range count {
 		if len(data) < 4 {
 			return nil, errors.New("missing message size")
@@ -189,17 +273,13 @@ func unpack(data []byte) ([]sqlpipe.Message, error) {
 		if n > len(data) || n < 5 {
 			return nil, errors.New("incomplete message")
 		}
-		msg, err := sqlpipe.Deserialize(data[:n])
-		if err != nil {
-			return nil, err
-		}
-		msgs = append(msgs, msg)
+		parts = append(parts, data[:n])
 		data = data[n:]
 	}
 	if len(data) != 0 {
 		return nil, errors.New("trailing batch data")
 	}
-	return msgs, nil
+	return parts, nil
 }
 
 // carriesData is whether a reply holds changes that bring a replica level:
@@ -220,15 +300,27 @@ func carriesData(out []sqlpipe.OutMessage) bool {
 }
 
 func (p *link) exchange(in []byte) ([]byte, error) {
-	p.carried = false
-	if p.closed {
-		return nil, errLinkClosed
-	}
 	msgs, err := unpack(in)
 	if err != nil {
 		return nil, err
 	}
+	out, err := p.answer(msgs, len(in) == 0)
+	if err != nil {
+		return nil, err
+	}
+	return batch(out), nil
+}
+
+// answer handles what the other end of this link's channel says, and returns
+// what this end says back. begin has a sink start over: the other end asks to
+// be converged with.
+func (p *link) answer(msgs []sqlpipe.Message, begin bool) ([]sqlpipe.OutMessage, error) {
+	p.carried = false
+	if p.closed {
+		return nil, errLinkClosed
+	}
 	var out []sqlpipe.OutMessage
+	var err error
 	if p.source != nil {
 		// A fresh convergence round includes every change already in the DB.
 		out, err = p.source.Flush()
@@ -252,9 +344,12 @@ func (p *link) exchange(in []byte) ([]byte, error) {
 			out = append(out, reply...)
 		}
 		p.carried = carriesData(out)
-		return batch(out), nil
+		return out, nil
 	}
-	if len(in) == 0 {
+	if p.sink == nil {
+		return nil, errors.New("no tables are claimed on this channel")
+	}
+	if begin {
 		if err := p.sink.Reset(); err != nil {
 			return nil, fmt.Errorf("reset: %w", err)
 		}
@@ -272,6 +367,11 @@ func (p *link) exchange(in []byte) ([]byte, error) {
 			out = nil
 			break
 		}
+		if _, adopted := m.(sqlpipe.ErrorMsg); adopted {
+			if err := p.refuseCode(); err != nil {
+				return nil, err
+			}
+		}
 		out = append(out, r.Messages...)
 	}
 	if st := p.sink.State(); st != sqlpipe.ReplicaLive && (len(out) == 0 || st == sqlpipe.ReplicaInit || st == sqlpipe.ReplicaError) {
@@ -286,7 +386,7 @@ func (p *link) exchange(in []byte) ([]byte, error) {
 		}
 		out = append(out, hello)
 	}
-	return batch(out), nil
+	return out, nil
 }
 
 // The Go binding has no commit subscription. Observe the two write entry
@@ -326,7 +426,7 @@ func (d *chatWatch) Exec(sql string, args ...any) error {
 	return err
 }
 func (d *chatWatch) Tx(fn func(*sqlpipe.Tx) error) error {
-	err := d.Database.Tx(fn)
+	err := inTx(d.Database, fn)
 	if err == nil {
 		d.changed()
 	}
@@ -340,7 +440,7 @@ func (p *link) dashboard(fn func(*sqlpipe.Tx) error) error {
 		return errLinkClosed
 	}
 	if p.watch != nil && p.watch.background {
-		return p.watch.Database.Tx(fn)
+		return inTx(p.watch.Database, fn)
 	}
-	return p.db.Tx(fn)
+	return inTx(p.db, fn)
 }

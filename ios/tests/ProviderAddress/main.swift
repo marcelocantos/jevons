@@ -9,7 +9,7 @@ import Foundation
 
 var failures: [String] = []
 
-for url in ["wss://stt-rt.soniox.com/transcribe-websocket", "https://texttospeech.googleapis.com/v1/text:synthesize"] {
+for url in ["wss://stt-rt.soniox.com/transcribe-websocket"] {
     if !ProviderAddress.allowed(url, lab: false) { failures.append("refused \(url)") }
 }
 
@@ -59,7 +59,8 @@ for url in hostile {
 }
 // These name another host, port or scheme outright: never allowed.
 for url in ["wss://evil.example/x", "wss://stt-rt.soniox.com:8443/x", "https://stt-rt.soniox.com/x",
-            "wss://texttospeech.googleapis.com/x", "wss://stt-rt.soniox.com@evil.example/x", "http://127.0.0.1:9/x"] {
+            // Spoken replies come through the Mac: Google's key has no short-lived form.
+            "https://texttospeech.googleapis.com/v1/text:synthesize", "wss://stt-rt.soniox.com@evil.example/x", "http://127.0.0.1:9/x"] {
     if ProviderAddress.allowed(url, lab: false) { failures.append("allowed \(url)") }
 }
 // The lab's loopback, and only in the lab.

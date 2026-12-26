@@ -28,11 +28,12 @@ final class DaemonClient {
     let padToken: String?
     init(_ token: String?) { padToken = token }
     struct Failure: Error { let status: Int }
-    enum Pipe: String { case device, chat, mic, words }
+    /// sync: the pad's database, both ways; mic and words: one listen's.
+    enum Pipe: String { case sync, mic, words }
 
     private func exchange(_ path: String, query: [URLQueryItem] = [], data: Data? = nil,
                           replica: String? = nil, anyStatus: Bool = false,
-                          timeout: TimeInterval = 15, wait: String? = nil) async throws -> (Data, HTTPURLResponse) {
+                          timeout: TimeInterval = 15, wait: String? = nil, tables: String? = nil) async throws -> (Data, HTTPURLResponse) {
         var url = Self.origin.appendingPathComponent(path)
         if !query.isEmpty { url.append(queryItems: query) }
         var request = URLRequest(url: url, timeoutInterval: timeout)
@@ -42,6 +43,7 @@ final class DaemonClient {
         if let padToken { request.setValue(padToken, forHTTPHeaderField: PadToken.header) }
         if let replica { request.setValue(replica, forHTTPHeaderField: "X-Jevons-Replica") }
         if let wait { request.setValue(wait, forHTTPHeaderField: "X-Jevons-Wait") }
+        if let tables { request.setValue(tables, forHTTPHeaderField: Self.tablesHeader) }
         if let data {
             request.httpMethod = "POST"
             request.httpBody = data
@@ -143,28 +145,42 @@ final class DaemonClient {
         return status
     }
 
-    func pair(_ body: Any, path: String = "v1/pad/pair") async throws -> Any {
-        let (data, _) = try await exchange(path, data: JSONSerialization.data(withJSONObject: body))
-        return try JSONSerialization.jsonObject(with: data)
+    /// Trades a pairing code (none: this device's place on the tailnet) for the pad's token. The
+    /// reply is read into an Outcome here and goes no further whole.
+    func pair(_ code: String, pad: String, name: String) async -> Pairing.Outcome {
+        guard let body = Pairing.body(code: code, pad: pad, name: name),
+              let (data, response) = try? await exchange(code.isEmpty ? Pairing.tailnetPath : Pairing.codePath, data: body,
+                                                         anyStatus: true, timeout: Pairing.timeout) else { return .unreachable }
+        return Pairing.Outcome(status: response.statusCode, reply: data, code: code, redact: HostLog.redact)
     }
 
     var background = false
 
-    func pipe(_ kind: Pipe, _ body: Data, session: String) async throws -> (data: Data, more: Bool) {
-        let wait = kind == .chat && body.isEmpty ? (background ? "background" : "active") : nil
+    /// Names the tables its sender writes: the pad's own, or the service's.
+    private static let tablesHeader = "X-Jevons-Tables"
+
+    /// held: the answer may wait until there is news. tables: the pad's own, when this is about them.
+    func pipe(_ kind: Pipe, _ body: Data, session: String, held: Bool, tables: String?) async throws -> PadReplica.Answer {
+        let wait = held ? (background ? "background" : "active") : nil
         let (data, response) = try await exchange("v1/pipe/" + kind.rawValue, data: body, replica: session,
-                                                  timeout: wait == nil ? 15 : 110, wait: wait)
+                                                  timeout: wait == nil ? 15 : 110, wait: wait, tables: tables)
         // Bound polling against a service rolled back to before held reads.
         if wait != nil && response.value(forHTTPHeaderField: "X-Jevons-Wait") == nil && data.count == 4 {
             try await Task.sleep(for: .seconds(5))
         }
         guard data.count >= MemoryLayout<UInt32>.size else { throw URLError(.cannotParseResponse) }
-        return (data, response.value(forHTTPHeaderField: "X-Jevons-Pipe-More") == "1")
+        return (data, response.value(forHTTPHeaderField: "X-Jevons-Pipe-More") == "1",
+                response.value(forHTTPHeaderField: Self.tablesHeader))
     }
 
     /// `session` is read for each request: a converge can start a new one.
     func pull(_ replica: PadReplica, kind: Pipe, session: @autoclosure () -> String) async throws -> Bool {
-        try await replica.pull { try await self.pipe(kind, $0, session: session()) }
+        try await replica.pull { body, held in
+            guard kind == .sync else { return try await self.pipe(kind, body, session: session(), held: false, tables: nil) }
+            let sent = SqlpipeWire.sentAs(.replica, body)
+            let answer = try await self.pipe(kind, sent, session: session(), held: held, tables: nil)
+            return (try SqlpipeWire.sentBy(.master, answer.data), answer.more, answer.tables)
+        }
     }
 }
 

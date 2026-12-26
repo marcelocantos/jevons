@@ -8,6 +8,10 @@ backend, and this one's, take turns, always in place over the same app data:
 
     service-first   old app, new service; new app, new service; new app, old service; old app, old service
     app-first       new app, old service; new app, new service
+    together        both new; both old; both new again
+
+The last is for a change after which an old one and a new one cannot talk at all, as when the pad's
+two databases became one (docs/sqlpipe-model.md, "Moving from two databases"): name it with --order.
 
 Before every change the owner has a message landed, one written while the device cannot reach the
 service, and a draft in the box. After it, all three are where they were, the waiting message has
@@ -24,26 +28,32 @@ import shutil
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 import android_composer_journey as android
+import android_early_tap as tap
 import android_resume_journey as base
 import ios_composer_journey as ios
 
-ORDERS = {"service-first": ("service new", "app new", "service old", "app old"), "app-first": ("app new", "service new")}
+ORDERS = {"service-first": ("service new", "app new", "service old", "app old"), "app-first": ("app new", "service new"),
+          "together": ("both new", "both old", "both new")}
 
 
 TAGS = {1: "hello", 3: "changeset", 8: "ack", 9: "error", 10: "bucket hashes", 11: "need buckets", 12: "row hashes", 13: "diff"}
 
 
-def spoken(batch):
-    """The sqlpipe messages in a request or a reply, by name and size."""
-    out, at = [], 4
-    while at + 5 <= len(batch):
+def messages_of(path, batch):
+    """The sqlpipe messages in a request or a reply. At the one sync address each names its sender first."""
+    at, sender = 4, 1 if path.startswith("/v1/pipe/sync") else 0
+    while at + 5 + sender <= len(batch):
         size = 4 + int.from_bytes(batch[at:at + 4], "little")
-        out.append(f"{TAGS.get(batch[at + 4], batch[at + 4])} {size}")
+        yield batch[at + 4 + sender:at + size]
         at += size
-    return ", ".join(out)
+
+
+def spoken(path, batch):
+    return ", ".join(f"{TAGS.get(m[0], m[0])} {len(m)}" for m in messages_of(path, batch))
 
 
 class Handler(android.Handler):
@@ -54,7 +64,7 @@ class Handler(android.Handler):
         return self.sent
 
     def answer(self, status, body, headers=()):
-        path = self.path.partition("?")[0]
+        path = self.about()
         if path.startswith("/v1/pipe/"):
             self.server.said.append((round(time.monotonic(), 1), path, status, self.sent, body))
         self.server.seen.append((round(time.monotonic(), 1), path, len(body), status))
@@ -71,9 +81,6 @@ class Upgrade:
     """What both platforms do, over the composer journey's way of driving each."""
 
     topic = "Lunch"
-    # The sync whose refusal shows the app has met the outage. A journey that writes no message
-    # in the outage has no chat sync to wait for, and names the device's instead.
-    gone = "/v1/pipe/chat"
 
     def replace_service(self, version):
         """The other version's lab in this one's place, with the pairing it had.
@@ -86,10 +93,12 @@ class Upgrade:
         with urllib.request.urlopen(f"http://127.0.0.1:{self.proxy.upstream}/v1/pad/bundle", timeout=10) as reply:
             made = json.load(reply)
         held, self.proxy.offline, before = self.proxy.offline, ("/v1/",), len(self.proxy.seen)
-        self.until("the app finds the service gone", lambda: any(
-            path.startswith(self.gone) and status == 503 for _, path, _, status in self.proxy.seen[before:]))
-        self.lab.terminate()
+        self.lab.terminate()  # (which ends the read the old one held for the app, up to 110 seconds)
         self.lab.wait()
+        self.until("the app finds the service gone", lambda: any(
+            # (Android asks for the service's rows again, iOS whether the service is there. The pad's
+            # own rows were turned away before this, so a refusal of those says nothing.)
+            not path.startswith(android.OWN_ROWS) and status == 503 for _, path, _, status in self.proxy.seen[before:]))
         home = self.folder / "lab"
         shutil.rmtree(home, ignore_errors=True)
         home.mkdir(mode=0o700)
@@ -108,7 +117,7 @@ class Upgrade:
 
     def move_on(self):
         """Past the changes a master keeps to replay (64) as well: they carry on from other rows."""
-        seen = int(self.chat("SELECT value FROM _sqlpipe_meta WHERE key = 'seq'")[0][0])
+        seen = self.last_taken()
         for n in range(seen + 100):
             self.control(f"ask walk Sunday walk | Where shall we start, {n}?")
             deadline = time.monotonic() + 5
@@ -119,34 +128,47 @@ class Upgrade:
                 return
         raise AssertionError(f"the lab's history is at {said}, the app's at {seen}")
 
+    def last_taken(self):
+        """The last change of the service's that any of the app's databases took in."""
+        rows = self.chat("SELECT value FROM _sqlpipe_meta WHERE key = 'seq'") if self.old_replica() else []
+        rows += self.device("SELECT value FROM _sqlpipe_meta WHERE key = 'down_seq'")
+        return max(int(value) for (value,) in rows)
+
+    def chat(self, sql, *args):
+        """The service's rows as the app has them: the database they had to themselves, while there is one."""
+        old = self.old_replica()
+        return tap.read_rows(old, sql, args) if old else super().chat(sql, *args)
+
     def pull(self):
         """What a sync takes from the lab: the sequence of the last change in it, or 0."""
-        request = urllib.request.Request(f"http://127.0.0.1:{self.proxy.upstream}/v1/pipe/chat", b"",
-                                         {"X-Jevons-Pad-Token": self.proxy.token, "X-Jevons-Replica": "journey"}, method="POST")
-        with urllib.request.urlopen(request, timeout=10) as reply:
-            got = reply.read()
-        at, last = 4, 0
-        while at + 13 <= len(got):
-            if got[at + 4] == 3:
-                last = int.from_bytes(got[at + 5:at + 13], "little")
-            at += 4 + int.from_bytes(got[at:at + 4], "little")
-        return last
+        def ask(path):
+            request = urllib.request.Request(f"http://127.0.0.1:{self.proxy.upstream}{path}", b"",
+                                             {"X-Jevons-Pad-Token": self.proxy.token, "X-Jevons-Replica": "journey"}, method="POST")
+            with urllib.request.urlopen(request, timeout=10) as reply:
+                return [int.from_bytes(m[1:9], "little") for m in messages_of(path, reply.read()) if m[0] == 3]
+        try:
+            said = ask("/v1/pipe/sync")
+        except urllib.error.HTTPError as none:
+            if none.code != 404:
+                raise
+            said = ask("/v1/pipe/chat")  # (a lab from before the one address)
+        return max(said, default=0)
 
     def change(self, step, n):
         what, version = step.split()
         marks = [("start", time.monotonic())]
         mark = lambda name: marks.append((name, time.monotonic()))
         waiting, draft = f"Waiting {n}", f"Half a thought {n}"
-        self.proxy.offline = ("/v1/pipe/device",)
+        self.proxy.offline = android.OWN_ROWS
         self.type(waiting)
         self.send()
         self.until("the message is written", lambda: self.messages(waiting))
         self.type(draft)
         mark("write")
         held = self.device("SELECT id, text FROM owner_message ORDER BY pk")
-        if what == "service":
+        if what != "app":
             self.replace_service(version)
-        else:
+        if what != "service":
             self.replace_app(self.apps[version])
         mark("replace")
         self.ready()
@@ -161,10 +183,10 @@ class Upgrade:
         self.send()
         self.until("the draft, sent after the change, lands", lambda: self.messages(draft) and self.landed(draft))
         self.box_is("")
-        page = json.loads(self.chat("SELECT value FROM conversation")[0][0])
-        said = [m["text"] for m in page["messages"] if m["from"] == "owner"]
+        said = lambda: [text for (text,) in self.chat("SELECT text FROM message WHERE sender = 'owner'")]
         for text in (waiting, draft):
-            assert said.count(text) == 1, f"{text!r} is in the conversation {said.count(text)} times"
+            self.until(f"{text!r} is in the conversation", lambda: text in said())
+            assert said().count(text) == 1, f"{text!r} is in the conversation {said().count(text)} times"
         faults = [line for (line,) in self.device("SELECT line FROM pad_log WHERE line LIKE '%chat replica%'")]
         assert not faults, f"the app could not take what the service sent: {faults[:2]}"
         mark("send again")
@@ -174,13 +196,14 @@ class Upgrade:
     def diagnose(self):
         for what, ask in (("chat sequence", lambda: self.chat("SELECT key, value FROM _sqlpipe_meta")),
                           ("landings", lambda: self.chat("SELECT owner_message, t3_message_id, problem FROM landing")),
-                          ("messages", lambda: self.device("SELECT id, text FROM owner_message"))):
+                          ("messages", lambda: self.device("SELECT id, text FROM owner_message")),
+                          ("conversation", lambda: self.chat("SELECT sender, text FROM message ORDER BY position")[-6:])):
             try:
                 print(what, ask(), flush=True)
             except Exception as unread:
                 print(what, "unread:", unread, flush=True)
         for at, path, status, sent, got in self.proxy.said[-24:] if self.proxy else ():
-            print(f"{at} {path} {status}: [{spoken(sent)}] -> [{spoken(got)}]", flush=True)
+            print(f"{at} {path} {status}: [{spoken(path, sent)}] -> [{spoken(path, got)}]", flush=True)
         if self.args.keep:  # (what both sides held and said, to be replayed)
             shutil.copytree(self.folder, self.args.keep, dirs_exist_ok=True)
             Path(self.args.keep, "said.json").write_text(json.dumps(
@@ -204,6 +227,10 @@ class Upgrade:
 
 
 class Android(Upgrade, android.Journey):
+    def old_replica(self):
+        path = tap.pull_db(base, "files/jevons-replica/chat.db", self.folder / "old")
+        return path if path.exists() else None
+
     def replace_app(self, apk):
         base.adb("install", "-r", "-d", str(apk), timeout=180)
         base.shell("am", "start", "-n", base.ACTIVITY)
@@ -234,6 +261,10 @@ class Android(Upgrade, android.Journey):
 
 
 class Ios(Upgrade, ios.Journey):
+    def old_replica(self):
+        path = self.copy("jevons-chat.db")
+        return path if path.exists() else None
+
     def replace_app(self, app):
         self.simctl("terminate", self.udid, ios.APP, check=False)
         self.simctl("install", self.udid, str(app))
@@ -279,7 +310,7 @@ def main():
     journey.orders = args.order or list(ORDERS)
     try:
         journey.run()
-    except (AssertionError, SystemExit):
+    except (Exception, SystemExit):
         journey.diagnose()
         raise
     finally:

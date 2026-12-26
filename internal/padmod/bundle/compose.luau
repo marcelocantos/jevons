@@ -14,6 +14,7 @@
 -- after a start, a reload, a new pairing or an interruption.
 
 local clock = require("clock")
+local exchange = require("exchange")
 local facts = require("facts")
 
 local M = {}
@@ -84,6 +85,7 @@ function M.draft(thread: string): any?
 	end
 	return {
 		rev = tonumber(r.rev) or 0,
+		updated_at = tonumber(r.updated_at),
 		sent = sent,
 		text = text_of(r.text),
 		voice = tonumber(r.voice) == 1,
@@ -100,16 +102,24 @@ end
 -- the one there. Whether that revision is now the row's.
 function M.keep(thread: string, rev: number, record: any, source: string?): boolean
 	local ed: any = if type(record.editing) == "table" then record.editing else {}
-	local ok, n = facts.exec([[INSERT INTO thread_draft (thread_id, rev, text, voice, heard, attachments, edit_ref, edit_was, edit_stash, edit_note, edit_attachments, updated_at, adopted, began_over, began_run)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, -1), ?)
+	-- (joins: the pictures on their way that this revision takes, by their
+	-- rows' ids. The one statement puts the picture in the draft and says its
+	-- row is spent, so a cut between the two is not possible.)
+	local joined = ""
+	for _, id in (if type(record.joins) == "table" then record.joins else {}) do
+		joined ..= tostring(id) .. "\n"
+	end
+	local ok, n = facts.exec([[INSERT INTO thread_draft (thread_id, rev, text, voice, heard, attachments, edit_ref, edit_was, edit_stash, edit_note, edit_attachments, updated_at, adopted, began_over, began_run, joined)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, -1), ?, ?)
 		ON CONFLICT(thread_id) DO UPDATE SET rev = excluded.rev, text = excluded.text, voice = excluded.voice, heard = excluded.heard,
 			attachments = excluded.attachments, edit_ref = excluded.edit_ref, edit_was = excluded.edit_was, edit_stash = excluded.edit_stash,
 			edit_note = excluded.edit_note, edit_attachments = excluded.edit_attachments, updated_at = excluded.updated_at,
-			adopted = thread_draft.adopted || excluded.adopted, began_over = excluded.began_over, began_run = excluded.began_run
+			adopted = thread_draft.adopted || excluded.adopted, began_over = excluded.began_over, began_run = excluded.began_run,
+			joined = thread_draft.joined || excluded.joined
 		WHERE excluded.rev > thread_draft.rev]],
 		{ thread, rev, text_of(record.text), if record.voice then 1 else 0, text_of(record.heard), lines_of(record.attachments),
 			text_of(ed.ref), text_of(ed.was), text_of(ed.stash), text_of(ed.note), lines_of(ed.attachments), clock.wall_ms(),
-			if source then source .. "\n" else "", tonumber(record.began_over) or -1, text_of(record.began_run) })
+			if source then source .. "\n" else "", tonumber(record.began_over) or -1, text_of(record.began_run), joined })
 	if ok and (tonumber(n) or 0) > 0 then
 		return true
 	end
@@ -619,6 +629,324 @@ function M.adopt(thread: string, saved: any, pref: any): (boolean, boolean)
 	local ok, n = facts.exec([[UPDATE draft SET text = '', voice = 0, heard = '', attachments = '', edit_key = '', edit_ref = '', edit_was = '', edit_stash = '',
 		edit_note = '', edit_attachments = '', rev = rev + 1 WHERE pk = 1 AND rev = ?]], { r.rev })
 	return ok and n == 1, true
+end
+
+-- Pictures on their way to the service (the attaching table). A picture is
+-- part of what the owner is writing from the moment it is accepted: its row
+-- says so, for its own conversation, and names the device's request row that
+-- holds its bytes. Both are written before the pick is answered, so nothing
+-- accepted exists only in this app's memory: an update, a restart, a dead link
+-- or another conversation on the screen loses none of it. A picture that
+-- cannot be kept that way now is refused, and the owner is told, before it is
+-- accepted (M.attach). What became of it is read from the service's answer
+-- (ack), and what is shown is read from these rows (chat.luau, take_up).
+--
+-- The bytes are not yet a fact keyed by what they are (sqlpipe's large
+-- values, its 🎯T164): they go as a request, and no more of them at once than
+-- one sync carries.
+local UPLOAD = "/v1/thread/attachment"
+-- The most base64 on its way at once: one sync carries it all (the service
+-- takes 20 MiB, and one picture is at most 13.4).
+local ROOM = 14 * 1024 * 1024
+-- A copy of a picture's bytes for as long as this app runs, only to ask
+-- again with when the service refused it. Never the only copy of a picture
+-- that is on its way: that is its request row.
+local bytes: { [string]: string } = {}
+
+local function ids_of(text: any): { [string]: boolean }
+	local out: { [string]: boolean } = {}
+	for id in string.gmatch(text_of(text), "[^\n]+") do
+		out[id] = true
+	end
+	return out
+end
+
+-- The picture rows, each with whether its conversation's draft has taken it
+-- (joined, M.keep). nil when they cannot be read now, which is never "none".
+local function rows_attaching(): { any }?
+	if facts.unsupported() then
+		return {}
+	end
+	local rows = facts.query("SELECT id, thread_id, request, size, handle, problem, gone, at FROM attaching ORDER BY pk", {})
+	if not rows then
+		return nil
+	end
+	if #rows == 0 then
+		return rows
+	end
+	local drafts = facts.query("SELECT thread_id, joined FROM thread_draft WHERE joined <> ''", {})
+	if not drafts then
+		return nil
+	end
+	local taken: { [string]: { [string]: boolean } } = {}
+	for _, d in drafts do
+		taken[d.thread_id] = ids_of(d.joined)
+	end
+	for _, r in rows do
+		local of = taken[r.thread_id]
+		r.joined = of ~= nil and of[r.id] == true
+	end
+	return rows
+end
+
+local writing: { [string]: { thread: string, size: number, fresh: boolean } } = {}
+local retrying: { [string]: boolean } = {}
+
+-- Whether a request is one whose answer a picture still waits for.
+function M.awaits(request: string): boolean
+	if writing[request] then return true end
+	local rows = facts.query("SELECT 1 AS there FROM attaching WHERE request = ? AND handle = '' AND problem = ''", { request })
+	-- (Unreadable is not "no": its answer would be thrown away.)
+	return rows == nil and not facts.unsupported() or rows ~= nil and rows[1] ~= nil
+end
+
+exchange.awaits = M.awaits
+
+-- Requests still on the local writer have no attaching row, but already
+-- take room and must hold a send in their conversation.
+function M.writing(thread: string?, fresh: boolean?): number
+	local count = 0
+	for _, item in writing do
+		if (thread == nil or item.thread == thread) and (not fresh or item.fresh) then count += 1 end
+	end
+	return count
+end
+
+-- Writes the request that carries a picture's bytes: its name, or nil and
+-- why not ("room": more is on its way than one sync carries; "storage").
+local function carry(thread: string, data: string, rows: { any }, fresh: boolean, done: (string?, string?) -> ())
+	local used = 0
+	for _, r in rows do
+		if r.request ~= "" and r.handle == "" and r.problem == "" then
+			used += tonumber(r.size) or 0
+		end
+	end
+	for _, item in writing do used += item.size end
+	if used > 0 and used + #data > ROOM then
+		done(nil, "room")
+		return
+	end
+	local request = host.request_id()
+	writing[request] = { thread = thread, size = #data, fresh = fresh }
+	exchange.keep(request, "POST", UPLOAD, { data = data, thread = thread }, function(kept)
+		writing[request] = nil
+		if kept then done(request, nil) else done(nil, "storage") end
+	end)
+end
+
+-- An error can come back after the statement committed. Keep its request
+-- unless the row can be read and does not name it.
+local function attachment_outcome(id: string, request: string, ok: boolean, n: any): boolean
+	if ok then
+		if (tonumber(n) or 0) > 0 then return true end
+		exchange.drop(request)
+		return false
+	end
+	local rows = facts.query("SELECT request FROM attaching WHERE id = ?", { id })
+	if rows and rows[1] and rows[1].request == request then
+		return true
+	end
+	if rows then
+		exchange.drop(request)
+	end
+	return false
+end
+
+-- Puts a picture on a conversation's message: its name, or nil and why it was
+-- not accepted ("room", "storage"). Accepted means kept: its bytes are in
+-- their request row and its row names that request. A request written whose
+-- row then could not be is taken back; one left behind by a cut is answered
+-- to nobody, and the service lets a picture no message names expire.
+function M.attach(thread: string, data: string, done: (string?, string?) -> ())
+	local rows = rows_attaching()
+	if not rows then
+		done(nil, "storage")
+		return
+	end
+	local id = host.request_id()
+	carry(thread, data, rows, true, function(request, why)
+		if not request then done(nil, why) return end
+		local ok, n = facts.exec("INSERT INTO attaching (id, thread_id, request, size, at) VALUES (?, ?, ?, ?, ?)", { id, thread, request, #data, clock.wall_ms() })
+		if not attachment_outcome(id, request, ok, n) then done(nil, "storage") return end
+		bytes[id] = data
+		done(id, nil)
+	end)
+end
+
+-- The picture's row goes: its draft has taken it (joined), or it is let go.
+-- False while the row is still there; whoever reads the rows asks again.
+function M.attached(id: string): boolean
+	local ok = facts.exec("DELETE FROM attaching WHERE id = ?", { id })
+	if ok then
+		bytes[id] = nil
+	end
+	return ok
+end
+
+-- The owner removed a ready picture. Keep that fact until the draft and
+-- the replica both stop showing it, which can happen after a restart.
+function M.removed(thread: string, request: string, handle: string): boolean
+	local ok, n = facts.exec([[INSERT INTO attaching (id, thread_id, request, size, handle, gone, at)
+		VALUES (?, ?, ?, 0, ?, 1, ?)]], { request, thread, request, handle, clock.wall_ms() })
+	if ok then return (tonumber(n) or 0) > 0 end
+	local rows = facts.query("SELECT id FROM attaching WHERE id = ?", { request })
+	return rows ~= nil and rows[1] ~= nil
+end
+
+-- A reattachment can spend a removal just as a draft spends an upload.
+-- Join those IDs in the draft write before deleting their rows, so an app
+-- killed after keeping the draft cannot apply the old removal on restart.
+function M.removals_put_back(thread: string, pictures: { [string]: any }): { string }?
+	local rows = facts.query("SELECT id, handle, at FROM attaching WHERE thread_id = ? AND size = 0 AND gone = 1", { thread })
+	if not rows then return nil end
+	local ids: { string } = {}
+	for _, row in rows do
+		local at = pictures[row.handle]
+		if at == true or (type(at) == "number" and row.at < at) then
+			table.insert(ids, row.id)
+		end
+	end
+	return ids
+end
+
+-- The owner takes a picture off the message before its draft has it. One the
+-- service refused goes at once. One that has gone out is marked, and let go
+-- when its answer is here, so that the service lets go of it too. False when
+-- that could not be written: it is still on the message.
+function M.unattach(id: string): boolean
+	if not facts.exec("UPDATE attaching SET gone = 1 WHERE id = ?", { id }) then
+		return false
+	end
+	bytes[id] = nil
+	-- (Not removed now: its row says gone, and goes at the next read.)
+	facts.exec("DELETE FROM attaching WHERE id = ? AND problem <> ''", { id })
+	return true
+end
+
+-- Whether this run of the app still has a picture's bytes to ask again with.
+function M.held(id: string): boolean
+	return bytes[id] ~= nil
+end
+
+-- Asks again for a picture the service did not take. False and why: "lost"
+-- (its bytes went with an earlier run of the app), "room", "storage".
+function M.reattach(id: string, done: (boolean, string?) -> ())
+	if retrying[id] then return end
+	local data = bytes[id]
+	if not data then
+		done(false, "lost")
+		return
+	end
+	local rows = rows_attaching()
+	if not rows then
+		done(false, "storage")
+		return
+	end
+	local row: any = nil
+	for _, r in rows do
+		if r.id == id and r.problem ~= "" and tonumber(r.gone) ~= 1 then
+			row = r
+		end
+	end
+	if not row then
+		done(true, nil)
+		return
+	end
+	retrying[id] = true
+	carry(row.thread_id, data, rows, false, function(request, why)
+		retrying[id] = nil
+		if not request then done(false, why) return end
+		local ok, n = facts.exec("UPDATE attaching SET request = ?, problem = '' WHERE id = ? AND problem <> '' AND gone = 0", { request, id })
+		if not attachment_outcome(id, request, ok, n) then done(false, "storage") return end
+		done(true, nil)
+	end)
+end
+
+-- The pictures on their way, oldest first, each as the service's answers leave
+-- it: {id, thread_id, handle, problem, gone, joined, lost}, or nil when the
+-- rows cannot be read now (what was known of them stands). why puts a refusal
+-- in the owner's words. An answer is a row's only once the row has it written.
+-- lost: no request carries it and nothing answered it (a row an interrupted
+-- bundle left).
+function M.attaching(why: (status: number, result: any) -> string): { any }?
+	local rows = rows_attaching()
+	if not rows or #rows == 0 then
+		return rows
+	end
+	local ok, acks = pcall(host.chat_query, "SELECT id, status, result FROM ack ORDER BY pk", {})
+	local answers: { [string]: any } = {}
+	for _, a in (if ok and type(acks) == "table" then acks else {}) do
+		answers[a.id] = a
+	end
+	local live: { [string]: boolean } = {}
+	for _, r in rows do
+		live[r.thread_id] = live[r.thread_id] or r.joined
+		local a = answers[r.request]
+		r.removed = tonumber(r.size) == 0 and tonumber(r.gone) == 1
+		if a and r.handle == "" and r.problem == "" then
+			local result = require("json").decode(a.result)
+			local status = tonumber(a.status) or 500
+			local handle, problem = "", ""
+			if status < 300 and type(result) == "table" and type(result.handle) == "string" then
+				handle = result.handle
+			else
+				problem = why(status, result)
+			end
+			-- (The answer is this row's before the request that brought it goes.
+			-- Not written: the answer stays where it is, and is read again.)
+			if facts.exec("UPDATE attaching SET handle = ?, problem = ? WHERE id = ?", { handle, problem, r.id }) then
+				r.handle, r.problem = handle, problem
+				exchange.drop(r.request)
+			end
+		end
+		r.gone = tonumber(r.gone) == 1
+		r.lost = r.request == "" and r.handle == "" and r.problem == ""
+	end
+	return rows
+end
+
+-- A conversation's pending picture IDs and its removed handles. Nil when
+-- the rows cannot be read now. Reads only.
+function M.on_way(thread: string): ({ string }?, { string }?)
+	local rows = rows_attaching()
+	if not rows then
+		return nil
+	end
+	local out: { string } = {}
+	local removed: { string } = {}
+	for _, r in rows do
+		if r.thread_id == thread and not r.joined then
+			if tonumber(r.gone) ~= 1 then
+				table.insert(out, r.id)
+			elseif tonumber(r.size) == 0 then
+				table.insert(removed, r.handle)
+			end
+		end
+	end
+	return out, removed
+end
+
+-- A draft's list of the pictures it took holds only ones whose rows are
+-- still there: once they have all gone, so does the list.
+function M.tidy_joined()
+	local drafts = facts.query("SELECT thread_id, joined FROM thread_draft WHERE joined <> ''", {})
+	local rows = if drafts and #drafts > 0 then facts.query("SELECT id FROM attaching", {}) else nil
+	if not drafts or not rows then
+		return
+	end
+	local there: { [string]: boolean } = {}
+	for _, r in rows do
+		there[r.id] = true
+	end
+	for _, d in drafts do
+		local any = false
+		for id in ids_of(d.joined) do
+			any = any or there[id] == true
+		end
+		if not any then
+			facts.exec("UPDATE thread_draft SET joined = '' WHERE thread_id = ? AND joined = ?", { d.thread_id, d.joined })
+		end
+	end
 end
 
 return M

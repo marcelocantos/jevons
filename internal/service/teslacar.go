@@ -24,6 +24,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -83,6 +84,18 @@ var (
 	teslaProblemAfter = 45 * time.Second
 )
 
+// waitCarBackoff waits out one backoff, or returns false when ctx has ended.
+func waitCarBackoff(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 // carKinds are the value kinds that reach the pads. "location" is not one:
 // coordinates never leave the Mac.
 var carKinds = map[string]bool{"string": true, "int": true, "float": true, "bool": true, "enum": true, "invalid": true}
@@ -111,6 +124,8 @@ type carVehicle struct {
 	Name      string `json:"name"`
 	Streaming bool   `json:"streaming"`
 	SeenAt    int64  `json:"seen_at"`
+	// vinDigest matches tesla-auth's account of the car; no pad gets it.
+	vinDigest string
 }
 
 type carFact struct {
@@ -282,7 +297,8 @@ func readCarFacts(db *sqlpipe.Database, key carKey) (carFacts, error) {
 	}
 	for _, r := range veh.Rows {
 		vin := text(r[0])
-		f.Vehicles = append(f.Vehicles, carVehicle{ID: ids[vin], Name: names[vin], Streaming: integer(r[1]) != 0, SeenAt: integer(r[2])})
+		sum := sha256.Sum256([]byte(vin))
+		f.Vehicles = append(f.Vehicles, carVehicle{ID: ids[vin], Name: names[vin], Streaming: integer(r[1]) != 0, SeenAt: integer(r[2]), vinDigest: hex.EncodeToString(sum[:])})
 	}
 	sort.Slice(f.Facts, func(i, j int) bool {
 		if f.Facts[i].Car != f.Facts[j].Car {
@@ -372,6 +388,9 @@ type carPipe struct {
 	// follower names this process to the feed, which serves one follower
 	// at a time and refuses a second visibly (issuepipe docs/tesla.md).
 	follower string
+	// history writes down what the feed brings; nil keeps none.
+	history     *carHistory
+	waitBackoff func(context.Context, time.Duration) bool // set by a test before following
 }
 
 func (p carPipe) exchange(ctx context.Context, out []sqlpipe.Message) ([]sqlpipe.Message, error) {
@@ -439,6 +458,10 @@ func followCar(ctx context.Context, db *sqlpipe.Database, key carKey, pipe carPi
 		publish(f)
 	}
 	backoff := teslaBackoffMin
+	wait := pipe.waitBackoff
+	if wait == nil {
+		wait = waitCarBackoff
+	}
 	// failingSince is when the current run of failures began; zero while
 	// rounds succeed.
 	var failingSince time.Time
@@ -455,10 +478,8 @@ func followCar(ctx context.Context, db *sqlpipe.Database, key carKey, pipe carPi
 			next.problem, next.since = "Car feed unavailable.", failingSince.UnixMilli()
 			publish(next)
 		}
-		select {
-		case <-ctx.Done():
+		if !wait(ctx, backoff) {
 			return false
-		case <-time.After(backoff):
 		}
 		backoff = min(backoff*2, teslaBackoffMax)
 		return true
@@ -486,6 +507,7 @@ func followCar(ctx context.Context, db *sqlpipe.Database, key carKey, pipe carPi
 			}
 			out = []sqlpipe.Message{hello.Msg}
 			begin, reset = false, false
+			pipe.history.restart()
 		}
 		in, err := pipe.exchange(ctx, out)
 		if ctx.Err() != nil {
@@ -519,6 +541,7 @@ func followCar(ctx context.Context, db *sqlpipe.Database, key carKey, pipe carPi
 			continue
 		}
 		if rep.State() == sqlpipe.ReplicaLive {
+			pipe.history.take(db, res.Changes)
 			// A replica that is live but cannot be read as car facts (a
 			// schema this build does not know, too many rows) is a failed
 			// round like any other: it waits the backoff, and the pads are
@@ -589,6 +612,7 @@ func (s *Server) UseTeslaCar(ctx context.Context) {
 		}
 		s.clearCarNotices()
 	}
+	s.clearRetiredCarNotices()
 	db, err := openServiceDB(filepath.Join(s.registry.Root, "car-replica.db"), "")
 	if err != nil {
 		feedOff("its replica cannot be opened", err)
@@ -606,27 +630,99 @@ func (s *Server) UseTeslaCar(ctx context.Context) {
 		token:    token,
 		follower: hex.EncodeToString(self[:]),
 	}
+	// Without its history the feed still runs, and the owner is told.
+	pipe.history, err = openCarHistory(filepath.Join(s.registry.Root, "car-history.db"), key)
+	if err != nil {
+		log.Printf("car history: not recording: %v", err)
+		s.carHistoryNotice(err)
+	} else {
+		pipe.history.health = s.carHistoryNotice
+		s.carHistoryNotice(nil)
+	}
 	s.carFollowers.Add(1)
 	go func() {
 		defer s.carFollowers.Done()
 		defer db.Close()
+		defer pipe.history.close()
+		if pipe.history != nil {
+			stop := s.planCarsFrom(ctx, pipe.history, teslaReconciler())
+			defer stop() // before the history closes
+		}
 		followCar(ctx, db, key, pipe, s.shareCar)
 	}()
+}
+
+// planCarsFrom runs the planner and the signal guard on the history until
+// the returned stop: at each change the follower writes, and every minute.
+// It also keeps the cars' telemetry config (carconfig.go) with reconcile,
+// which may be nil.
+func (s *Server) planCarsFrom(ctx context.Context, h *carHistory, reconcile func(context.Context) ([]carConfigReport, error)) (stop func()) {
+	s.plan.mu.Lock()
+	s.plan.history = h
+	s.plan.mu.Unlock()
+	// Until the feed has been read once, the record may be hours old: a card
+	// decided on it could be wrong. A feed that is down does not hold the
+	// planner for ever.
+	var read atomic.Bool
+	h.wrote = func(caughtUp bool) {
+		read.Store(true)
+		if caughtUp {
+			s.relearnCars()
+		}
+		s.planCards(time.Now())
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(time.Minute)
+		defer tick.Stop()
+		started := time.Now()
+		var guarded time.Time
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+			if !read.Load() && time.Since(started) < 5*time.Minute {
+				continue
+			}
+			now := time.Now()
+			s.planCards(now)
+			s.keepCarConfig(ctx, h, now, reconcile)
+			if now.Sub(guarded) >= time.Hour {
+				guarded = now
+				s.guardCarSignals(h, now)
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 // clearCarNotices clears every notice the car source holds, whatever its
 // key.
 func (s *Server) clearCarNotices() {
-	const prefix = "notice:car/"
-	f := s.topics
-	f.mu.Lock()
+	s.clearCarKeys(func(string) bool { return true })
+}
+
+// clearRetiredCarNotices clears what an earlier build raised and this one
+// never clears: "has finished charging", a happy state that asked nothing of
+// the owner and could not be put away (the owner, 2026-12-25).
+func (s *Server) clearRetiredCarNotices() {
+	s.clearCarKeys(func(key string) bool { return strings.HasSuffix(key, "/charging") })
+}
+
+func (s *Server) clearCarKeys(which func(key string) bool) {
 	var keys []string
-	for id := range f.state.Context {
-		if strings.HasPrefix(id, prefix) {
-			keys = append(keys, strings.TrimPrefix(id, prefix))
+	for k := range s.carCards() {
+		if which(k) {
+			keys = append(keys, k)
 		}
 	}
-	f.mu.Unlock()
 	sort.Strings(keys)
 	for _, k := range keys {
 		if err := s.changeNotice(NoticeChange{Op: "clear", Source: "car", Key: k}); err != nil {
@@ -637,91 +733,18 @@ func (s *Server) clearCarNotices() {
 
 func (s *Server) shareCar(f carFacts) {
 	s.mu.Lock()
-	prev := s.car
 	s.car = f
 	s.mu.Unlock()
-	for _, n := range chargeNotices(prev, f) {
-		if err := s.changeNotice(n); err != nil {
-			log.Printf("car notice: %v", err)
-		}
-	}
+	s.plan.mu.Lock()
+	s.plan.vehicles = f.Vehicles
+	s.plan.mu.Unlock()
+	s.lowChargeCards(f)
 	for l := range s.eachOpenSession() { // l.mu held, session open
 		err := l.writeCar(f)
 		if err != nil {
 			log.Printf("share car facts: %v", err)
 		}
 	}
-}
-
-// chargeNotices raises a notice when a car it was watching finishes
-// charging, and clears it when the car charges again or is unplugged.
-// Only a change seen live raises one: a restart that finds a car already
-// charged says nothing.
-func chargeNotices(prev, next carFacts) []NoticeChange {
-	before := map[string]string{}
-	for _, f := range prev.Facts {
-		if f.Field == "DetailedChargeState" {
-			before[f.Car] = f.Value
-		}
-	}
-	names := map[string]string{}
-	for _, v := range next.Vehicles {
-		names[v.ID] = v.Name
-	}
-	soc := map[string]string{}
-	for _, f := range next.Facts {
-		if f.Field == "Soc" && f.Kind == "float" {
-			soc[f.Car] = f.Value
-		}
-	}
-	var out []NoticeChange
-	// A car the feed no longer holds (gone from the account, or renamed by
-	// a new id key) cannot clear its own notice later, so it is cleared
-	// now. Only facts actually read say a car is gone: a failure before any
-	// read (no revision) says nothing.
-	if next.revision != "" {
-		have := map[string]bool{}
-		for _, f := range next.Facts {
-			have[f.Car] = true
-		}
-		var gone []string
-		for car := range before {
-			if !have[car] {
-				gone = append(gone, car)
-			}
-		}
-		sort.Strings(gone)
-		for _, car := range gone {
-			out = append(out, NoticeChange{Op: "clear", Source: "car", Key: car + "/charging"})
-		}
-	}
-	for _, f := range next.Facts {
-		if f.Field != "DetailedChargeState" {
-			continue
-		}
-		was, seen := before[f.Car]
-		if !seen || was == f.Value {
-			continue
-		}
-		key := f.Car + "/charging"
-		switch {
-		case was == "DetailedChargeStateCharging" && f.Value == "DetailedChargeStateComplete":
-			name := names[f.Car]
-			// A notice's title holds 256 bytes; a name that would crowd the
-			// rest of it out is not said.
-			if name == "" || len(name) > 100 {
-				name = "The car"
-			}
-			body := ""
-			if p := roundPercent(soc[f.Car]); p != "" {
-				body = "Battery at " + p + "%."
-			}
-			out = append(out, NoticeChange{Op: "raise", Source: "car", Key: key, Title: name + " has finished charging", Body: body, Severity: "info"})
-		case f.Value == "DetailedChargeStateCharging" || f.Value == "DetailedChargeStateDisconnected":
-			out = append(out, NoticeChange{Op: "clear", Source: "car", Key: key})
-		}
-	}
-	return out
 }
 
 // roundPercent is a percentage to the nearest whole number, or "" when v

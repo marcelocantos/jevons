@@ -18,6 +18,7 @@ CREATE TABLE presence_fact (
   since INTEGER NOT NULL,
   confidence REAL NOT NULL,
   signal TEXT NOT NULL DEFAULT '',
+  expires INTEGER NOT NULL DEFAULT 0,
   UNIQUE (context, source)
 );
 
@@ -31,5 +32,6 @@ CREATE TABLE presence (
   state TEXT NOT NULL,
   since INTEGER NOT NULL,
   source TEXT NOT NULL,
-  confidence REAL NOT NULL
+  confidence REAL NOT NULL,
+  expires INTEGER NOT NULL DEFAULT 0
 );

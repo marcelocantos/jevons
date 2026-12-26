@@ -2,24 +2,35 @@
 
 The owner talks while playing a development build of a game; what is said
 reaches the T3 thread that works on that game as play-test notes, each batch
-with a small picture of the game.
+with a small picture of the game. The first batch from a source without a
+working binding goes to the Jevons Overseer as a short text arrival.
 
 The whole design (the app side in ge, spyder's stream, failure modes, cost,
 what needs a security review) is in ge: `docs/commentary.md`. This page is
 the service's part.
 
-- Code: `internal/service/commentary.go`. Off unless `jevons.json` sets
-  `commentary.threads` (app id to T3 thread id; a dev build's id ends in
-  `.dev`). `commentary.devices` names the only devices that may be heard, as
-  spyder names them: a serial for an app spyder launched, or
+- Code is in `internal/service/commentary.go`. In `jevons.json`,
+  `commentary.devices` names the only devices that may be heard, as spyder
+  names them: a serial for an app spyder launched, or
   `tailnet:<MagicDNS name>` for a dev build that dialled in by itself. With
-  none named, no device is heard, so a lab device running a dev build does
-  not send its room to a thread. A loopback or LAN dial-in is never heard.
+  none named, no device is heard. A loopback or LAN dial-in is never heard.
+  Existing `commentary.threads` entries supply bindings until an explicit
+  binding or unbind overrides them.
+- The Overseer uses `commentary_routes` with `op: list`, `bind` or `unbind`.
+  Bind and unbind take `app_id` (the base bundle id) and `flavour`
+  (`dev` for bundles ending in `.dev`, `release` for the base bundle).
+  Bind also takes `thread_id`. The service stores each source and its
+  binding in sqlpipe, keyed by the full bundle id. A binding change applies
+  to the next batch, including in active sessions.
+- An unbound source or a binding T3 reports missing sends a short arrival
+  with quoted transcript excerpts to the Overseer. After the arrival is
+  sent, the mic lease says it is waiting for a commentary thread. A bind
+  resumes listening. The old unrouted notices are cleared on startup.
 - **Heard.** A device opens its microphone only while Jevons holds a lease
   on it: `commentary_heard {ready, ttl_ms, reason}`, renewed every second
   through spyder's `POST /api/v1/commentary_heard`. Every way the path can
   fail ends in the same place on the device: the lease lapses (Jevons or
-  spyder down) or says `ready:false` with a reason (no thread for the game,
+  spyder down) or says `ready:false` with a reason (waiting for a commentary thread,
   device not set up, budget spent, transcription failing, thread not taking
   notes, transcription not keeping up). The device closes the microphone and
   shows "not heard" with the reason within a few seconds.
@@ -50,7 +61,18 @@ the service's part.
   messages and in notices.
 - **Ration.** At most `batches_per_hour` messages an hour (default 20; four
   may go close together, then one every three minutes). Notes that wait go
-  in the next message, which says they were held back.
+  in the next message, which says they were held back. Unbound arrivals use
+  a separate allowance of four send attempts per UTC day, spaced at least
+  fifteen minutes apart and counted across restarts. A fresh unbound app
+  needs an admitted source before Jevons opens transcription. Jevons
+  discovers at most eight sources per UTC day and keeps at most 32
+  automatically discovered sources awaiting a route. At a limit the owner
+  gets one notice per UTC day, and can bind a trusted app directly.
+  Jevons retains at most 32 commentary sessions (including closing
+  sessions), with at most eight places for sessions admitted as unbound.
+  A missing thread stays marked on its source and appears in
+  `commentary_routes list` until the Overseer sets a route. A dial-in
+  device's identity is checked by Spyder. The app id is self-reported.
 - **Budget share.** Commentary stops ("commentary budget spent") once half
   of the month's Soniox budget is spent, by anything, so a noisy room cannot
   use up what dictation needs.

@@ -46,36 +46,61 @@
 !composer-android-unit:
     JEVONS_ORIGIN=https://verify.jevons.invalid make -C android test
 
-!composer-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=4, 2026-12-26: measured 3.3 cores (median of jobs 4672 4691 4755).
+!composer-android-lab [pool: lab] [needs: cpu=4]:
     make android-composer-lab
 
-!composer-upgrade [pool: lab] [needs: cpu=6]:
+# A picture held on the pad: save, copy, attach (docs/design/image-menu.md).
+!image-menu-lab [pool: lab]:
+    make android-image-menu-lab
+
+!image-menu-ios-lab [pool: default]:
+    make ios-image-menu-lab
+
+# The app and the service replaced together, rolled back, and replaced again, in place, against the
+# older checkout OLD names. The iOS one makes and deletes a simulator of its own, no sound: it drives
+# no lab device, so it takes the default pool.
+!upgrade-android-lab [pool: lab] [needs: cpu=4]:
     git rev-parse HEAD 'HEAD^{tree}'
-    make android-composer-upgrade-lab
+    make android-upgrade-lab JOURNEY_FLAGS='--order together'
+
+!upgrade-ios-lab [pool: default] [needs: cpu=3]:
+    git rev-parse HEAD 'HEAD^{tree}'
+    make ios-upgrade-lab JOURNEY_FLAGS='--order together'
 
 # An owner's settings through the upgrade to watched rows (docs/design/local-config.md), on a
 # private emulator, against the older checkout OLD names.
-!settings-upgrade-lab [pool: lab] [needs: cpu=6]:
+# cpu=3, 2026-12-26: measured 2.6 cores (median of jobs 8622).
+!settings-upgrade-lab [pool: lab] [needs: cpu=3]:
     make android-settings-upgrade-lab
+
+# The camera left watching a screen, and an agent's look at it (docs/design/camera-watch.md), on a
+# private emulator whose camera is the emulator's virtual room.
+!watch-android-lab [pool: lab] [needs: cpu=3]:
+    make android-watch-lab
 
 # An agent's request opens a web page on the pad, once, and the conversation says so
 # (docs/design/open-links.md), on a private emulator.
-!open-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=3, 2026-12-26: measured 2.5 cores (median of jobs 8550 8995).
+!open-android-lab [pool: lab] [needs: cpu=3]:
     make android-open-lab
 
 # A reply's links to places in the app, and an agent's request to show one
 # (docs/design/deep-links.md), on a private emulator, open and folded.
-!deeplink-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=2, 2026-12-26: measured 1.8 cores (median of jobs 9355).
+!deeplink-android-lab [pool: lab] [needs: cpu=2]:
     make android-deeplink-lab
 
 # A held link, topic chip or card heading puts the place's link in the message box, and the sent
 # link opens it (docs/design/deep-links.md, "A link held"), on a private emulator.
-!insert-link-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=4, 2026-12-26: not measured (no finished run); takes the android journeys' class value.
+!insert-link-android-lab [pool: lab] [needs: cpu=4]:
     make android-insert-link-lab
 
 # The car mode screen says what Jevons is doing, and what just happened is an aside that fades
 # (car.luau), on a private emulator, through the preview (`car/preview`).
-!car-screen-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=3, 2026-12-26: measured 2.6 cores (median of jobs 9361 9370).
+!car-screen-android-lab [pool: lab] [needs: cpu=3]:
     make android-car-screen-lab
 
 # A card's link starts an installed app, and says so of one that is not on the device
@@ -84,61 +109,91 @@
     make android-launch-lab
 
 # 🎯T1483: platform facts and events by name, on a private Fold emulator.
-!host-events-lab [pool: lab] [needs: cpu=6]:
+# cpu=4, 2026-12-26: not measured (no finished run); takes the android journeys' class value.
+!host-events-lab [pool: lab] [needs: cpu=4]:
     make android-host-events-lab
 
 # 🎯T1458: a long press and a tap on 👍 put 👍 on the reply, on a private
 # Fold emulator; the pad's log says what each tap did.
-!reactions-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=4, 2026-12-26: measured 3.5 cores (median of jobs 5850 8724).
+!reactions-android-lab [pool: lab] [needs: cpu=4]:
     make android-reactions-lab
 
 # A long press on a reply keeps its selection through the emoji rail, and the quote button
 # quotes it into the draft (2026-12-24), on a private Fold emulator.
-!selection-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=5, 2026-12-26: measured 4.3 cores (median of jobs 8727 8792 8794).
+!selection-android-lab [pool: lab] [needs: cpu=5]:
     make android-selection-lab
 
 # The microphone's bars and the voice's line say what they are doing, on a
 # private Fold emulator: a quiet room, a cough, words, a reply that sounds late.
-!mic-speaker-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=3, 2026-12-26: measured 2.9 cores (median of jobs 8695 8776 8789).
+!mic-speaker-android-lab [pool: lab] [needs: cpu=3]:
     make android-mic-speaker-lab JOURNEY_FLAGS="--shots $HOME/.local/share/jevons-shots/mic-speaker"
 
 # An idle pad does nothing, in front and behind (2026-12-19), on a private
 # Fold emulator: the host's own count of updates a minute.
-!idle-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=2, 2026-12-26: measured 1.4 cores (median of jobs 5862 5866 5873).
+!idle-android-lab [pool: lab] [needs: cpu=2]:
     make android-idle-lab
 
 # A fast swipe across the message box parks the draft, and a fast swipe left
 # clears it after a question, on a private Fold emulator.
-!park-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=4, 2026-12-26: measured 4.2 cores (median of jobs 8034).
+!park-android-lab [pool: lab] [needs: cpu=4]:
     make android-park-lab
 
 # A reply taller than the view stops with its top in view, the next message
 # scrolls on, and the scroll-to-bottom button goes by where the view is
 # (2026-12-23), on a private Fold emulator.
-!scroll-end-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=3, 2026-12-26: measured 3.0 cores (median of jobs 8396 8427 8539 8547 8629).
+!scroll-end-android-lab [pool: lab] [needs: cpu=3]:
     make android-scroll-end-lab
 
-!reaction-scroll-android-lab [pool: lab] [needs: cpu=6]:
+# Opening and closing a topic's card moves no message (2026-12-25), on a
+# private Fold emulator.
+# cpu=4, 2026-12-26: not measured (no finished run); takes the android journeys' class value.
+!card-scroll-android-lab [pool: lab] [needs: cpu=4]:
+    make android-card-scroll-lab
+
+# cpu=2, 2026-12-26: measured 1.7 cores (median of jobs 5968).
+!reaction-scroll-android-lab [pool: lab] [needs: cpu=2]:
     make android-reaction-scroll-lab
 
 # The owner's words share their live location with their wife, with a
 # stand-in for Signal, on a private Fold emulator. No sound.
-!wife-location-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=4, 2026-12-26: measured 4.0 cores (job 7342; job 7275 sat waiting for 29 min at 0.3, not typical).
+!wife-location-android-lab [pool: lab] [needs: cpu=4]:
     make android-wife-location-lab
 
 # The owner's words have their wife told once, at about five minutes from
 # home, on an invented drive with a stand-in for Signal, on a private Fold
 # emulator. No sound.
-!near-home-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=2, 2026-12-26: measured 2.1 cores (median of jobs 7418 7421).
+!near-home-android-lab [pool: lab] [needs: cpu=2]:
     make android-near-home-lab
 
 # One tap puts an inverter's Wi-Fi module on the home network (2026-12-19),
 # on a private Fold emulator against a stand-in module.
-!inverter-wifi-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=4, 2026-12-26: not measured (its one run, job 6445, sat 85 min at 0.1 cores); takes the android journeys' class value.
+!inverter-wifi-android-lab [pool: lab] [needs: cpu=4]:
     make android-inverter-wifi-lab
 
 !composer-ios-lab [pool: lab] [needs: cpu=6]:
     JEVONS_ORIGIN=https://verify.jevons.invalid make ios-composer-lab
+
+# Like alert-wake, this silent journey makes one private iPad simulator.
+# Job 10177 used 0.8 cores on average. Reserve some room for CoreSimulator.
+!transcript-ios-lab [pool: default] [needs: cpu=1.5]:
+    JEVONS_ORIGIN=https://verify.jevons.invalid GOMAXPROCS=2 make ios-transcript-lab
+
+# Restart compares settled frames and needs none of the bounce journey's timed samples.
+!transcript-restart-ios-lab [pool: default]:
+    JEVONS_ORIGIN=https://verify.jevons.invalid make ios-transcript-lab JOURNEY_FLAGS=--restart-only
+
+# The open Settings page and its topic return after a cold start on a private Fold emulator.
+!topics-android-lab [pool: lab]:
+    make android-topics-lab
 
 # An alert wake carries only the fixed line and a ref, and opening it reads the
 # ref's words and opens its topic (docs/design/wake.md). A private iPad simulator
@@ -160,49 +215,59 @@
 
 # Replies that land together are each said aloud, oldest first, with a
 # topic card up (reply_voice), on a private emulator with no audio.
-!hold-replies-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=4, 2026-12-26: measured 4.1 cores (median of jobs 9198).
+!hold-replies-android-lab [pool: lab] [needs: cpu=4]:
     make android-hold-replies-lab
 
-!reply-queue-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=4, 2026-12-26: measured 3.5 cores (median of jobs 8775 8788).
+!reply-queue-android-lab [pool: lab] [needs: cpu=4]:
     make android-reply-queue-lab
 
 # The keyboard stays up on the message box while the bar's widgets take new
 # readings (2026-12-19), on a private Fold emulator over this Mac's Loadmon.
-!keyboard-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=4, 2026-12-26: not measured (no finished run); takes the android journeys' class value.
+!keyboard-android-lab [pool: lab] [needs: cpu=4]:
     make android-keyboard-lab
 
 # The chat follows the window's insets (2026-12-21): light/dark, font and display size, rotation, a
 # fold and a smaller window leave the message box on screen, with its draft, focus and keyboard,
 # on a private Fold emulator.
-!layout-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=4, 2026-12-26: not measured (no finished run); takes the android journeys' class value.
+!layout-android-lab [pool: lab] [needs: cpu=4]:
     make android-layout-lab
 
 # While a live share runs, failing uploads raise the icon's warning with the reason, and it clears
 # when they resume; a short break raises nothing (2026-12-21), on a private Fold emulator.
-!upload-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=4, 2026-12-26: not measured (no finished run); takes the android journeys' class value.
+!upload-android-lab [pool: lab] [needs: cpu=4]:
     make android-upload-lab
 
 # The home-screen usage widget draws the pad's usage replica and says why a reading is kept,
 # on a private Fold emulator.
-!usage-widget-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=2, 2026-12-26: measured 1.6 cores (median of jobs 8453).
+!usage-widget-android-lab [pool: lab] [needs: cpu=2]:
     make android-usage-widget-lab
 
 # One controlled Loadmon incident through the service and the silent Fold emulator.
-!notices-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=4, 2026-12-26: not measured (no finished run); takes the android journeys' class value.
+!notices-android-lab [pool: lab] [needs: cpu=4]:
     make android-notices-lab
 
 # A topic alert tracks the replica behind Home, after a swipe and a process death, and a
 # dismissed one stays dismissed in a fresh process. Private emulator.
-!topic-alert-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=2, 2026-12-26: measured 1.8 cores (median of jobs 8551).
+!topic-alert-android-lab [pool: lab] [needs: cpu=2]:
     make android-topic-alert-lab
 
 # An agent's secret prompt answered from the pad, on a private emulator.
-!secret-card-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=4, 2026-12-26: measured 3.4 cores (median of jobs 6541 6549 6553 6559 6574).
+!secret-card-android-lab [pool: lab] [needs: cpu=4]:
     make android-secret-card-lab
 
 # An especially unsafe action waits for the owner's fingerprint, on a private
 # emulator with a PIN and one enrolled finger (docs/design/step-up.md).
-!step-up-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=3, 2026-12-26: measured 2.8 cores (median of jobs 8488 8494 8745 8778 8806).
+!step-up-android-lab [pool: lab] [needs: cpu=3]:
     STEP_UP_SHOTS="$HOME/.local/share/jevons-step-up-shots" make android-step-up-lab
 
 # An agent's live-location request asks the owner for location access, with
@@ -212,7 +277,8 @@
 
 # A live share, screen locked, through one real five-minute rest, a drive off
 # and a killed phone, on a private emulator. About 9 minutes of waiting.
-!location-rate-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=4, 2026-12-26: not measured (no finished run); takes the android journeys' class value.
+!location-rate-android-lab [pool: lab] [needs: cpu=4]:
     make android-location-rate-lab
 
 # Signed size checks only. No install and no reachable service.
@@ -232,12 +298,14 @@
     ACTIVE_SHOTS="$HOME/.local/share/jevons-shots/share-map" SHARE_IPAD_APP=build/apple/simlab/Build/Products/Debug-iphonesimulator/Jevons.app uv run --no-project scripts/lab_emulator.py -- uv run --no-project python -B scripts/android_active_journey.py
 
 # The share topic, on a private emulator.
-!active-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=4, 2026-12-26: not measured (no finished run); takes the android journeys' class value.
+!active-android-lab [pool: lab] [needs: cpu=4]:
     ACTIVE_SHOTS="$HOME/.local/share/jevons-active-shots" make android-active-lab
 
 # An agent's applet on the pad (🎯T1494): the beeper headless and with its
 # sheet, and the applet sandbox on the Android VM, on a private emulator.
-!applet-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=4, 2026-12-26: measured 3.6 cores (median of jobs 6582 6584 6596 6614 6629).
+!applet-android-lab [pool: lab] [needs: cpu=4]:
     APPLET_SHOTS="$HOME/.local/share/jevons-applet-shots" make android-applet-lab
 
 # The Go suite, race detector, vet and the pad's dictation checks.
@@ -290,6 +358,11 @@
     uv run --no-project python -B scripts/snoozed_reveal_journey.py --app build/apple/simlab/Build/Products/Debug-iphonesimulator/Jevons.app --shots "$HOME/.local/share/jevons-shots/snoozed-reveal"
     uv run --no-project python -B scripts/snoozed_reveal_journey.py --snoozed 1 --app build/apple/simlab/Build/Products/Debug-iphonesimulator/Jevons.app --shots "$HOME/.local/share/jevons-shots/snoozed-reveal"
 
+# A silent drag starting on a topic chip, in one private iPad simulator.
+!topic-scroll-ios [pool: default]: snoozed-reveal-service
+    JEVONS_ORIGIN=https://verify.jevons.invalid make -C ios sim-lab
+    shots="$(mktemp -d "$(scratch-root)/jevons-topic-scroll.XXXXXX")" && uv run --no-project python -B scripts/snoozed_reveal_journey.py --topic-scroll --app build/apple/simlab/Build/Products/Debug-iphonesimulator/Jevons.app --shots "$$shots"
+
 # Not in the gate. It reads the review from a "Practice" topic, which the pad no
 # longer raises (a module's own state is not a topic; see contextSources). It
 # needs a new surface for the review before it can pass again.
@@ -302,18 +375,21 @@
 
 # 🎯T1519: hands-free sends nothing until someone speaks, then all of it, on
 # a private emulator and a private simulator, with injected sound.
-!handsfree-quiet-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=4, 2026-12-26: not measured (no finished run); takes the android journeys' class value.
+!handsfree-quiet-android-lab [pool: lab] [needs: cpu=4]:
     make android-handsfree-quiet-lab
 
 !handsfree-quiet-ios-lab [pool: lab] [needs: cpu=6]:
     JEVONS_ORIGIN=https://verify.jevons.invalid make ios-handsfree-quiet-lab
 
 # A service restart in the middle of a hands-free dictation: not seen, nothing lost.
-!handsfree-restart-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=4, 2026-12-26: measured 3.4 cores (median of jobs 7610 7647 7807).
+!handsfree-restart-android-lab [pool: lab] [needs: cpu=4]:
     make android-handsfree-restart-lab
 
 # Turning or folding the phone with the microphone open: the dictation does not see it.
-!handsfree-rotate-android-lab [pool: lab] [needs: cpu=6]:
+# cpu=3, 2026-12-26: measured 3.1 cores (median of jobs 8018 8019 8024 8095).
+!handsfree-rotate-android-lab [pool: lab] [needs: cpu=3]:
     make android-handsfree-rotate-lab
 
 # 🎯T1522. Separate lab apps and servers for the two Doze conditions and
@@ -353,3 +429,15 @@
     make -C android lab LAB_ORIGIN=http://127.0.0.1:17491
     make build
     uv run --no-project python -B scripts/android_car_mic_journey.py --device "$CAR_DEVICE" --as "$CAR_OWNER" --apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port 17491
+
+# Scheduled call at the lock screen, answer/hang-up, and the real missed-call timeout.
+!owner-call-android-lab [pool: lab]:
+    make android-owner-call-lab
+
+# cpu=4: not measured (no finished run); takes the android journeys' class value.
+!orientation-android-lab [pool: lab] [needs: cpu=4]:
+    make android-orientation-lab
+
+# The alert, question and talk calls on a disposable muted Fold.
+!call-modes-lab [pool: lab]:
+    make android-call-modes-lab SHOTS="$HOME/.local/share/jevons-shots/call-modes"

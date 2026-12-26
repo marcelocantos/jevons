@@ -7,7 +7,8 @@
 -- The module (a Hi-Flying one behind GoodWe's "Wi-Fi kit") drops into setup
 -- mode when its reset button is held: it offers its own network,
 -- "Solar-WiFi" or "Solar-WiFi" and the last eight characters of the
--- inverter's serial number, passphrase 12345678, and sits at 10.10.100.253
+-- inverter's serial number, with a passphrase GoodWe documents and the host
+-- supplies (LocalWifi.java), and sits at 10.10.100.253
 -- (GoodWe, Wi-Fi Configuration Instruction). On that network it takes the
 -- module maker's commands as datagrams on port 48899: the search words
 -- (GoodWe's are WIFIKIT-214028-READ) are answered with "address,MAC,name";
@@ -52,7 +53,6 @@ local CHECK_PREFIX = "inverterwifi.check."
 
 -- The module in setup mode, as GoodWe documents it.
 local AP_PREFIX = "Solar-WiFi"
-local AP_PASSPHRASE = "12345678"
 local AP_ADDRESSES = { "10.10.100.253", "10.10.100.254" }
 local AP_NET = "10.10.100."
 
@@ -384,7 +384,7 @@ local function start()
 		end
 		home.ssid = res.ssid
 		note("joining")
-		h.wifi_join({ prefix = AP_PREFIX, passphrase = AP_PASSPHRASE, timeout = JOIN_SECONDS }, function(res: any)
+		h.wifi_join({ prefix = AP_PREFIX, timeout = JOIN_SECONDS }, function(res: any)
 			if not live(token) then return end
 			if type(res) == "table" and res.joined == true then
 				identify(token, if type(res.gateway) == "string" then res.gateway else "")
@@ -403,8 +403,9 @@ end
 function M.available(): boolean
 	local h: any = host
 	-- A host without wifi_module is one that sent the passphrase wherever it
-	-- was told to: it gets no setup screen until it is updated.
-	return S.can("local_wifi") and h.wifi_module ~= nil
+	-- was told to, and one without wifi_module_key does not know the module's
+	-- own: neither gets a setup screen until it is updated.
+	return S.can("local_wifi") and S.can("wifi_module_key") and h.wifi_module ~= nil
 end
 
 function M.is_open(): boolean

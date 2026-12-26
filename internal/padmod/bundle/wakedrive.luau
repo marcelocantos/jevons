@@ -9,8 +9,10 @@
 -- of speech (host.phrases {account}, ears.luau) and each becomes a row
 -- (facts.luau, wake_stretch), which sqlpipe carries to the owner's Mac and
 -- nowhere else. When car mode ends the host is asked to stop, and the drive's
--- own row (wake_drive) keeps any later one from being recorded. A time in car
--- mode in which nothing at all was heard has no record and is not the drive.
+-- own row (wake_drive) keeps any later one from being recorded once the drive
+-- has words in it. A time in car mode with no recognised words, and no wake or
+-- near miss, is not the drive: its levels and microphone stay beside the
+-- record, and the next time is recorded too.
 -- The words are deleted a week after they were said, or an hour after they
 -- were read on the Mac (`jevons pad heard`), whichever comes first.
 --
@@ -47,6 +49,10 @@ local MOST = 3000
 local LOOK = 3600
 -- How often the route is looked at, beside the host's word that it changed.
 local PEEK = 1
+-- How `why` begins for a time in car mode that is not the drive (heard.go).
+local NO_WORDS = "no words heard"
+-- The stretches the recogniser made nothing of.
+local WORDLESS = "readings = '' AND written = '' AND partials = '' AND match NOT IN ('matched', 'near')"
 
 local on = false
 local beating: any = nil
@@ -70,6 +76,30 @@ end
 local function count(): number
 	local rows = facts.query("SELECT count(pk) AS n FROM wake_stretch WHERE drive = ?", { M.NAME })
 	return if rows and rows[1] then rows[1].n else 0
+end
+
+-- Whether any stretch kept has words in it, or nil when that cannot be told.
+local function has_words(): boolean?
+	local rows = facts.query("SELECT pk FROM wake_stretch WHERE drive = ? AND NOT (" .. WORDLESS .. ") LIMIT 1", { M.NAME })
+	return if rows then rows[1] ~= nil else nil
+end
+
+local function not_the_drive(why: string): boolean
+	return string.sub(why, 1, #NO_WORDS) == NO_WORDS
+end
+
+local function marked(why: string): string
+	return NO_WORDS .. " (" .. why .. ")"
+end
+
+-- A record an earlier bundle ended as the drive, with no words in it, is not
+-- the drive either. (Not once words have been deleted: it may have had some.)
+local function settle()
+	local rows = facts.query("SELECT ended_at, why, forgotten_at FROM wake_drive WHERE name = ?", { M.NAME })
+	local row = rows and rows[1]
+	if row and row.ended_at ~= 0 and row.forgotten_at == 0 and not not_the_drive(row.why) and has_words() == false then
+		facts.exec("UPDATE wake_drive SET why = ? WHERE name = ?", { marked(row.why), M.NAME })
+	end
 end
 
 local function tell_host(yes: boolean)
@@ -139,7 +169,8 @@ local function finish(why: string, at: number?)
 		facts.exec("DELETE FROM wake_route WHERE drive = ?", { M.NAME })
 		facts.exec("DELETE FROM wake_drive WHERE name = ?", { M.NAME })
 	else
-		facts.exec("UPDATE wake_drive SET ended_at = ?, why = ? WHERE name = ? AND ended_at = 0", { at or facts.now_ms(), why, M.NAME })
+		local kept = if has_words() == false then marked(why) else why
+		facts.exec("UPDATE wake_drive SET ended_at = ?, why = ? WHERE name = ? AND ended_at = 0", { at or facts.now_ms(), kept, M.NAME })
 	end
 	log("the drive's record ended", { why = why, stretches = heard })
 end
@@ -152,13 +183,14 @@ local function beat()
 	end
 end
 
--- Car mode is on: this is the drive when there has been none, or when it is
--- the one that was under way before the app restarted.
+-- Car mode is on: this is recorded when there has been no drive with words in
+-- it, or when it is the one that was under way before the app restarted.
 local function begin()
 	if on or not car.on() or S.platform ~= "android" then
 		return
 	end
-	local rows = facts.query("SELECT seen_at, ended_at FROM wake_drive WHERE name = ?", { M.NAME })
+	settle()
+	local rows = facts.query("SELECT seen_at, ended_at, why FROM wake_drive WHERE name = ?", { M.NAME })
 	if rows == nil then
 		return -- Not known whether it has been: nothing is recorded.
 	end
@@ -167,17 +199,19 @@ local function begin()
 	if row ~= nil and row.ended_at == 0 and now - row.seen_at > SAME_MS then
 		-- The app went away mid-drive, and this is another time in the car.
 		finish("the app stopped during the drive", row.seen_at)
-		rows = facts.query("SELECT seen_at, ended_at FROM wake_drive WHERE name = ?", { M.NAME })
+		rows = facts.query("SELECT seen_at, ended_at, why FROM wake_drive WHERE name = ?", { M.NAME })
 		if rows == nil then
 			return
 		end
 		row = rows[1]
 	end
-	if row ~= nil and row.ended_at ~= 0 then
-		return
-	end
 	if row == nil then
 		if now >= M.UNTIL_MS or not facts.exec("INSERT INTO wake_drive (name, began_at, seen_at) VALUES (?, ?, ?)", { M.NAME, now, now }) then
+			return
+		end
+	elseif row.ended_at ~= 0 then
+		if not not_the_drive(row.why) or now >= M.UNTIL_MS
+			or not facts.exec("UPDATE wake_drive SET began_at = ?, seen_at = ?, ended_at = 0, why = '' WHERE name = ?", { now, now, M.NAME }) then
 			return
 		end
 	end
@@ -253,7 +287,15 @@ function M.stretch(s: any)
 	if not ok then
 		log("a stretch of the drive's record could not be written", { why = tostring(why) })
 	elseif count() >= MOST then
-		finish("the record is full")
+		-- Wordless stretches make way first, the oldest of them: those of
+		-- earlier times, and of this one while it has no words at all.
+		local drive = facts.query("SELECT began_at FROM wake_drive WHERE name = ?", { M.NAME })
+		local before = if has_words() == false then 2 ^ 53 elseif drive and drive[1] then drive[1].began_at else 0
+		facts.exec("DELETE FROM wake_stretch WHERE pk IN (SELECT pk FROM wake_stretch WHERE drive = ? AND at < ? AND "
+			.. WORDLESS .. " ORDER BY at, pk LIMIT 500)", { M.NAME, before })
+		if count() >= MOST then
+			finish("the record is full")
+		end
 	end
 end
 
@@ -262,6 +304,7 @@ function M.sync()
 	if not facts.ready() then
 		return
 	end
+	settle()
 	local left = facts.query("SELECT at FROM wake_stretch UNION ALL SELECT at FROM wake_route LIMIT 1", {})
 	if left == nil then
 		-- Never silent: words that cannot be looked at cannot be deleted.

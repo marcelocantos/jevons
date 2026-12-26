@@ -45,7 +45,7 @@ func (l *session) keepPower() error {
 		service.words.mu.Lock()
 		defer service.words.mu.Unlock()
 		id := l.user.dev.ID
-		err := db.Tx(func(tx *sqlpipe.Tx) error {
+		err := inTx(db, func(tx *sqlpipe.Tx) error {
 			if err := tx.Exec(`INSERT INTO pad_power (device_id, at, started_ms, elapsed_ms, charge_uah, charging, screen_on, screen_off_ms,
                 transport, requests, empty, mic_ms, recogniser_ms)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

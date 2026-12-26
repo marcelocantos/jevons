@@ -55,6 +55,11 @@ EDIT = '		local text = tostring(ev.text or "")\n		local old: string = c.draft or
 DEAF = '		if string.lower(ev.text) == "stalltyp" and not S.deaf then S.deaf = true while true do end end\n'
 
 
+# What a pad writes, as Handler.about names it: a proxy "offline" for these turns the pad's own rows
+# away while the service's still come down. (An app from before 2026-12-25 used the first.)
+OWN_ROWS = ("/v1/pipe/device", "/v1/pipe/sync/own")
+
+
 class Proxy(ThreadingHTTPServer):
     """The address the app reaches: the lab's, but for what it holds back."""
 
@@ -87,11 +92,17 @@ class Handler(BaseHTTPRequestHandler):
     def read_body(self):
         return self.rfile.read(int(self.headers.get("Content-Length") or 0))
 
+    def about(self):
+        """The path asked for, and at the one sync address which side's rows the request is about."""
+        path = self.path.partition("?")[0]
+        if path == "/v1/pipe/sync":
+            path += "/own" if self.headers.get("X-Jevons-Tables") else "/service"
+        return path
+
     def forward(self):
         server = self.server
         body = self.read_body()
-        path = self.path.partition("?")[0]
-        if any(path.startswith(p) for p in server.offline):
+        if any(self.about().startswith(p) for p in server.offline):
             return self.answer(503, b"")
         # The fault proxy must outlast the phone's 110-second held read.
         timeout = 120 if self.headers.get("X-Jevons-Wait") else 60
@@ -326,7 +337,7 @@ class Journey:
     def reload(self):
         self.swap(bundle("plain"))
         self.type("On its way")
-        self.proxy.offline = ("/v1/pipe/device",)
+        self.proxy.offline = OWN_ROWS
         self.send()
         self.until("the message is written", lambda: self.messages("On its way"))
         self.type("Half a thought")

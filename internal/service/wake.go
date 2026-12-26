@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -84,6 +85,38 @@ func alertFacts(db linkDB, now int64) (map[string]string, error) {
 		hash, _ := r[1].(string)
 		got[id] = fmt.Sprint(hash, "@", r[2])
 	}
+	// Offline masters are opened read-only and may not have migrated yet.
+	// An absent call table cannot suppress the pad's existing alerts.
+	hasCalls, err := db.Query("SELECT name FROM pragma_table_info('owner_call')")
+	if err != nil {
+		return nil, err
+	}
+	if len(hasCalls.Rows) > 0 {
+		// Android is woken by the same opaque sync-only push as other alerts.
+		for row := range db.Rows(`SELECT call_id, scheduled_at FROM owner_call
+			WHERE state IN ('scheduled', 'ringing') AND scheduled_at <= ?1 AND expires_at > ?1`, now) {
+			if err := row.Err(); err != nil {
+				return nil, err
+			}
+			got["call:"+row.Text(0)] = fmt.Sprintf("call@%d", row.Int64(1))
+		}
+		for _, column := range hasCalls.Rows {
+			if column[0] != "missed_shown" {
+				continue
+			}
+			// Time itself can change this projection while the master is
+			// closed. Keep waking until the device records the notification.
+			for row := range db.Rows(`SELECT call_id FROM owner_call
+				WHERE missed_shown = 0 AND (state = 'missed'
+					OR state IN ('scheduled', 'ringing') AND expires_at <= ?)`, now) {
+				if err := row.Err(); err != nil {
+					return nil, err
+				}
+				got["missed-call:"+row.Text(0)] = "missed"
+			}
+			break
+		}
+	}
 	return got, nil
 }
 
@@ -109,6 +142,10 @@ const (
 	// waits this long for that request before it wakes the device for
 	// those same facts.
 	wakeAckWait = 20 * time.Second
+	// A missed call is woken for until the device records its notification,
+	// and no more than this many times: a device that cannot post it (its
+	// channel is off) would otherwise spend its whole budget on it.
+	wakeMissedTries = 3
 )
 
 // After this many failures in a row, of any kind, a device is left alone for
@@ -142,6 +179,9 @@ type wakeSnapshot struct {
 	pending        map[string]string
 	pendingAt      time.Time
 	pendingReplica string
+	// Missed counts the wakes the provider took for each missed call the
+	// device has not yet recorded showing.
+	Missed map[string]int `json:",omitempty"`
 }
 
 // wakeRefusal is the run of consecutive failures for one device. key is the
@@ -244,7 +284,14 @@ func (b *wakeBook) decide(id string, a wakeAddress, alerts map[string]string, in
 		delete(b.refusals, id)
 		return false, false
 	}
-	if maps.Equal(snap.Alerts, alerts) || inFront {
+	pendingMiss := false
+	for key := range alerts {
+		if strings.HasPrefix(key, "missed-call:") && snap.Missed[key] < wakeMissedTries {
+			pendingMiss = true
+			break
+		}
+	}
+	if (!pendingMiss && maps.Equal(snap.Alerts, alerts)) || inFront {
 		return false, false
 	}
 	// An exchange completed after these facts were read: they are older
@@ -260,6 +307,7 @@ func (b *wakeBook) decide(id string, a wakeAddress, alerts map[string]string, in
 	if r := b.refusals[id]; r != nil && readAt.Before(r.until) {
 		return false, false
 	}
+	high = pendingMiss
 	for k, v := range alerts {
 		if snap.Alerts[k] != v {
 			high = true
@@ -324,8 +372,17 @@ func (b *wakeBook) seenLocked(snap *wakeSnapshot, alerts map[string]string, at t
 func (b *wakeBook) accepted(id string, alerts map[string]string, high bool, now time.Time) (recovered bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if snap := b.devices[id]; snap != nil && !snap.seenAt.After(now) {
-		snap.Alerts = alerts
+	if snap := b.devices[id]; snap != nil {
+		if !snap.seenAt.After(now) {
+			snap.Alerts = alerts
+		}
+		missed := map[string]int{}
+		for key := range alerts {
+			if strings.HasPrefix(key, "missed-call:") {
+				missed[key] = snap.Missed[key] + 1
+			}
+		}
+		snap.Missed = missed
 	}
 	b.sent++
 	if high {

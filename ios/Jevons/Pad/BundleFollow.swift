@@ -86,8 +86,12 @@ struct PadBundle: Equatable {
     }
 
     private static func directory() throws -> URL {
+        #if JEVONS_MAC_LAB
+        let base = MacLab.directory(.applicationSupportDirectory)
+        #else
         let base = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                               appropriateFor: nil, create: true)
+        #endif
         var dir = base.appendingPathComponent("bundles", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var values = URLResourceValues()

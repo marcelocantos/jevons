@@ -55,6 +55,8 @@ const modules = {
   json: source('json'),
   transcript: source('transcript'),
   facts: source('facts'),
+  viewstate: source('viewstate'),
+  onscreen: source('onscreen'),
   voice: source('voice'),
   soundturn: source('soundturn'),
   sounds: source('sounds'),
@@ -194,10 +196,12 @@ async function boot(opts = {}) {
     if (name === 'chat_query') {
       try { return rowsOf(dbs.chat, args[0], args[1]) } catch { return [] }
     }
+    if (name === 'screen') return opts.screen
+    if (name === 'measure_text') return { width: [...args[0]].length * 6, height: 14 }
     throw new Error('unexpected host.' + name)
   }
   const vm = await createVM({
-    hostNames: ['event', 'request', 'after', 'cancel', 'pref', 'set_pref', 'watch', 'now', 'device_schema', 'device_exec', 'device_query', 'chat_query'],
+    hostNames: [...(opts.screen ? ['screen', 'measure_text'] : []), 'event', 'request', 'after', 'cancel', 'pref', 'set_pref', 'watch', 'now', 'device_schema', 'device_exec', 'device_query', 'chat_query'],
     host,
     variant: 'wasm',
   })
@@ -215,10 +219,12 @@ function deviceExec(db, ddl) {
 
 
 const sheet = (vm) => vm.call('sheet').node
-const lines = (vm) => nodes(sheet(vm)).filter((n) => typeof n.id === 'string' && n.id.startsWith('chat.topicline.') && !n.id.endsWith('.label'))
+// (The place kept for the next divider, and what holds it open while there is none, are not dividers.)
+const isLine = (n) => typeof n.id === 'string' && n.id.startsWith('chat.topicline.') && !/\.(label|slot|none)$/.test(n.id)
+const lines = (vm) => nodes(sheet(vm)).filter(isLine)
 const labels = (vm) => lines(vm).map((n) => (list(n.children).find((c) => c.type === 'text')?.text) ?? '')
 const sides = (vm) => lines(vm).map((n) => list(n.children).find((c) => c.type === 'text')?.align ?? '')
-const order = (vm) => nodes(sheet(vm)).filter((n) => typeof n.id === 'string' && (n.id.startsWith('chat.topicline.') && !n.id.endsWith('.label'))).map((n) => n.id)
+const order = (vm) => lines(vm).map((n) => n.id)
 const setTopic = (db, id, sent, sentName, agent = null, agentName = '') => db.prepare(`INSERT INTO message_topic (message_id, sent, sent_name, agent, agent_name) VALUES (?, ?, ?, ?, ?)
   ON CONFLICT(message_id) DO UPDATE SET sent = excluded.sent, sent_name = excluded.sent_name, agent = excluded.agent, agent_name = excluded.agent_name`).run(id, sent, sentName, agent, agentName)
 const touch = (dbs, vm) => {
@@ -302,5 +308,20 @@ touch(dbs, vm)
 vm.call('choose', 'gamea', true)
 vm.call('landed')
 assert.deepEqual(labels(vm), ['GameA'])
+
+// A name too long for the divider's one line is cut to it: Android wraps a text whatever its `lines`
+// says, and the place kept for the next divider would then grow as a card opens (2026-12-25).
+{
+  const { vm } = await boot({ screen: { width: 400, height: 800 } })
+  vm.call('choose', 'a topic with a name '.repeat(8).trim(), true)
+  vm.call('landed')
+  const [label] = labels(vm)
+  assert.match(label, /^a topic with a name .*[^ ]…$/)
+  assert.ok([...label].length * 6 <= 400 - 48, `it fits its line: ${label}`)
+  assert.ok([...label].length * 6 > 400 - 48 - 100, `and fills it: ${label}`)
+  vm.call('choose', 'talkover', true)
+  vm.call('landed')
+  assert.deepEqual(labels(vm), ['talkover'], 'one that fits is whole')
+}
 
 console.log('topic dividers: ok')

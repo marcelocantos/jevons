@@ -359,7 +359,7 @@ func TestWakeSyncAbandonedAfterFirstRoundStillWakes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.call("POST", "pipe/chat", hello, 200)
+	c.pipe("chat", hello, 200)
 	alerts, pending := wakeSnapshotOf(lab)
 	if len(alerts) != 0 || pending != nil {
 		t.Fatalf("a handshake round was taken as delivery: seen %v, pending %v", alerts, pending)
@@ -383,7 +383,7 @@ func TestWakeResponseCountsOnlyWhenTheNextRequestArrives(t *testing.T) {
 	}
 	var response []byte
 	for range 16 {
-		response = c.call("POST", "pipe/chat", req, 200)
+		response = c.pipe("chat", req, 200)
 		if _, pending := wakeSnapshotOf(lab); pending != nil {
 			break
 		}
@@ -410,7 +410,7 @@ func TestWakeResponseCountsOnlyWhenTheNextRequestArrives(t *testing.T) {
 	}
 	// A request on another replica acknowledges nothing.
 	other := &client{t: t, url: c.url, token: c.token, replica: "second"}
-	other.call("POST", "pipe/chat", nil, 200)
+	other.pipe("chat", nil, 200)
 	if alerts, _ := wakeSnapshotOf(lab); len(alerts) != 0 {
 		t.Fatalf("a request on another replica acknowledged the response: %v", alerts)
 	}
@@ -418,7 +418,7 @@ func TestWakeResponseCountsOnlyWhenTheNextRequestArrives(t *testing.T) {
 	if req, err = chat.exchange(response); err != nil {
 		t.Fatal(err)
 	}
-	c.call("POST", "pipe/chat", req, 200)
+	c.pipe("chat", req, 200)
 	if alerts, _ := wakeSnapshotOf(lab); !maps.Equal(alerts, want) {
 		t.Fatalf("the next request did not record what the response carried: %v, want %v", alerts, want)
 	}
@@ -928,3 +928,45 @@ func TestWakeTransportErrorHidesTheAddress(t *testing.T) {
 type roundTrip func(*http.Request) (*http.Response, error)
 
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A device that cannot post the missed-call notification never records it,
+// so the fact never clears. It is woken a few times, not for a week at the
+// whole hourly budget, and real asks keep their slots.
+func TestWakeForAMissedCallIsBounded(t *testing.T) {
+	b := &wakeBook{}
+	a := wakeAddress{"android", testFCM, ""}
+	now := time.Unix(1_800_000_000, 0)
+	b.decide("d", a, map[string]string{}, false, now)
+	missed := map[string]string{"missed-call:one": "missed"}
+	sent := 0
+	for i := 1; i <= 360; i++ {
+		at := now.Add(time.Duration(i) * wakeSpacing)
+		if send, high := b.decide("d", a, missed, false, at); send {
+			if !high {
+				t.Fatal("a missed call woke at normal priority")
+			}
+			sent++
+			b.accepted("d", missed, high, at)
+			b.seen("d", missed, at.Add(time.Second))
+		}
+	}
+	if sent != wakeMissedTries {
+		t.Fatalf("an unshown missed call woke %d times in an hour, want %d", sent, wakeMissedTries)
+	}
+	// Later changes are what they are, not high priority because of it.
+	later := now.Add(2 * time.Hour)
+	cleared := map[string]string{"missed-call:one": "missed", "topic:walk": "h1@1"}
+	if send, high := b.decide("d", a, cleared, false, later); !send || !high {
+		t.Fatalf("a new ask: send=%t high=%t", send, high)
+	}
+	b.accepted("d", cleared, true, later)
+	if send, high := b.decide("d", a, missed, false, later.Add(time.Minute)); !send || high {
+		t.Fatalf("a cleared ask beside a spent missed call: send=%t high=%t, want normal", send, high)
+	}
+	b.accepted("d", missed, false, later.Add(time.Minute))
+	// Another missed call is another few tries.
+	two := map[string]string{"missed-call:one": "missed", "missed-call:two": "missed"}
+	if send, high := b.decide("d", a, two, false, later.Add(2*time.Minute)); !send || !high {
+		t.Fatalf("a second missed call: send=%t high=%t", send, high)
+	}
+}

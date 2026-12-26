@@ -102,6 +102,7 @@ REPLY = "\n".join([
 failures = []
 shots = None
 lab = None
+only = None  # --only: the steps to run, by the start of their names
 
 
 GLYPHS = "🧵🗂📊⚙🚗🔊"
@@ -232,21 +233,31 @@ def folded_reply(found):
     return next((n for n in found if (n.get("text") or "").strip() in ("▸ More", "▸\u00a0More")), None)
 
 
+def panel_over(found):
+    """A panel a link left over the conversation (the charts, the Mac's status): back puts it away."""
+    mac = exactly("Close Mac status")(found)
+    return mac if mac is not None else exactly("Close usage")(found)
+
+
 def home_screen(found):
     """The conversation with the reply's list in it, and nothing over it."""
     if exactly("Dismiss topic")(found) is not None or exactly("Leave car mode")(found) is not None or exactly("Done")(found) is not None:
+        return None
+    if panel_over(found) is not None:
         return None
     return reply_line(found)
 
 
 def find_link(words, glyph=None, timeout=40):
-    """The link's line, with the conversation moved until it is on screen (a folded screen is short)."""
+    """The link's line, with the conversation moved until it is on screen (a folded screen is short).
+    words: the link's words, or several a link may have (a switch's, either way)."""
+    any_of = (words,) if isinstance(words, str) else tuple(words)
     moves = iter(("down",) * 3 + ("up",) * 7 + ("down",) * 7)
     deadline = time.monotonic() + timeout
     found = []
     while time.monotonic() < deadline:
         found = base.nodes()
-        node = link(words, glyph)(found)
+        node = next((n for n in (link(w, glyph)(found) for w in any_of) if n is not None), None)
         if node is not None:
             return node
         pane = next((n for n in found if n.get("content-desc") == "chatTranscript"), None)
@@ -272,6 +283,11 @@ def restore():
         if home_screen(found) is not None:
             chosen = None
             return
+        if panel_over(found) is not None:
+            # A step that failed with its panel up: the next one starts from the conversation.
+            base.shell("input", "keyevent", "KEYCODE_BACK")
+            time.sleep(2)
+            continue
         card = exactly("Dismiss topic")(found)
         mine = chip(found, chosen) if chosen else None
         if card is not None and mine is not None:
@@ -300,6 +316,8 @@ def restore():
 def step(posture, name, run):
     """One check: its failure is kept and the next still runs."""
     label = f"{posture}-{name}"
+    if only and not any(name.startswith(prefix) for prefix in only):
+        return
     try:
         restore()
         run(label)
@@ -337,13 +355,12 @@ def opens(words, glyph, expect, after=None, early=False, topic=None, over=False)
 def switch(title, glyph, scratch, plain=None):
     """A step: the switch's link says how it stands, a tap throws it, and the link then says the other way."""
     def run(label):
-        was = None
-        for way in ("on", "off"):
-            try:
-                was = find_link(f"{title}: turn {way}", glyph, timeout=12)
-                break
-            except AssertionError:
-                continue
+        # Either way at once: looking for one way and then the other moved the conversation
+        # about for the whole of the first wait, and left it away from its end.
+        try:
+            was = find_link((f"{title}: turn on", f"{title}: turn off"), glyph, timeout=40 if not plain else 15)
+        except AssertionError:
+            was = None
         if was is None:
             assert plain, f"no {title} link"
             find_link(plain)
@@ -440,12 +457,23 @@ def tour(posture, scratch):
         except AssertionError:
             print(f"{posture}: no usage provider or trend on this pad now: nothing to scroll between", flush=True)
             return
+        try:
+            find_link("Usage trend › Tokens", "📊", timeout=12)
+            trend = True
+        except AssertionError:
+            trend = False
+            print(f"{posture}: no usage trend on this pad now: only the limits are asked for", flush=True)
         # The charts are up on another tab; asked for a provider, they change tab and go to it.
-        asked("usage/trend/code", on_screen(starts("Usage trend: commits a day")), "the trend by commits")
+        if trend:
+            asked("usage/trend/code", on_screen(starts("Usage trend: commits a day")), "the trend by commits")
+        else:
+            asked("usage/limits", exactly("Close usage"), "the limits")
         asked("usage/limits/grok", grok, "the limits at Grok")
         shot(label)
-        asked("usage/limits", gone(tokens), "the limits from the top")
-        asked("usage/trend/tokens", tokens, "the trend by tokens")
+        # (Open, every provider fits on the screen: the first one in view is the top.)
+        asked("usage/limits", on_screen(starts("Usage limits: Claude "), least=60), "the limits from the top")
+        if trend:
+            asked("usage/trend/tokens", tokens, "the trend by tokens")
         base.shell("input", "keyevent", "KEYCODE_BACK")
         base.wait_for("back puts the charts away", gone(exactly("Close usage")))
 
@@ -463,6 +491,12 @@ def tour(posture, scratch):
         incidents = on_screen(lambda v: v == "No open incidents" or v.startswith("Open incidents ("))
         asked("mac/incidents", incidents, "the Mac's incidents")
         shot(label + "-incidents")
+        # It stays there: the words saying an agent opened it leave after 2.5 seconds, which
+        # rebuilt the panel at its top (the check above had passed on the moment it was in view).
+        time.sleep(6)
+        assert incidents(base.nodes()) is not None, f"the incidents did not stay in view: {base.visible_text(base.nodes())}"
+        shot(label + "-incidents-stayed")
+        asked("mac/incidents", incidents, "the Mac's incidents, asked again with the panel up")
         asked("mac/now", on_screen(lambda v: v == "Now"), "the Mac's status at Now")
         asked("mac/top-disk-writes", writes, "the Mac's disk writes")
         shot(label)
@@ -528,14 +562,16 @@ def tour(posture, scratch):
 
 
 def main():
-    global shots, lab
+    global shots, lab, only
     parser = argparse.ArgumentParser()
     parser.add_argument("--serial", required=True, help="an emulator, never the owner's device")
     parser.add_argument("--apk", required=True)
     parser.add_argument("--port", type=int, required=True, help="the port the APK was built to reach")
     parser.add_argument("--lab", default=str(ROOT / "bin" / "jevons"))
     parser.add_argument("--out", help="a directory for the screenshots")
+    parser.add_argument("--only", help="run only the steps whose names start with one of these, comma-separated (03,05a)")
     args = parser.parse_args()
+    only = [p for p in (args.only or "").split(",") if p] or None
     base.adb_serial = args.serial
     sending.base.adb_serial = args.serial
     if not args.serial.startswith("emulator-"):
@@ -584,7 +620,18 @@ def main():
         time.sleep(3)
         base.dismiss_topic_card()
         found = base.wait_for("the reply with its links", lambda f: f if link(EXPERT, "🧵")(f) is not None else None, timeout=60)
-        typed = next((n for n in found if TYPED in text_of(n)), None)
+        # (The reply is longer than a screen: the owner's line above it may need a move to see.)
+        typed = None
+        for _ in range(5):
+            typed = next((n for n in found if TYPED in text_of(n)), None)
+            pane = next((n for n in found if n.get("content-desc") == "chatTranscript"), None)
+            if typed is not None or pane is None:
+                break
+            left, top, right, bottom = bounds(pane)
+            base.shell("input", "swipe", str((left + right) // 2), str(top + (bottom - top) * 35 // 100),
+                       str((left + right) // 2), str(top + (bottom - top) * 65 // 100), "400")
+            time.sleep(1)
+            found = base.nodes()
         assert typed is not None, f"the owner's own [[…]] stays as typed; on screen: {base.visible_text(found)}"
         print("PASS the owner's own words are as typed:", typed.get("text"), flush=True)
 

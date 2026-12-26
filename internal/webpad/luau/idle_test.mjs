@@ -47,7 +47,7 @@ let clock = 1000
 let id = 0
 const timers = []
 const HostNames = ['request', 'after', 'cancel', 'invalidate', 'event', 'pref', 'set_pref', 'now', 'log', 'connection',
-  'retry', 'screen', 'measure_text', 'set_pad_token', 'open', 'can_open', 'journal', 'set_journal', 'permission',
+  'retry', 'screen', 'measure_text', 'pair', 'unpair', 'open', 'can_open', 'journal', 'set_journal', 'permission',
   'capture_keys', 'field', 'watch', 'chat_info', 'request_id', 'chat_query', 'pad_state']
 const host = (name, args) => {
   switch (name) {

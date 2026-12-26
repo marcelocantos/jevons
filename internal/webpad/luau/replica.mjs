@@ -26,9 +26,9 @@ export function conversationReplica(page, { db = new DatabaseSync(':memory:') } 
   db.exec(`CREATE TABLE IF NOT EXISTS landing (pk INTEGER PRIMARY KEY, owner_message TEXT NOT NULL UNIQUE, t3_message_id TEXT NOT NULL DEFAULT '',
     landed_at INTEGER NOT NULL DEFAULT 0, refused TEXT NOT NULL DEFAULT '', trying_since INTEGER NOT NULL DEFAULT 0, problem TEXT NOT NULL DEFAULT '')`)
   // What the pad answered itself, as the service shares it (internal/service/commandnotes.go).
-  db.exec(chatSchema.match(/CREATE TABLE command_note \([^;]+;/)[0].replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS'))
+  db.exec(chatSchema.match(/CREATE TABLE command_note_shared \([^;]+;/)[0].replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS'))
   // The drafts the owner parked, as the service shares them (internal/service/parkeddrafts.go).
-  db.exec(chatSchema.match(/CREATE TABLE parked_draft \([^;]+;/)[0].replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS'))
+  db.exec(chatSchema.match(/CREATE TABLE parked_draft_shared \([^;]+;/)[0].replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS'))
   // What the Mac can do for voice, and its answers to the pad's wishes for a reply's spoken form
   // (internal/service/voicefacts.go).
   db.exec(chatSchema.match(/CREATE TABLE capability \([^;]+;/)[0].replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS'))
@@ -38,6 +38,8 @@ export function conversationReplica(page, { db = new DatabaseSync(':memory:') } 
   // The Mac's answers to the pad's Open on Mac for a web address (internal/service/browse.go).
   db.exec(chatSchema.match(/CREATE TABLE browse_open \([^;]+;/)[0].replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS'))
   db.exec(chatSchema.match(/CREATE TABLE open_on_mac \([^;]+;/)[0].replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS'))
+  // The service's calls for this pad (internal/service/owner_call.go).
+  db.exec(chatSchema.match(/CREATE TABLE owner_call \([\s\S]+?\n\);/)[0].replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS'))
   let rows = false
   const declare = () => {
     if (rows) return
@@ -123,7 +125,7 @@ export function conversationReplica(page, { db = new DatabaseSync(':memory:') } 
   }
   const refuse = (pk, id, why) => db.prepare('INSERT INTO landing (pk, owner_message, refused) VALUES (?, ?, ?) ON CONFLICT(pk) DO UPDATE SET refused = excluded.refused').run(pk, id, why)
   const trouble = (pk, id, why) => db.prepare('INSERT INTO landing (pk, owner_message, trying_since, problem) VALUES (?, ?, 1, ?) ON CONFLICT(pk) DO UPDATE SET problem = excluded.problem').run(pk, id, why)
-  return { db, set, query, land, refuse, trouble, owns: (sql) => /conversation|landing|\bthread\b|\bmessage\b|voice_settings|\bcommand_note\b|\bparked_draft\b|\bcapability\b|\bspeech_outcome\b|\breply_image\b|\bbrowse_open\b|\bopen_on_mac\b/.test(sql) }
+  return { db, set, query, land, refuse, trouble, owns: (sql) => /conversation|landing|\bthread\b|\bmessage\b|voice_settings|\bcommand_note_shared\b|\bparked_draft_shared\b|\bcapability\b|\bspeech_outcome\b|\breply_image\b|\bbrowse_open\b|\bopen_on_mac\b|\bowner_call\b/.test(sql) }
 }
 
 // The device's own database (facts.luau), with the service's landings beside

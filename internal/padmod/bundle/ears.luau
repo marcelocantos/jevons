@@ -616,7 +616,7 @@ local function wake(ev: any)
 		-- No turn could take the words (voice is off, or a turn is under
 		-- way): they are kept in the draft, to send by hand.
 		local c = S.chat
-		if c then
+		if c and not voice.asking() then
 			turn.dispatch({ type = "insert", text = rest, spaced = true, why = "words said with the wake phrase" })
 		end
 	end
@@ -845,13 +845,15 @@ end
 -- long press.
 function M.mic_off(how: string)
 	local c = S.chat
-	if c == nil then
-		return
-	end
-	if how == "device" and said_by_jevons(c) then
+	if c ~= nil and how == "device" and said_by_jevons(c) then
 		if host.event then
 			host.event(LOG, "mic off heard in Jevons's own reply: ignored", {})
 		end
+		return
+	end
+	-- First: a call's row says muted before anything here can reopen.
+	if voice.on_owner_hands_free then voice.on_owner_hands_free(false) end
+	if c == nil then
 		return
 	end
 	local speaking = voice.phase ~= nil and voice.phase() == "speaking"

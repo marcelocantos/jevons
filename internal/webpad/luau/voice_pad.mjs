@@ -13,10 +13,24 @@ import { follower } from './wallclock.mjs'
 const follow = follower()
 
 export const source = (name) => readFileSync(new URL(`../../padmod/bundle/${name}.luau`, import.meta.url), 'utf8')
+// The production declarations are the source for a capable device. The
+// other test callers can still supply a deliberately limited host.
+export function deviceVoiceCaps(platform) {
+  const declarations = platform === 'android'
+    ? readFileSync(new URL('../../../android/app/src/main/java/com/canticode/jevons/PadSession.java', import.meta.url), 'utf8')
+      .split('static Map<String, Object> capabilities(Context context)')[1].split('return c;')[0]
+    : readFileSync(new URL('../../../ios/Jevons/Device/Capabilities.swift', import.meta.url), 'utf8')
+      .split('var can: [String: Bool] = [')[1].split('for name in HostSurface.capabilities')[0]
+  const fields = platform === 'android' ? /c\.put\("([a-z_]+)", true\)/g : /^\s*"([a-z_]+)":/gm
+  return Array.from(declarations.matchAll(fields), ([, name]) => name)
+    .filter(name => /^(speech(_.*)?|speak|audio_play|background_audio|playback_started|mic_stream)$/.test(name))
+}
 export const modules = (caps, withSystem) => ({
   exchange: "return { request = host.request }",
   compose: source('compose'),
   facts: source('facts'),
+  viewstate: source('viewstate'),
+  onscreen: source('onscreen'),
   park: source('park'),
   chat: source('chat'),
   reactions: source('reactions'),
@@ -40,6 +54,7 @@ export const modules = (caps, withSystem) => ({
   json: source('json'),
   transcript: source('transcript'),
   voice: source('voice'),
+  owner_call: source('owner_call'),
   soundturn: source('soundturn'),
   sounds: source('sounds'),
   picture: source('picture'),
@@ -47,7 +62,7 @@ export const modules = (caps, withSystem) => ({
   decide: source('decide'),
   markdown: source('markdown'),
   replyimages: source('replyimages'), topicart: source('topicart'),
-  links: source('links'), linkmenu: source('linkmenu'), deeplink: source('deeplink'), intoview: source('intoview'),
+  links: source('links'), linkmenu: source('linkmenu'), deeplink: source('deeplink'), intoview: source('intoview'), highlight: source('highlight'),
   // The pinned topics have their own test (topics_test.mjs).
   // Its refresh gives the chat one topic whose title is not boring, so the hints can be seen to leave it out.
   topics: 'local T = {} function T.refresh(c) c.topics = c.topics or { list = { { id = "k", title = "Rotate key a8Kd92LmQx71ZpT4" } } } end function T.strip() return {} end function T.attach() end function T.step() end function T.export() return {} end function T.import() end function T.selected() return nil end function T.sent() end function T.caption() return { type = "text", text = "" } end function T.action() return false end return T',
@@ -86,6 +101,12 @@ function app.inject()
 end
 function app.jevons() S.app_cli = "jevons" end
 -- Car mode's own hold on the screen, beside the voice's (system.luau holders).
+function app.carScreen() return require("car").screen() end
+function app.enterCar()
+    local car = require("car")
+    car.start()
+    return car.set(true)
+end
 function app.carAwake(on) return require("system").keep_awake(on) end
 do
     local ok, system = pcall(require, "system")
@@ -100,6 +121,7 @@ local settings, picking = false, false
 function app.act(id, v)
     if id == "voice.settings" then
         settings, picking = not settings, false
+        S.settings = if settings then { section = "voice.settings" } else nil
         if settings then voice.refresh_settings() end
         return true
     elseif id == "voice.voices" or id == "voice.voices.back" then
@@ -111,6 +133,7 @@ function app.state() return S.chat end
 -- A picture the owner attached by hand, as it stands once the daemon has it.
 function app.stage(handle) require("turn").dispatch({ type = "stage", handle = handle }) end
 function app.sheet() return { sheet = chat.sheet(), speaker = voice.speaker(true), section = if settings then voice.settings_view(picking) else nil } end
+function app.on_audio_session(event) voice.on_audio_session(event) end
 function app.car(on, connected) S.in_car, S.car_connected = on, connected voice.car_changed() end
 function app.disconnected() S.mac_unreachable, S.mac_down_at = true, nil end
 -- The service restarting: the link went just now (jevons.luau stamps it).
@@ -131,6 +154,8 @@ function app.rebind(id) S.chat.thread_id = id end
 function app.listening() return voice.listening() end
 function app.busy() return voice.busy() or chat.busy() end
 function app.toast() return S.toast end
+function app.rehearse(on) require('turn').rehearse(on) end
+function app.rehearsing() return require('turn').rehearsing() end
 function app.toasts() return S.toasts or 0 end
 function app.fresh_module() require("doubts").reset() end
 function app.doubted(text, doubts) return require("doubts").doubted(text, doubts) end
@@ -173,6 +198,17 @@ function app.barge_replay(levels)
 end
 function app.restore(s) S.chat = nil chat.restore(s) end
 function app.save() return chat.save() end
+-- The answered call (owner_call.luau), as jevons.luau drives it: on an Android pad in front.
+function app.on_android() S.platform, S.lifecycle = "android", "active" end
+-- The app requires this as it starts (jevons.luau), before it restores a chat.
+function app.load_calls() require("owner_call") end
+function app.call_sync() require("owner_call").sync() end
+function app.call_event(ev) require("owner_call").event(ev) end
+function app.call_action(id) return require("owner_call").action(id) end
+function app.call_screen() return require("owner_call").screen() end
+function app.call_sections() return require("owner_call").sections() end
+function app.call_settings(open) if open ~= nil then S.settings = if open then { section = "settings.calls" } else nil end return S.settings ~= nil end
+function app.open_link(address, by) return require("deeplink").open(address, by or "link") end
 return app`,
 })
 
@@ -207,6 +243,7 @@ export async function pad(caps, prefs = {}, opts = {}) {
     }
   }
   const host = (name, args) => {
+    if (name === 'owner_call') return opts.call(...args)
     if (name === 'pad_state') { calls.pad_state.push(args); return true }
     if (name === 'now') return follow(clock.t)
     // opts.screen: host.screen(), for a host that says whether its keyboard is up.
@@ -231,6 +268,8 @@ export async function pad(caps, prefs = {}, opts = {}) {
     // opts.phrases(spec): a host that listens for registered phrases (ears.luau).
     if (name === 'phrases' && opts.phrases) return opts.phrases(...args)
     if (name === 'device_schema' && hooks.schema) return hooks.schema(...args)
+    // hooks.query(sql): a read of this device's facts that fails, when it throws.
+    if (name === 'device_query' && hooks.query) hooks.query(args[0])
     if (name === 'chat_info') return { state: 'live', seq: 1 }
     // host.facts("audio"), when the test gives one: what is connected (opts.audio.outputs).
     if (name === 'facts') return args[0] === 'audio' ? opts.audio.now : null
@@ -250,7 +289,7 @@ export async function pad(caps, prefs = {}, opts = {}) {
     if (name in calls) return null
     throw new Error('unexpected host.' + name)
   }
-  const vm = await createVM({ hostNames: [...HOSTS, ...(opts.system ? SYSTEM_HOSTS : []), 'chat_info', ...facts.names, ...(opts.audio ? ['facts'] : []), ...(opts.screen ? ['screen'] : []), ...(opts.phrases ? ['phrases'] : [])], host, variant: 'wasm' })
+  const vm = await createVM({ hostNames: [...HOSTS, ...(opts.system ? SYSTEM_HOSTS : []), 'chat_info', ...facts.names, ...(opts.audio ? ['facts'] : []), ...(opts.screen ? ['screen'] : []), ...(opts.phrases ? ['phrases'] : []), ...(opts.call ? ['owner_call'] : [])], host, variant: 'wasm' })
   // opts.patch: {module: [[from, to], ...]}, a mutation of the shipped source (voice_rules_test.mjs
   // seeds this week's bugs so: each must be caught). Every from must be found exactly once.
   const mods = modules(caps, opts.system)
@@ -295,19 +334,6 @@ export async function pad(caps, prefs = {}, opts = {}) {
       .run(name, name === 'voices' || value.available === true ? 1 : 0, String(value.reason ?? ''), Number(value.back_at ?? 0), JSON.stringify(value))
     vm.call('landed')
   }
-  // This device's accounts of its speech fetches (speech_fetch rows), oldest first, each as what it
-  // names: {thread, message} or {sample, voice}, the grant if any, the outcome, and Google's code if any.
-  const fetches = () => facts.query('SELECT grant_id, thread_id, message, sample, voice, outcome, code FROM speech_fetch ORDER BY pk').map((r) => {
-    const out = {}
-    if (r.thread_id) out.thread = r.thread_id
-    if (r.message) out.message = r.message
-    if (r.sample) out.sample = true
-    if (r.voice) out.voice = r.voice
-    if (r.grant_id) out.grant = r.grant_id
-    out.outcome = r.outcome
-    if (r.code) out.code = r.code
-    return out
-  })
   // The thread is the service's rows (replica.mjs). These journeys were written as reads of it, each
   // answered with a page: a read is kept among the requests as a marker (READ), so that a journey
   // still says where in the order of things the thread changed, and answering one writes the page's
@@ -378,6 +404,6 @@ export async function pad(caps, prefs = {}, opts = {}) {
       return target[name]
     }
   })
-  return { vm, calls, answer, fire, sheet, hear, tapSend, clock, prefs: choices, hooks, daemonWords, device, rows, declare: facts.host.device_schema, capability, fetches, replica: facts.replica }
+  return { vm, calls, answer, fire, sheet, hear, tapSend, clock, prefs: choices, hooks, daemonWords, device, rows, declare: facts.host.device_schema, capability, replica: facts.replica }
 }
 export const page = (running, next, messages) => ({ configured: true, thread_id: 'thread-jevons', title: 'Jevons', running, next, messages })

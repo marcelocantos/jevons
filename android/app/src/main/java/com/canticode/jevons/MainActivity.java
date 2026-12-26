@@ -74,7 +74,7 @@ public final class MainActivity extends Activity {
     views = new PadViews(this, session);
     session.attach(views);
     session.attachActivity(this);
-    acceptLaunch(getIntent(), saved == null && !tookOver);
+    acceptLaunch(getIntent(), saved == null && !tookOver, saved != null || tookOver);
   }
   @Override
   public Object onRetainNonConfigurationInstance() {
@@ -186,7 +186,7 @@ public final class MainActivity extends Activity {
   protected void onNewIntent(Intent intent) {
     super.onNewIntent(intent);
     setIntent(intent);
-    acceptLaunch(intent, false);
+    acceptLaunch(intent, false, false);
   }
   @Override
   protected void onUserLeaveHint() {
@@ -194,18 +194,32 @@ public final class MainActivity extends Activity {
     if (holds())
       session.surface.lifecycle("user_leave_hint");
   }
-  private void acceptLaunch(Intent intent, boolean cold) {
+  /**
+   * Acts on what a launch brought: a pairing code or link, a place in the app, a notification.
+   * replayed is an intent an earlier activity has had: Android gives it again to the one it
+   * rebuilds for a fold, a rotation or dark, and to one it restores after ending the process,
+   * then in the system's own copy, with everything this process took off its own. Recents gives
+   * that copy again too. What an intent asks for once (to pair, to go to a place) is not done
+   * from one of those: a fold would end the pairing under way or re-pair a paired device.
+   */
+  private void acceptLaunch(Intent intent, boolean cold, boolean replayed) {
     // A pairing code is taken off the intent before anything else sees it, so it never
     // reaches app.on_intent or a log.
     String code = intent.getStringExtra(PAIRING_CODE_ENV);
     intent.removeExtra(PAIRING_CODE_ENV);
-    // Recents keeps the launch intent as it arrived; a code replayed from there
-    // is long spent and must not be tried again.
     if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0)
-      code = null;
+      replayed = true;
+    // The same for a pairing link: what goes on is that one was opened, without its code.
+    String link = Pairing.link(intent.getDataString()) ? intent.getDataString() : null;
+    if (link != null)
+      intent.setData(replayed ? null : Uri.parse("jevons://pair"));
+    if (replayed)
+      code = link = null;
     // Every launch and hand-off, whole, for app.on_intent; the older events below
     // still fire, so a bundle that knows only them is told what it always was.
     session.surface.received(intent, cold);
+    if (link != null)
+      intent.setData(null); // Consumed, like the code.
     // Spyder maps its deployment env map to Android intent extras.
     String notification = intent.getStringExtra(Notifications.EXTRA_ID);
     if (notification != null) {
@@ -249,8 +263,8 @@ public final class MainActivity extends Activity {
       }
     }
     // A code in an extra is how Spyder delivers a pairing code (its launch environment arrives
-    // as extras), and it pairs at once with nothing for the owner to do. It reaches Luau under
-    // jevons-env://, which only the host hands over. Any app could send the extra, but a code
+    // as extras), and it pairs at once with nothing for the owner to do. The module hears only
+    // that one came (Pairing). Any app could send the extra, but a code
     // pairs only with the service this build was made for, and only the owner's Mac issues
     // codes for it, so a forged one fails.
     // Lab aid: a phrase list as JSON starts host.phrases with no module asking.
@@ -277,12 +291,9 @@ public final class MainActivity extends Activity {
     if (BuildConfig.LAB && intent.hasExtra("lab_hold"))
       session.labHold(intent.getStringExtra("lab_hold"));
     if (code != null && !code.isBlank()) {
-      session.openURL(new Uri.Builder()
-              .scheme("jevons-env")
-              .authority("pair")
-              .appendQueryParameter("code", code.trim())
-              .build()
-              .toString());
+      session.offerPairing(Pairing.DELIVERED, code);
+    } else if (link != null) {
+      session.offerPairing(Pairing.LINK, Pairing.linkCode(link));
     } else if (intent.hasExtra(CARS_ENV)) {
       // The owner's cars, from the owner's Mac as a pairing code comes. They go to the module,
       // which keeps them in the device's facts as hashes, never as addresses; each is blanked
@@ -293,16 +304,9 @@ public final class MainActivity extends Activity {
       String cars = intent.getStringExtra(CARS_ENV);
       intent.removeExtra(CARS_ENV);
       if (cars != null && !cars.isBlank()) {
-        for (String car : cars.split(","))
-          HostLog.secret(car.trim());
-        session.openURL(new Uri.Builder()
-                .scheme("jevons-env")
-                .authority("cars")
-                .appendQueryParameter("addresses", cars.trim())
-                .build()
-                .toString());
+        session.namedCars(cars);
       }
-    } else if (intent.getData() != null
+    } else if (!replayed && intent.getData() != null
         && "jevons".equals(intent.getData().getScheme())) {
       session.openURL(intent.getDataString());
     }
@@ -319,7 +323,7 @@ public final class MainActivity extends Activity {
     // watches its own touches; this covers whatever is not in that window.
     if (event.getActionMasked() == MotionEvent.ACTION_DOWN)
       reclaim("touch");
-    if (session.blockTouch()) return true;
+    if (session.blockTouch() && !views.showingCall()) return true;
     session.surface.observePointer(event,
         getWindow() == null ? null : getWindow().getDecorView());
     return super.dispatchTouchEvent(event);
@@ -332,8 +336,10 @@ public final class MainActivity extends Activity {
     else if (!holds())
       return;
     session.surface.lifecycle(focused ? "focus_gained" : "focus_lost");
-    if (focused)
+    if (focused) {
+      if (views.callExitPending()) views.reconcile();
       session.retryListen();
+    }
     // A key held as the window loses the keys is released somewhere else: the module is told.
     if (!focused)
       session.keys.release(session.now());

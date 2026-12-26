@@ -67,6 +67,7 @@
 		5653BC0A5B95730D118BCAA8 /* Location.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 3424A1ADA5D7291E6CF3FED4 /* Location.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		5A3659D3D0D11976C7608583 /* WaitingStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07D70EC8AD3CC95D3F5AD2A8 /* WaitingStream.swift */; };
 		5A3659D3D0D11976C7608A17 /* Loudness.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07D70EC8AD3CC95D3F5ADA17 /* Loudness.swift */; };
+		4D1B7E60A95C42F38E7D2B16 /* ModuleLeftovers.swift in Sources */ = {isa = PBXBuildFile; fileRef = B83F5C2A7D9E41608C4A1E57 /* ModuleLeftovers.swift */; };
 		5A6DA6E6B91DB4EB1BDCC733 /* PrettyPrinter.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A1E30D5EDFFC4385F7B3B2A4 /* PrettyPrinter.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		5BCB52AB42D3BEF8ABB670C8 /* FollowBottom.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41564AEED8A05D0C830604CA /* FollowBottom.swift */; };
 		5C6B4625CC60CF70C9F65BED /* PadValue.swift in Sources */ = {isa = PBXBuildFile; fileRef = CFF7595F5464C4D86BBACD46 /* PadValue.swift */; };
@@ -138,6 +139,7 @@
 		B87592BCD7DCC0246D92EDAB /* BusyState.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA79E1149FC8695A7EB41534 /* BusyState.swift */; };
 		B9ACFD1EDE5CAD46423FC5B7 /* lcorolib.cpp in Sources */ = {isa = PBXBuildFile; fileRef = FA76D9438632412BC075A9D1 /* lcorolib.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		BA9C2A5518D6C1AD528EE8F2 /* SimLab.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8F053812835B3A86F38628B /* SimLab.swift */; };
+		492AF1EC2C4359BE28311EEE /* TranscriptLab.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28CEE3D2EA9022D53B150E9A /* TranscriptLab.swift */; };
 		BF8B22F90E83251655EEE674 /* lclass.cpp in Sources */ = {isa = PBXBuildFile; fileRef = DE5F2FA3C779902D459FF2B1 /* lclass.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		C0BC261D76DE220E661246A9 /* Allocator.cpp in Sources */ = {isa = PBXBuildFile; fileRef = E05DEB80BF99C5FEA30A3B99 /* Allocator.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		C0E56717A7FE0F823858A693 /* lvmload.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A7B00304C36D82A4C4EB8AD6 /* lvmload.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
@@ -156,6 +158,7 @@
 		D68695342A3199D12BA7678E /* Capabilities.swift in Sources */ = {isa = PBXBuildFile; fileRef = 037363EACA84AAE03D82FD92 /* Capabilities.swift */; };
 		D78A31F85FBD32C89B091849 /* lperf.cpp in Sources */ = {isa = PBXBuildFile; fileRef = BA0003873541726F16F4A328 /* lperf.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
 		D7A050A72AE815BAD7A8AD42 /* SecretAnswer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 878FEC176D3AA5799F9AB608 /* SecretAnswer.swift */; };
+		5C1E0A9D47B24F6E8A31C0D2 /* Pairing.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F2B7C3E15D84A09B7E4A1F3 /* Pairing.swift */; };
 		C5EC7E13A5E2F0B3C4D5E6F7 /* StepUpChallenge.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5EC7E14A5E2F0B3C4D5E6F7 /* StepUpChallenge.swift */; };
 		C5EC7E11A5E2F0B3C4D5E6F7 /* StepUp.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5EC7E12A5E2F0B3C4D5E6F7 /* StepUp.swift */; };
 		D7DD9724632E8C74279147E0 /* Types.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 21F01F09ED09BCE61DA9CF80 /* Types.cpp */; settings = {COMPILER_FLAGS = "-O2 -w"; }; };
@@ -226,6 +229,7 @@
 		037363EACA84AAE03D82FD92 /* Capabilities.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Capabilities.swift; sourceTree = "<group>"; };
 		07D70EC8AD3CC95D3F5AD2A8 /* WaitingStream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaitingStream.swift; sourceTree = "<group>"; };
 		07D70EC8AD3CC95D3F5ADA17 /* Loudness.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Loudness.swift; sourceTree = "<group>"; };
+		B83F5C2A7D9E41608C4A1E57 /* ModuleLeftovers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModuleLeftovers.swift; sourceTree = "<group>"; };
 		07F70C4A647C7EEBE16E8FF6 /* lstring.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lstring.cpp; sourceTree = "<group>"; };
 		08B6CAABD8F53DB109D38B50 /* NativeMap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMap.swift; sourceTree = "<group>"; };
 		0D2C8E2DE4AA78328A375079 /* SecretKeyboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecretKeyboard.swift; sourceTree = "<group>"; };
@@ -293,6 +297,7 @@
 		65ADB23EB98D29F4F64FD9A9 /* ltm.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ltm.h; sourceTree = "<group>"; };
 		663B4A7929F53661EFBBA3FC /* BytecodeBuilder.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = BytecodeBuilder.cpp; sourceTree = "<group>"; };
 		6A5DD2A74A4EBD887CA181C4 /* lobject.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lobject.cpp; sourceTree = "<group>"; };
+		6E4397EBBE14C45B2885CA11 /* PadChannels.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PadChannels.h; sourceTree = "<group>"; };
 		6E4397EBBE14C45B28857FA6 /* PadSQL.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PadSQL.h; sourceTree = "<group>"; };
 		70D744D1F3FF3154C943784C /* Audio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Audio.swift; sourceTree = "<group>"; };
 		734CAC30FA133456D35BD50A /* lapi.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lapi.h; sourceTree = "<group>"; };
@@ -309,6 +314,7 @@
 		85F4EC66E5BE4A8AA6A49162 /* Confusables.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = Confusables.cpp; sourceTree = "<group>"; };
 		86CAC956ECEE1C0FA80E83CE /* ludata.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ludata.h; sourceTree = "<group>"; };
 		878FEC176D3AA5799F9AB608 /* SecretAnswer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecretAnswer.swift; sourceTree = "<group>"; };
+		6F2B7C3E15D84A09B7E4A1F3 /* Pairing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Pairing.swift; sourceTree = "<group>"; };
 		C5EC7E14A5E2F0B3C4D5E6F7 /* StepUpChallenge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StepUpChallenge.swift; sourceTree = "<group>"; };
 		C5EC7E12A5E2F0B3C4D5E6F7 /* StepUp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StepUp.swift; sourceTree = "<group>"; };
 		8911784B2FC32E276AFFCE6B /* HostLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostLog.swift; sourceTree = "<group>"; };
@@ -346,6 +352,7 @@
 		BE99FC4A27566CAEAD9DA22F /* TableShape.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = TableShape.h; sourceTree = "<group>"; };
 		C525876B22679203CE6FC168 /* HostSurface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostSurface.swift; sourceTree = "<group>"; };
 		C8F053812835B3A86F38628B /* SimLab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SimLab.swift; sourceTree = "<group>"; };
+		28CEE3D2EA9022D53B150E9A /* TranscriptLab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptLab.swift; sourceTree = "<group>"; };
 		C9C41353BB51DD9D57C93A21 /* laux.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = laux.cpp; sourceTree = "<group>"; };
 		CBF5700DCFED6D16CA189B4A /* lbuffer.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = lbuffer.h; sourceTree = "<group>"; };
 		CD24C8CED2FE737DF7224A30 /* lstate.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = lstate.cpp; sourceTree = "<group>"; };
@@ -414,11 +421,13 @@
 				08B6CAABD8F53DB109D38B50 /* NativeMap.swift */,
 				5D8A0929EBB190A668534BE7 /* PadReplica.swift */,
 				8ABD8A1BD31A9D845322D010 /* PadRuntime.swift */,
+				6E4397EBBE14C45B2885CA11 /* PadChannels.h */,
 				6E4397EBBE14C45B28857FA6 /* PadSQL.h */,
 				CFF7595F5464C4D86BBACD46 /* PadValue.swift */,
 				1955785E4220BFF3820E59C1 /* PanTracker.swift */,
 				1A7C0E5B9D2F4A6E8C3B5D01 /* LinkHit.swift */,
 				878FEC176D3AA5799F9AB608 /* SecretAnswer.swift */,
+				6F2B7C3E15D84A09B7E4A1F3 /* Pairing.swift */,
 				C5EC7E14A5E2F0B3C4D5E6F7 /* StepUpChallenge.swift */,
 				C5EC7E12A5E2F0B3C4D5E6F7 /* StepUp.swift */,
 				A7483F2440BC7443A5AD6C23 /* SecretFields.swift */,
@@ -458,6 +467,7 @@
 				5995641D27E5BC5F2768A5CA /* Screenshots.swift */,
 				07D70EC8AD3CC95D3F5AD2A8 /* WaitingStream.swift */,
 				07D70EC8AD3CC95D3F5ADA17 /* Loudness.swift */,
+				B83F5C2A7D9E41608C4A1E57 /* ModuleLeftovers.swift */,
 				6041EB226C14B067DD120658 /* WakeHint.swift */,
 			);
 			path = Device;
@@ -712,8 +722,17 @@
 				8015B4B98D7384E0BBA54307 /* jevons-ipad-wake */,
 				A6CA42336E39DC26A6D16B17 /* JevonsNotify */,
 				0B66810A328873C567E094CF /* Packages */,
+				DBFBE14F537E1C186CCF181E /* tests */,
 				E2CD69C56B171365D73C119C /* Products */,
 			);
+			sourceTree = "<group>";
+		};
+		DBFBE14F537E1C186CCF181E /* tests */ = {
+			isa = PBXGroup;
+			children = (
+				28CEE3D2EA9022D53B150E9A /* TranscriptLab.swift */,
+			);
+			path = tests;
 			sourceTree = "<group>";
 		};
 		D48AC03BC3E9F2C5BF474FA4 /* padmod */ = {
@@ -1055,12 +1074,14 @@
 				E3D097F64A8070547AA9F697 /* SceneModel.swift in Sources */,
 				862676854074273EACA79CDC /* Screenshots.swift in Sources */,
 				D7A050A72AE815BAD7A8AD42 /* SecretAnswer.swift in Sources */,
+				5C1E0A9D47B24F6E8A31C0D2 /* Pairing.swift in Sources */,
 				C5EC7E13A5E2F0B3C4D5E6F7 /* StepUpChallenge.swift in Sources */,
 				C5EC7E11A5E2F0B3C4D5E6F7 /* StepUp.swift in Sources */,
 				957F912F5A46855E4FB3F035 /* SecretFields.swift in Sources */,
 				D59B6851284DB2F73A134883 /* SecretKeyboard.swift in Sources */,
 				B081FD46448B8429886FF5A0 /* SecretShots.swift in Sources */,
 				BA9C2A5518D6C1AD528EE8F2 /* SimLab.swift in Sources */,
+				492AF1EC2C4359BE28311EEE /* TranscriptLab.swift in Sources */,
 				FC873F2732B6F529E412F381 /* StateHolds.swift in Sources */,
 				05D983E0084EB75850C59892 /* StringUtils.cpp in Sources */,
 				1517803113468597798A7E6A /* TableShape.cpp in Sources */,
@@ -1070,6 +1091,7 @@
 				109350A5AE8B0DB76B755007 /* ViewTree.swift in Sources */,
 				5A3659D3D0D11976C7608583 /* WaitingStream.swift in Sources */,
 				5A3659D3D0D11976C7608A17 /* Loudness.swift in Sources */,
+				4D1B7E60A95C42F38E7D2B16 /* ModuleLeftovers.swift in Sources */,
 				DC4691E775E3C7CE9BF99224 /* WakeHint.swift in Sources */,
 				7F77DDD071CD2115436FDCC5 /* lapi.cpp in Sources */,
 				6CD7CFCBDB5B6B5BECF052BE /* laux.cpp in Sources */,

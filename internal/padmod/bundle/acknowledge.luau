@@ -95,7 +95,7 @@ function M.notes(thread: string): { any }
 	for _, r in mine or {} do
 		by_id[r.id] = r
 	end
-	for _, r in chat_rows("SELECT id, said, reply, at, position, updated FROM command_note WHERE thread_id = ?", { thread }) do
+	for _, r in chat_rows("SELECT id, said, reply, at, position, updated FROM command_note_shared WHERE thread_id = ?", { thread }) do
 		local have = by_id[r.id]
 		if have == nil or (tonumber(r.updated) or 0) >= (tonumber(have.updated) or 0) then
 			by_id[r.id] = r
@@ -114,7 +114,7 @@ end
 -- What the notes of this thread are now, to tell a change from none.
 function M.stamp(thread: string): string
 	local mine = facts.query("SELECT count(*) AS n, coalesce(max(updated), 0) AS u FROM command_note WHERE thread_id = ?", { thread })
-	local theirs = chat_rows("SELECT count(*) AS n, coalesce(max(updated), 0) AS u FROM command_note WHERE thread_id = ?", { thread })
+	local theirs = chat_rows("SELECT count(*) AS n, coalesce(max(updated), 0) AS u FROM command_note_shared WHERE thread_id = ?", { thread })
 	local a, b = mine and mine[1], theirs[1]
 	return tostring(a and a.n or 0) .. "/" .. tostring(a and a.u or 0) .. "/" .. tostring(b and b.n or 0) .. "/" .. tostring(b and b.u or 0)
 end

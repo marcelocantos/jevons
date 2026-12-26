@@ -95,6 +95,12 @@ final class VoicePipes implements VoiceLink {
         append(db, map("type", "cancel"));
         DeviceSync.publish(db, mic, id, true);
       }
+    } catch (PipeClient.Refused problem) {
+      if (closed) return;
+      String why = DirectVoice.accessRefusal(problem.status);
+      if (why == null) failed.run();
+      else receive.accept(json(map("type", "end", "reason", "error", "complete", false,
+          "failure", "unavailable", "message", why)));
     } catch (IOException | RuntimeException problem) {
       if (!closed) failed.run();
     } catch (InterruptedException interrupted) {
@@ -111,7 +117,7 @@ final class VoicePipes implements VoiceLink {
     for (int round = 0; !closed && round < MAX_ROUNDS; round++) {
       PipeClient.Reply response = words.exchange(batch, id);
       if (closed) return;
-      if (!response.ok()) throw new IOException("words pipe unavailable");
+      if (!response.ok()) throw new PipeClient.Refused(response.status());
       SqlReplica.Received got = transcript.receive(response.body());
       batch = got.reply();
       if (batch == null && transcript.state() == SqlReplica.INIT)

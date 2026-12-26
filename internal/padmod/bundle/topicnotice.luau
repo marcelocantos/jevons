@@ -240,7 +240,7 @@ local function reconcile(topics: { any })
 	end
 	-- The shared reader already supplies the question and its current facts
 	-- in one snapshot. Only the previous reader needs a separate lookup.
-	local facts: { [string]: any }? = nil
+	local current_facts: { [string]: any }? = nil
 	local platform = system.platform()
 	local desired: { [string]: any } = {}
 	-- The card is open: the shade entry comes down, and the same question
@@ -249,8 +249,8 @@ local function reconcile(topics: { any })
 	for _, topic in topics do
 		local row = nil
 		if type(topic) == "table" and topic.answered_hash == nil then
-			facts = facts or facts_by_id()
-			row = facts[topic.id]
+			current_facts = current_facts or facts_by_id()
+			row = current_facts[topic.id]
 		end
 		local full = with_facts(topic, row)
 		if waiting(full) then

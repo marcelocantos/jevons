@@ -37,7 +37,7 @@ func TestHeldChat(t *testing.T) {
 	}
 	read := func(ctx context.Context, mode string) <-chan response {
 		t.Helper()
-		req, err := http.NewRequestWithContext(ctx, "POST", server.URL+"/v1/pipe/chat", nil)
+		req, err := http.NewRequestWithContext(ctx, "POST", server.URL+"/v1/pipe/sync", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -91,11 +91,11 @@ func TestHeldChat(t *testing.T) {
 		if r.status != 200 || r.err != nil || len(r.body) <= 4 {
 			t.Fatalf("read: %d %v (%d bytes)", r.status, r.err, len(r.body))
 		}
-		out, err := chat.exchange(r.body)
+		out, err := chat.exchange(ofChannel(t, "chat", r.body))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := c.call("POST", "pipe/chat", out, 200); len(got) != 4 {
+		if got := c.pipe("chat", out, 200); len(got) != 4 {
 			t.Fatal("unexpected change after acknowledgement")
 		}
 	}

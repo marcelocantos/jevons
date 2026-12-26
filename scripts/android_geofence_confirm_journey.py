@@ -203,8 +203,8 @@ def main():
                 j.shell("cmd", "location", "set-location-enabled", "true")
                 began = time.monotonic()
                 try:
-                    j.wait_for("watching again", lambda found: send.find_text(found, "Turn on location") is None
-                               and send.find_text(found, "Not watching") is None, timeout=90)
+                    j.wait_for("watching again", lambda found: (send.find_text(found, "Turn on location") is None
+                                              and send.find_text(found, "Not watching") is None) or None, timeout=90)
                     stamp(f"watching again after {time.monotonic() - began:.1f}s: {card_words()}")
                 except AssertionError:
                     stamp(f"NOT watching again 90s after location came back: {card_words()}")

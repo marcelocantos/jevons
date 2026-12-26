@@ -159,7 +159,10 @@ db.exec("INSERT INTO usage_limit_source VALUES (1, 'first', 0, '', 0)")
   assert.equal(asked.reveal, 'usage.charts.claude')
   assert.equal(asked.reveal_token, token + 1)
   assert.equal(asked.children[0].id, 'usage.charts.claude', 'a row of the scroll itself, which is what the hosts can scroll to')
-  assert.equal(asked.children[0].ops[0].op, 'rect', 'its name is tinted')
+  const [name, rest] = asked.children[0].ops
+  assert.deepEqual([name.op, name.fill, rest.op, rest.fill], ['rect', '#2563EB26', 'rect', '#2563EB13'], 'its name is tinted, and the rest of it at half that')
+  assert.equal(rest.y, name.h, 'from under the name')
+  assert.ok(rest.h > 40 && rest.y + rest.h <= asked.children[0].height, 'to its end')
   // A mode of the trend: that measure, from the top, and nothing marked.
   assert.equal(vm.call('show', 'trend', 'tokens', null), true)
   asked = scroll()

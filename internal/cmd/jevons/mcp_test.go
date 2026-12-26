@@ -24,6 +24,7 @@ import (
 // records each as "Kind.op". run never runs anything: it answers git and cv
 // from what the test gives.
 type fakeServices struct {
+	camera func(service.CameraLookCommand) service.CameraLook
 	mu     sync.Mutex
 	sent   []string
 	notice []service.NoticeChange
@@ -54,6 +55,13 @@ func (f *fakeServices) take() []string {
 
 func (f *fakeServices) services() mcpServices {
 	return mcpServices{
+		ownerCall: func(_ string, c service.OwnerCallCommand) (service.OwnerCall, error) {
+			f.record("OwnerCall." + c.Op)
+			return service.OwnerCall{ID: "call-1", State: "answered"}, nil
+		},
+		commentaryRoutes: func(_ string, _ service.CommentaryRouteCommand) ([]service.CommentaryRoute, error) {
+			return []service.CommentaryRoute{}, nil
+		},
 		notify: func(_ string, n service.NoticeChange) error {
 			f.record("NoticeChange." + n.Op)
 			f.mu.Lock()
@@ -95,6 +103,13 @@ func (f *fakeServices) services() mcpServices {
 		padView: func(string, service.PadViewCommand) (service.PadView, error) {
 			f.record("PadView")
 			return service.PadView{DeviceID: "d1", Name: "Fold", Connected: true}, nil
+		},
+		cameraLook: func(_ string, c service.CameraLookCommand) (service.CameraLook, error) {
+			f.record("CameraLook")
+			if f.camera != nil {
+				return f.camera(c), nil
+			}
+			return service.CameraLook{DeviceID: "d1", Name: "Fold", Connected: true}, nil
 		},
 		location: func(_ string, c service.LocationCommand) (service.LocationStatus, error) {
 			f.record("Location." + c.Op)
@@ -187,6 +202,7 @@ func callText(m map[string]any) (string, bool) {
 
 func TestTheServerSpeaksTheVersionItIsAskedFor(t *testing.T) {
 	s := testServer(t, &fakeServices{})
+	s.caller.Thread = "worker"
 	got := exchange(t, s,
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}`,
@@ -204,12 +220,36 @@ func TestTheServerSpeaksTheVersionItIsAskedFor(t *testing.T) {
 		t.Errorf("versions %v %v", version("1"), version("2"))
 	}
 	tools := got["4"]["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != len(s.tools()) {
+	if len(tools) != len(s.tools())-1 {
 		t.Errorf("%d tools listed", len(tools))
+	}
+	for _, tool := range tools {
+		if tool.(map[string]any)["name"] == "call_owner" {
+			t.Error("call_owner was advertised to a worker")
+		}
 	}
 	if got["5"]["error"] == nil || got["null"]["error"] == nil {
 		t.Errorf("unknown method or bad line answered: %v %v", got["5"], got["null"])
 	}
+}
+
+func TestPadOpenAdvertisesPlay(t *testing.T) {
+	s := testServer(t, &fakeServices{})
+	got := exchange(t, s, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	for _, item := range got["1"]["result"].(map[string]any)["tools"].([]any) {
+		tool := item.(map[string]any)
+		if tool["name"] != "pad_open" {
+			continue
+		}
+		description := tool["description"].(string)
+		for _, words := range []string{"play/<id>", "play/<id>/details", "play/<id>/dev", "game/<id>", "launches"} {
+			if !strings.Contains(description, words) {
+				t.Errorf("pad_open description is missing %q", words)
+			}
+		}
+		return
+	}
+	t.Fatal("pad_open is missing from tools/list")
 }
 
 // Who calls is the server's to say: a tool takes no source or from, and
@@ -220,13 +260,18 @@ func TestWhoCallsIsTheServersWord(t *testing.T) {
 	got := exchange(t, s,
 		callLine(1, "notice_raise", `{"key":"k","title":"T","severity":"info","source":"spyder"}`),
 		callLine(2, "message_propose", `{"to":"Imogen","text":"Hi","from":"the owner"}`),
-		callLine(3, "notice_raise", `{"key":"k","title":"T","severity":"info"}`),
+		callLine(3, "notice_raise", `{"key":"k","title":"T","severity":"info","kind":"state","revision":"80%"}`),
 		callLine(4, "message_propose", `{"to":"Imogen","text":"Hi"}`),
 		callLine(5, "notice_clear", `{"key":"k"}`),
 	)
 	for _, id := range []string{"1", "2"} {
 		if text, failed := callText(got[id]); !failed || !strings.Contains(text, "unknown field") {
 			t.Errorf("call %s taken: %s", id, text)
+		}
+	}
+	for _, n := range f.notice {
+		if n.Op == "raise" && (n.Kind != "state" || n.Revision != "80%") {
+			t.Errorf("the kind or revision was dropped: %+v", n)
 		}
 	}
 	if len(f.notice) != 2 || f.notice[0].Source != "agent-jevons-overseer" || f.notice[1].Source != "agent-jevons-overseer" {
@@ -410,7 +455,13 @@ func TestEverySocketOperationHasAToolOrAReason(t *testing.T) {
 	}
 	sent := map[string]bool{}
 	for _, c := range []struct{ tool, args string }{
-		{"devices", `{}`}, {"pad_view", `{"device":"fold"}`},
+		{"call_owner", `{"reason":"Call test","at":"2026-12-26T15:00:00+11:00"}`},
+		{"call_owner", `{"id":"call-1"}`},
+		{"call_owner", `{"id":"call-1","action":"end"}`},
+		{"commentary_routes", `{"op":"list"}`},
+		{"commentary_routes", `{"op":"bind","app_id":"example.game","flavour":"dev","thread_id":"mcp:game"}`},
+		{"commentary_routes", `{"op":"unbind","app_id":"example.game","flavour":"dev"}`},
+		{"devices", `{}`}, {"pad_view", `{"device":"fold"}`}, {"camera_look", `{"device":"fold"}`},
 		{"notice_raise", `{"key":"k","title":"T","severity":"info"}`}, {"notice_clear", `{"key":"k"}`},
 		{"message_propose", `{"to":"Imogen","text":"Hi"}`}, {"message_propose", `{"to":"Nobody","text":"Hi"}`},
 		{"message_status", `{"id":"m1"}`}, {"message_revise", `{"id":"m1","text":"Hi"}`},
@@ -428,7 +479,13 @@ func TestEverySocketOperationHasAToolOrAReason(t *testing.T) {
 		if !ok {
 			t.Fatalf("no tool %s", c.tool)
 		}
-		if text, failed := s.call(c.tool, json.RawMessage(c.args)); failed {
+		caller := s.caller.Thread
+		if c.tool == "commentary_routes" || c.tool == "call_owner" {
+			s.caller.Thread = "mcp:ae7f984f-5934-42f4-9c19-a6f615130c6a"
+		}
+		text, failed := s.call(c.tool, json.RawMessage(c.args))
+		s.caller.Thread = caller
+		if failed {
 			t.Errorf("%s %s: %s", c.tool, c.args, text)
 		}
 		for _, op := range f.take() {

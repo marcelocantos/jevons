@@ -59,8 +59,14 @@ def hold(x, y):
     base.shell("input", "swipe", str(x), str(y), str(x), str(y), HOLD_MS)
 
 
+def held_in(found):
+    """What the message box holds (an empty one reads as its placeholder)."""
+    text = sending.composer_text(found) or ""
+    return "" if text == "Message" else text
+
+
 def box():
-    return sending.composer_text(base.nodes()) or ""
+    return held_in(base.nodes())
 
 
 def menu_item(found):
@@ -100,7 +106,7 @@ def chip_held(label):
     assert places.seen(places.EXPERT_CARD)(found) is None, "a hold on a chip does not open its card"
     assert any("🧵" in places.text_of(n) and EXPERT in places.text_of(n) and menu_item([n]) is None for n in found), "the menu names the topic"
     choose("the chip")
-    held = base.wait_for("the link in the box", lambda f: sending.composer_text(f) if re.fullmatch(LINK + " ", sending.composer_text(f) or "") else None, timeout=15)
+    held = base.wait_for("the link in the box", lambda f: held_in(f) if re.fullmatch(LINK + " ", held_in(f)) else None, timeout=15)
     focused = next((n for n in base.nodes() if n.get("class", "").endswith("EditText")), {})
     assert focused.get("focused") == "true", "the box has the cursor"
     print("the box after the chip:", repr(held), flush=True)
@@ -113,7 +119,7 @@ def reply_link_held(label):
     left, top, _right, bottom = places.bounds(node)
     hold(left + 40, (top + bottom) // 2)
     choose("the reply's link")
-    held = base.wait_for("the second link in the box", lambda f: sending.composer_text(f) if (sending.composer_text(f) or "") != before else None, timeout=15)
+    held = base.wait_for("the second link in the box", lambda f: held_in(f) if held_in(f) != before else None, timeout=15)
     assert re.fullmatch(f"({LINK} )?" + r"\[\[topic/picnic\]\] ", held), repr(held)
     assert held.startswith(before), f"what the box held is kept: {before!r} then {held!r}"
     assert places.seen(places.LUNCH_CARD)(base.nodes()) is None, "a hold on a link does not open it"
@@ -122,15 +128,20 @@ def reply_link_held(label):
 
 
 def sent(label):
-    if not re.search(LINK, box()):
-        raise AssertionError(f"nothing to send: the box holds {box()!r}")
+    held = box()
+    if not re.search(LINK, held):
+        raise AssertionError(f"nothing to send: the box holds {held!r}")
+    # What the message is drawn as: each link by its glyph and the chip's words.
+    words = {"battery": "🧵 " + EXPERT, "picnic": "🗂 Lunch"}
+    expected = re.sub(r"\[\[topic/([^\]]+)\]\]", lambda m: words.get(m.group(1), m.group(0)), held).strip()
     button = base.wait_for("Send", lambda f: next((n for n in f if n.get("text") == "Send" or n.get("content-desc") == "Send"), None))
     sending.tap(button)
 
     def drawn(found):
-        return next((n for n in found if n.get("class") != "android.widget.EditText" and "🗂" in places.text_of(n)
-                     and "Lunch" in places.text_of(n) and OWN not in places.text_of(n) and "[[" not in places.text_of(n)
-                     and not (n.get("text") or "").lstrip().startswith("🗂")), None)
+        # The newest such line: the reply's own list may hold the same words higher up.
+        same = [n for n in found if n.get("class") != "android.widget.EditText"
+                and (n.get("text") or "").replace("\u00a0", " ").strip() == expected]
+        return max(same, key=lambda n: places.bounds(n)[1]) if same else None
     node = base.wait_for("the sent message with its links drawn", drawn, timeout=40)
     print("the sent message as drawn:", repr(node.get("text")), flush=True)
     places.shot(label)
@@ -156,7 +167,7 @@ def heading_held(label):
     before = box()
     hold(*base.center(title))
     choose("the card's heading")
-    held = base.wait_for("the heading's link in the box", lambda f: sending.composer_text(f) if (sending.composer_text(f) or "") != before else None, timeout=15)
+    held = base.wait_for("the heading's link in the box", lambda f: held_in(f) if held_in(f) != before else None, timeout=15)
     assert "[[topic/picnic]]" in held, repr(held)
     places.shot(label)
     base.shell("input", "keyevent", "KEYCODE_BACK")  # the keyboard

@@ -33,11 +33,33 @@
 -- nothing to close, the platform keeps its own back, predictive animation
 -- and all.
 
+local viewstate = require("viewstate")
+
 local M = {}
 
 -- Ranks: a layer that covers the whole surface, and one inside it.
 M.INLINE = 10
 M.MODAL = 30
+
+-- A card over a scrim a tap on which puts it away. The scrim lies beside the
+-- card and not around it: iOS gives a stack's name to everything in it, and a
+-- screen reader then read every item as "Close …" (dismiss_label_test.mjs).
+-- The card takes its own taps, so that one between its rows does not reach
+-- the scrim: its module's action swallows the card's id.
+function M.scrimmed(dismiss: string, label: string, colour: string, margin: number, card: any): any
+	card.on_tap = true
+	return {
+		type = "zstack",
+		max_width = "infinity",
+		max_height = "infinity",
+		children = {
+			{ type = "vstack", id = dismiss, on_tap = true, label = label, background = colour,
+				max_width = "infinity", max_height = "infinity", children = {} },
+			{ type = "vstack", padding = margin, max_width = card.max_width == "infinity" and "infinity" or nil,
+				max_height = card.max_height, children = { card } },
+		},
+	}
+end
 
 export type Layer = {
 	id: string,
@@ -48,6 +70,9 @@ export type Layer = {
 	deep: boolean?,
 	open: () -> boolean,
 	close: () -> (),
+	-- Registrations with nonsecret state can reopen themselves without
+	-- replaying a tap. A nil read or a false restore waits for dependencies.
+	view: { read: () -> string?, restore: (string) -> boolean }?,
 }
 
 type Entry = { layer: Layer, index: number }
@@ -90,6 +115,37 @@ function M.layer(layer: Layer)
 	local e = { layer = layer, index = #registered + 1 }
 	table.insert(registered, e)
 	by_id[layer.id] = e
+	if layer.view then
+		local stamp, old_state, encoded
+		viewstate.fact("layer." .. layer.id, function(): string?
+			local current = e.layer.view
+			if not current then return "" end
+			local state = current.read()
+			if state == nil or state == "" then return state end
+			local order = opened[layer.id] or e.index
+			if stamp ~= order or old_state ~= state then
+				stamp, old_state = order, state
+				encoded = string.format("%d:%s", order, state)
+			end
+			return encoded
+		end, function(value: string): boolean
+			local current = e.layer.view
+			local order, state = string.match(value, "^(%d+):(.+)$")
+			if not current or not order then return true end
+			if not current.restore(state) then return false end
+			if is_open(e) then
+				local opened_at = tonumber(order) :: number
+				opened[layer.id] = opened_at
+				clock = math.max(clock, opened_at)
+			end
+			return true
+		end)
+	end
+end
+
+-- A new choice for the layer takes precedence over a pending restore.
+function M.chose(id: string)
+	viewstate.replaced("layer." .. id)
 end
 
 -- How this host reports back: {source, watch}. Without it nothing is

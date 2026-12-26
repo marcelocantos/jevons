@@ -14,7 +14,9 @@ import sys
 import tempfile
 
 
-def launch(app, port, code, shots, env=()):
+def launch(app, port, code, shots, env=(), run=None):
+    """One launch of the lab app. Launches given the same run keep the same pairing and data."""
+    env = (*env, "LAB_RUN=" + (run or secrets.token_hex(8)))
     # Launch Services opens these descriptors before Catalyst enters the
     # sandbox. It cannot open redirected stdio on an external worktree.
     with tempfile.TemporaryDirectory(prefix="jevons-stdio.") as stdio:
@@ -74,8 +76,9 @@ def run(app, shots, *options):
                 ready = re.fullmatch(r"READY 127\.0\.0\.1:(\d+)", daemon.stdout.readline().strip())
                 if not ready:
                     raise RuntimeError("Missing loopback lab address")
-                launch(app, ready[1], code, shots)
-                launch(app, ready[1], "", shots)
+                kept = secrets.token_hex(8)
+                launch(app, ready[1], code, shots, run=kept)
+                launch(app, ready[1], "", shots, run=kept)
             finally:
                 daemon.terminate()
 

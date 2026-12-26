@@ -19,7 +19,7 @@ func holdStore(t *testing.T, path string, clock *int64, more ...wakeKind) *factS
 	if path == "" {
 		path = filepath.Join(t.TempDir(), "presence.db")
 	}
-	p, err := openFactStore(path, append(more, wakeKinds...)...)
+	p, err := openPresence(path, append(more, wakeKinds...)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -405,10 +405,10 @@ func TestABrokenKindHoldsNothingAndTheRestGoOn(t *testing.T) {
 	}
 
 	// Two kinds of one name, or a kind with no name, is not a set of kinds.
-	if _, err := openFactStore(":memory:", gate, gate); err == nil {
+	if _, err := openPresence(":memory:", gate, gate); err == nil {
 		t.Fatal("two kinds of one name were registered")
 	}
-	if _, err := openFactStore(":memory:", wakeKind{Name: "Bad Name", Question: "SELECT 1"}); err == nil {
+	if _, err := openPresence(":memory:", wakeKind{Name: "Bad Name", Question: "SELECT 1"}); err == nil {
 		t.Fatal("a kind with a name no request could carry was registered")
 	}
 }

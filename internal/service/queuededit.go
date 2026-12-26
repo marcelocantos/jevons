@@ -21,7 +21,7 @@ import (
 func (s *Server) sentAs(id string) (refs []string, err error) {
 	s.words.mu.Lock()
 	defer s.words.mu.Unlock()
-	for r := range s.ownerDB.Rows("SELECT device_id,id FROM owner_words WHERE thread_id=? AND t3_message_id=? AND revises=''", s.config.Thread, id) {
+	for r := range s.ownerDB.Rows("SELECT device_id,id FROM owner_words WHERE thread_id=? AND (t3_message_id=? OR late_t3_message_id=?) AND revises=''", s.config.Thread, id, id) {
 		if err := r.Err(); err != nil {
 			return nil, err
 		}

@@ -79,15 +79,22 @@ final class ImageCache: ObservableObject, @unchecked Sendable {
             }
             return store(key, img)
         case .data(let b64):
-            return store(key, Data(base64Encoded: b64, options: .ignoreUnknownCharacters).flatMap(UIImage.init(data:)))
+            return store(key, Data(base64Encoded: b64, options: .ignoreUnknownCharacters).flatMap(Self.drawn))
         case .service(let path):
             Task.detached(priority: .userInitiated) {
                 let data = try? await DaemonClient(PadToken.load()).image(path)
-                let image = data.flatMap { UIImage(data: $0) }
+                let image = data.flatMap(Self.drawn)
                 await MainActor.run { self.store(key, image) }
             }
             return nil
         }
+    }
+
+    /// A picture to draw, no larger than a screen can show (as on Android):
+    /// the viewer is never handed a file's own millions of pixels.
+    private static let longestDrawn: CGFloat = 4096
+    private static func drawn(_ data: Data) -> UIImage? {
+        try? Media.decoded(data, maxPixels: longestDrawn)
     }
 
     @discardableResult

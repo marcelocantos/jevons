@@ -5,6 +5,7 @@ package service
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -455,7 +456,7 @@ func (s *sharedLocation) projectNearHome(feed *topicFeed) error {
 	defer s.mu.Unlock()
 	items := map[string]contextTopic{}
 	for id, note := range s.near.Notes {
-		c := contextTopic{Title: "Note to your wife", Badge: "Nearly home", Purpose: "work", Action: "nearhome:" + id, Raised: note.ArmedAt,
+		c := contextTopic{Title: "Note to your wife", Badge: "Nearly home", Purpose: "work", Action: "nearhome:" + id, Raised: note.ArmedAt, Kind: noticeState, Revision: cmp.Or(note.Warning, "waiting"),
 			Summary: "She will be told when you are about 5 minutes from home: “" + s.near.words + "”"}
 		if note.Warning != "" {
 			c.Summary = "As things stand she will not be told. " + note.Warning
@@ -469,6 +470,7 @@ func (s *sharedLocation) projectNearHome(feed *topicFeed) error {
 			name += "/ended"
 			c.Purpose, c.Raised = "result", note.EndedAt
 			c.Title, c.Badge, c.Summary = nearHomeOutcome(note, s.near.words)
+			c.Kind, c.Revision = noticeEvent, c.Badge
 		}
 		items[name] = c
 	}

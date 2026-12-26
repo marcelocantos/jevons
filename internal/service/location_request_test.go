@@ -191,6 +191,7 @@ func TestLocationRequestMintAndStop(t *testing.T) {
 	}
 	l.mu.Lock()
 	l.device.write(t, locationDDL)
+	l.device.write(t, "INSERT INTO _device_table (name) SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('location_share', 'location_stop')")
 	l.device.write(t, "INSERT INTO location_share (share_id, recipient, started_at, until, at) VALUES (?, 'Signal Note to Self', ?, ?, ?)", share.ID, r.Requested, until, r.Requested)
 	_, err = l.takeLocation(time.Now())
 	l.mu.Unlock()

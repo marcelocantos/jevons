@@ -31,7 +31,9 @@ const carMasterDDL = `
 CREATE TABLE vehicle (pk INTEGER PRIMARY KEY, vin TEXT NOT NULL UNIQUE, connected INTEGER NOT NULL,
   connected_changed_at INTEGER NOT NULL, seen_at INTEGER NOT NULL);
 CREATE TABLE signal (pk INTEGER PRIMARY KEY, vin TEXT NOT NULL, field TEXT NOT NULL, kind TEXT NOT NULL,
-  value TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE (vin, field));`
+  value TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE (vin, field));
+CREATE TABLE reading (pk INTEGER PRIMARY KEY, vin TEXT NOT NULL, field TEXT NOT NULL, kind TEXT NOT NULL,
+  value TEXT NOT NULL, created_at INTEGER NOT NULL);`
 
 // fakeCarFeed stands in for issuepipe's POST /v1/pipe/car: the same batch
 // framing, the same bearer check, a short long poll.
@@ -40,6 +42,8 @@ type fakeCarFeed struct {
 	db     *sqlpipe.Database
 	master *sqlpipe.Master
 	token  string
+	// queued are changes already flushed, which go ahead of the rest.
+	queued []sqlpipe.OutMessage
 }
 
 func newFakeCarFeed(t *testing.T, token string) *fakeCarFeed {
@@ -95,6 +99,7 @@ func (f *fakeCarFeed) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for {
 		f.mu.Lock()
 		out, err := f.master.Flush()
+		out, f.queued = append(f.queued, out...), nil
 		for _, m := range msgs {
 			switch m.(type) {
 			case sqlpipe.HelloMsg, sqlpipe.BucketHashesMsg:
@@ -119,7 +124,7 @@ func (f *fakeCarFeed) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func TestCarFeedReachesThePadsAndSaysWhenChargingEnds(t *testing.T) {
+func TestCarFeedReachesThePadsAndWarnsOfALowCar(t *testing.T) {
 	const token = "test-token-0123456789abcdef0123456789"
 	feed := newFakeCarFeed(t, token)
 	now := time.Now().UnixMilli()
@@ -199,11 +204,15 @@ func TestCarFeedReachesThePadsAndSaysWhenChargingEnds(t *testing.T) {
 		}
 	}
 
-	// Charging ends while the feed is followed: a notice says so.
+	// Charging ends: nothing to ask of the owner, so no card. Unplugged and
+	// low, parked: the card. Plugged in: it goes.
 	feed.set(t, "DetailedChargeState", "enum", "DetailedChargeStateComplete", now+1000)
-	waitFor("charge notice", "SELECT id FROM topic WHERE id LIKE 'notice:car/%'", []string{"notice:car/" + id + "/charging"})
-	// Unplugged: the notice goes.
-	feed.set(t, "DetailedChargeState", "enum", "DetailedChargeStateDisconnected", now+2000)
+	feed.set(t, "Soc", "float", "27.4", now+2000)
+	feed.set(t, "Gear", "enum", "ShiftStateP", now+2000)
+	feed.set(t, "DetailedChargeState", "enum", "DetailedChargeStateDisconnected", now+3000)
+	waitFor("low notice", "SELECT badge FROM topic WHERE id = 'notice:car/"+id+"/low'", []string{"Rosie is at 27% and heading for 20%"})
+	waitFor("no other car card", "SELECT id FROM topic WHERE id LIKE 'notice:car/%'", []string{"notice:car/" + id + "/low"})
+	feed.set(t, "DetailedChargeState", "enum", "DetailedChargeStateCharging", now+4000)
 	waitFor("cleared notice", "SELECT id FROM topic WHERE id LIKE 'notice:car/%'", nil)
 }
 
@@ -242,20 +251,8 @@ func TestCarFeedRefusedSaysSoAndKeepsTheFacts(t *testing.T) {
 		if first.Before(began.Add(-time.Millisecond)) || time.Since(first) < teslaProblemAfter-5*time.Millisecond {
 			t.Fatalf("said after %v, since %v after the start", time.Since(began), first.Sub(began))
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(patience):
 		t.Fatal("a refused feed said nothing")
-	}
-}
-
-func TestChargeNoticeNeedsALiveChange(t *testing.T) {
-	charged := carFacts{Facts: []carFact{{Car: "c", Field: "DetailedChargeState", Value: "DetailedChargeStateComplete"}}}
-	if n := chargeNotices(carFacts{}, charged); len(n) != 0 {
-		t.Fatalf("a restart that found the car charged raised %v", n)
-	}
-	charging := carFacts{Facts: []carFact{{Car: "c", Field: "DetailedChargeState", Value: "DetailedChargeStateCharging"}}}
-	n := chargeNotices(charging, charged)
-	if len(n) != 1 || n[0].Op != "raise" || n[0].validate() != nil {
-		t.Fatalf("charging to complete gave %+v", n)
 	}
 }
 
@@ -394,10 +391,6 @@ func feedStub(t *testing.T, status int, body []byte) (*httptest.Server, *atomic.
 // Every way a round can fail waits the backoff: a feed that answers but
 // cannot be followed is not retried in a loop.
 func TestCarFeedFailuresAllBackOff(t *testing.T) {
-	oldMin, oldMax := teslaBackoffMin, teslaBackoffMax
-	teslaBackoffMin, teslaBackoffMax = 100*time.Millisecond, 400*time.Millisecond
-	t.Cleanup(func() { teslaBackoffMin, teslaBackoffMax = oldMin, oldMax })
-
 	protocolError := batch([]sqlpipe.OutMessage{{Msg: sqlpipe.ErrorMsg{Code: sqlpipe.ErrorCode(1), Detail: "no"}}})
 	for name, c := range map[string]struct {
 		status int
@@ -408,28 +401,32 @@ func TestCarFeedFailuresAllBackOff(t *testing.T) {
 		"an unreadable batch":         {http.StatusOK, []byte{9, 9, 9}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			srv, n := feedStub(t, c.status, c.body)
+			ctx, cancel := context.WithTimeout(t.Context(), patience)
+			defer cancel()
+			var n atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if n.Add(1) > 3 {
+					cancel() // stop even if the follower skips its backoff
+				}
+				w.WriteHeader(c.status)
+				_, _ = w.Write(c.body)
+			}))
+			defer srv.Close()
 			replica, err := openServiceDB(filepath.Join(t.TempDir(), "car-replica.db"), "")
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer replica.Close()
-			// Run until it has been refused three times, however long a
-			// loaded machine takes; a fixed run time is a flake.
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			go func() {
-				for deadline := time.Now().Add(30 * time.Second); n.Load() < 3 && time.Now().Before(deadline); {
-					time.Sleep(5 * time.Millisecond)
-				}
-				cancel()
-			}()
-			began := time.Now()
-			followCar(ctx, replica, carKey(bytes.Repeat([]byte{7}, 32)), carPipe{client: srv.Client(), url: srv.URL, token: "t"}, func(carFacts) {})
-			// Backoff waits (100, 200, ... ms) separate the rounds: a loop
-			// with no wait would make three in microseconds.
-			if got := n.Load(); got < 3 || time.Since(began) < 100*time.Millisecond {
-				t.Fatalf("%d rounds in %v", got, time.Since(began))
+			var waited []time.Duration
+			pipe := carPipe{client: srv.Client(), url: srv.URL, token: "t",
+				waitBackoff: func(_ context.Context, d time.Duration) bool {
+					waited = append(waited, d)
+					return len(waited) < 3
+				}}
+			followCar(ctx, replica, carKey(bytes.Repeat([]byte{7}, 32)), pipe, func(carFacts) {})
+			want := []time.Duration{teslaBackoffMin, 2 * teslaBackoffMin, 4 * teslaBackoffMin}
+			if n.Load() != 3 || !reflect.DeepEqual(waited, want) {
+				t.Fatalf("%d rounds with waits %v, want 3 with waits %v", n.Load(), waited, want)
 			}
 		})
 	}
@@ -524,24 +521,6 @@ func TestCarFeedBriefRefusalSaysNothing(t *testing.T) {
 	}
 	if len(shared) != 0 {
 		t.Fatalf("a brief refusal reached the pads: %+v", shared)
-	}
-}
-
-// A car the feed no longer holds (gone, or renamed by a new id key) gets its
-// charging notice cleared, since nothing else ever would. A failure before
-// any read clears nothing.
-func TestChargeNoticeOfAGoneCarIsCleared(t *testing.T) {
-	prev := carFacts{revision: "1", Facts: []carFact{
-		{Car: "old", Field: "DetailedChargeState", Value: "DetailedChargeStateComplete"},
-		{Car: "kept", Field: "DetailedChargeState", Value: "DetailedChargeStateComplete"},
-	}}
-	next := carFacts{revision: "2", Facts: []carFact{{Car: "kept", Field: "DetailedChargeState", Value: "DetailedChargeStateComplete"}}}
-	n := chargeNotices(prev, next)
-	if len(n) != 1 || n[0].Op != "clear" || n[0].Key != "old/charging" || n[0].validate() != nil {
-		t.Fatalf("gone car gave %+v", n)
-	}
-	if n := chargeNotices(prev, carFacts{problem: "Car feed unavailable."}); len(n) != 0 {
-		t.Fatalf("a failure before any read cleared %+v", n)
 	}
 }
 
@@ -696,7 +675,7 @@ func TestCarFeedWithAForeignSchemaFailsVisibly(t *testing.T) {
 
 	var mu sync.Mutex
 	var problem string
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), patience)
 	defer cancel()
 	go func() {
 		for ctx.Err() == nil {
@@ -782,12 +761,16 @@ func TestRemadeIDKeyClearsEveryCarNotice(t *testing.T) {
 	if !other {
 		t.Fatal("another source's notice was cleared")
 	}
-	// With the key in place a restart keeps what is raised.
+	// With the key in place a restart keeps what is raised, but a card an
+	// earlier build raised and this one never clears goes.
 	if err := s.changeNotice(NoticeChange{Op: "raise", Source: "car", Key: "newid/charging", Title: "Rosie has finished charging", Severity: "info"}); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.changeNotice(NoticeChange{Op: "raise", Source: "car", Key: "newid/low", Title: "Rosie has finished charging", Severity: "info"}); err != nil {
+		t.Fatal(err)
+	}
 	s.UseTeslaCar(ctx)
-	if got := carNoticeKeys(s); len(got) != 1 {
+	if got := carNoticeKeys(s); len(got) != 1 || got[0] != "notice:car/newid/low" {
 		t.Fatalf("car notices after a restart with the key in place: %v", got)
 	}
 }

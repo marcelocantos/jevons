@@ -126,13 +126,14 @@ type memoryWatch struct {
 	free func() // collects, and gives spare heap back to the Mac
 	// raise shows the notice, clear takes it away, and profile keeps a heap
 	// profile and says where.
-	raise   func(title, body string) error
+	raise   func(title, body string, level int) error
 	clear   func() error
 	profile func() (string, error)
 	now     func() time.Time
 
 	serviceOver, programsOver int
 	raised                    string // the notice's title now, "" for none
+	level                     int    // how far over its bound it was when last said (memoryLevel)
 	settled                   bool   // a notice an earlier service left has been dealt with
 	failing                   bool   // the last reading failed, and the log says so
 	logged                    time.Time
@@ -170,18 +171,23 @@ func (w *memoryWatch) check() {
 	service := count(&w.serviceOver, r.Service > memoryServiceBound)
 	programs := count(&w.programsOver, r.programs() > memoryProgramsBound)
 	var title, body string
+	level := 0
 	switch {
 	case service:
-		title = "Jevons is holding too much memory"
+		title, level = "Jevons is holding too much memory", memoryLevel(r.Service, memoryServiceBound)
 		body = fmt.Sprintf("The service holds %s; it should stay under %s.", sizeWords(r.Service), sizeWords(memoryServiceBound))
 	case programs:
-		title = "A program Jevons started is holding too much memory"
+		title, level = "A program Jevons started is holding too much memory", memoryLevel(r.programs(), memoryProgramsBound)
 		body = fmt.Sprintf("%s holds %s; all the programs Jevons started should stay under %s together.", r.Programs[0].Name, sizeWords(r.Programs[0].Bytes), sizeWords(memoryProgramsBound))
 	case w.serviceOver > 0 || w.programsOver > 0:
 		return // over for the first time: the next reading says whether it lasts
 	}
 	if title == w.raised && w.settled {
-		return
+		if level <= w.level {
+			return
+		}
+		// It has doubled since: worth saying again, also to an owner who
+		// put the first away.
 	}
 	if title == "" {
 		if err := w.clear(); err != nil {
@@ -201,12 +207,22 @@ func (w *memoryWatch) check() {
 				body += " A heap profile for an agent to read is at " + path + "."
 			}
 		}
-		if err := w.raise(title, body); err != nil {
+		if err := w.raise(title, body, level); err != nil {
 			log.Printf("memory: the notice could not be raised: %v", err)
 			return
 		}
 	}
-	w.raised, w.settled = title, true
+	w.raised, w.level, w.settled = title, level, true
+}
+
+// memoryLevel is 1 over the bound, 2 over twice it, 3 over four times it, and
+// so on.
+func memoryLevel(held, bound uint64) int {
+	level := 0
+	for ; held > bound; bound *= 2 {
+		level++
+	}
+	return level
 }
 
 // WatchMemory has the service check its own memory until ctx ends.
@@ -214,8 +230,8 @@ func (s *Server) WatchMemory(ctx context.Context) {
 	debug.SetMemoryLimit(memoryGoLimit)
 	w := &memoryWatch{read: readMemory, free: debug.FreeOSMemory, now: time.Now,
 		profile: func() (string, error) { return writeHeapProfile(s.registry.Root, time.Now()) },
-		raise: func(title, body string) error {
-			return s.changeNotice(NoticeChange{Op: "raise", Source: "jevons", Key: "memory", Title: title, Body: body, Severity: "warning"})
+		raise: func(title, body string, level int) error {
+			return s.changeNotice(NoticeChange{Op: "raise", Source: "jevons", Key: "memory", Title: title, Body: body, Severity: "warning", Kind: noticeState, Revision: title, Level: level})
 		},
 		clear: func() error {
 			if err := s.topics.replaceContext(memoryNoticeID, false, nil); err != nil {

@@ -396,6 +396,9 @@ local function press_button(said: string, slots: { [string]: any }): string
 	local tp: Tappable = slots.button
 	local n = tp.node
 	local name = shown_name(n)
+	if n.owner_gesture == true then
+		return "“" .. name .. "” needs a tap."
+	end
 	local danger = buttons.danger(n)
 	if danger then
 		return "“" .. name .. "” " .. (if danger == "spend" then "spends" elseif danger == "release" then "releases" elseif danger == "delete" then "deletes" else "approves")
@@ -628,7 +631,7 @@ local function help(): string
 	names, seen, more = {}, {}, 0
 	for _, tp in buttons_here() do
 		local n = tp.node
-		if buttons.danger(n) == nil and n.disabled ~= true then
+		if n.owner_gesture ~= true and buttons.danger(n) == nil and n.disabled ~= true then
 			local name = spoken_name(n)
 			if name and not seen[string.lower(name)] then
 				seen[string.lower(name)] = true

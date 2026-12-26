@@ -11,6 +11,7 @@ local pairing = require("pairing")
 local chat = require("chat")
 local compose = require("compose")
 local voice = require("voice")
+local owner_call = require("owner_call")
 local contents = require("contents")
 local theme = require("theme")
 local topics = require("topics")
@@ -38,6 +39,7 @@ local carchime = require("carchime")
 local teach = require("teach")
 local liveloc = require("liveloc")
 local linkmenu = require("linkmenu")
+local imagemenu = require("imagemenu")
 local openlink = require("openlink")
 local nearhome = require("nearhome")
 local voicebudget = require("voicebudget")
@@ -50,10 +52,13 @@ local waitnotice = require("waitnotice")
 local voicecmd = require("voicecmd")
 local play = require("play")
 local devices = require("devices")
+local watch = require("watch")
+chat.attach_choice = watch.choice
 local onscreen = require("onscreen")
 local viewstate = require("viewstate")
 local deeplink = require("deeplink")
 local intoview = require("intoview")
+local highlight = require("highlight")
 local targets = require("targets")
 local padopen = require("padopen")
 local wakedrive = require("wakedrive")
@@ -131,11 +136,18 @@ function app.init(env: any)
 	liveloc.start()
 	if host.region_watch then facts.when_ready(practice.sync) end
 	facts.when_ready(nearhome.sync)
+	facts.when_ready(watch.restore)
+	facts.when_ready(owner_call.sync)
+	-- The installed games: read at start, whatever the chat does.
+	play.watch()
 end
 
 function app.save(): any
+	if not viewstate.sync() then error("The open view could not be saved yet") end
 	return { chat = chat.save() }
 end
+
+app.picture_write_pending = chat.picture_write_pending
 
 function app.restore(saved: any)
 	if type(saved) == "table" then
@@ -224,12 +236,14 @@ function app.on_fix_watch(event: any)
 	nearhome.on_fix(event)
 end
 function app.on_lifecycle(state: string)
+	if state == "active" then play.scan() end
 	in_front = state == "active"
 	if state == "active" then practice.resume() nearhome.sync() end
 	chat_lifecycle(state)
+	watch.lifecycle(state)
 	-- After the chat has heard it: a request that waited for Jevons to come in
 	-- front asks whether it is (S.lifecycle, chat_events.luau).
-	if state == "active" then openlink.sync() padopen.sync() wakedrive.sync() end
+	if state == "active" then openlink.sync() padopen.sync() wakedrive.sync() owner_call.sync() end
 	applets.lifecycle(state)
 	teach.on_lifecycle(state)
 	if state == "active" then
@@ -268,6 +282,7 @@ function app.on_chat(info: any)
 	liveloc.sync(info)
 	openlink.sync()
 	padopen.sync()
+	owner_call.sync()
 	linkmenu.sync()
 	nearhome.sync()
 	teach.sync()
@@ -276,18 +291,33 @@ function app.on_chat(info: any)
 	wakedrive.sync()
 end
 -- The voice check turned a wake away, or kept a stretch (host.takes).
+function app.on_call(ev: any)
+	keep_chat_open()
+	if ev.state == "answered" then watch.shown(false) end
+	owner_call.event(ev)
+	if ev.state == "ended" or ev.state == "declined" or ev.state == "missed" then owner_call.sync() end
+end
+
 function app.on_takes(ev: any)
 	teach.on_takes(ev)
 end
 
--- A link can fill a code. Only the Pair button redeems it.
+-- A pairing code came to the host, by a link or from a device tool. The host has it; the
+-- module hears only that it came ({via = "link" | "delivered", filled}).
+function app.on_pairing(ev: any)
+	pairing.offered(ev)
+	-- Only a pairing that actually opened takes the screen; an ignored
+	-- code leaves the chat, its draft and any dictation alone.
+	if S.pairing and S.chat then
+		chat.close()
+	end
+end
+
 function app.on_open_url(url: string)
 	if car.open_url(url) then
 		return
 	end
-	if pairing.open_url(url) then
-		-- Only a pairing that actually opened takes the screen; an ignored
-		-- code leaves the chat, its draft and any dictation alone.
+	if pairing.old_link(url) then
 		if S.pairing and S.chat then
 			chat.close()
 		end
@@ -300,7 +330,8 @@ function app.on_open_url(url: string)
 		inbound.open_url(url)
 		return
 	end
-	host.log("ignored a link the Jevons app does not know: " .. string.sub(url, 1, 40))
+	-- Where it pointed, never what it carried: a query can hold a code or a key.
+	host.log("ignored a link the Jevons app does not know: " .. string.sub(string.match(url, "^[^?#]*") or "", 1, 40))
 end
 
 function app.on_notification(id: string, ev: any?)
@@ -330,6 +361,8 @@ function app.on_intent(ev: any)
 end
 
 local function settings_back()
+	viewstate.replaced("settings")
+	viewstate.replaced("settings_child")
 	if S.settings and not contents.back(S.settings) then
 		S.settings = nil
 	end
@@ -349,6 +382,8 @@ local function back(): boolean
 		play.close()
 	elseif devices.is_open() then
 		devices.close()
+	elseif watch.is_open() then
+		watch.close()
 	elseif inverterwifi.is_open() then
 		inverterwifi.close()
 	elseif teach.is_open() then
@@ -376,18 +411,24 @@ end, back)
 require("turn").env.command = voicecmd.matches
 require("turn").env.take_command = voicecmd.take
 
-function app.on_action(id: string, value: any)
+function app.on_action(id: string, value: any, origin: string?)
 	id = topics.meant(id)
 	-- Which field has the cursor (host's "<field>.focus" and ".blur").
 	-- Going behind blurs it without the owner moving it: that is not kept.
 	local field = string.match(id, "^(.+)%.focus$")
 	if field and FOCUSABLE[field] then
+		viewstate.replaced("focus")
 		focused = field
 	elseif focused and id == focused .. ".blur" and in_front then
 		focused = nil
 	end
 	-- A held link, and the menu it opens.
 	if linkmenu.action(id) then
+		reactions.note_action(id)
+		return
+	end
+	-- A held picture, and the menu it opens.
+	if imagemenu.action(id) then
 		reactions.note_action(id)
 		return
 	end
@@ -417,7 +458,9 @@ function app.on_action(id: string, value: any)
 		return true
 	end
 	reactions.note_action(id)
-	if active.action(id) then
+	if owner_call.action(id) then
+		return
+	elseif active.action(id) then
 		return
 	elseif id == "jevons.focus" then
 		host.field("chat.draft", { command = "focus" })
@@ -429,6 +472,8 @@ function app.on_action(id: string, value: any)
 		app.on_key({ kind = "escape" })
 		return
 	elseif id == SETTINGS_ACTION or id == "voice.settings" then
+		viewstate.replaced("settings")
+		viewstate.replaced("settings_child")
 		S.settings = { section = if id == "voice.settings" then id else nil }
 		if voice.available() then
 			voice.refresh_settings()
@@ -445,9 +490,13 @@ function app.on_action(id: string, value: any)
 		voice.action(id)
 		return
 	elseif S.settings and string.sub(id, 1, #"settings.section.") == "settings.section." then
+		viewstate.replaced("settings")
+		viewstate.replaced("settings_child")
 		S.settings.section, S.settings.child = id, nil
 		return
 	elseif id == SETTINGS_DONE then
+		viewstate.replaced("settings")
+		viewstate.replaced("settings_child")
 		S.settings = nil
 		return
 	elseif learned.action(id, value) then
@@ -509,6 +558,10 @@ function app.on_action(id: string, value: any)
 		return
 	end
 	if devices.action(id, value) then
+		return
+	end
+	if id == "watch.start" and owner_call.in_call() then return end
+	if watch.action(id, value, origin) then
 		return
 	end
 	if inverterwifi.action(id, value) then
@@ -573,18 +626,26 @@ local function about_rows(): { any }
 	return rows
 end
 
--- A part of a Settings page a link asked for (targets.luau), marked for a
--- moment: the hosts draw a form's sections themselves, so the mark is in the
--- section's heading.
-local PART_SHOWN = 4
-local PART_MARK = "👉 "
-
 -- A heading as a link's part names it: "Voice check" is voice-check.
 local function part_key(header: any): string?
 	if type(header) ~= "string" then return nil end
 	local key = string.gsub(string.gsub(string.lower(header), "[^%w]+", "-"), "^%-+", "")
 	key = string.gsub(key, "%-+$", "")
 	return if key ~= "" then key else nil
+end
+
+-- A form page's sections with the one a link asked for marked for a moment
+-- (targets.luau; highlight.luau).
+local SETTINGS_PLACE = "settings.part"
+local function marked_parts(rows: { any }): { any }
+	local shown: { any } = {}
+	for _, row in rows do
+		if type(row) == "table" and row.type == "section" then
+			row = highlight.form(row, SETTINGS_PLACE, part_key(row.header))
+		end
+		table.insert(shown, row)
+	end
+	return shown
 end
 
 -- Settings' pages in order, as they are now: {id, key, title, badge, view,
@@ -602,19 +663,7 @@ local function settings_sections(): { any }
 			table.insert(sections, {
 				id = "settings.section." .. key, key = alias or key, alias = key, title = title, badge = badge, parts = parts,
 				view = function()
-					local shown = rows
-					local nav = S.settings
-					if nav and nav.part and clock.uptime() - (nav.part_at or 0) < PART_SHOWN then
-						shown = {}
-						for _, row in rows do
-							if type(row) == "table" and row.type == "section" and part_key(row.header) == nav.part then
-								row = table.clone(row)
-								row.header = PART_MARK .. row.header
-							end
-							table.insert(shown, row)
-						end
-					end
-					return { type = "form", id = "settings.form." .. key, children = shown }
+					return { type = "form", id = "settings.form." .. key, children = marked_parts(rows) }
 				end,
 			})
 		end
@@ -640,6 +689,7 @@ local function settings_sections(): { any }
 		end
 		table.insert(hands, driving)
 	end
+	group("calls", "Calls", owner_call.sections())
 	group("hands", "Hands-free", hands, nil, "hands-free")
 	group("words", "Learned words", { learned.section() })
 	group("layout", "Layout", {
@@ -660,7 +710,7 @@ local function settings_sections(): { any }
 	table.insert(sections, {
 		id = "settings.section.about", key = "about", title = "About", badge = settings_waiting(),
 		parts = { { key = "this-build", title = "This build" } },
-		view = function() return { type = "form", id = "settings.form.about", children = about_rows() } end,
+		view = function() return { type = "form", id = "settings.form.about", children = marked_parts(about_rows()) } end,
 	})
 	return sections
 end
@@ -681,6 +731,7 @@ targets.attach({
 		if S.pairing then return false end
 		devices.close()
 		S.settings = { section = if page then page.id else nil }
+		highlight.clear(SETTINGS_PLACE)
 		if voice.available() then voice.refresh_settings() end
 		if page and part then
 			if page.id == "voice.settings" then
@@ -690,8 +741,7 @@ targets.attach({
 					voice.settings_show(part)
 				end
 			else
-				S.settings.part, S.settings.part_at = part, clock.uptime()
-				host.after(PART_SHOWN + 0.1, function() host.invalidate() end)
+				highlight.show(SETTINGS_PLACE, part)
 			end
 		end
 		return true
@@ -708,10 +758,13 @@ targets.attach({
 
 -- What holds the screen that an agent's request must not take it from, in
 -- words, or nil: pairing, or a sheet the owner is doing something in.
-function padopen.held(): string?
+function padopen.held(address: string): string?
 	if S.pairing then return "the pad is pairing"
 	elseif applets.is_open() then return "an applet is open on the pad"
-	elseif play.is_open() then return "a game is open on the pad"
+	elseif play.is_open() and address ~= "play" and not string.match(address, "^play/") and not string.match(address, "^game/") then
+		return "Play is open on the pad"
+	elseif watch.is_open() and address ~= "watch" and not string.match(address, "^watch/") then
+		return "the camera watch is open on the pad"
 	elseif inverterwifi.is_open() then return "the inverter setup is open on the pad"
 	elseif teach.is_open() then return "the voice check is open on the pad"
 	elseif S.read_only then return "the pad is read-only" end
@@ -773,7 +826,8 @@ viewstate.fact("settings", function(): string
 	if not S.settings then return "" end
 	return if type(S.settings.section) == "string" then S.settings.section else "open"
 end, function(v: string): boolean
-	if v ~= "" and not S.pairing then
+	if S.pairing then return false end
+	if v ~= "" then
 		S.settings = { section = if v ~= "open" then v else nil }
 		if voice.available() then voice.refresh_settings() end
 	end
@@ -783,39 +837,54 @@ end)
 viewstate.fact("settings_child", function(): string
 	return if S.settings and S.settings.child then "voice.voices" else ""
 end, function(v: string): boolean
-	if v == "voice.voices" and S.settings then app.on_action(v, nil) end
+	if S.pairing then return false end
+	if v == "voice.voices" and S.settings and S.settings.section == "voice.settings" then app.on_action(v, nil) end
 	return true
 end)
 -- A sheet over the conversation or Settings.
 viewstate.fact("sheet", function(): string
-	if devices.is_open() then return "devices"
-	elseif play.is_open() then return "play"
-	elseif teach.is_open() then return "teach"
-	elseif inverterwifi.is_open() then return "inverterwifi" end
+	if play.is_open() then return play.view_place()
+	elseif devices.is_open() then return devices.view_fact()
+	-- (The sheet comes back; the camera does not start again by itself.)
+	elseif watch.is_open() then return "watch"
+	elseif inverterwifi.is_open() then return "inverterwifi"
+	elseif teach.is_open() then return teach.view_fact() end
 	return ""
 end, function(v: string): boolean
-	if v ~= "" and not S.pairing then app.on_action(v .. ".open", nil) end
+	if S.pairing then return false end
+	if v == "devices" or string.sub(v, 1, #"devices:") == "devices:" then
+		return devices.restore_view(v)
+	elseif v == "teach" or string.sub(v, 1, #"teach:") == "teach:" then
+		return teach.restore_view(v)
+	elseif v == "play" or string.match(v, "^play/") then
+		return play.restore(v)
+	elseif v == "inverterwifi" or v == "watch" then
+		app.on_action(v .. ".open", nil)
+	end
 	return true
 end)
 -- The selected topic's card put away, and the topic strip opened out. (Which
 -- topic is selected is the service's, topic_selected.)
-viewstate.fact("topic_card", function(): string
+viewstate.fact("topic_card", function(): string?
 	local t = S.chat and S.chat.topics
-	if type(t) ~= "table" or t.selected == nil or t.card ~= false then return "" end
+	if not topics.view_ready(t) then return nil end
+	if t.selected == nil or t.card ~= false then return "" end
 	return "hidden:" .. tostring(t.selected.id)
 end, function(v: string): boolean
 	local t = S.chat and S.chat.topics
-	if type(t) ~= "table" or t.selected == nil then return false end
+	if not topics.view_ready(t) then return false end
+	if t.selected == nil then return true end
 	if v == "hidden:" .. tostring(t.selected.id) then topics.hide_card() end
 	return true
 end)
-viewstate.fact("topic_strip", function(): string
+viewstate.fact("topic_strip", function(): string?
 	local t = S.chat and S.chat.topics
-	return if type(t) == "table" and t.expanded then "expanded" else ""
+	if not topics.view_ready(t) then return nil end
+	return if t.expanded then "expanded" else ""
 end, function(v: string): boolean
 	local t = S.chat and S.chat.topics
-	if type(t) ~= "table" or type(t.list) ~= "table" or #t.list == 0 then return false end
-	if v == "expanded" then t.expanded = true end
+	if not topics.view_ready(t) then return false end
+	if v == "expanded" and type(t.list) == "table" and #t.list > 0 then t.expanded = true end
 	return true
 end)
 -- The cursor, given back once the field is on the screen.
@@ -823,16 +892,17 @@ viewstate.fact("focus", function(): string
 	return focused or ""
 end, function(v: string): boolean
 	if not FOCUSABLE[v] then return true end
-	if S.settings or S.pairing or not (S.chat and S.chat.mirror) or not host.field then return false end
+	if not in_front or S.settings or S.pairing or devices.is_open() or play.is_open() or teach.is_open()
+		or inverterwifi.is_open() or watch.is_open() or not (S.chat and S.chat.mirror) or not host.field then return false end
 	focused = v
-	pcall(host.field, v, { command = "focus" })
+	pcall(host.field, v, { command = "focus", restore = true })
 	return true
 end)
 
 -- The message at the top of the transcript, and how far down it, where the
 -- owner has scrolled away from the end (chat.luau, TRANSCRIPT_PLACE). Last:
 -- it needs the conversation's rows, which nothing above waits for.
-viewstate.fact("scroll", chat.place_fact, chat.place_restore, true)
+viewstate.fact("scroll", chat.place_fact, chat.place_restore)
 
 -- The chat's close button is the Settings button here.
 local function settings_in_place_of_close(list: any)
@@ -1088,6 +1158,17 @@ end
 
 topics.location_badge = liveloc.badge
 topics.applet_badge = applets.badge
+-- An applet's own sheet lies over the message its picture was attached to.
+imagemenu.lend({ leave = applets.close })
+-- The two cards with a Dismiss of their own, which tells more than the
+-- topic's: a warning about who approves takes a fingerprint (stepup.luau),
+-- and a message that was sent and not delivered stops being asked about
+-- (outbound.luau).
+function topics.own_dismiss(topic: any): boolean
+	if string.match(topic.id, "^context:stepup/key%-") then return true end
+	return topic.action == "outbound" and outbound.has_dismiss(topic.id)
+end
+
 function topics.body(topic: any): any?
 	if car.on() then return nil end
 	if topic.action == "private" then return secrets.topic(topic.id) end
@@ -1112,22 +1193,36 @@ function app.view(): any
 	update_attention()
 	active.refresh()
 	pad_topics()
-	local front: any? = pairing.sheet()
-	if front == nil then
-		front = applets.sheet() or play.sheet() or devices.sheet() or inverterwifi.sheet() or teach.sheet()
+	local calling, in_call = owner_call.screen()
+	if calling then
+		watch.shown(false)
+		-- Keep the chat's turn active, but render only the call over the lock screen.
+		chat.present(nil)
+		secrets.end_frame()
+		overlay.sync()
+		return onscreen.shown(voicecmd.shown({ root = calling }))
 	end
+	-- A hidden call panel still belongs to an active call.
+	local image_menu_open = imagemenu.is_open()
+	-- View routing. The address census in deeplink_test.mjs covers the factories here.
+	local front: any? = pairing.sheet() or applets.sheet() or play.sheet() or devices.sheet()
+	watch.shown(not in_call and front == nil and not image_menu_open and watch.is_open())
+	front = front or (if not in_call then watch.sheet() else nil) or inverterwifi.sheet() or teach.sheet()
 	-- The sheet watches the rows it shows for as long as it is up, and no longer (settings.luau).
+	if front or not S.settings or S.settings.section ~= "voice.settings" or S.settings.child then
+		voice.cancel_check()
+	end
 	settings.shown(S.settings ~= nil)
 	if front == nil and S.settings then
 		front = settings_sheet()
 	end
+	local driving = if front == nil then car.screen() else nil
 	-- A picture being cropped is over the chat, not over Settings or a road.
-	local picture = if front == nil then chat.crop_sheet() else nil
-	if picture and car.screen() then
-		picture = nil
+	if front == nil and driving == nil then
+		front = chat.crop_sheet()
 	end
-	front = front or picture
-	chat.transcript_shape(if front ~= nil or car.screen() then "gone" elseif active.is_open() then "over" else "")
+	-- End view routing.
+	chat.transcript_shape(if front ~= nil or driving then "gone" elseif active.is_open() then "over" else "")
 	liveloc.begin_view(front == nil)
 	local sheet = chat.present(front)
 	liveloc.end_view()
@@ -1144,11 +1239,13 @@ function app.view(): any
 		end
 		sheet.full_bleed = true
 		-- Car mode: the chat stays presented, so a turn can start, and
-		-- shows only what Jevons is doing. Nothing to read or tap.
-		local driving = if front == nil then car.screen() else nil
+		-- shows only what Jevons is doing. Nothing to read or tap, but for the
+		-- way back to a call whose screen was dismissed.
 		if driving then
 			sheet.node.children = { driving }
-			sheet.node.leading, sheet.node.trailing = nil, nil
+			local call = owner_call.caption() or owner_call.resume_button()
+			sheet.node.leading, sheet.node.trailing = if call then { call } else nil, nil
+			if call then sheet.node.title = "" end
 		else
 			-- The heading, with the icon's place beside it, is drawn here: a
 			-- host's own title has nothing beside it.
@@ -1164,7 +1261,7 @@ function app.view(): any
 					end
 				end
 			end
-			table.insert(sheet.node.leading, active.heading(APP_NAME, if chat.sync_line then chat.sync_line() else nil))
+			table.insert(sheet.node.leading, owner_call.caption() or active.heading(APP_NAME, if chat.sync_line then chat.sync_line() else nil))
 			-- The way into car mode, beside the heading, in a place of its own: lit
 			-- while a car is connected, dim while none is (car.luau).
 			local driving_button = car.button(S.platform == "ios" and S.appearance == "dark")
@@ -1182,6 +1279,16 @@ function app.view(): any
 				kids[#kids] = { type = "zstack", max_width = "infinity", max_height = "infinity", children = { kids[#kids], over } }
 			end
 		end
+	end
+	-- The menu of a held picture lies over whatever it was held on.
+	if sheet and sheet.node and imagemenu.is_open() and (front ~= nil or car.screen() == nil) then
+		sheet.node = imagemenu.over(sheet.node, sheet.id)
+		sheet.covered = true
+	end
+	-- The picture's own screen has no line for a notice: it floats there.
+	local said = if picture and sheet then toast() else nil
+	if said then
+		sheet.node = { type = "zstack", max_width = "infinity", max_height = "infinity", children = { sheet.node, said } }
 	end
 	if sheet and picture == nil and (if front ~= nil then S.platform ~= "mac" else sheet.covered) then
 		with_notice(sheet.node)
@@ -1234,7 +1341,7 @@ function app.view(): any
 	end
 	secrets.end_frame()
 	overlay.sync()
-	return onscreen.shown(voicecmd.shown(icons.resolve({
+	local whole = icons.resolve({
 		root = {
 			type = "zstack",
 			max_width = "infinity",
@@ -1243,7 +1350,9 @@ function app.view(): any
 			sheet = sheet,
 			commands = commands,
 		},
-	})))
+	})
+	imagemenu.keep(whole)
+	return onscreen.shown(voicecmd.shown(whole))
 end
 
 -- Every event ends by noting which layers opened or closed (overlay.luau).
@@ -1262,6 +1371,17 @@ for _, name in events do
 			viewstate.sync()
 			return table.unpack(results, 1, results.n)
 		end
+	end
+end
+
+-- What changed outside an event (a timer, a host's answer, the device's
+-- database opening) is drawn next: the view is not built before what was
+-- kept is put back, nor without what it now shows being written.
+do
+	local view = app.view
+	app.view = function(...)
+		viewstate.sync()
+		return view(...)
 	end
 end
 

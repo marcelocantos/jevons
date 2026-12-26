@@ -119,7 +119,8 @@ enum HostedMessages {
             default:
                 // The daemon's fixed sentence, for the owner to read.
                 let why = (m["message"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "hosted recognition stopped"
-                let failed: [String: Any] = ["error": "hosted: " + why]
+                var failed: [String: Any] = ["error": "hosted: " + why]
+                if let failure = m["failure"] as? String { failed["failure"] = failure }
                 // A relayed failure says nothing more, as before; a direct one
                 // names its link and the seconds already sent.
                 return Outcome(event: m["engine"] == nil ? failed : withLink(failed, m), ended: true)
@@ -169,7 +170,7 @@ final class SpeechPipe {
                         _ = try await mic.send(to: client, kind: .mic, session: session)
                         if poll == nil && !closing { poll = Task { await listen() } }
                     }
-                } catch { if !closing { failure() } }
+                } catch { failed(error) }
             }
         } catch { failure() }
     }
@@ -191,7 +192,16 @@ final class SpeechPipe {
                 }
                 try await Task.sleep(for: .milliseconds(100))
             }
-        } catch { if !closing { failure() } }
+        } catch { failed(error) }
+    }
+
+    private func failed(_ error: Error) {
+        guard !closing else { return }
+        if let refused = error as? DaemonClient.Failure, let words = DirectVoice.accessRefusal(refused.status) {
+            receive(["type": "end", "reason": "error", "complete": false, "failure": "unavailable", "message": words])
+        } else {
+            failure()
+        }
     }
 
     func close(cancel: Bool) {
@@ -221,7 +231,6 @@ final class HostedListener {
     private var firstWords = false
     private var stoppedAt: ContinuousClock.Instant?
     private var tapInstalled = false
-    private var deadline: Task<Void, Never>?
     /// Asks for the microphone (the owner may be a while answering); a
     /// refusal is the event to tell the module. Tests replace it.
     #if JEVONS_MAC_LAB
@@ -335,11 +344,6 @@ final class HostedListener {
         if let rest = capture?.chunker.flush() { sendAudio(rest) }
         capture = nil
         send(["type": "stop"])
-        deadline = Task {
-            let backlog = DirectSpeechPipe.maxWaiting + DirectSpeechPipe.maxReplay
-            try? await Task.sleep(for: .seconds(12) + DirectSpeechPipe.frameDelay * backlog)
-            if !Task.isCancelled { finish(["error": "hosted: no final transcript arrived"]) }
-        }
     }
 
     /// The app is leaving the foreground, or the module that asked is gone:
@@ -357,10 +361,11 @@ final class HostedListener {
         // The owner may have stopped, closed the sheet or started playback
         // while the prompt was up: then nothing is opened, however it ended.
         guard mine == session, live, !stopping else { return }
-        let make: () -> VoiceStream? = { [weak self] in
+        let link: () -> VoiceStream? = { [weak self] in
             if let direct { return self?.makeDirect(direct) }
             return self?.makePipe()
         }
+        let make: () -> VoiceStream? = { RecoveringStream(make: link) }
         let made: VoiceStream?
         if wait {
             made = WaitingStream(room: room, opening: { [weak self] in self?.opening($0) }, make: make)
@@ -373,6 +378,15 @@ final class HostedListener {
         conversation.failure = { [weak self] in self?.fail(mine, ["error": "hosted: connection interrupted"]) }
         conversation.receive = { [weak self] value in
             guard let self, mine == self.session, self.live else { return }
+            if let on = value["mending"] as? Bool { return self.onEvent(["mending": on]) }
+            if value["type"] as? String == "local_quiet" {
+                return self.onEvent(["local_quiet": value["seconds"] as? Int ?? 0])
+            }
+            if value["type"] as? String == "capacity" {
+                self.stop()
+                self.onEvent(["capacity": true])
+                return
+            }
             let outcome = HostedMessages.handle(value, heard: &self.heard)
             var event = outcome.event
             // The direct link was not made and the relay stood in: the module shows why.
@@ -411,7 +425,8 @@ final class HostedListener {
 
     /// The direct link in use, or nil: relayed, or nobody has spoken yet.
     private var direct: DirectSpeechPipe? {
-        ((pipe as? WaitingStream)?.stream ?? pipe) as? DirectSpeechPipe
+        let active = (pipe as? WaitingStream)?.stream ?? pipe
+        return (active as? RecoveringStream)?.current as? DirectSpeechPipe
     }
 
     /// Still waiting for a voice: an end now has no words to time.
@@ -494,8 +509,6 @@ final class HostedListener {
         tailing = false
         stopCapture()
         capture = nil
-        deadline?.cancel()
-        deadline = nil
         pipe?.close(cancel: event == nil || event?["error"] != nil)
         pipe = nil
         if wasLive {
@@ -519,7 +532,7 @@ final class HostedListener {
         pipe?.send(m)
     }
 
-    /// One frame of the owner's audio, to the daemon; nothing of it is kept.
+    /// One frame of audio. RecoveringStream owns the in-memory copy until completion.
     private func sendAudio(_ frame: Data) {
         send(["type": "audio", "data": frame.base64EncodedString()])
     }

@@ -166,8 +166,7 @@ func (l *session) withT3(call func(*conversation.Client)) {
 // to carry a value that large, and the picture upload, crop and discard,
 // which wait for the same. Everything else a pad says is a row of its own:
 // a message, an answer or an edit (owner_message), a voice choice
-// (setting), what it wants said (speech_wish) and how its own fetch went
-// (speech_fetch).
+// (setting) and what it wants said (speech_wish).
 func requestable(method, path string) bool {
 	path, _, _ = strings.Cut(path, "?")
 	switch method + " " + path {
@@ -178,38 +177,91 @@ func requestable(method, path string) bool {
 	return false
 }
 
+// speech is the relayed clip a pad asks for: the call that has Google make it,
+// or, when nothing is to be asked, the answer. The caller holds l.mu, for the
+// words are the conversation's; the call it is given reads nothing of the
+// session and takes seconds, so it is made without the lock (speakRequest).
+func (l *session) speech(a *action) (func() (int, any), int, any) {
+	b := a.Body
+	path, _, _ := strings.Cut(a.Path, "?")
+	sample := path == "/v1/speech/sample"
+	s, device, thread := l.live, "lab", labThread
+	if l.user != nil {
+		s, device, thread = l.user.service, l.user.dev.ID, l.user.service.config.Thread
+	}
+	words, chosen := l.speechRequest(&spokenAsk{Thread: b.Thread, Message: b.Message, Sample: sample, Voice: b.Voice}, thread)
+	if words == "" {
+		return nil, 422, "No spoken paragraph."
+	}
+	// A failure with no state for the owner to know of has one answer,
+	// logged with its cause (2026-12-18: which voice spoke, and why not
+	// the hosted one); a state the owner needs (Google's per-minute
+	// limit, the month's budget) is answered as {reason}, the owner's
+	// sentence, which the pad shows (voice.luau).
+	switch {
+	case !s.speechConfigured():
+		log.Printf("speech: device %s refused: not configured", device)
+		return nil, 503, "Hosted speech is unavailable."
+	case !voice.Google{}.VoiceValid(chosen):
+		log.Printf("speech: device %s invalid voice", device)
+		return nil, 503, "Hosted speech is unavailable."
+	}
+	return func() (int, any) {
+		ctx, cancel := context.WithTimeout(context.Background(), speechLimit)
+		defer cancel()
+		return s.relaySpeech(ctx, device, chosen, words, !sample)
+	}, 0, nil
+}
+
+// speechLimit is the longest Google may take over one clip (at most a part
+// of a reply, voice.Parts): what a pad's own fetch once allowed it, and
+// inside the pad's wait for an answer (exchange.luau, 45 s).
+const speechLimit = 20 * time.Second
+
+// speakRequest answers pad request id, for a clip, when Google has made it:
+// the pad's other facts, its conversation and its messages go on meanwhile.
+// The request row stays unacknowledged until then, so a restart of the
+// service asks again and nothing is lost; speaking keeps one asked for from
+// being asked for twice. The caller holds l.mu. It answers false when there
+// is nothing to ask, with the answer to write now.
+func (l *session) speakRequest(id string, a *action) (asked bool, status int, result any) {
+	if l.speaking[id] {
+		return true, 0, nil
+	}
+	speak, status, result := l.speech(a)
+	if speak == nil {
+		return false, status, result
+	}
+	if l.speaking == nil {
+		l.speaking = map[string]bool{}
+	}
+	l.speaking[id] = true
+	go func() {
+		status, result := speak()
+		if !l.lockOpen(&l.mu) {
+			return
+		}
+		defer l.mu.Unlock()
+		delete(l.speaking, id)
+		// It wakes the pad's held read of the conversation (chatWatch). A pad
+		// that stopped waiting has withdrawn the request, and its next
+		// exchange clears the answer.
+		if err := l.chat.db.Exec("INSERT INTO ack(id,status,result) VALUES(?,?,?)", id, status, encoded(result)); err != nil {
+			log.Printf("speech: device %s request %s not answered: %v", l.deviceID(), logText(id), err)
+		}
+	}()
+	return true, 0, nil
+}
+
 func (l *session) perform(a action) (int, any, error) {
 	p := l.user
 	s := p.service
 	thread := s.config.Thread
 	b := a.Body
 	path, _, _ := strings.Cut(a.Path, "?")
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), s.submissionTimeout())
 	defer cancel()
-	google := voice.Google{}
 	switch a.Method + " " + path {
-	case "POST /v1/speech", "POST /v1/speech/sample":
-		sample := path == "/v1/speech/sample"
-		words, chosen := l.speechRequest(&credentialRequest{
-			Thread: b.Thread, Message: b.Message, Sample: sample, Voice: b.Voice,
-		}, thread)
-		if words == "" {
-			return 422, "No spoken paragraph.", nil
-		}
-		// A failure with no state for the owner to know of has one answer,
-		// logged with its cause (2026-12-18: which voice spoke, and why not
-		// the hosted one); a state the owner needs (Google's per-minute
-		// limit, the month's budget) is answered as {reason}, the owner's
-		// sentence, which the pad shows (voice.luau).
-		switch {
-		case !s.speechConfigured():
-			log.Printf("speech: device %s refused: not configured", p.dev.ID)
-			return 503, "Hosted speech is unavailable.", nil
-		case !google.VoiceValid(chosen):
-			log.Printf("speech: device %s invalid voice", p.dev.ID)
-			return 503, "Hosted speech is unavailable.", nil
-		}
-		return s.relaySpeech(ctx, p.dev.ID, chosen, words, b.Grant, !sample)
 	case "POST /v1/thread/send", "POST /v1/thread/edit":
 		if !s.padThreadAllowed(b.Thread, a.binding) {
 			log.Printf("device %s refused conversation %s: no live binding", p.dev.ID, digest(b.Thread))
@@ -313,7 +365,11 @@ func (l *session) perform(a action) (int, any, error) {
 			if !validID(edited) {
 				return 422, "This message cannot be edited yet. Try again in a moment.", nil
 			}
-			body = withMachineLine(markEdit(editNote(cardName(p.dev.Name), b.Was, b.Text, position, others), b.Speaker), "message", edited)
+			from, err := s.editedBy(p.dev.ID, p.dev.Name, b.Of)
+			if err != nil {
+				return 500, nil, err
+			}
+			body = withMachineLine(markEdit(editNote(from, b.Was, b.Text, position, others), b.Speaker), "message", edited)
 		}
 		if b.Speaker == nil {
 			// Said once a try, not once a message: the owner cannot see it, and

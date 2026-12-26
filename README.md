@@ -114,10 +114,10 @@ before and the cards are off. Restart the service after signing in again.
 Hosted recognition and output each require their provider's key (`soniox`,
 `speech`, or the keychain). Each has a monthly budget, US$30 for Soniox and
 US$10 for Google speech, with one in-app raise a month
-(internal/service/voicebudget.go). The budget bounds what the Mac hands out
-or relays. A direct speech grant gives the pad the Google key itself, which
-does not expire, so a pad that keeps it can speak past the Google budget
-until the key is rotated; only Google's own quotas bound that. `daily_seconds`,
+(internal/service/voicebudget.go). Neither key ever leaves the Mac: a pad
+streams dictation to Soniox with a temporary key good for one stream, and the
+Mac asks Google for spoken replies itself, since Google offers no short-lived
+form of that key. `daily_seconds`,
 `monthly_characters` and `daily_characters` are ignored. Keep configuration and device files
 out of the checkout. The optional private `topics.json` contains a `topics`
 array. Each topic needs a unique string ID. A topic may carry `links`, an

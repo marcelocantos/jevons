@@ -13,11 +13,81 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/marcelocantos/sqlpipe/go/sqlpipe"
 )
 
 type client struct {
 	t                   *testing.T
 	url, token, replica string
+	// tables is what the next request says the pad writes (pipe).
+	tables string
+	// two: the service is from before the one address (2026-12-25), and has one for each channel.
+	two bool
+}
+
+// The tests' pads keep the two channels in a database each, so they say what
+// they have to say as a link does, with no sender named. channelBatch names
+// the sender, as the one address wants; ofChannel takes one channel's
+// messages out of its answer.
+func channelBatch(t *testing.T, kind string, body []byte) []byte {
+	t.Helper()
+	if len(body) == 0 {
+		return nil // start over
+	}
+	msgs, err := unpack(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role := sqlpipe.RoleAsReplica
+	if kind == "device" {
+		role = sqlpipe.RoleAsMaster
+	}
+	var out []sqlpipe.OutMessage
+	for _, m := range msgs {
+		out = append(out, sqlpipe.OutMessage{Msg: m})
+	}
+	return packFrom(nil, role, out)
+}
+func ofChannel(t *testing.T, kind string, reply []byte) []byte {
+	t.Helper()
+	fromMaster, fromReplica, err := unpackBoth(reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mine, other := fromMaster, fromReplica
+	if kind == "device" {
+		mine, other = fromReplica, fromMaster
+	}
+	if len(other) != 0 {
+		t.Fatalf("an exchange about the %s channel was answered on the other", kind)
+	}
+	var out []sqlpipe.OutMessage
+	for _, m := range mine {
+		out = append(out, sqlpipe.OutMessage{Msg: m})
+	}
+	return batch(out)
+}
+
+// pipe is one exchange about the tables the pad writes ("device") or the ones
+// the service does ("chat").
+func (c *client) pipe(kind string, body []byte, status int) []byte {
+	c.t.Helper()
+	if c.two {
+		return c.call("POST", "pipe/"+kind, body, status)
+	}
+	about := *c
+	switch {
+	case kind == "chat":
+		about.tables = ""
+	case about.tables == "":
+		about.tables = "pad_log,pad_state"
+	}
+	reply := about.call("POST", "pipe/sync", channelBatch(c.t, kind, body), status)
+	if status != 200 {
+		return nil
+	}
+	return ofChannel(c.t, kind, reply)
 }
 
 func (c *client) call(method, path string, data []byte, status int) []byte {
@@ -35,6 +105,9 @@ func (c *client) call(method, path string, data []byte, status int) []byte {
 		replica = "lab-1"
 	}
 	req.Header.Set(replicaHeader, replica)
+	if c.tables != "" {
+		req.Header.Set(tablesHeader, c.tables)
+	}
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		c.t.Fatal(err)
@@ -48,6 +121,14 @@ func (c *client) call(method, path string, data []byte, status int) []byte {
 }
 func (c *client) sync(kind string, p *link) {
 	c.t.Helper()
+	if kind == "mic" || kind == "words" {
+		c.syncVoice(kind, p)
+		return
+	}
+	if p.source != nil {
+		c.tables = strings.Join(p.tables, ",")
+		defer func() { c.tables = "" }()
+	}
 	req, err := p.exchange(nil)
 	if p.source != nil {
 		// First ask the sink to start a fresh handshake.
@@ -57,9 +138,32 @@ func (c *client) sync(kind string, p *link) {
 		if err != nil {
 			c.t.Fatal(err)
 		}
-		data := c.call("POST", "pipe/"+kind, req, 200)
+		data := c.pipe(kind, req, 200)
 		req, err = p.exchange(data)
 		if err != nil {
+			c.t.Fatal(err)
+		}
+		if len(req) == 4 && len(data) == 4 {
+			return
+		}
+	}
+	c.t.Fatal("no convergence on", kind)
+}
+
+// syncVoice is sync for a listen, which has an address for each of its two
+// databases.
+func (c *client) syncVoice(kind string, p *link) {
+	c.t.Helper()
+	req, err := p.exchange(nil)
+	if p.source != nil {
+		req = nil
+	}
+	for range 16 {
+		if err != nil {
+			c.t.Fatal(err)
+		}
+		data := c.call("POST", "pipe/"+kind, req, 200)
+		if req, err = p.exchange(data); err != nil {
 			c.t.Fatal(err)
 		}
 		if len(req) == 4 && len(data) == 4 {
@@ -112,7 +216,7 @@ func TestIsolatedJourney(t *testing.T) {
 	}
 	c.call("GET", "pad/bundle?since="+bundle.Hash, nil, 204)
 	c.call("GET", "status", nil, 401)
-	c.call("POST", "pipe/chat", nil, 401)
+	c.pipe("chat", nil, 401)
 	pair := []byte(`{"pad":"client","name":"Lab","code":"ABCD-EFGH"}`)
 	var result struct{ Token string }
 	if json.Unmarshal(c.call("POST", "pad/pair", pair, 200), &result) != nil || result.Token == "" {
@@ -211,14 +315,14 @@ func TestInitialSyncCanRecover(t *testing.T) {
 	srv := httptest.NewServer(InterruptFirstSync(l))
 	defer srv.Close()
 	c := client{t: t, url: srv.URL}
-	c.call("POST", "pipe/chat", nil, 401)
+	c.pipe("chat", nil, 401)
 	var result struct{ Token string }
 	if json.Unmarshal(c.call("POST", "pad/pair", []byte(`{"code":"LABTESTS"}`), 200), &result) != nil {
 		t.Fatal("pairing failed")
 	}
 	c.token = result.Token
-	c.call("POST", "pipe/device", nil, 503)
-	c.call("POST", "pipe/chat", nil, 503)
+	c.pipe("device", nil, 503)
+	c.pipe("chat", nil, 503)
 	c.sync("device", clientLink(t, deviceDDL, true))
 	chat := clientLink(t, chatDDL, false)
 	c.sync("chat", chat)

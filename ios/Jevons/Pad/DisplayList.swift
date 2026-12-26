@@ -488,3 +488,53 @@ enum DisplayList {
         }
     }
 }
+
+/// host.draw_image: a display list as a PNG, drawn by the code that draws a
+/// `drawing` node, with nothing of the screen in it.
+@MainActor
+enum DrawnImage {
+    /// The most pixels a drawn picture may have.
+    static let mostPixels: CGFloat = 24e6
+    /// How long a drawing waits for the pictures in it, and between looks.
+    static let wait: Duration = .seconds(15), look: Duration = .milliseconds(60)
+
+    /// Whether every picture these ops draw is here; one that is not is asked for.
+    static func ready(_ ops: [DrawOp]) -> Bool {
+        var all = true
+        for op in ops {
+            switch op.kind {
+            case .image(let im): if ImageCache.shared.image(im.source) == nil { all = false }
+            case .group(let children, _, _, _): if !ready(children) { all = false }
+            default: break
+            }
+        }
+        return all
+    }
+
+    static func make(_ spec: [String: Any]) async -> [String: Any] {
+        guard let w = PadValue.cg(spec["width"]), let h = PadValue.cg(spec["height"]), w > 0, h > 0 else {
+            return ["error": "nothing to draw"]
+        }
+        let ops = DisplayList.parse(spec["ops"])
+        let until = ContinuousClock.now + wait
+        while !ready(ops) {
+            if ContinuousClock.now > until { return ["error": "a picture in it did not load"] }
+            try? await Task.sleep(for: look)
+        }
+        let background = PadValue.color(spec["background"]) ?? .clear
+        let scheme: ColorScheme = UITraitCollection.current.userInterfaceStyle == .dark ? .dark : .light
+        let renderer = ImageRenderer(content: Canvas { ctx, _ in DisplayList.draw(ops, in: &ctx) }
+            .frame(width: w, height: h)
+            .background(background)
+            .environment(\.colorScheme, scheme))
+        renderer.scale = min(max(PadValue.cg(spec["scale"]) ?? 2, 0.1), (mostPixels / (w * h)).squareRoot())
+        guard let image = renderer.uiImage else { return ["error": "it could not be drawn"] }
+        do {
+            return ["image": try Media.image(image, maxPixels: 0, png: true, filename: spec["filename"] as? String ?? "jevons.png")]
+        } catch let e as MediaError {
+            return e.answer
+        } catch {
+            return ["error": error.localizedDescription]
+        }
+    }
+}

@@ -42,9 +42,9 @@ QUIET, COUGH = 5.0, 0.35
 COUGH_AT, SPEECH_AT = QUIET, 2 * QUIET
 # How late the Mac's answer with the reply's clip comes, in seconds.
 LATE = 14
-ASKED = '\t\t\t\trequest("POST", "/v1/speech", body, function(ok, res, status)\n'
-SLOW = f"""\t\t\t\tlocal asked_of = request
-\t\t\t\tlocal function request(m: string, p: string, b: any, cb: any)
+ASKED = '\t\t\trequest("POST", "/v1/speech", body, function(ok, res, status)\n'
+SLOW = f"""\t\t\tlocal asked_of = request
+\t\t\tlocal function request(m: string, p: string, b: any, cb: any)
 \t\t\t\t\tasked_of(m, p, b, function(...)
 \t\t\t\t\t\tlocal got = table.pack(...)
 \t\t\t\t\t\thost.after({LATE}, function() cb(table.unpack(got, 1, got.n)) end)

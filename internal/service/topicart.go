@@ -596,7 +596,7 @@ func (l *session) writeTopicArt() error {
 		return nil
 	}
 	now := time.Now().UnixMilli()
-	err := l.chat.db.Tx(func(tx *sqlpipe.Tx) error {
+	err := inTx(l.chat.db, func(tx *sqlpipe.Tx) error {
 		for _, id := range gone {
 			if err := tx.Exec("DELETE FROM topic_art WHERE topic_id = ?", id); err != nil {
 				return err

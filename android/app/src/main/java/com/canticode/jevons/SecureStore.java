@@ -74,7 +74,7 @@ final class SecureStore {
   }
   /** The names whose values the logger blanks wherever they appear (HostLog.secret). */
   static boolean credential(String name) {
-    return name.equals("location-update") || name.equals("pad-token") || name.equals(KeyedHash.KEY) || name.startsWith("module.");
+    return name.equals("location-update") || name.equals("pad-token") || name.equals(KeyedHash.KEY);
   }
   /**
    * Whether a value is kept under name, without decrypting it: asked at every view
@@ -86,8 +86,7 @@ final class SecureStore {
   }
   /**
    * The value under name. What was set or read before comes from memory; a first read decrypts it,
-   * which a cold Keystore makes slow, so a Luau handler asks through the callback form
-   * (getLater) and never here.
+   * which a cold Keystore makes slow, so nothing a Luau handler waits for reads one first here.
    */
   String get(String name) {
     Optional<String> held = memory.get(name);
@@ -138,15 +137,44 @@ final class SecureStore {
         done.accept(kept);
     });
   }
-  /** Reads name on the writer thread, after every write asked before it. */
-  void getLater(String name, java.util.function.Consumer<Object> done) {
+  /** What modules kept here until 2026-12-25 (host.keychain_set), and the one entry of it with a reader yet. */
+  static final String MODULE = "module.", MODULE_CARS = MODULE + "cars";
+  /**
+   * Deletes what modules kept here: nothing can read it any more. The addresses of the owner's
+   * cars, which a bundle from before 2026-12-23 kept only here and no tool delivers again, go to
+   * cars first (on the writer thread), and stay until forgetModules says a module has them in its table.
+   */
+  void retireModules(java.util.function.Consumer<String> cars) {
     writer.execute(() -> {
+      String held = null;
+      boolean unread = false;
       try {
-        done.accept(get(name));
+        held = get(MODULE_CARS);
       } catch (RuntimeException unreadable) {
-        done.accept(unreadable);
+        // A Keystore that fails once may open it at the next start.
+        unread = true;
+        HostLog.w("SecureStore", "the car list an earlier version kept cannot be read; kept, and tried again at the next start");
       }
+      forget(held != null || unread);
+      if (held != null)
+        cars.accept(held);
     });
+  }
+  /** The cars are in a module's table: the last of the modules' entries goes. */
+  void forgetModules() {
+    writer.execute(() -> forget(false));
+  }
+  private void forget(boolean keepCars) {
+    SharedPreferences.Editor edit = preferences.edit();
+    int gone = 0;
+    for (String name : preferences.getAll().keySet())
+      if (name.startsWith(MODULE) && !(keepCars && name.equals(MODULE_CARS))) {
+        edit.remove(name);
+        memory.remove(name);
+        gone++;
+      }
+    if (gone > 0 && !edit.commit())
+      HostLog.w("SecureStore", gone + " entries an earlier version kept are not deleted yet; tried again at the next start");
   }
   /** Waits for the writes asked so far: before the process may be taken away. */
   void flush(long timeoutMillis) {

@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/marcelocantos/sqlpipe/go/sqlpipe"
 )
 
 // Revoked attestation certificates (docs/design/step-up.md, "Enrolment").
@@ -71,9 +73,11 @@ type stepUpStatusCopy struct {
 
 // stepUpStatusList is the copy in hand and how it is refreshed.
 type stepUpStatusList struct {
-	mu   sync.Mutex
-	path string // "" keeps no copy on disk (tests)
-	url  string
+	mu        sync.Mutex
+	path      string // "" keeps no copy on disk (tests)
+	store     *trustStore
+	ownsStore bool
+	url       string
 	// fetch gets the document; nil never fetches.
 	fetch func(ctx context.Context, url string) ([]byte, error)
 	now   func() time.Time
@@ -158,31 +162,123 @@ func openStepUpStatus(path string) *stepUpStatusList {
 
 // openStepUpStatusAt is openStepUpStatus on the clock now (a test's).
 func openStepUpStatusAt(path string, now func() time.Time) *stepUpStatusList {
-	l := &stepUpStatusList{path: path, url: stepUpStatusURL, fetch: stepUpStatusFetcher, now: now}
 	if path == "" {
-		return l
+		return &stepUpStatusList{url: stepUpStatusURL, fetch: stepUpStatusFetcher, now: now}
 	}
-	var kept stepUpStatusCopy
-	b, err := readPrivateFile(path, stepUpStatusKeptBytes)
-	if err == nil && json.Unmarshal(b, &kept) != nil {
-		err = errors.New("invalid Jevons file")
+	dbPath, legacyPath := path, ""
+	if strings.HasSuffix(path, ".json") {
+		dbPath = strings.TrimSuffix(path, ".json") + ".db"
+		legacyPath = path
 	}
+	store, err := openTrustStore(dbPath)
 	if err != nil {
-		if !os.IsNotExist(err) {
-			log.Printf("step-up: the kept copy of Google's revocation list cannot be read (%v); it is fetched again", err)
-		}
-		return l
+		log.Printf("step-up: the kept copy of Google's revocation list cannot be read (%v); it is fetched again", err)
+		return &stepUpStatusList{path: path, url: stepUpStatusURL, fetch: stepUpStatusFetcher, now: now}
 	}
-	if kept.Entries != nil && kept.Fetched > 0 {
-		if time.UnixMilli(kept.Fetched).After(l.now().Add(stepUpStatusSkew)) {
-			// Not a copy: it would not be fetched again until its date came.
-			log.Printf("step-up: the kept copy of Google's revocation list is dated %s, in the future; it is fetched again",
-				time.UnixMilli(kept.Fetched).Format("2006-01-02 15:04"))
+	l := openStepUpStatusInStore(store, legacyPath, now)
+	l.ownsStore = true
+	return l
+}
+
+// openStepUpStatusInStore opens the revocation list backed by trust.db. If the
+// store has no copy yet and legacyPath exists, it imports legacyPath once into
+// trust.db (enforcing the fetch size limit and future-clock guard).
+func openStepUpStatusInStore(store *trustStore, legacyPath string, now func() time.Time) *stepUpStatusList {
+	l := &stepUpStatusList{store: store, url: stepUpStatusURL, fetch: stepUpStatusFetcher, now: now}
+	if store != nil {
+		l.path = store.path
+		var have bool
+		var fetched int64
+		var failed string
+		entries := map[string]stepUpStatusEntry{}
+		err := store.read(func(db *sqlpipe.Database) error {
+			for r := range db.Rows("SELECT have, fetched_at, failed FROM step_up_attestation_meta WHERE pk = 1") {
+				if err := r.Err(); err != nil {
+					return err
+				}
+				have, fetched, failed = r.Int64(0) != 0, r.Int64(1), r.Text(2)
+			}
+			if !have {
+				return nil
+			}
+			for r := range db.Rows("SELECT serial, status, reason FROM step_up_attestation_revoked") {
+				if err := r.Err(); err != nil {
+					return err
+				}
+				entries[r.Text(0)] = stepUpStatusEntry{Status: r.Text(1), Reason: r.Text(2)}
+			}
+			return nil
+		})
+		if err != nil {
+			log.Printf("step-up: the kept copy of Google's revocation list cannot be read (%v); it is fetched again", err)
+		} else if have && fetched > 0 {
+			if time.UnixMilli(fetched).After(l.now().Add(stepUpStatusSkew)) {
+				log.Printf("step-up: the kept copy of Google's revocation list is dated %s, in the future; it is fetched again",
+					time.UnixMilli(fetched).Format("2006-01-02 15:04"))
+			} else {
+				l.have, l.copy, l.failed = true, stepUpStatusCopy{Fetched: fetched, Entries: entries}, failed
+				return l
+			}
+		}
+	}
+	if legacyPath != "" {
+		var kept stepUpStatusCopy
+		b, err := readPrivateFile(legacyPath, stepUpStatusKeptBytes)
+		if err == nil && json.Unmarshal(b, &kept) != nil {
+			err = errors.New("invalid Jevons file")
+		}
+		if err != nil {
+			if !os.IsNotExist(err) {
+				log.Printf("step-up: the kept copy of Google's revocation list cannot be read (%v); it is fetched again", err)
+			}
 			return l
 		}
-		l.have, l.copy = true, kept
+		if kept.Entries != nil && kept.Fetched > 0 {
+			if time.UnixMilli(kept.Fetched).After(l.now().Add(stepUpStatusSkew)) {
+				log.Printf("step-up: the kept copy of Google's revocation list is dated %s, in the future; it is fetched again",
+					time.UnixMilli(kept.Fetched).Format("2006-01-02 15:04"))
+				return l
+			}
+			l.have, l.copy = true, kept
+			if l.store != nil {
+				if err := l.saveToStoreLocked(); err != nil {
+					log.Printf("step-up: Google's revocation list could not be imported: %v", err)
+				}
+			}
+		}
 	}
 	return l
+}
+
+func (l *stepUpStatusList) saveToStoreLocked() error {
+	if l.store == nil {
+		return nil
+	}
+	return l.store.write(func(tx *sqlpipe.Tx) error {
+		if err := tx.Exec(`INSERT INTO step_up_attestation_meta (pk, have, fetched_at, failed, initialized)
+			VALUES (1, ?, ?, ?, 1)
+			ON CONFLICT(pk) DO UPDATE SET
+				have = excluded.have,
+				fetched_at = excluded.fetched_at,
+				failed = excluded.failed,
+				initialized = 1`,
+			boolInt(l.have), l.copy.Fetched, l.failed); err != nil {
+			return err
+		}
+		if !l.have {
+			return nil
+		}
+		if err := tx.Exec("DELETE FROM step_up_attestation_revoked"); err != nil {
+			return err
+		}
+		for serial, e := range l.copy.Entries {
+			if err := tx.Exec("INSERT INTO step_up_attestation_revoked (serial, status, reason) VALUES (?, ?, ?)",
+				serial, e.Status, e.Reason); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // parseStepUpStatus reads Google's document: {"entries": {serial: {status,
@@ -270,17 +366,25 @@ func (l *stepUpStatusList) refresh(ctx context.Context) bool {
 				true: "The last good copy stays in use.", false: "There is no copy yet, so no key is taken on its attestation."}[l.haveLocked()])
 		}
 		l.failed = err.Error()
+		if l.store != nil {
+			_ = l.store.write(func(tx *sqlpipe.Tx) error {
+				return tx.Exec(`INSERT INTO step_up_attestation_meta (pk, have, fetched_at, failed, initialized)
+					VALUES (1, ?, ?, ?, 1)
+					ON CONFLICT(pk) DO UPDATE SET failed = excluded.failed`,
+					boolInt(l.have), l.copy.Fetched, l.failed)
+			})
+		}
 		return false
 	}
 	fresh := stepUpStatusCopy{Fetched: l.now().UnixMilli(), Entries: entries}
-	if l.path != "" {
-		if err := save(l.path, fresh); err != nil {
+	first := !l.haveLocked()
+	l.have, l.copy, l.failed = true, fresh, ""
+	if l.store != nil {
+		if err := l.saveToStoreLocked(); err != nil {
 			// In hand for this run all the same: it is the newest there is.
 			log.Printf("step-up: Google's revocation list was fetched and could not be kept: %v", err)
 		}
 	}
-	first := !l.haveLocked()
-	l.have, l.copy, l.failed = true, fresh, ""
 	if first {
 		log.Printf("step-up: Google's revocation list fetched (%d entries)", len(entries))
 	}

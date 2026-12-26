@@ -9,9 +9,11 @@ It ports the old app's widget (`com.canticode.jevons_mobile`, `worker/widget-sta
 
 ## Data: the pad's replica, nothing else
 
-The widget reads `usage_limit_source`, `usage_limit_backend` and `usage_limit` from the chat replica
-the app already syncs over sqlpipe (`files/jevons-replica/chat.db`, `UsageReplica`), read-only, for
-the length of one query. The replica is WAL, so reading beside the app's own handle blocks nothing.
+The widget reads `usage_limit_source`, `usage_limit_backend` and `usage_limit` from the pad's
+database, which the app already syncs over sqlpipe (`no_backup/jevons-device.db`, `UsageReplica`),
+read-only, for the length of one query. It is WAL, so reading beside the app's own handles blocks
+nothing. It is opened with the app's own SQLite, never Android's: two libraries with one file open in
+a process drop each other's locks.
 
 It therefore has no credential, no network path and no store of its own. The old widget's cookie,
 cockpit URL and cached payload in the device database are gone. What outlives the replica is what

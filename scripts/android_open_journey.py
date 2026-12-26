@@ -132,7 +132,7 @@ def main():
 
         # 1. An https request with Jevons in front opens the browser.
         command(lab, "open " + PAGE)
-        base.wait_for("Jevons to give way to the browser", lambda f: True if not jevons_in_front() and focused_package() else None, timeout=60)
+        base.wait_until("Jevons to give way to the browser", lambda: True if not jevons_in_front() and focused_package() else None, timeout=60)
         browser = focused_package()
         assert browser and browser != base.PACKAGE, f"a browser is in front: {browser!r}"
         snap("1-browser")
@@ -175,14 +175,14 @@ def main():
 
         # 4. Behind another app a request waits; coming in front opens it.
         base.shell("input", "keyevent", "KEYCODE_HOME")
-        base.wait_for("Jevons behind the launcher", lambda f: True if not jevons_in_front() else None, timeout=30)
+        base.wait_until("Jevons behind the launcher", lambda: True if not jevons_in_front() else None, timeout=30)
         launcher = focused_package()
         command(lab, "open " + PAGE + "-later")
         time.sleep(8)
         assert focused_package() == launcher, f"nothing started from behind another app: {focused_package()!r}"
         assert len(outcomes(scratch, "waiting")) == 1, "and nothing was claimed"
         bring_jevons_back()
-        base.wait_for("the browser", lambda f: True if not jevons_in_front() and focused_package() not in ("", launcher) else None, timeout=60)
+        base.wait_until("the browser", lambda: True if not jevons_in_front() and focused_package() not in ("", launcher) else None, timeout=60)
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline and len(outcomes(scratch, "later")) < 2:
             time.sleep(1)
@@ -202,7 +202,7 @@ def main():
         time.sleep(8)
         assert jevons_in_front() and len(outcomes(scratch, "asked")) == 2, "an ask opened something with no tap"
         sending.tap(base.wait_for("Open", lambda f: button(f, "Open")))
-        base.wait_for("the browser", lambda f: True if not jevons_in_front() and focused_package() not in ("", launcher) else None, timeout=60)
+        base.wait_until("the browser", lambda: True if not jevons_in_front() and focused_package() not in ("", launcher) else None, timeout=60)
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline and [r[0] for r in outcomes(scratch, "tapped")] != ["opened"] * 3:
             time.sleep(1)

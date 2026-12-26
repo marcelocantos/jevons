@@ -17,7 +17,7 @@ func TestExpertVoicesUseAvailableVoicesAndRememberThreadIDs(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "owner.db")
 	open := func() *rememberedFacts {
 		t.Helper()
-		db, err := openOwnerDB(path)
+		db, err := openOwnerDB(path, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

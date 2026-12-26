@@ -6,8 +6,9 @@ trust the system. Keep routine progress in the originating tool.
 ## Producer contract
 
 ```sh
-jevons notify raise --source SOURCE --key KEY --title TITLE [--body BODY] [--action HTTPS_URL] [--severity info|warning|critical] [--run COMMAND]...
+jevons notify raise --source SOURCE --key KEY --title TITLE [--body BODY] [--action HTTPS_URL] [--severity info|warning|critical] [--kind event|state] [--revision REVISION] [--run COMMAND]...
 jevons notify clear --source SOURCE --key KEY
+jevons notify sample
 ```
 
 Use the standalone binary (installed as ~/.local/bin/jevons-standalone)
@@ -35,6 +36,54 @@ typed, never run, with or without the flag (the table is a lint, not a
 security boundary). Any process of the owner's
 account can raise a notice with commands, under any source name:
 open-on-mac.md's threats say what that gains it.
+
+### Events and states
+
+The owner, 2026-12-25: "If a card is trying to alert to a particular state, and
+dismiss permanently removes it, then it becomes impossible to report on that
+state again", and "Dismiss should only be permanent for cards that are simply
+alerting me to an event that occurred that I simply need to know about and no
+other actions are required."
+
+So every notice says what it is:
+
+| `--kind` | What it is | Dismiss | `--revision` |
+|---|---|---|---|
+| `event` | Something happened. The owner needs to know and nothing more. | For good: also if it is cleared and raised again. | Which event: a build's id, a session's. |
+| `state` (the default) | A condition holds. | Until the state changes, or ends and comes back. | Which state: a level band (`80%`), a failure's id. |
+
+- The same revision raised again is the same card, whatever its words. Another
+  revision is a new one, and shows.
+- A state also shows again when its severity gets worse. A better one does not
+  bring it back.
+- Without `--revision` the title stands for it, so "Disk 80% full" and "Disk
+  95% full" are two states. A title that moves all the time ("81.2%") would
+  bring a dismissed notice back at every raise: give the band as the revision.
+- An event without `--revision` shows again if it is raised after a clear:
+  nothing says it is the same one, and hiding a new event for good is the worse
+  mistake.
+- An unknown kind is refused, as an unknown severity is.
+- A snooze by time ends by itself, so a changed state leaves it running. New
+  commands or a rise to critical end it.
+
+An agent gives the same two on the `notice_raise` MCP tool. `jevons why TOPIC`
+says a card's kind and revision and whether the owner dismissed it. `jevons
+notify sample` shows it on the owner's pads: a sample state at 50% that comes
+back at 80% once dismissed, and a sample event that stays gone.
+
+As data: `topic.notice_kind` and `topic.revision` on every pad's chat
+database, and `ask_hash`, the token of the occurrence. The pad's dismissal is
+its `snooze_wish` row with the token it was showing, so one made of 50% never
+hides an 80% the pad had not seen yet. The service keeps the tokens of
+dismissed events (`snooze.Gone`); a state needs none, because a changed one has
+a new token (`replaceContext`, contexttopics.go).
+
+The service's own cards declare theirs, and `TestEveryOwnCardSaysItsKind` fails
+for one that does not. Where a state is a scale (a car's charge, a budget,
+memory, the cars' signals) it has a `Level`, and only a rise shows it again.
+
+Cards that would read the same get the time each was raised (`toldApart`), so
+dismissing the first of three does not look like nothing happened.
 
 A producer raises again without `--run` only when the refusal says so: the
 words `refused the command`, or an older CLI's `flag provided but not
@@ -79,9 +128,17 @@ Luau shows these in the topic strip. Opening, closing and snoozing work as for a
 changes in the pad only. Warning (the default) and critical also appear
 silently in the shade. The existing Android and Apple primitives replace
 and cancel by tag. A dismissal leaves the fact open. Snoozing or clearing it removes
-the entry on the next replica update. Only the notice of who one of the owner's
-names means has a Dismiss button, since nothing else ends it
-([outbound-messages.md](outbound-messages.md)). A suspended or killed client catches
+the entry on the next replica update.
+
+Every card, a notice or not, has Dismiss on it (the owner, 2026-12-25: "I have
+no way to dismiss it without talking to you"). The pad writes `dismiss` in its
+`snooze_wish` row, naming the card and the occurrence (`ask_hash`), and the
+service drops that occurrence from every pad. The same one raised again stays
+gone; a changed state, another event, changed commands or a new question shows
+("Events and states" above). One function decides the control
+(`dismiss_button` in topics.luau), and a test holds it for every source in
+`contextSources`. The one card a tap cannot dismiss is the warning that who
+approves changed, which takes a fingerprint ([step-up.md](step-up.md)). A suspended or killed client catches
 up when it runs again. This slice has no remote push or wake guarantee.
 
 The first source is the Mac panel's Loadmon feed. Each open critical

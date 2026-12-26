@@ -13,7 +13,7 @@ import (
 )
 
 func notify(root string, args []string) error {
-	const usage = "usage: jevons notify raise --source SOURCE --key KEY --title TITLE [--body BODY] [--action HTTPS_URL] [--severity info|warning|critical] [--run COMMAND]... [--type-only]\n       jevons notify clear --source SOURCE --key KEY"
+	const usage = "usage: jevons notify raise --source SOURCE --key KEY --title TITLE [--body BODY] [--action HTTPS_URL] [--severity info|warning|critical] [--kind event|state] [--revision REVISION] [--run COMMAND]... [--type-only]\n       jevons notify clear --source SOURCE --key KEY\n       jevons notify sample"
 	if len(args) == 0 || (args[0] != "raise" && args[0] != "clear") {
 		return errors.New(usage)
 	}
@@ -26,6 +26,8 @@ func notify(root string, args []string) error {
 		fs.StringVar(&n.Body, "body", "", "what needs attention")
 		fs.StringVar(&n.Action, "action", "", "HTTPS context link")
 		fs.StringVar(&n.Severity, "severity", "warning", "info, warning or critical")
+		fs.StringVar(&n.Kind, "kind", "", "event: something happened and nothing more is needed, so Dismiss is for good. state (the default): a condition holds, so a dismissed notice shows again when --revision changes")
+		fs.StringVar(&n.Revision, "revision", "", "which event this is, or which state the condition is in (a level band, a failure's id); the title when not given")
 		fs.Func("run", "a command the owner is asked to run, shown with a Run on Mac button (repeatable)", func(c string) error {
 			n.Run = append(n.Run, c)
 			return nil

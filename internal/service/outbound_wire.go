@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"strings"
@@ -36,10 +37,28 @@ func Outbound(root string, c OutboundCommand) (OutboundReply, error) {
 	return reply, nil
 }
 
-// openOutbound opens the service's book of drafts and verified people. The
-// fingerprint check is step-up's, with the keys it enrolled.
+// openOutbound opens the service's book of drafts and verified people on
+// trust.db and resumes any pending work. The fingerprint check is step-up's,
+// with the keys it enrolled.
 func (s *Server) openOutbound(root string) error {
-	book, err := openOutboundBook(root + string(os.PathSeparator) + "outbound.json")
+	if err := s.openOutboundOnly(root); err != nil {
+		return err
+	}
+	// What a restart left unsure is asked of the sender, and so is who
+	// approves there.
+	s.outbound.resume()
+	return nil
+}
+
+func (s *Server) openOutboundOnly(root string) error {
+	if s.trust == nil {
+		store, err := openTrustStore(root + string(os.PathSeparator) + "trust.db")
+		if err != nil {
+			return fmt.Errorf("outbound: %w", err)
+		}
+		s.trust = store
+	}
+	book, err := openOutboundBookInStore(s.trust, root+string(os.PathSeparator)+"outbound.json")
 	if err != nil {
 		return err
 	}
@@ -47,63 +66,89 @@ func (s *Server) openOutbound(root string) error {
 	s.wireOutbound(book)
 	book.names = s.nicknames
 	s.outbound = book
-	// What a restart left unsure is asked of the sender, and so is who
-	// approves there.
-	book.resume()
+	signalOutbound := func() {
+		select {
+		case s.outboundChanged <- struct{}{}:
+		default:
+		}
+	}
+	// Subscribe to outbound fact tables in trust.db so pad projections and the
+	// own-key notice follow committed rows directly.
+	for _, q := range []string{
+		"SELECT id, rev, status, settled_at FROM outbound_proposal ORDER BY id",
+		"SELECT id, rev, status FROM outbound_contact_fact ORDER BY id",
+		"SELECT id, delivery, dismissed FROM outbound_delivery_fact ORDER BY id",
+		"SELECT id, problem FROM outbound_device_result ORDER BY id",
+		"SELECT own_key_changed, approvers_known, approvers_notice_at, approvers_problem FROM outbound_meta",
+	} {
+		if err := s.trust.subscribe(q, signalOutbound); err != nil {
+			return fmt.Errorf("outbound subscribe: %w", err)
+		}
+	}
 	return nil
 }
 
-// openNicknames has what the owner calls people follow its facts: to every
-// device, and to the recogniser.
+// openNicknames subscribes to the nickname rows in owner.db so recognition and
+// every connected pad follow the rows directly, including independent writes.
 func (s *Server) openNicknames() {
+	s.nicknames = &nicknames{facts: s.remembered, now: time.Now}
+	if s.remembered == nil {
+		return
+	}
+	var initialized bool
 	var telling sync.Mutex
-	tell := func() {
+	onRows := func(rows []record) {
 		telling.Lock()
-		defer telling.Unlock()
+		terms := nicknameTermsFromRows(rows)
+		s.nicknameTerms.Store(&terms)
+		share := initialized
+		initialized = true
+		telling.Unlock()
+		if share {
+			// Off the caller's lock: shareRemembered takes each session's lock.
+			go s.shareRemembered()
+		}
+	}
+	if err := s.remembered.followNames(onRows); err != nil {
+		log.Printf("nicknames: %v", err)
 		terms := s.nicknames.terms()
 		s.nicknameTerms.Store(&terms)
 	}
-	s.nicknames = &nicknames{facts: s.remembered, now: time.Now, changed: func() {
-		// Off the caller's lock: it may hold the book's, and this takes each
-		// session's.
-		go func() {
-			tell()
-			s.shareRemembered()
-		}()
-	}}
-	tell()
 }
 
 func (s *Server) wireOutbound(book *outboundBook) {
 	book.verify = func(device, text, signature, action string, w outboundWords, now time.Time) string {
 		return s.stepup.verifyPad(device, text, signature, action, w.Subject, w.Summary, w.Detail, now)
 	}
-	book.enrolled = func(device string) bool { return s.stepup.view(device).state == "enrolled" }
+	book.enrolled = func(device string) (bool, error) {
+		v := s.stepup.view(device)
+		return v.state == "enrolled", v.err
+	}
 	book.name = s.stepUpName
 	book.notice, book.noticeUp = s.changeNotice, s.standingNotice
-	book.keyOf = func(device string) string {
-		s.stepup.mu.Lock()
-		defer s.stepup.mu.Unlock()
+	book.keyOf = func(device string) (string, error) {
+		s.stepup.lock()
+		defer s.stepup.unlock()
 		if k, signs := s.stepup.signerLocked(device); signs {
-			return stepUpKeyName(k.PublicKey)
+			return stepUpKeyName(k.PublicKey), nil
 		}
-		return ""
+		return "", s.stepup.unread()
 	}
 	// The devices enrolled to approve in Jevons: the list the Signal sender
 	// should hold. It is never what a key is checked against: at the first
 	// install the owner compares each key with the one that device's own
 	// app shows (host.step_up_show_key), and after it the sender takes a
 	// change only on the fingerprint of a device it already holds.
-	book.approvers = func() []OutboundApprover {
+	book.approvers = func() ([]OutboundApprover, error) {
 		var out []OutboundApprover
-		s.stepup.mu.Lock()
-		defer s.stepup.mu.Unlock()
-		for id := range s.stepup.state.Keys {
-			if k, signs := s.stepup.signerLocked(id); signs {
-				out = append(out, OutboundApprover{Name: s.stepup.name(id), PublicKey: k.PublicKey})
-			}
+		if err := s.stepup.begin(); err != nil {
+			return nil, err
 		}
-		return out
+		defer s.stepup.unlock()
+		for _, id := range s.stepup.approversLocked("") {
+			out = append(out, OutboundApprover{Name: s.stepup.name(id), PublicKey: s.stepup.device(id).PublicKey})
+		}
+		return out, nil
 	}
 	s.outboundChanged = make(chan struct{}, 1)
 	book.changed = func() {
@@ -141,11 +186,14 @@ func (s *Server) watchOutbound(ctx context.Context) {
 // Signal key changed, as the book has it now.
 func (s *Server) projectOwnKeyNotice() {
 	const id = "notice:signal/own-key"
-	items := s.outbound.ownKeyNotice()
+	items, err := s.outbound.ownKeyNotice()
+	if err != nil {
+		return // what stands stands until it can be read (tendTrust)
+	}
 	s.topics.mu.Lock()
-	_, up := s.topics.state.Context[id]
+	was, up := s.topics.state.Context[id]
 	s.topics.mu.Unlock()
-	if up == (items != nil) {
+	if up == (items != nil) && (!up || was.Revision == items[id].Revision) {
 		return
 	}
 	if err := s.topics.replaceContext(id, false, items); err != nil {
@@ -227,9 +275,10 @@ func (l *session) writeOutbound() error {
 		return nil
 	}
 	v := book.view(l.deviceID())
-	if v.version == l.outboundWritten {
-		return nil
+	if v.err != nil || v.version == l.outboundWritten {
+		return nil // as writeStepUps: the pad keeps the rows it has
 	}
+	refused := v.refused
 	// The topics name nobody, so every paired device has them.
 	topics := outboundTopics(v)
 	can := 0
@@ -237,7 +286,7 @@ func (l *session) writeOutbound() error {
 		can = 1
 	} else {
 		// Nothing of a message or a person is on this device.
-		v.contacts, v.drafts, v.results = nil, nil, nil
+		v.contacts, v.drafts, refused = nil, nil, nil
 	}
 	hasApprovers := l.hasTable(l.chat, "outbound_approvers")
 	if a := v.approvers; a != nil && v.can && hasApprovers {
@@ -350,7 +399,7 @@ func (l *session) writeOutbound() error {
    detail_digest = excluded.detail_digest, status = excluded.status, problem = excluded.problem, changes = excluded.changes, edited = excluded.edited, sent_by = excluded.sent_by,
    can_approve = excluded.can_approve`,
 			d.ID, d.Rev, "signal", d.Contact, c.Name, d.Body, fileName, fileType, fileSize, fileText, d.called(&c), teaches, moves, d.Note, d.From, w.Subject, w.Summary, detail, stepUpDetailDigest(w.Detail),
-			d.Status, d.Problem, d.Changes, edited, v.names[d.SentBy], can, d.At, outboundTopicPrefix+d.ID); err != nil {
+			d.Status, d.Problem, d.Changes, edited, d.sentOn, can, d.At, outboundTopicPrefix+d.ID); err != nil {
 			return err
 		}
 	}
@@ -378,11 +427,11 @@ func (l *session) writeOutbound() error {
 			return err
 		}
 	}
-	noted := make([]string, 0, len(v.results))
-	for id, problem := range v.results {
-		noted = append(noted, id)
+	noted := make([]string, 0, len(refused))
+	for _, r := range refused {
+		noted = append(noted, r.Item)
 		if err := l.chat.db.Exec(`INSERT INTO outbound_result (id, problem) VALUES (?, ?)
- ON CONFLICT(id) DO UPDATE SET problem = excluded.problem WHERE outbound_result.problem != excluded.problem`, id, problem); err != nil {
+ ON CONFLICT(id) DO UPDATE SET problem = excluded.problem WHERE outbound_result.problem != excluded.problem`, r.Item, r.Problem); err != nil {
 			return err
 		}
 	}

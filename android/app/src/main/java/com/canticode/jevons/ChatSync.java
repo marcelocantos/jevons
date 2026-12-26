@@ -4,17 +4,14 @@ package com.canticode.jevons;
 
 import static com.canticode.jevons.Values.*;
 
-import java.io.File;
 import java.io.IOException;
 import java.util.*;
 
-/** Main-thread chat replica. Only the HTTP exchange runs on the network executor. */
+/** Keeps the pad's copy of the service's tables level with the service: when to ask, and what to do
+ * with a refusal. Its state is the main thread's. The rows are written on the database's writer
+ * thread (ServiceTables), and an exchange runs on the network executor. */
 final class ChatSync {
-  /** No table list: the replica takes every table the service has, so a
-   * table the service adds never stops an installed app syncing (a fixed
-   * list did, 2026-12-14). */
-  static final String[] ALL_TABLES = {};
-  /** Refusals in a row before the replica is thrown away and rebuilt: it is
+  /** Refusals in a row before the copy is thrown away and rebuilt: it is
    * a copy the service can always give again, and a replica that refuses
    * every catch-up never recovers by itself (the Fold refused 1,964 in a
    * row, 2026-12-14). */
@@ -27,8 +24,6 @@ final class ChatSync {
   static final int ADOPT_LIMIT = 2;
 
   final PadSession session;
-  final File file;
-  SqlReplica replica;
   private Run current;
   boolean refused;
   private boolean recoverDevice;
@@ -43,39 +38,34 @@ final class ChatSync {
     settled.add(then);
   }
 
-  private ChatSync(PadSession session, File file, SqlReplica replica) {
+  ChatSync(PadSession session) {
     this.session = session;
-    this.file = file;
-    this.replica = replica;
     next = session::syncChat;
   }
 
-  /** The replica under the app's files, or null (logged) when it cannot open. */
-  static ChatSync open(PadSession session) {
-    File dir = new File(session.context.getFilesDir(), "jevons-replica");
-    if (!dir.isDirectory() && !dir.mkdirs()) {
-      HostLog.e("ChatSync", "cannot make " + dir);
-      return null;
-    }
-    try {
-      File file = new File(dir, "chat.db");
-      return new ChatSync(session, file, new SqlReplica(file.getPath(), ALL_TABLES));
-    } catch (IOException | UnsatisfiedLinkError problem) {
-      HostLog.e("ChatSync", "chat replica unavailable: " + problem.getMessage());
-      return null;
-    }
+  private ServiceTables.Now now() {
+    return session.device.service.now;
+  }
+
+  boolean live() {
+    return now().live();
   }
 
   /** host.chat_info(): {state, seq, refused?}; a replica that is not live may hold a copy. */
   Map<String, Object> info() {
-    Map<String, Object> info = map("state", replica.stateName(), "seq", replica.seq());
+    ServiceTables.Now now = now();
+    Map<String, Object> info = map("state", now.name(), "seq", now.seq());
     if (refused)
       info.put("refused", true);
     return info;
   }
 
   List<Map<String, Object>> query(String sql, Object[] args) throws IOException {
-    return replica.query(sql, args);
+    try {
+      return session.device.serviceQuery(sql, args);
+    } catch (IllegalArgumentException | IllegalStateException problem) {
+      throw new IOException(problem.getMessage(), problem);
+    }
   }
 
   /** Brings the replica up to date with the daemon, then tells the bundle (app.on_chat). */
@@ -88,15 +78,7 @@ final class ChatSync {
       return;
     }
     Run run = current = new Run();
-    try {
-      if (replica.state() == SqlReplica.ERROR)
-        replica.reset();
-      run.exchange(replica.live() ? null : replica.converge());
-    } catch (IOException problem) {
-      // It cannot so much as ask. Opened again it can: a reset that keeps failing ends there.
-      refused(problem);
-      run.finish();
-    }
+    run.begin();
   }
 
   // A lost response can contain a changeset already flushed by the Mac.
@@ -104,10 +86,17 @@ final class ChatSync {
   void reconnect() {
     if (current != null) current.pipe.cancel();
     current = null;
-    replica.reset();
+    startOver();
     quietUntil = 0;
     quiet = QUIET_MIN_MS;
     session.syncChat();
+  }
+
+  /** The next sync converges from the rows held. */
+  private void startOver() {
+    session.device.service(tables -> { tables.reset(); return null; }, (nothing, problem) -> {
+      if (problem != null) HostLog.w("ChatSync", "the service's tables could not start over: " + problem.getMessage());
+    });
   }
 
   void background() {
@@ -120,35 +109,28 @@ final class ChatSync {
     for (Runnable then : waiting) then.run();
     if (current != null) current.pipe.cancel();
     session.main.removeCallbacks(next);
-    replica.close();
   }
 
   /** The replica could not converge, or take what the service sent. It converges again
    * after a pause that grows; after REBUILD_AFTER refusals in a row it is
-   * thrown away and converges from empty. */
+   * thrown away and converges from empty. The pad's own rows are not touched. */
   private void refused(IOException problem) {
     refusals++;
     boolean rebuild = refusals >= REBUILD_AFTER;
     session.event("client.error",
         (rebuild ? "chat replica refused again; rebuilding it: " : "chat replica refused a message; converging again: ")
             + problem.getMessage(),
-        map("state", replica.stateName(), "seq", replica.seq(), "refusals", refusals));
+        map("state", now().name(), "seq", now().seq(), "refusals", refusals));
     pause();
     if (!rebuild) {
-      replica.reset();
+      startOver();
       return;
     }
     refusals = 0;
-    replica.close();
-    for (String suffix : new String[] {"", "-wal", "-shm", "-journal"})
-      new File(file.getPath() + suffix).delete();
-    try {
-      replica = new SqlReplica(file.getPath(), ALL_TABLES);
-    } catch (IOException problem2) {
-      // The closed replica answers every call with an error, which the
-      // next sync reports; the app keeps running.
-      HostLog.e("ChatSync", "chat replica could not be rebuilt: " + problem2.getMessage());
-    }
+    session.device.service(tables -> { tables.rebuild(); return null; }, (nothing, failure) -> {
+      // The next sync tries again, and reports what it meets; the app keeps running.
+      if (failure != null) HostLog.e("ChatSync", "chat replica could not be rebuilt: " + failure.getMessage());
+    });
   }
 
   private void pause() {
@@ -156,19 +138,48 @@ final class ChatSync {
     quiet = Math.min(session.active ? 30_000 : QUIET_MAX_MS, quiet * 2);
   }
 
+  private record Opening(boolean importing, boolean known, byte[] body) {}
+
   /** One sync: exchanges until the daemon has nothing more to say. */
   private final class Run {
     int rounds, adoptions;
-    final PipeClient pipe = new PipeClient(session, "/v1/pipe/chat");
+    final PipeClient pipe = new PipeClient(session, PipeClient.SYNC);
     boolean changed, waiting;
 
-    void exchange(byte[] body) {
-      byte[] batch = body == null ? new byte[0] : body;
-      String sessionID = replica.session;
-      waiting = rounds++ == 0 && batch.length == 0;
+    /** What to say first; before the first of all, the rows of the database there used to be. */
+    void begin() {
+      session.device.service(tables -> {
+        if (tables.importOld()) return new Opening(true, true, null);
+        return new Opening(false, tables.ready(), tables.begin());
+      }, (opening, problem) -> {
+        if (session.closed || current != this) return;
+        if (problem != null) {
+          // It cannot so much as ask. Opened again it can: a reset that keeps failing ends there.
+          refused(problem);
+          finish();
+        } else if (opening.importing) {
+          changed = true;
+          begin();
+        } else {
+          if (changed) { // the conversation is here before the service has been reached
+            changed = false;
+            session.chatChanged();
+            UsageWidget.chatChanged(session.context);
+          }
+          exchange(opening.body, opening.known);
+        }
+      });
+    }
+
+    /** known: the service has said which tables it writes. Until then the first question is that,
+     * and is never one it holds. */
+    void exchange(byte[] body, boolean known) {
+      byte[] batch = body == null ? new byte[0] : SqlReplica.sentAs(SqlReplica.AS_REPLICA, body);
+      String sessionID = now().session();
+      waiting = rounds++ == 0 && body == null && known;
       String mode = waiting ? (session.active ? "active" : "background") : "";
       session.network.execute(() -> {
-        PipeClient.Reply reply = pipe.exchange(batch, sessionID, mode);
+        PipeClient.Reply reply = pipe.exchange(batch, sessionID, mode, null);
         session.main.post(() -> answered(reply, sessionID));
       });
     }
@@ -176,18 +187,18 @@ final class ChatSync {
     void answered(PipeClient.Reply reply, String sessionID) {
       if (session.closed || current != this)
         return;
-      if (!sessionID.equals(replica.session)) {
+      if (!sessionID.equals(now().session())) {
         finish();
         return;
       }
       if (reply.gone()) {
         recoverDevice = true;
-        replica.reset();
+        startOver();
         finish();
         return;
       }
       if (reply.status() == 403) {
-        if (!refused) replica.reset();
+        if (!refused) startOver();
         changed = !refused;
         refused = true;
         pause();
@@ -202,7 +213,7 @@ final class ChatSync {
         }
         pause();
         // The server may have advanced beyond a lost response. Reconcile from local rows.
-        replica.reset();
+        startOver();
         finish();
         return;
       }
@@ -210,36 +221,27 @@ final class ChatSync {
         refused = false;
         changed = true;
       }
-      SqlReplica.Received got;
-      try {
-        got = replica.receive(reply.body());
-      } catch (IOException problem) {
-        refused(problem);
-        finish();
-        return;
-      }
+      session.device.service(
+          tables -> tables.take(reply.tables(), SqlReplica.sentBy(SqlReplica.AS_MASTER, reply.body())),
+          (took, problem) -> {
+            if (session.closed || current != this) return;
+            if (problem != null) {
+              refused(problem);
+              finish();
+            } else {
+              took(took, reply);
+            }
+          });
+    }
 
-      changed = changed || got.changed();
-      try {
-        if (got.reply() != null && rounds < ROUND_LIMIT) {
-          exchange(got.reply());
-          return;
-        }
-        if (replica.state() == SqlReplica.INIT && adoptions < ADOPT_LIMIT) {
-          adoptions++;
-          exchange(replica.converge());
-          return;
-        }
-        if (reply.more() && rounds < ROUND_LIMIT) {
-          exchange(null);
-          return;
-        }
-      } catch (IOException problem) {
-        refused(problem);
-        finish();
+    void took(ServiceTables.Took took, PipeClient.Reply reply) {
+      changed = changed || took.changed();
+      boolean more = took.next() != null || reply.more();
+      if (more && rounds < ROUND_LIMIT && (!took.again() || adoptions++ < ADOPT_LIMIT)) {
+        exchange(took.next(), true);
         return;
       }
-      if (!replica.live() || got.reply() != null || reply.more()) {
+      if (more || !live()) {
         refused(new IOException("chat did not settle"));
       } else {
         refusals = 0;
@@ -260,7 +262,7 @@ final class ChatSync {
       // The shade is a function of the replica, not of this sync's delta. A
       // process that starts with the question already stored, or a new bundle,
       // has seen no change, and must still be told once (slice 3).
-      if (changed || (replica.live() && !refused && session.chatUntold()))
+      if (changed || (live() && !refused && session.chatUntold()))
         session.chatChanged();
       // The usage widget draws from this replica; it learns here that the replica moved.
       if (changed) UsageWidget.chatChanged(session.context);

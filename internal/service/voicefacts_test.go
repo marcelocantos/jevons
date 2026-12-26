@@ -4,9 +4,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"unicode/utf8"
-
-	"github.com/marcelocantos/jevons/internal/voice"
 )
 
 // What the Mac can do for a pad's voice is a fact it keeps in the pad's chat
@@ -91,52 +88,6 @@ func TestASpeechWishIsAnswered(t *testing.T) {
 	r.c.sync("chat", chat)
 	if got := chat.scalar(t, "SELECT count(*) FROM speech_outcome WHERE message='m9'"); got != "0" {
 		t.Fatal("a withdrawn wish kept its outcome")
-	}
-}
-
-// A pad's account of a direct fetch is a row keyed by its own id. It settles
-// the grant's charge once: read again, after a restart of the row's reading
-// or with the grant gone, it changes nothing. A row naming no grant (a host
-// built before the name) settles the device's unnamed grant by its words.
-func TestASpeechFetchRowSettlesItsGrantOnce(t *testing.T) {
-	r := newGrantRig(t)
-	n := utf8.RuneCountInString(voice.SampleText)
-	fetch := func(id, grant string, outcome string, code int, sample bool) {
-		s := 0
-		if sample {
-			s = 1
-		}
-		r.dev.write(t, "INSERT INTO speech_fetch(id,grant_id,sample,voice,outcome,code,at) VALUES(?,?,?,?,?,?,?)", id, grant, s, r.chosen, outcome, code, time.Now().UnixMilli())
-		r.c.sync("device", r.dev)
-	}
-	r.sample("a")
-	if r.pending() != 1 || r.charged() != n {
-		t.Fatalf("the grant: %d pending, %d charged", r.pending(), r.charged())
-	}
-	fetch("f1", "a", "failed", 500, true)
-	if r.pending() != 0 || r.charged() != 0 {
-		t.Fatalf("a failed fetch: %d pending, %d charged", r.pending(), r.charged())
-	}
-	r.sample("b")
-	fetch("f2", "b", "made", 0, true)
-	r.c.sync("device", r.dev)
-	if r.pending() != 0 || r.charged() != n {
-		t.Fatalf("a made fetch: %d pending, %d charged, want 0 and %d", r.pending(), r.charged(), n)
-	}
-	// The unnamed slot.
-	r.sample("")
-	if r.pendingUnnamed() != 1 {
-		t.Fatal("no unnamed grant")
-	}
-	fetch("f3", "", "failed", 500, true)
-	if r.pendingUnnamed() != 0 || r.charged() != n {
-		t.Fatalf("an unnamed fetch: %d pending, %d charged", r.pendingUnnamed(), r.charged())
-	}
-	// Read again, the row settles nothing new.
-	r.sample("")
-	r.c.sync("device", r.dev)
-	if r.pendingUnnamed() != 1 {
-		t.Fatal("an old row settled a new unnamed grant")
 	}
 }
 

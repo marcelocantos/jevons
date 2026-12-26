@@ -21,7 +21,7 @@ bundle.exchange = 'return { request = host.request, flush = function() end }'
 
 const ddl = readFileSync(new URL('../../service/chat.sql', import.meta.url), 'utf8')
 const chat = new DatabaseSync(':memory:')
-for (const name of ['topic_identity', 'topic', 'topic_source', 'topic_selected', 'topic_choice', 'terminal_block', 'specialist_thread', 'remembered', 'open_request', 'command_note',
+for (const name of ['topic_identity', 'topic', 'topic_source', 'topic_selected', 'topic_choice', 'terminal_block', 'specialist_thread', 'remembered', 'open_request', 'command_note_shared',
   'machine_status', 'machine_metric', 'machine_workload', 'machine_incident', 'machine_sample']) {
   chat.exec(ddl.match(new RegExp(`CREATE TABLE ${name} \\([\\s\\S]*?\\);\\n`))[0])
 }
@@ -50,6 +50,9 @@ const callbacks = []
 const state = { prefs: {}, width: 420 }
 const host = (name, args) => {
   switch (name) {
+    case 'owner_call':
+      if (args[0] === 'settings') state.callRepair = { setting: args[1].setting, result: args[2] }
+      return state.callStatus ?? {}
     case 'chat_info': return { state: 'live', seq: 1 }
     case 'chat_query': try { return chat.prepare(args[0]).all(...(Array.isArray(args[1]) ? args[1] : [])).map((r) => ({ ...r })) } catch { return facts.host.chat_query(...args) }
     case 'now': return Date.now() / 1000
@@ -62,12 +65,15 @@ const host = (name, args) => {
     case 'pref': return state.prefs[args[0]] ?? null
     case 'set_pref': state.prefs[args[0]] = args[1]; return null
     case 'pad_state': return true
-    case 'open': state.opened = args[0]; return null
+    case 'open': state.opened = args[0]; state.openResult = args[1]; state.opens = (state.opens ?? 0) + 1; return null
+    case 'packages': return Object.fromEntries(args[0].filter((p) => p in (state.packages ?? {})).map((p) => [p, state.packages[p]]))
+    case 'app_icon': return 'iVBORw0KGgo='
+    case 'can_open': return (args[0]?.package ?? '') in (state.packages ?? {})
     case 'field': state.field = args; return null
     default: return name in facts.host ? facts.host[name](...args) : null
   }
 }
-const names = ['request', 'request_id', 'refresh', 'after', 'cancel', 'invalidate', 'event', 'keyboard', 'viewport', 'pan', 'pref', 'set_pref', 'now', 'log', 'connection', 'screen', 'measure_text', 'measure', 'field', 'watch', 'open', 'can_open', 'journal', 'set_journal', 'facts', 'permission', 'haptic', 'pad_state', 'chat_info', 'chat_query', 'device_schema', 'device_exec', 'device_query', 'play_audio']
+const names = ['request', 'request_id', 'refresh', 'after', 'cancel', 'invalidate', 'event', 'keyboard', 'viewport', 'pan', 'pref', 'set_pref', 'now', 'log', 'connection', 'screen', 'measure_text', 'measure', 'field', 'watch', 'open', 'can_open', 'journal', 'set_journal', 'facts', 'permission', 'haptic', 'pad_state', 'chat_info', 'chat_query', 'device_schema', 'device_exec', 'device_query', 'play_audio', 'packages', 'app_icon', 'owner_call']
 
 const say = (messages) => conversation.set({ configured: true, thread_id: 'scratch', title: 'Jevons', running: false, edits: true, messages })
 const reply = (text) => say([{ id: 'm1', position: 1, from: 'agent', text }])
@@ -125,6 +131,25 @@ check('a topic named in a reply is a link with its chip\'s words and a glyph for
   for (const form of ['[[topic/spec-battery]]', '[[battery  EXPERT]]', '[[The house battery, with an expert]]', '[[topic/spec-battery|the expert]]', '[the expert](jevons:topic/spec-battery)', '[](jevons:topic/Battery%20expert)']) {
     assert.equal(shows(`Now ${form}.`, 'Now'), `Now ${link('🧵\u00a0Battery expert', 'topic/spec-battery')}.`, form)
   }
+})
+
+check('an installed game\'s name is a link: a tap starts it, a hold opens its sheet; not installed, it is words', () => {
+  const words = 'Try [[game/kite-rally|Kite Rally]] now.'
+  assert.equal(shows(words, 'Try'), 'Try Kite Rally now.')
+  state.packages = { 'com.squz.kiterally.dev': { version: '1.0', code: 1, installer: '', updated: 0 } }
+  vm.call('on_lifecycle', 'active')
+  assert.equal(shows(words, 'Try'), `Try ${link('🎮\u00a0Kite Rally', 'game/kite-rally')} now.`)
+  tap('game/kite-rally'); settle()
+  assert.equal(state.opened.package, 'com.squz.kiterally.dev')
+  vm.call('on_link', { url: LINK + 'game/kite-rally', hold: true })
+  assert.ok(texts().some((t) => t === 'Kite Rally'), 'the sheet is up')
+  assert.ok(nodes(view()).some((n) => n.type === 'drawing' && n.label === 'Kite Rally icon'))
+  assert.ok(nodes(view()).some((n) => n.id === 'play.insert'), 'Insert link is offered over the chat')
+  vm.call('on_action', 'play.done', null)
+  state.packages = {}
+  vm.call('on_lifecycle', 'active')
+  assert.equal(shows(words, 'Try'), 'Try Kite Rally now.')
+  delete state.opened
 })
 
 check('an address that names nothing here is plain words, and what is not a link is left as typed', () => {
@@ -355,21 +380,36 @@ check('a link brings its place into view: a list it opened is asked to scroll on
   open = list()
   assert.equal(open.reveal, 'over/topics.snoozed.row.away-5', 'a put-away topic: its own row, not the list\'s start')
   assert.equal(open.reveal_token, before + 2)
-  assert.ok(open.children.find((r) => r.id === open.reveal).background, 'and the row is marked for a moment')
+  assert.equal(open.children.find((r) => r.id === open.reveal).background, '#FFFFFF33', 'and the row is marked for a moment')
   assert.equal(open.children.find((r) => r.id === 'over/topics.snoozed.row.away-4').background, undefined)
+  assert.equal(open.children.some((r) => String(r.id).endsWith('.section')), false, 'a single row has no section')
+  // The snoozed list itself: the button that heads it, and the topics under it at half that.
+  tap('snoozed')
+  open = list()
+  const heading = open.children.find((r) => r.id === open.reveal)
+  assert.equal(heading.children.find((c) => c.id === 'over/topics.snoozed').background, '#FFFFFF33')
+  assert.equal(heading.background, undefined, 'the chips beside the button are not tinted')
+  let body = open.children[open.children.indexOf(heading) + 1]
+  assert.equal(body.id, `${open.reveal}.section`)
+  assert.equal(body.background, '#FFFFFF1A')
+  assert.deepEqual(body.children.map((r) => r.id).filter((id) => id.includes('row.away-4')), ['over/topics.snoozed.row.away-4'])
+  settle()
+  open = list()
+  assert.equal(nodes(open).some((n) => n.background === '#FFFFFF33' || n.background === '#FFFFFF1A'), false, 'both go together')
+  assert.ok(open.children.some((r) => r.id === 'over/topics.snoozed.row.away-4'), 'and the rows are the scroll\'s own again')
   // The list itself: from its first row, wherever it stood.
   tap('topics')
   open = list()
   assert.equal(open.reveal, 'over/topics.row.1')
-  assert.equal(open.reveal_token, before + 3)
+  assert.equal(open.reveal_token, before + 4)
   vm.call('on_action', 'topics.list.dismiss', null)
   assert.equal(list(), undefined)
   // Shut and opened again by a link to a put-away topic: drawn, then asked.
   tap('topic/away-0')
   assert.equal(list().reveal, 'over/topics.snoozed.row.away-0')
-  assert.equal(list().reveal_token, before + 3)
-  settle()
   assert.equal(list().reveal_token, before + 4)
+  settle()
+  assert.equal(list().reveal_token, before + 5)
   vm.call('on_action', 'topics.list.dismiss', null)
   settle()
   topics([
@@ -389,14 +429,20 @@ check('a heading of the Mac\'s status is a link: the panel scrolls to it and tin
   assert.equal(p.reveal, 'machine.cpuTitle')
   const heading = p.children.find((r) => r.id === 'machine.cpuTitle')
   assert.ok(heading, 'the heading is a row of the scroll itself, which is what the hosts can scroll to')
-  assert.ok(heading.background, 'and it is tinted')
+  assert.equal(heading.background, '#2563EB26', 'and it is tinted')
   assert.match(heading.text, /^Top CPU/)
+  const section = p.children[p.children.indexOf(heading) + 1]
+  assert.equal(section.id, 'machine.cpuTitle.section')
+  assert.equal(section.background, '#2563EB13', 'what it heads, at half the heading\'s tint')
+  assert.ok(section.children.every((r) => r.id.startsWith('machine.cpu.')), 'and only that, down to the next heading')
+  assert.equal(p.children[p.children.indexOf(section) + 1].id, 'machine.writeTitle')
   const token = p.reveal_token
   settle()
   p = panel()
   assert.equal(p.reveal_token, token + 1, 'the panel the link opened is asked once it has been drawn')
   assert.equal(p.reveal, undefined, 'and the mark has gone')
   assert.equal(p.children.find((r) => r.id === 'machine.cpuTitle').background, undefined)
+  assert.equal(p.children.some((r) => String(r.id).endsWith('.section')), false, 'the section goes with it')
   // Up already: asked at once. The panel alone: from its top, with nothing marked.
   tap('mac/incidents')
   assert.equal(panel().reveal, 'machine.incidents')
@@ -423,15 +469,26 @@ check('Settings, a page of it, and a part of a page marked for a moment', () => 
   const form = nodes(v).find((n) => n.id === 'settings.form.layout')
   assert.ok(form, 'the Layout page is open')
   assert.equal(form.children[0].header, '👉 Controls')
+  assert.equal(form.children[0].card_tint, '#2563EB13', 'its rows are tinted at half')
+  settle()
+  assert.equal(nodes(view()).find((n) => n.id === 'settings.form.layout').children[0].card_tint, undefined)
+  assert.equal(nodes(view()).find((n) => n.id === 'settings.form.layout').children[0].header, 'Controls')
   // A link is a view-state write: where the owner now is, is the row an update puts back.
   assert.equal(facts.query("SELECT value FROM view_state WHERE name = 'settings'")[0]?.value, 'settings.section.layout')
+  tap('settings/about/this-build')
+  assert.equal(nodes(view()).find((n) => n.id === 'settings.form.about').children.find((c) => c.header === '👉 This build')?.card_tint, '#2563EB13')
   tap('settings/voice/pause')
   v = view()
   const page = nodes(v).find((n) => n.id === 'voiceSettings')
   assert.ok(page, 'the Voice page is open')
   assert.equal(page.reveal, 'voicePauseTitle')
   const token = page.reveal_token
-  assert.ok(nodes(page).find((n) => n.id === 'voicePauseTitle').background, 'its heading is tinted')
+  assert.equal(nodes(page).find((n) => n.id === 'voicePauseTitle').background, '#2563EB26', 'its heading is tinted')
+  const under = page.children[page.children.findIndex((c) => c.id === 'voicePauseTitle') + 1]
+  assert.equal(under.id, 'voicePauseTitle.section')
+  assert.equal(under.background, '#2563EB13')
+  assert.ok(nodes(under).some((n) => n.id === 'voicePauseRow'))
+  assert.equal(nodes(under).some((n) => n.id === 'voiceCueTitle'), false, 'and stops at the next heading')
   // A first token is taken as shown by the hosts: the ask to scroll is a later change of it.
   settle()
   assert.equal(nodes(view()).find((n) => n.id === 'voiceSettings').reveal_token, token + 1)
@@ -493,6 +550,17 @@ check('the car screen as in the car, with the cards that are for it, without dri
   changed()
 })
 
+check('the dictation test is turned on and off by the owner, and says so', () => {
+  const on = link('🧪\u00a0Dictation test: turn on', 'dictation-test/on')
+  assert.equal(shows('[[dictation-test]] zz', 'zz'), `${on} zz`)
+  tap('dictation-test/on')
+  assert.match(toast(), /your next dictation will not be sent/)
+  assert.equal(shows('[[dictation-test]] zz', 'zz'), `${link('🧪\u00a0Dictation test: turn off', 'dictation-test/off')} zz`)
+  tap('dictation-test/off')
+  assert.match(toast(), /works as usual/)
+  assert.equal(shows('[[dictation-test]] zz', 'zz'), `${on} zz`)
+})
+
 check('a switch says how it stands and which way a tap goes, and does only that', () => {
   assert.equal(shows('[[car]] [[car/on]] [[car/off]] [[speaker]] [[speaker/off]] end', 'end'),
     `${link('🚗\u00a0Car mode: turn on', 'car/on')} ${link('🚗\u00a0Car mode: turn on', 'car/on')} 🚗\u00a0Car mode is off ${link('🔊\u00a0Speaker: turn on', 'speaker/on')} 🔊\u00a0Speaker is off end`)
@@ -525,9 +593,34 @@ const ask = (address, { deadline = Date.now() + 120_000, state = 'show' } = {}) 
 const outcome = (id) => { const r = facts.query('SELECT outcome, reason FROM open_outcome WHERE request_id = ?', [id])[0]; return r ? { ...r } : undefined }
 const notes = () => facts.query('SELECT said, reply FROM command_note ORDER BY at, id').map((r) => ({ ...r }))
 
+check('front sheet routes have a documented address or an explicit exception', () => {
+  const routes = bundle.jevons.split('local front: any? = ')[1].split('-- End view routing.')[0]
+  const docs = readFileSync(new URL('../../../docs/design/deep-links.md', import.meta.url), 'utf8')
+  const rows = new Map([
+    ['pairing.sheet', '| Pairing sheet |'],
+    ['applets.sheet', '| Applet sheet |'],
+    ['play.sheet', '| `play` |'],
+    ['devices.sheet', '| `devices` |'],
+    ['watch.sheet', '| `watch` |'],
+    ['inverterwifi.sheet', '| Inverter setup sheet |'],
+    ['teach.sheet', '| Voice check sheet |'],
+    ['settings_sheet', '| `settings` |'],
+    ['chat.crop_sheet', '| Crop sheet, image menu, and held-link menu |'],
+    ['car.screen', '| `car/preview` |'],
+  ])
+  // These calls observe visibility or cancel work. Only the factories return a sheet.
+  const observations = new Set(['voice.cancel_check', 'settings.shown', 'watch.shown', 'watch.is_open'])
+  const frontViews = (source) => new Set([...source.replace(/--[^\n]*/g, '').matchAll(/\b([\w.]+)\(/g)]
+    .map(([, route]) => route).filter((route) => !observations.has(route)))
+  assert.deepEqual([...frontViews(routes)].sort(), [...rows.keys()].sort())
+  assert.ok(frontViews(routes.replace('play.sheet()', 'play.panel()')).has('play.panel'))
+  for (const [route, row] of rows) assert.ok(docs.includes(row), route)
+})
+
 check('an agent throws a switch with no tap, only one way at a time, and it is said in the conversation', () => {
   assert.deepEqual(outcome(ask('car')), { outcome: 'refused', reason: 'Say which way: car/on or car/off.' })
   assert.deepEqual(notes(), [])
+  assert.equal(outcome(ask('dictation-test/on')).outcome, 'refused', 'an agent cannot hold back what the owner says')
   const off = ask('car/off')
   assert.equal(outcome(off).outcome, 'opened')
   assert.ok(nodes(view()).some((n) => n.id === 'chat.draft'), 'car mode is off again')
@@ -568,6 +661,150 @@ check('a request is left alone past its deadline, behind another app, and in any
   vm.call('on_lifecycle', 'active')
   assert.equal(outcome(waiting).outcome, 'opened')
   assert.equal(saved().topics.selected.id, 'spec-battery')
+})
+
+check('Play links reveal and save a game row, and launch exactly the chosen installed build', () => {
+  vm.call('on_action', 'topics.clear', null)
+  const build = { version: '1', code: 1, installer: '', updated: 0 }
+  state.packages = {
+    'com.squz.kiterally.dev': build,
+    'com.squz.kiterally': { ...build, installer: 'com.android.vending' },
+  }
+  vm.call('on_lifecycle', 'active')
+  tap('play/kite-rally/store')
+  assert.equal(state.opened.package, 'com.squz.kiterally')
+  assert.equal(outcome(ask('play')).outcome, 'opened')
+  const scroll = () => nodes(view()).find((n) => n.id === 'play.scroll')
+  const token = scroll().reveal_token
+  assert.equal(outcome(ask('play/kite-rally')).outcome, 'opened')
+  assert.equal(scroll().reveal, 'play.card.kite-rally')
+  assert.ok(scroll().reveal_token > token)
+  assert.equal(scroll().type, 'form', 'Play keeps the native grouped layout')
+  assert.ok(nodes(view()).find((n) => n.id === 'play.card.kite-rally').background)
+  assert.equal(facts.query("SELECT value FROM view_state WHERE name = 'sheet'")[0].value, 'play/kite-rally')
+  assert.equal(outcome(ask('play/kite-rally/dev')).outcome, 'claimed')
+  vm.invoke(state.openResult, { ok: true })
+  assert.equal(state.opened.package, 'com.squz.kiterally.dev')
+  assert.equal(outcome(ask('play/kite-rally/open')).outcome, 'refused')
+  assert.equal(outcome(ask('play/kite-rally/details')).outcome, 'opened')
+  assert.ok(nodes(view()).some((n) => n.id === 'playGameName'))
+  vm.call('on_action', 'play.done', null)
+  delete state.packages['com.squz.kiterally']
+  vm.call('on_lifecycle', 'active')
+  assert.equal(shows('Try [[play/kite-rally/store|Open Kite Rally (Store)]] now.', 'Try'),
+    'Try Open Kite Rally (Store) now.')
+  assert.equal(outcome(ask('play/kite-rally/store')).outcome, 'refused')
+  assert.equal(state.opened.package, 'com.squz.kiterally.dev')
+  state.packages = {}
+  vm.call('on_lifecycle', 'active')
+  delete state.opened
+})
+
+check('an agent launch in either address family waits for the host and is recorded in the conversation', () => {
+  const build = { version: '1', code: 1, installer: 'com.android.vending', updated: 0 }
+  state.packages = { 'com.squz.gamec': build }
+  vm.call('on_lifecycle', 'active')
+  assert.equal(outcome(ask('play')).outcome, 'opened')
+  for (const address of ['game/gamec', 'play/gamec/store']) {
+    const opens = state.opens
+    const count = notes().length
+    const id = ask(address)
+    assert.equal(state.opened?.package, 'com.squz.gamec')
+    assert.equal(outcome(id).outcome, 'claimed')
+    assert.match(notes().at(-1).reply, /Starting GameC.*Store.*Fold.*agent/)
+    vm.invoke(state.openResult, { ok: true })
+    assert.deepEqual(outcome(id), { outcome: 'opened', reason: 'GameC (Store)' })
+    assert.equal(notes().length, count + 1)
+    assert.match(notes().at(-1).reply, /GameC.*Store.*Fold.*agent/)
+    vm.call('on_chat', { state: 'live' })
+    assert.equal(notes().length, count + 1)
+    assert.equal(state.opens, opens + 1)
+  }
+  vm.call('on_action', 'play.done', null)
+})
+
+check('an asynchronous game launch failure makes the request and conversation say it failed', () => {
+  const count = notes().length
+  const id = ask('play/gamec/store')
+  assert.equal(outcome(id).outcome, 'claimed')
+  vm.invoke(state.openResult, { error: 'system refused to open it' })
+  assert.equal(outcome(id).outcome, 'refused')
+  assert.match(outcome(id).reason, /system refused to open it/)
+  assert.equal(notes().length, count + 1)
+  assert.match(notes().at(-1).reply, /GameC.*Store.*Fold.*system refused to open it/)
+})
+
+check('Play addresses name build kinds, including Old and Release', () => {
+  const build = { version: '1', code: 1, installer: '', updated: 0 }
+  state.packages = { 'com.quillfern.GameH': build, 'com.squz.kiterally': build }
+  vm.call('on_lifecycle', 'active')
+  delete state.opened
+  for (const address of ['play/game-h/dev', 'play/kite-rally/store']) {
+    assert.equal(outcome(ask(address)).outcome, 'refused', address)
+  }
+  assert.equal(state.opened, undefined)
+  for (const [address, words, pkg] of [
+    ['play/game-h/old', 'Open Game H (Old)', 'com.quillfern.GameH'],
+    ['play/kite-rally/release', 'Open Kite Rally (Release)', 'com.squz.kiterally'],
+  ]) {
+    assert.equal(shows(`Try [[${address}]] now.`, 'Try'), `Try ${link('🎮\u00a0' + words, address)} now.`)
+    tap(address)
+    assert.equal(state.opened.package, pkg)
+    vm.invoke(state.openResult, { ok: true })
+  }
+})
+
+check('a wordless Play link to a game unavailable here reads as its name', () => {
+  assert.equal(shows('Try [[play/gamec]] now.', 'Try'), 'Try GameC now.')
+})
+
+check('Calls only offers repairs for permissions and settings that need them', () => {
+  const ready = { account: 'ready', fullscreen: true, dnd: true, channel: true, notifications: true }
+  const actionIDs = ['call.account', 'call.fullscreen', 'call.channel', 'call.dnd', 'call.notifications']
+  const actions = () => nodes(view()).map((n) => n.id).filter((id) => actionIDs.includes(id))
+  try {
+    state.callStatus = ready
+    tap('settings/calls')
+    assert.deepEqual(actions(), [])
+    for (const word of ['phone account is ready', 'Full-screen calls are allowed', 'interrupt Do Not Disturb',
+      'channel is set to alert', 'notifications are allowed']) assert.ok(drawn(word), word)
+    for (const [missing, value, id] of [
+      ['account', 'unverified', 'call.account'],
+      ['fullscreen', false, 'call.fullscreen'],
+      ['channel', false, 'call.channel'],
+      ['dnd', false, 'call.dnd'],
+      ['notifications', false, 'call.notifications'],
+    ]) {
+      state.callStatus = { ...ready, [missing]: value }
+      assert.deepEqual(actions(), [id], missing)
+    }
+    state.callStatus = { ...ready, channel: false, dnd: false }
+    assert.deepEqual(actions(), ['call.channel'], 'both repairs share one Android channel settings screen')
+  } finally {
+    vm.call('on_action', 'jevons.settings.done', null)
+    delete state.callStatus
+  }
+})
+
+check('Phone account repair clears the action on success or shows Android’s recovery instructions', () => {
+  const problem = 'Android could not confirm the Jevons phone account. Restart Jevons and try the test call again.'
+  try {
+    state.callStatus = { account: 'unverified' }
+    tap('settings/calls')
+    vm.call('on_action', 'call.account', null)
+    assert.equal(state.callRepair.setting, 'account')
+    vm.invoke(state.callRepair.result, { error: problem })
+    assert.match(toast(), /Restart Jevons and try the test call again/)
+    vm.call('on_action', 'call.account', null)
+    state.callStatus = { account: 'ready' }
+    vm.invoke(state.callRepair.result, { ok: true })
+    assert.ok(drawn('phone account is ready'))
+    assert.ok(!nodes(view()).some((n) => n.id === 'call.account'))
+  } finally {
+    vm.call('on_action', 'jevons.settings.done', null)
+    delete state.callRepair
+    delete state.callStatus
+  }
 })
 
 if (failures) process.exit(1)

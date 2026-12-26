@@ -4,7 +4,7 @@ import Foundation
 
 let root = URL(fileURLWithPath: CommandLine.arguments[1])
 var missing = false
-for name in ["jevons-chat.db", "jevons-chat.db-wal", "jevons-chat.db-shm", "jevons-device.db", "bundles"] {
+for name in ["jevons-device.db", "jevons-device.db-wal", "jevons-device.db-shm", "bundles"] {
     let path = root.appendingPathComponent(name)
     let excluded = try? path.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
     if excluded != true { print("Missing backup exclusion", name); missing = true }

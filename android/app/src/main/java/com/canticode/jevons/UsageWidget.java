@@ -128,7 +128,7 @@ public final class UsageWidget extends AppWidgetProvider {
     UsageView.WidgetView view;
     boolean read = true;
     try {
-      view = UsageView.compose(UsageReplica.read(UsageReplica.file(context)), System.currentTimeMillis());
+      view = UsageView.compose(UsageReplica.read(DeviceSync.file(context)), System.currentTimeMillis());
     } catch (RuntimeException problem) {
       HostLog.e(TAG, "the usage replica could not be read: " + problem);
       // Keep the last rows, say why they are not current.

@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log"
 	"maps"
@@ -25,8 +26,8 @@ import (
 
 // Open on Mac (docs/design/open-on-mac.md): a shell block in a topic's
 // detail has a button on the owner's pads that opens a new cmux workspace
-// (Terminal's window when cmux cannot be used, and the pad is told why) on
-// this Mac and runs the block there, as if typed at the prompt and Return
+// (never another app: a cmux that does not answer refuses the tap, saying so)
+// on this Mac and runs the block there, as if typed at the prompt and Return
 // pressed. A block the Overseer marked "type-only" is only typed in, for the
 // owner to read and run, and is put on the Mac's clipboard. The command's
 // exit status comes back as a fact (terminal_run). The pad never supplies the
@@ -67,9 +68,10 @@ const (
 	terminalGap    = 2 * time.Second
 	terminalBurst  = 6
 	terminalWindow = 5 * time.Minute
-	// terminalTimeout bounds the Mac's part: a Terminal that does not answer
-	// leaves the request refused, not hanging.
-	terminalTimeout = 65 * time.Second
+	// terminalTimeout bounds the Mac's part: a cmux that does not answer
+	// leaves the request refused, not hanging. It holds a ping, a create and a
+	// send that each had to be waited for (cmuxStep).
+	terminalTimeout = 150 * time.Second
 	// terminalWatch is how long a window that was opened is watched for the
 	// command's end: the owner may read it for a while before pressing
 	// Return, and a command may run for a long time.
@@ -147,6 +149,13 @@ var terminalRunLanguages = map[string]bool{"sh": true, "bash": true, "zsh": true
 // shell block with no marker also runs; the marker is how the Overseer says
 // it chose to, where its record tool asks (scripts/record.cjs).
 const terminalRunMarker = "run"
+
+const terminalCompletionQuery = `SELECT topic_id, part, n AS position, hash, 0 AS stable FROM terminal_completion
+UNION ALL
+SELECT topic_id, part, occurrence, hash, 1 FROM terminal_block_completion
+ORDER BY topic_id, part, position, hash, stable`
+
+const terminalOccurrencePrefix = "occurrence:"
 
 // fencedBlock is a fenced code block of a Markdown text, numbered from one
 // in the order written, as markdown.luau numbers them.
@@ -280,9 +289,13 @@ func terminalLogName(s string) string {
 type terminalBlock struct {
 	Topic, Part string
 	N           int
-	Text, Hash  string
+	// Occurrence counts matching digests within Part. N is the current
+	// fence number used to locate the block for display and validate a tap.
+	Occurrence int
+	Text, Hash string
 	// Run is whether a tap runs the block (it is not marked type-only).
-	Run bool
+	Run   bool
+	Shell bool
 	// Repo and Title are the topic's own, from the topic file: where the
 	// window opens and what the workspace is called. Neither is typed.
 	Repo, Title string
@@ -321,6 +334,7 @@ func topicTerminalBlocks(topic record) []terminalBlock {
 	var out []terminalBlock
 	add := func(part string, detail any) {
 		text, _ := detail.(string)
+		occurrences := map[string]int{}
 		for _, b := range fencedBlocks(text) {
 			if b.Closed && terminalLanguages[b.Lang] && terminalProblem(b.Text) == "" {
 				b := noticeHeld(id, b)
@@ -330,7 +344,9 @@ func topicTerminalBlocks(topic record) []terminalBlock {
 				// Nor is one that holds a destructive command and does not say
 				// run (terminal_destructive.go).
 				run := terminalRunsUnmarked(b) && stepUpBlock(b.Text)
-				block := terminalBlock{Topic: id, Part: part, N: b.N, Text: b.Text, Run: run, Hash: terminalDigest(b.Text, run, repo), Prompt: terminalPrompt(b.Text), Repo: repo, Title: title, RepoProblem: repoProblem}
+				block := terminalBlock{Topic: id, Part: part, N: b.N, Text: b.Text, Run: run, Shell: terminalRunLanguages[b.Lang], Hash: terminalDigest(b.Text, run, repo), Prompt: terminalPrompt(b.Text), Repo: repo, Title: title, RepoProblem: repoProblem}
+				occurrences[block.Hash]++
+				block.Occurrence = occurrences[block.Hash]
 				if run {
 					block.Detail = terminalDetail(b.Text, title)
 				}
@@ -442,8 +458,8 @@ type terminalJob struct {
 	recordWorkspace        func(string) error
 }
 
-// terminalOpened says where the words went (Via: cmux or Terminal), why it
-// was not cmux when it was not (Note, in the owner's words) and which window.
+// terminalOpened says where the words went (Via: cmux), what the owner should
+// know about it (Note, in the owner's words) and which window.
 type terminalOpened struct {
 	Via, Note, Window string
 }
@@ -451,8 +467,9 @@ type terminalOpened struct {
 // terminalEnd is how a command ended: its exit status, how long it ran and
 // when it ended (milliseconds).
 type terminalEnd struct {
-	Code     int
-	Took, At int64
+	Code              int
+	Took, At          int64
+	CompletionProblem string
 }
 
 // terminalToken names a request's end file. It is derived, never stored, so
@@ -655,6 +672,8 @@ type terminalWatching struct {
 	run, held, started            bool
 	// quiet is that the pad has been told nothing has been heard.
 	quiet bool
+	// completionPending means the end was reported while saving Done failed.
+	completionPending bool
 }
 
 // terminalLedger is the service's own record of the requests it has seen,
@@ -782,14 +801,16 @@ func (g *terminalLedger) enter(token string, now, at time.Time) (bool, error) {
 // written to their pad, and the rate the windows have opened at.
 type terminalBook struct {
 	mu sync.Mutex
-	// open types the words into a new cmux workspace or Terminal window
+	// open types the words into a new cmux workspace
 	// (terminal_darwin.go); tests and the lab replace it.
 	open func(ctx context.Context, job terminalJob) (terminalOpened, error)
 	// ended says how the command of that token ended, once it has; started
 	// whether a command asked to run did.
-	ended      func(token string) (terminalEnd, bool)
-	consumeEnd func(token string)
-	started    func(token string) (string, bool)
+	ended            func(token string) (terminalEnd, bool)
+	consumeEnd       func(token string)
+	started          func(token string) (string, bool)
+	store            *factStore
+	completionFailed fault
 	// wake writes the answers waiting for this device into its chat
 	// database; called with no lock held.
 	wake func(device string)
@@ -842,10 +863,13 @@ func (b *terminalBook) stop() {
 	}
 }
 
-// terminalBlockKey names a block for the guard against running it twice:
-// where it is, and the digest it was shown.
+// terminalBlockKey names a block in an older open or completion record.
 func terminalBlockKey(topic, part string, n int, hash string) string {
 	return topic + "\x00" + part + "\x00" + strconv.Itoa(n) + "\x00" + hash
+}
+
+func terminalOccurrenceKey(topic, part string, occurrence int, hash string) string {
+	return topic + "\x00" + part + "\x00" + terminalOccurrencePrefix + strconv.Itoa(occurrence) + "\x00" + hash
 }
 
 // seen enters the request, dated at, in the ledger and says whether it was
@@ -947,83 +971,105 @@ func (b *terminalBook) poll(ctx context.Context) {
 			return
 		case <-time.After(terminalPoll):
 		}
-		b.mu.Lock()
-		waiting := make([]terminalWatching, 0, len(b.watching))
-		for _, w := range b.watching {
-			waiting = append(waiting, w)
-		}
-		ended, started := b.ended, b.started
-		b.mu.Unlock()
-		woken := map[string]bool{}
-		for _, w := range waiting {
-			// How a command asked to run is going: the shell says it started
-			// or would not; silence for terminalStart says the same as "would not".
-			// The note stays on disk while the command runs, so only a change
-			// from what is known is news.
-			mode := ""
-			if started != nil {
-				got, ok := started(w.token)
-				switch {
-				case ok && got == terminalModeNoDir:
-					mode = got
-				case !w.run:
-				case ok && got == terminalModeNotRun:
-					mode = got
-				case ok && (got == terminalModeRun && !w.started || got == terminalModeHeld && !w.held && !w.started):
-					mode = got
-				case !ok && !w.started && !w.held && !w.quiet && time.Since(w.since) > terminalStart:
-					mode = terminalModeUnheard
-				}
-			}
-			end, done := ended(w.token)
-			if done && w.run && mode == "" && !w.started {
-				mode = terminalModeRun // it ended, so it started
-			}
-			gone := done || terminalModeFinal(mode) || time.Since(w.since) > terminalWatch
-			if !gone && mode == "" {
-				continue
-			}
-			b.mu.Lock()
-			key := w.device + "\x00" + w.request
-			if mode != "" {
-				if cur, ok := b.watching[key]; ok {
-					cur.started, cur.held, cur.quiet = mode == terminalModeRun, mode == terminalModeHeld, mode == terminalModeUnheard
-					b.watching[key] = cur
-				}
-				if b.moded[w.device] == nil {
-					b.moded[w.device] = map[string]string{}
-				}
-				b.moded[w.device][w.request] = mode
-				woken[w.device] = true
-			}
-			if gone {
-				delete(b.watching, key)
-			}
-			if done {
-				if b.finished[w.device] == nil {
-					b.finished[w.device] = map[string]terminalEnd{}
-				}
-				b.finished[w.device][w.request] = end
-				woken[w.device] = true
-			}
-			b.mu.Unlock()
-		}
-		b.mu.Lock()
-		stop := len(b.watching) == 0
-		if stop {
-			b.polling = false
-		}
-		wake := b.wake
-		b.mu.Unlock()
-		if wake != nil {
-			for device := range woken {
-				wake(device)
-			}
-		}
-		if stop {
+		if b.pollOnce(time.Now) {
 			return
 		}
 	}
+}
+
+// pollOnce is one pass of poll. It returns when nothing is left to watch.
+func (b *terminalBook) pollOnce(now func() time.Time) (stop bool) {
+	b.mu.Lock()
+	waiting := make([]terminalWatching, 0, len(b.watching))
+	for _, w := range b.watching {
+		waiting = append(waiting, w)
+	}
+	ended, started := b.ended, b.started
+	b.mu.Unlock()
+	woken := map[string]bool{}
+	for _, w := range waiting {
+		// How a command asked to run is going: the shell says it started
+		// or would not; silence for terminalStart says the same as "would not".
+		// The note stays on disk while the command runs, so only a change
+		// from what is known is news.
+		mode := ""
+		if started != nil {
+			got, ok := started(w.token)
+			switch {
+			case ok && got == terminalModeNoDir:
+				mode = got
+			case !w.run:
+			case ok && got == terminalModeNotRun:
+				mode = got
+			case ok && (got == terminalModeRun && !w.started || got == terminalModeHeld && !w.held && !w.started):
+				mode = got
+			case !ok && !w.started && !w.held && !w.quiet && now().Sub(w.since) > terminalStart:
+				mode = terminalModeUnheard
+			}
+		}
+		end, done := ended(w.token)
+		retryCompletion := false
+		if done && end.Code == 0 && w.block != "" && b.store != nil {
+			if err := b.store.completeTerminal(w.block); err != nil {
+				faultOnce(&b.completionFailed, "terminal: could not save the shell completion: %v", err)
+				retryCompletion = now().Sub(w.since) <= terminalWatch
+				if w.completionPending && retryCompletion {
+					continue
+				}
+				end.CompletionProblem = "Jevons couldn't save Done across your pads. You can mark it Done here."
+			} else {
+				faultCleared(&b.completionFailed, "terminal: shell completions are saved again")
+			}
+		}
+		if done && w.run && mode == "" && !w.started {
+			mode = terminalModeRun // it ended, so it started
+		}
+		gone := !retryCompletion && (done || terminalModeFinal(mode) || now().Sub(w.since) > terminalWatch)
+		if !gone && mode == "" && !done {
+			continue
+		}
+		b.mu.Lock()
+		key := w.device + "\x00" + w.request
+		if mode != "" {
+			if cur, ok := b.watching[key]; ok {
+				cur.started, cur.held, cur.quiet = mode == terminalModeRun, mode == terminalModeHeld, mode == terminalModeUnheard
+				b.watching[key] = cur
+			}
+			if b.moded[w.device] == nil {
+				b.moded[w.device] = map[string]string{}
+			}
+			b.moded[w.device][w.request] = mode
+			woken[w.device] = true
+		}
+		if gone {
+			delete(b.watching, key)
+		} else if retryCompletion {
+			cur := b.watching[key]
+			cur.completionPending = true
+			b.watching[key] = cur
+		}
+		if done {
+			if b.finished[w.device] == nil {
+				b.finished[w.device] = map[string]terminalEnd{}
+			}
+			b.finished[w.device][w.request] = end
+			woken[w.device] = true
+		}
+		b.mu.Unlock()
+	}
+	b.mu.Lock()
+	stop = len(b.watching) == 0
+	if stop {
+		b.polling = false
+	}
+	wake := b.wake
+	b.mu.Unlock()
+	if wake != nil {
+		for device := range woken {
+			wake(device)
+		}
+	}
+	return stop
 }
 
 // admitLocked counts a window about to open, or says why none may now. The
@@ -1051,7 +1097,7 @@ func (l *session) terminalBook() *terminalBook {
 			// It runs on the book's goroutine, so it touches nothing of the
 			// session's.
 			l.labTerminal = newTerminalBook(func(context.Context, terminalJob) (terminalOpened, error) {
-				return terminalOpened{Via: "Terminal", Window: "lab"}, nil
+				return terminalOpened{Via: "cmux", Window: "lab"}, nil
 			})
 			book := l.labTerminal
 			book.browse = func(_ context.Context, url string) error {
@@ -1100,34 +1146,101 @@ func (l *session) writeTerminalBlocks(tx *sqlpipe.Tx) error {
 	if !l.hasTable(l.chat, "terminal_block") {
 		return nil
 	}
+	allowed, projectCommands := l.terminalBook() != nil, l.hasTable(l.chat, "terminal_command")
 	var blocks []terminalBlock
-	if l.terminalBook() != nil {
+	if allowed || projectCommands {
 		for _, t := range l.topics {
 			blocks = append(blocks, topicTerminalBlocks(t)...)
 		}
 	}
-	keep := make([]string, 0, len(blocks))
+	occurrences := map[string]int{}
 	for _, b := range blocks {
-		keep = append(keep, b.Topic+"\x00"+b.Part+"\x00"+fmt.Sprint(b.N))
-		run, done := 0, 0
 		if b.Run {
-			run = 1
-			if s := l.feed.server; s != nil && s.answered(questionID{Topic: b.Topic, Hash: terminalDonePrefix + b.Hash}).Settled {
-				done = 1
+			occurrences[b.Topic+"\x00"+b.Hash]++
+		}
+	}
+	keep := make([]string, 0, len(blocks))
+	commands := make([]string, 0, len(blocks))
+	for _, b := range blocks {
+		position := b.Topic + "\x00" + b.Part + "\x00" + strconv.Itoa(b.N)
+		done := l.stored.Completed[terminalOccurrenceKey(b.Topic, b.Part, b.Occurrence, b.Hash)] ||
+			l.stored.Completed[terminalBlockKey(b.Topic, b.Part, b.N, b.Hash)]
+		token := ""
+		if b.Run {
+			token = b.doneToken()
+			if s := l.feed.server; s != nil && !done {
+				done = s.answered(questionID{Topic: b.Topic, Hash: token}).Settled ||
+					s.answered(questionID{Topic: b.Topic, Hash: b.legacyDoneToken()}).Settled
+				if !done && occurrences[b.Topic+"\x00"+b.Hash] == 1 {
+					done = s.answered(questionID{Topic: b.Topic, Hash: terminalDonePrefix + b.Hash}).Settled
+				}
 			}
 		}
+		if projectCommands && b.Shell {
+			commands = append(commands, position)
+			if err := tx.Exec(`INSERT INTO terminal_command (topic_id, part, n, hash, done) VALUES (?, ?, ?, ?, ?)
+ ON CONFLICT(topic_id, part, n) DO UPDATE SET hash=excluded.hash, done=excluded.done
+ WHERE terminal_command.hash != excluded.hash OR terminal_command.done != excluded.done`,
+				b.Topic, b.Part, b.N, b.Hash, done); err != nil {
+				return err
+			}
+		}
+		if !allowed {
+			continue
+		}
+		keep = append(keep, position)
 		detail, digest := "", ""
 		if b.Run {
 			detail, digest = stepUpDetailText(b.Detail), stepUpDetailDigest(b.Detail)
 		}
-		if err := tx.Exec(`INSERT INTO terminal_block (topic_id, part, n, text, hash, run, prompt, detail, detail_digest, done) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
- ON CONFLICT(topic_id, part, n) DO UPDATE SET text = excluded.text, hash = excluded.hash, run = excluded.run, prompt = excluded.prompt, detail = excluded.detail, detail_digest = excluded.detail_digest, done = excluded.done
+		if err := tx.Exec(`INSERT INTO terminal_block (topic_id, part, n, text, hash, run, prompt, detail, detail_digest, done, completion_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ ON CONFLICT(topic_id, part, n) DO UPDATE SET text = excluded.text, hash = excluded.hash, run = excluded.run, prompt = excluded.prompt, detail = excluded.detail, detail_digest = excluded.detail_digest, done = excluded.done, completion_ref = excluded.completion_ref
  WHERE terminal_block.hash != excluded.hash OR terminal_block.text != excluded.text OR terminal_block.run != excluded.run OR terminal_block.prompt != excluded.prompt
-   OR terminal_block.detail_digest != excluded.detail_digest OR terminal_block.done != excluded.done`, b.Topic, b.Part, b.N, b.Text, b.Hash, run, b.Prompt, detail, digest, done); err != nil {
+   OR terminal_block.detail_digest != excluded.detail_digest OR terminal_block.done != excluded.done OR terminal_block.completion_ref != excluded.completion_ref`, b.Topic, b.Part, b.N, b.Text, b.Hash, b.Run, b.Prompt, detail, digest, done, token); err != nil {
+			return err
+		}
+	}
+	if projectCommands {
+		if err := tx.Exec(`DELETE FROM terminal_command WHERE topic_id || char(0) || part || char(0) || n NOT IN (SELECT value FROM json_each(?))`, encoded(commands)); err != nil {
 			return err
 		}
 	}
 	return tx.Exec(`DELETE FROM terminal_block WHERE topic_id || char(0) || part || char(0) || n NOT IN (SELECT value FROM json_each(?))`, encoded(keep))
+}
+
+func (b terminalBlock) doneToken() string {
+	return terminalDonePrefix + terminalOccurrencePrefix + strconv.Itoa(b.Occurrence) + ":" + b.Part + ":" + b.Hash
+}
+
+func (b terminalBlock) legacyDoneToken() string {
+	return terminalDonePrefix + strconv.Itoa(b.N) + ":" + b.Part + ":" + b.Hash
+}
+
+func (p *factStore) completeTerminal(block string) error {
+	fields := strings.Split(block, "\x00")
+	if len(fields) != 4 {
+		return fmt.Errorf("invalid shell block identity")
+	}
+	position, stable := strings.CutPrefix(fields[2], terminalOccurrencePrefix)
+	n, err := strconv.Atoi(position)
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.db == nil {
+		return errStoreClosed
+	}
+	insert := `INSERT INTO terminal_completion (topic_id, part, n, hash) VALUES (?, ?, ?, ?)
+ ON CONFLICT(topic_id, part, n, hash) DO NOTHING`
+	if stable {
+		insert = `INSERT INTO terminal_block_completion (topic_id, part, occurrence, hash) VALUES (?, ?, ?, ?)
+ ON CONFLICT(topic_id, part, occurrence, hash) DO NOTHING`
+	}
+	if err := p.db.Exec(insert, fields[0], fields[1], n, fields[3]); err != nil {
+		return err
+	}
+	return p.tell()
 }
 
 // terminalText is block n of the topic's part, with the words as the topic
@@ -1186,9 +1299,9 @@ const terminalPerSync = 20
 // a window whose command may still end is watched again, and an answer still
 // "opening" that this process is not opening is refused, never retried. It
 // runs when a session opens and on every sync, so a pad waiting for a
-// command's end hears of it without having to write anything first. present
-// is the requests the pad still holds, nil when that is not known yet (a
-// session just opened): an end is then looked for whatever the pad holds.
+// command's end hears of it without having to write anything first. For
+// older runs without a service-owned block key, the device's request must
+// still be available to identify the block.
 //
 // A window is watched again only within terminalWatch of its request's time
 // (the pad's request, or else the answer's), not afresh from each sync, and
@@ -1208,14 +1321,20 @@ func (l *session) resumeTerminal(book *terminalBook, present map[string]bool, no
 			run             bool
 		}
 		var open []unfinished
-		for r := range l.chat.db.Rows("SELECT r.request, r.mode, o.at FROM terminal_run r JOIN terminal_open o ON o.request = r.request WHERE r.ended = 0") {
+		for r := range l.chat.db.Rows("SELECT r.request, r.mode, o.at, o.block_key FROM terminal_run r JOIN terminal_open o ON o.request = r.request WHERE r.ended = 0 OR (r.completion_problem != '' AND o.block_key != '')") {
 			if err := r.Err(); err != nil {
 				return err
 			}
-			if terminalModeFinal(r.Text(1)) || (present != nil && !present[r.Text(0)]) {
+			var block string
+			if encoded := r.Text(3); encoded != "" {
+				if err := json.Unmarshal([]byte(encoded), &block); err != nil {
+					return fmt.Errorf("terminal: reading the opened block: %w", err)
+				}
+			}
+			if terminalModeFinal(r.Text(1)) || (block == "" && present != nil && !present[r.Text(0)]) {
 				continue
 			}
-			open = append(open, unfinished{id: r.Text(0), mode: r.Text(1), at: time.UnixMilli(r.Int64(2)), run: r.Text(1) != terminalModeType})
+			open = append(open, unfinished{id: r.Text(0), mode: r.Text(1), block: block, at: time.UnixMilli(r.Int64(2)), run: r.Text(1) != terminalModeType})
 		}
 		if len(open) > 0 && l.device != nil && l.hasDeviceColumns("terminal_request", "id", "topic_id", "part", "n", "hash", "at") {
 			asked := map[string]unfinished{}
@@ -1226,14 +1345,32 @@ func (l *session) resumeTerminal(book *terminalBook, present map[string]bool, no
 				asked[r.Text(0)] = unfinished{block: terminalBlockKey(r.Text(1), r.Text(2), int(r.Int64(3)), r.Text(4)), at: time.UnixMilli(r.Int64(5))}
 			}
 			for i, o := range open {
-				if q, ok := asked[o.id]; ok {
+				if q, ok := asked[o.id]; ok && o.block == "" {
 					open[i].block, open[i].at = q.block, q.at
 				}
 			}
 		}
+		// A watch from an older service can switch to the stable key while
+		// the card still shows the exact block its request named.
+		var occurrenceKeys map[string]string
 		for _, o := range open {
 			if now.Sub(o.at) > terminalWatch {
 				continue
+			}
+			fields := strings.Split(o.block, "\x00")
+			if len(fields) == 4 && !strings.HasPrefix(fields[2], terminalOccurrencePrefix) {
+				if occurrenceKeys == nil {
+					occurrenceKeys = map[string]string{}
+					for _, topic := range l.topics {
+						for _, block := range topicTerminalBlocks(topic) {
+							occurrenceKeys[terminalBlockKey(block.Topic, block.Part, block.N, block.Hash)] =
+								terminalOccurrenceKey(block.Topic, block.Part, block.Occurrence, block.Hash)
+						}
+					}
+				}
+				if stable := occurrenceKeys[o.block]; stable != "" {
+					o.block = stable
+				}
 			}
 			book.mu.Lock()
 			if o.run && o.block != "" && o.at.After(book.ranBlocks[o.block]) {
@@ -1282,11 +1419,21 @@ func (l *session) takeTerminalRequests(now time.Time) error {
 	book := l.terminalBook()
 	device := l.deviceID()
 	answered := map[string]bool{}
-	for r := range l.chat.db.Rows("SELECT request FROM terminal_open") {
+	keepWatching := map[string]bool{}
+	answersQuery := "SELECT request, state, at, block_key, 0, '', 0 FROM terminal_open"
+	if l.hasTable(l.chat, "terminal_run") {
+		answersQuery = `SELECT o.request, o.state, o.at, o.block_key, coalesce(r.ended, 0), coalesce(r.mode, ''), coalesce(r.completion_problem, '') != ''
+ FROM terminal_open o LEFT JOIN terminal_run r ON r.request = o.request`
+	}
+	for r := range l.chat.db.Rows(answersQuery) {
 		if err := r.Err(); err != nil {
 			return err
 		}
 		answered[r.Text(0)] = true
+		if book != nil && book.ended != nil && r.Text(3) != "" && now.Sub(time.UnixMilli(r.Int64(2))) <= terminalWatch &&
+			(r.Text(1) == "opening" || r.Text(1) == "opened" && (r.Int64(4) == 0 || r.Int64(6) != 0) && !terminalModeFinal(r.Text(5))) {
+			keepWatching[r.Text(0)] = true
+		}
 	}
 	type request struct {
 		id, topic, part, hash string
@@ -1318,7 +1465,7 @@ func (l *session) takeTerminalRequests(now time.Time) error {
 		asked = append(asked, q)
 	}
 	for id := range answered {
-		if !present[id] {
+		if !present[id] && !keepWatching[id] {
 			if err := l.chat.db.Exec("DELETE FROM terminal_open WHERE request = ?", id); err != nil {
 				return err
 			}
@@ -1333,8 +1480,12 @@ func (l *session) takeTerminalRequests(now time.Time) error {
 		return err
 	}
 	answer := func(id string, o terminalOutcome) error {
-		return l.chat.db.Exec(`INSERT INTO terminal_open (request, state, problem, at) VALUES (?, ?, ?, ?)
- ON CONFLICT(request) DO UPDATE SET state = excluded.state, problem = excluded.problem, at = excluded.at`, id, o.State, o.Problem, o.At)
+		block := ""
+		if o.Block != "" {
+			block = encoded(o.Block)
+		}
+		return l.chat.db.Exec(`INSERT INTO terminal_open (request, state, problem, at, block_key) VALUES (?, ?, ?, ?, ?)
+ ON CONFLICT(request) DO UPDATE SET state = excluded.state, problem = excluded.problem, at = excluded.at, block_key = excluded.block_key`, id, o.State, o.Problem, o.At, block)
 	}
 	// Newest first: when more arrive at once than are looked at, the owner's
 	// latest tap is among those that are.
@@ -1350,7 +1501,7 @@ func (l *session) takeTerminalRequests(now time.Time) error {
 		key := device + "\x00" + q.id
 		problem := ""
 		var block terminalBlock
-		blockKey := terminalBlockKey(q.topic, q.part, q.n, q.hash)
+		var blockKey string
 		switch {
 		case book == nil:
 			problem = "Open on Mac is off for this device."
@@ -1380,6 +1531,7 @@ func (l *session) takeTerminalRequests(now time.Time) error {
 			} else if time.UnixMilli(q.at).Sub(now) > terminalFresh {
 				problem = "That tap is dated ahead of the Mac's clock. Check the device's time and tap again."
 			} else if block, problem = l.terminalText(q.topic, q.part, q.n, q.hash); problem == "" {
+				blockKey = terminalOccurrenceKey(block.Topic, block.Part, block.Occurrence, block.Hash)
 				// The block runs only when the topic file says it may and the
 				// pad says the owner was shown that it would.
 				block.Run = block.Run && q.run
@@ -1412,7 +1564,7 @@ func (l *session) takeTerminalRequests(now time.Time) error {
 		}
 		// The answer is the service's before the Mac acts: a restart now
 		// leaves it opening, which the next process refuses.
-		if err := answer(q.id, terminalOutcome{State: "opening", At: now.UnixMilli()}); err != nil {
+		if err := answer(q.id, terminalOutcome{State: "opening", At: now.UnixMilli(), Block: blockKey}); err != nil {
 			book.release(key, blockKey, block.Run, now)
 			return err
 		}
@@ -1535,8 +1687,8 @@ func (l *session) writeTerminalEnds(book *terminalBook, device string) error {
 	ends, moded := maps.Clone(book.finished[device]), maps.Clone(book.moded[device])
 	book.mu.Unlock()
 	for id, e := range ends {
-		if err := l.chat.db.Tx(func(tx *sqlpipe.Tx) error {
-			if err := tx.Exec(`UPDATE terminal_run SET ended = ?, code = ?, took = ? WHERE request = ? AND ended = 0`, e.At, e.Code, e.Took, id); err != nil {
+		if err := inTx(l.chat.db, func(tx *sqlpipe.Tx) error {
+			if err := tx.Exec(`UPDATE terminal_run SET ended = ?, code = ?, took = ?, completion_problem = ? WHERE request = ? AND (ended = 0 OR (ended = ? AND completion_problem != ''))`, e.At, e.Code, e.Took, e.CompletionProblem, id, e.At); err != nil {
 				return err
 			}
 			return tx.Exec(`UPDATE terminal_workspace
@@ -1550,9 +1702,13 @@ func (l *session) writeTerminalEnds(book *terminalBook, device string) error {
 			return err
 		}
 		book.mu.Lock()
-		delete(book.finished[device], id)
+		if book.finished[device][id] == e {
+			delete(book.finished[device], id)
+		}
 		book.mu.Unlock()
-		if book.consumeEnd != nil {
+		// A failed shared save still reports the end to this pad. Keep the
+		// shell note for the next poll, including after a service restart.
+		if e.CompletionProblem == "" && book.consumeEnd != nil {
 			book.consumeEnd(terminalToken(device, id))
 		}
 	}

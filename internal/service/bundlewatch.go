@@ -139,7 +139,9 @@ func (w *bundleWatch) write(device string) {
 	want, standing := d.want, w.now().Sub(d.since).Round(time.Second)
 	n := NoticeChange{Op: "clear", Source: "jevons", Key: bundleNoticeKey(device)}
 	if want {
-		n.Op, n.Severity = "raise", "warning"
+		// One state however many publishes it declines: it ends when the pad
+		// takes one.
+		n.Op, n.Severity, n.Kind, n.Revision = "raise", "warning", noticeState, "declined"
 		n.Title, n.Body = bundleDeclineWords(d.name, d.last, standing)
 	}
 	known := d.settled

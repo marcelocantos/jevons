@@ -66,6 +66,17 @@ JEVONS_HOME chooses which service answers. A caller that acts on the answer
 must set it itself to the installed service's home (its LaunchAgent names
 it), as scripts/confidential-check does, and never inherit it.`
 
+// stillPending asks how a request that waits stands now. A service that
+// answers that it cannot read its record says nothing of the request, which
+// then still waits, until it would have lapsed.
+func stillPending(was service.StepUpReply, ask func(string, service.StepUpCommand) (service.StepUpReply, error), root string, c service.StepUpCommand) (service.StepUpReply, error) {
+	reply, err := ask(root, c)
+	if err != nil && reply.StepUp && time.Now().UnixMilli() < was.Expires {
+		return was, nil
+	}
+	return reply, err
+}
+
 // waitStepUp waits for the owner's answer to a challenge the service made
 // of its own accord (a forget, a pairing's chat), which the approval itself
 // carries out: nil once it is approved, an exitError otherwise. A reply
@@ -75,7 +86,7 @@ func waitStepUp(root string, reply service.StepUpReply, ask func(string, service
 	for reply.Status == "pending" {
 		sleep(stepUpPoll)
 		var err error
-		if reply, err = ask(root, service.StepUpCommand{Op: "status", ID: id}); err != nil {
+		if reply, err = stillPending(reply, ask, root, service.StepUpCommand{Op: "status", ID: id}); err != nil {
 			return fmt.Errorf("the Jevons service stopped answering while waiting: %w", err)
 		}
 	}
@@ -298,7 +309,7 @@ func stepUp(root string, args []string, in io.Reader, out, errOut io.Writer, ask
 	id, secret := reply.ID, reply.Secret
 	for reply.Status == "pending" {
 		sleep(stepUpPoll)
-		if reply, err = ask(root, service.StepUpCommand{Op: "status", ID: id, Secret: secret}); err != nil {
+		if reply, err = stillPending(reply, ask, root, service.StepUpCommand{Op: "status", ID: id, Secret: secret}); err != nil {
 			// The service went away while the owner was deciding. Asking
 			// again takes this request's place.
 			return fmt.Errorf("the Jevons service stopped answering while waiting: %w", err)

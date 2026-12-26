@@ -17,6 +17,7 @@ import { createHmac } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { createVM } from '../app/vm.js'
 import { deviceFacts } from './replica.mjs'
+import { follower } from './wallclock.mjs'
 
 const source = name => readFileSync(new URL('../../padmod/bundle/' + name + '.luau', import.meta.url), 'utf8')
 
@@ -25,6 +26,7 @@ const OTHER_CAR = '02:00:00:AA:BB:02'
 const HEADSET = '02:00:00:AA:BB:99'
 const ACL = 'android.bluetooth.device.action.ACL_'
 const DEVICE = 'android.bluetooth.device.extra.DEVICE'
+const PRESENCE_HEARTBEAT = 60
 
 const STEREO = { major: 'audio_video', device: 'audio_video_car_audio', device_value: 0x0420 }
 const PHONE = { major: 'phone', device: 'phone_smart', device_value: 0x020c }
@@ -35,12 +37,9 @@ const EARBUDS = { major: 'audio_video', device: 'audio_video_wearable_headset', 
 const hashed = (phone, text) => createHmac('sha256', phone).update(text).digest('hex')
 const ADDRESS = /[0-9a-f]{2}(:[0-9a-f]{2}){5}/i
 
-async function harness({ topics, stored, plugged = 'none', connected = [], bonded = [], device, fromService = [], phone = 'fold', oldHost = false, keep, legacy } = {}) {
+async function harness({ topics, stored, plugged = 'none', connected = [], bonded = [], device, fromService = [], phone = 'fold', oldHost = false, followWall = up => up, recording = false} = {}) {
   const facts = deviceFacts(undefined, device)
-  const h = { now: 1000, specs: [], calls: [], logs: [], timers: new Map(), next: 1, keystore: new Map(), connected, plugged, bonded, db: facts.db, rows: facts.query, fromService }
-  // `legacy`: what an earlier bundle kept in the keystore.
-  if (legacy) h.keystore.set('cars', legacy)
-  for (const [k, v] of keep ?? []) h.keystore.set(k, v)
+  const h = { now: 1000, specs: [], calls: [], logs: [], timers: new Map(), next: 1, connected, plugged, bonded, db: facts.db, rows: facts.query, fromService }
   const api = {
     ...facts.host,
     device_exec: (...a) => { if (h.failWrites) throw new Error('the disk is full'); return facts.host.device_exec(...a) },
@@ -56,13 +55,11 @@ async function harness({ topics, stored, plugged = 'none', connected = [], bonde
     play_audio: (opts, cb) => { h.calls.push(['play', opts.filename]); h.playing = cb; return null },
     stop_audio: () => { h.calls.push(['stop_audio']); return null },
     pref: () => null,
+    // What the host holds (and, of an earlier version's, keeps in the keystore) until this.
+    cars_kept: () => { h.kept = (h.kept ?? 0) + 1; return true },
     facts: (name, cb) => { if (name === 'audio') return h.audio; h.vm.invoke(cb, h.unreadable ? { present: true, ...h.unreadable } : { bonded: h.bonded, connected: { headset: h.connected.map(address => ({ address })) } }); return null },
     power: () => ({ plugged: h.plugged }),
-    keychain_get: (name, cb) => { h.vm.invoke(cb, h.keystore.has(name) ? { value: h.keystore.get(name) } : {}); return null },
-    // Nothing the bundle keeps goes in the keystore: a write is a failure of the test.
-    keychain_set: (name) => { throw new Error('car mode wrote the keystore: ' + name) },
-    keychain_delete: (name, cb) => { h.keystore.delete(name); h.vm.invoke(cb, { stored: true }); return null },
-    now: () => h.now,
+    now: () => followWall(h.now),
     media_session: spec => { h.specs.push(spec); h.calls.push(['media_session', spec == null ? null : spec.actions.length]); return null },
     audio_session: spec => { h.calls.push(['focus', spec.focus]); return { ok: !h.refuseFocus } },
     open: target => { h.calls.push(['open', target.data ?? target]); return null },
@@ -83,6 +80,8 @@ async function harness({ topics, stored, plugged = 'none', connected = [], bonde
     nowplaying: source('nowplaying'), topicart: source('topicart'),
     ...(topics ? { topics } : {}),
     car: source('car'),
+    // (The drive's record, as jevons.luau loads it beside the car; the ears only take its asking.)
+    ...(recording ? { wakedrive: source('wakedrive'), ears: 'return { sync = function() end }' } : {}),
     carchime: source('carchime'), decide: source('decide'),
     soundturn: source('soundturn'), sounds: source('sounds'), picture: source('picture'),
     // Why hands-free waits, as the turn works it out (turn.luau, M.waiting).
@@ -122,6 +121,7 @@ local system = require("system")
 local voice = require("voice")
 local car = require("car")
 local carchime = require("carchime")
+${recording ? 'require("wakedrive")' : ''}
 S.platform = "android"
 S.lifecycle = "active"
 S.chat = {}
@@ -129,6 +129,7 @@ S.capabilities = { audio_session = true }
 system.init({ platform = "android", application_id = "com.canticode.jevons",
   capabilities = { watch = true, wake_lock = true, bluetooth = true, facts_callback = true, audio_session = true, open = true } })
 return {
+  asked = function() return S.wake_account == true end,
   start = function() car.start() end,
   gate = function(id) return carchime.gate(id) or "" end,
   chime_set = function(id) return carchime.action(id) end,
@@ -201,7 +202,13 @@ return {
   // The clock moves on (host.now: seconds).
   h.later = s => { h.now += s }
   // Runs the timers now waiting (the grace period).
-  h.elapse = () => { const due = [...h.timers.values()]; h.timers.clear(); for (const t of due) h.vm.invoke(t.fn) }
+  h.uiTimers = () => new Map([...h.timers].filter(([, timer]) => timer.delay !== PRESENCE_HEARTBEAT))
+  h.elapse = () => {
+    const due = h.uiTimers()
+    for (const [id, timer] of due) {
+      if (h.timers.delete(id)) h.vm.invoke(timer.fn)
+    }
+  }
   return h
 }
 
@@ -245,14 +252,30 @@ await check('it starts in the car: already connected and charging when the app l
   assert.equal(h.vm.call('on'), true)
 })
 
+// A new bundle put in while driving: the module starts over, car mode comes up
+// again from what the phone says, and the drive's record with it.
+await check('a bundle reloaded with car mode on records the drive', async () => {
+  const before = await harness({ stored: CAR, plugged: 'wireless', connected: [CAR] })
+  before.vm.call('start')
+  assert.equal(before.vm.call('on'), true)
+  const after = await harness({ recording: true, plugged: 'wireless', connected: [CAR], device: before.db })
+  after.vm.call('start')
+  assert.equal(after.vm.call('on'), true)
+  assert.equal(after.vm.call('asked'), true)
+  // And the next reload, mid-record.
+  const again = await harness({ recording: true, plugged: 'wireless', connected: [CAR], device: after.db })
+  again.vm.call('start')
+  assert.equal(again.vm.call('asked'), true)
+})
+
 await check('it outlasts a bump off the charger, and ends after the grace period', async () => {
   const h = await harness({ stored: CAR, plugged: 'wireless', connected: [CAR] })
   h.vm.call('start')
   h.vm.call('power', 'none')
   assert.equal(h.vm.call('on'), true, 'still on within the grace period')
-  assert.deepEqual([...h.timers.values()].map(t => t.delay), [30])
+  assert.deepEqual([...h.uiTimers().values()].map(t => t.delay), [30])
   h.vm.call('power', 'wireless')
-  assert.equal(h.timers.size, 0, 'back on the charger: nothing is pending')
+  assert.equal(h.uiTimers().size, 0, 'back on the charger: nothing is pending')
   h.bluetooth('DISCONNECTED', CAR)
   assert.equal(h.vm.call('on'), true)
   h.vm.call('did')
@@ -277,11 +300,10 @@ await check('a hands-free headset on a desk charger stays out of car mode', asyn
   assert.equal(h.vm.call('on'), false, 'a headset says it is a hands-free kit; it is not a car')
   h.bluetooth('CONNECTED', HEADSET, { class: HANDSFREE, bond_state: 'bonded' })
   assert.equal(h.vm.call('on'), false)
-  assert.equal(h.timers.size, 0)
+  assert.equal(h.uiTimers().size, 0)
   assert.equal(h.vm.call('cars'), 'Desk headset-,Family car+', 'Settings offers each paired audio device')
   h.bluetooth('CONNECTED', CAR)
   assert.equal(h.vm.call('on'), true, 'a car stereo is a car by itself')
-  assert.equal(h.keystore.size, 0, 'nothing is stored: the paired list is read each time')
   assert.deepEqual(h.rows('SELECT * FROM car_listed'), [], 'nor is any car named')
   for (const a of [CAR, HEADSET])
     assert.ok(!(h.logs.join('\n') + h.vm.call('ids')).toUpperCase().includes(a), 'an address is never logged, nor in an action')
@@ -475,13 +497,36 @@ await check('the cars arrive on the launch environment, stay as this device\'s h
   assert.equal(h.vm.call('url', `jevons-env://cars?addresses=${encodeURIComponent(CAR.toLowerCase() + ',' + OTHER_CAR + ',not-an-address')}`), true)
   assert.deepEqual(h.rows('SELECT id FROM car_listed ORDER BY id').map(r => r.id),
     [hashed('fold', CAR), hashed('fold', OTHER_CAR)].sort(), 'kept as ids, malformed ones dropped')
-  assert.equal(h.keystore.size, 0, 'and nothing in the keystore')
   assert.equal(h.vm.call('on'), true, 'the car it is connected to now counts at once')
   assert.ok(!JSON.stringify(h.rows('SELECT * FROM car_listed')).toUpperCase().includes(CAR), 'no address is on sqlpipe')
   const logged = h.logs.join('\n')
   assert.ok(logged.includes('"count":2'), 'how many is logged')
   for (const a of [CAR, OTHER_CAR])
     assert.ok(!logged.toUpperCase().includes(a), 'an address is never logged')
+})
+
+await check('the host is told the cars are kept only once they are in this device\'s table', async () => {
+  const told = `jevons-env://cars?addresses=${encodeURIComponent(CAR)}`
+  const listed = h => h.rows('SELECT id FROM car_listed').map(r => r.id)
+  // Cut short: the write is refused, and this run ends.
+  const first = await harness()
+  first.failWrites = true
+  first.vm.call('url', told)
+  assert.deepEqual(listed(first), [])
+  assert.equal(first.kept, undefined, 'the host keeps its copy')
+  // The next run is told again, and the list is recovered.
+  const next = await harness({ device: first.db })
+  next.vm.call('url', told)
+  assert.deepEqual(listed(next), [hashed('fold', CAR)])
+  assert.equal(next.kept, 1)
+  // A refused write is tried again in the same run.
+  const retried = await harness()
+  retried.failWrites = true
+  retried.vm.call('url', told)
+  retried.failWrites = false
+  retried.vm.call('power', 'wireless')
+  assert.deepEqual(listed(retried), [hashed('fold', CAR)])
+  assert.equal(retried.kept, 1)
 })
 
 await check('the media button starts a turn, and sends the one under way', async () => {
@@ -669,7 +714,6 @@ await check('leaving holds across a bundle reload, until the car connection ends
   const h = await harness({ stored: CAR, plugged: 'wireless', connected: [CAR] })
   h.vm.call('start')
   h.vm.call('set', false)
-  assert.equal(h.keystore.size, 0, 'nothing of it is on the device but its facts')
   assert.match(JSON.stringify(h.rows('SELECT choice, set_at, expires_at FROM car_override')), /"choice":"off","set_at":\d+,"expires_at":\d+/)
   const again = await harness({ stored: CAR, plugged: 'wireless', connected: [CAR], device: h.db })
   again.vm.call('start')
@@ -716,17 +760,6 @@ await check('a choice that lapses in the future is still held, one lapsing too f
   const absurd = await harness({ stored: CAR, plugged: 'wireless', connected: [CAR], device: second.db })
   absurd.vm.call('start')
   assert.equal(absurd.vm.call('on'), true, 'more than eight hours ahead cannot be a choice this bundle made')
-})
-
-await check('what an earlier bundle kept in the keystore moves to the facts, and the keystore is emptied', async () => {
-  const keep = new Map([['car.override', `off ${Date.now()}`]])
-  const h = await harness({ legacy: CAR + '\n' + OTHER_CAR, plugged: 'wireless', connected: [CAR], keep })
-  h.vm.call('start')
-  assert.equal(h.vm.call('on'), false, 'the owner had left: that still holds')
-  assert.deepEqual(h.rows('SELECT id FROM car_listed ORDER BY id').map(r => r.id), [hashed('fold', CAR), hashed('fold', OTHER_CAR)].sort())
-  assert.equal(h.rows('SELECT choice FROM car_override')[0].choice, 'off')
-  assert.equal(h.keystore.size, 0, 'nothing is left there')
-  assert.ok(!h.logs.join('\n').toUpperCase().includes(CAR))
 })
 
 await check('a choice the facts could not take is written once they can', async () => {
@@ -930,7 +963,7 @@ await check('the large word is only ever what Jevons is doing now; what just hap
   assert.equal(h.vm.call('word'), 'Hey Jevons', 'the state, at once')
   assert.equal(h.vm.call('size'), 64, 'as large as ever')
   assert.equal(h.vm.call('aside'), 'Hands-free off@1')
-  assert.deepEqual([...h.timers.values()].map(t => t.delay), [4], 'shown in full for four seconds')
+  assert.deepEqual([...h.uiTimers().values()].map(t => t.delay), [4], 'shown in full for four seconds')
   // The state changes under it at once.
   h.vm.call('running', true)
   assert.equal(h.vm.call('word'), 'Thinking')
@@ -938,8 +971,8 @@ await check('the large word is only ever what Jevons is doing now; what just hap
   h.vm.call('running', false)
   // It goes a step at a time, and is then gone for good.
   const seen = []
-  for (let i = 0; i < 20 && h.timers.size; i++) {
-    const [[, t]] = [...h.timers]
+  for (let i = 0; i < 20 && h.uiTimers().size; i++) {
+    const [[, t]] = [...h.uiTimers()]
     h.later(t.delay)
     h.elapse()
     seen.push(Number(h.vm.call('aside').split('@')[1]))
@@ -947,7 +980,7 @@ await check('the large word is only ever what Jevons is doing now; what just hap
   assert.equal(seen.length, 6, 'the hold, then gone in six steps')
   assert.ok(seen.every((o, i) => i === 0 || o < seen[i - 1]), 'each fainter than the last: ' + seen)
   assert.equal(h.vm.call('aside'), '@0')
-  assert.equal(h.timers.size, 0, 'and nothing left running')
+  assert.equal(h.uiTimers().size, 0, 'and nothing left running')
   assert.equal(h.vm.call('words'), 'Hey Jevons | Leave car mode')
   // Hands-free ended for a reason the owner did not give: the reason is the aside.
   h.vm.call('ended', 'Hands-free off: nothing said for 30 s')
@@ -956,7 +989,7 @@ await check('the large word is only ever what Jevons is doing now; what just hap
   // Back on: nothing is left to tell.
   h.vm.call('ended', null)
   assert.equal(h.vm.call('aside'), '@0')
-  assert.equal(h.timers.size, 0)
+  assert.equal(h.uiTimers().size, 0)
 })
 
 await check('how hands-free ended before car mode began is old news', async () => {
@@ -975,7 +1008,7 @@ await check('a pause is a state: the word says so, and what holds it stands unde
   assert.equal(h.vm.call('word'), 'Paused')
   assert.equal(h.vm.call('size'), 64)
   assert.equal(h.vm.call('aside'), 'Another app is using the microphone@1')
-  assert.equal(h.timers.size, 0, 'it does not fade while the pause stands')
+  assert.equal(h.uiTimers().size, 0, 'it does not fade while the pause stands')
   h.vm.call('paused', null)
   assert.equal(h.vm.call('words'), 'Hey Jevons | Leave car mode')
 })
@@ -1005,7 +1038,7 @@ await check('the preview shows the screen and steps through its states, and chan
   assert.match(h.vm.call('aside'), /^Hands-free off@0\.8/)
   assert.equal(h.vm.call('press', 'car.preview.close'), true)
   assert.equal(h.vm.call('word'), '', 'the screen is gone')
-  assert.equal(h.timers.size, 0)
+  assert.equal(h.uiTimers().size, 0)
   assert.deepEqual(h.calls, [], 'the phone was not kept awake, nor the media buttons or the sound taken')
   assert.equal(h.vm.call('did'), '', 'the microphone was not touched')
   assert.deepEqual(h.rows('SELECT choice FROM car_override'), [], 'and nothing was written')
@@ -1034,9 +1067,9 @@ await check('the phone says whether the owner is in a car: present with a car co
   // The connection drops for a moment: the cards are not put away and brought back.
   h.bluetooth('DISCONNECTED', CAR)
   assert.deepEqual(reports(h), ['car car_bluetooth present 0.9 bluetooth'], 'still in the car within the grace period')
-  assert.deepEqual([...h.timers.values()].map(t => t.delay), [30])
+  assert.deepEqual([...h.uiTimers().values()].map(t => t.delay), [30])
   h.bluetooth('CONNECTED', CAR)
-  assert.equal(h.timers.size, 0, 'back: nothing is pending')
+  assert.equal(h.uiTimers().size, 0, 'back: nothing is pending')
   assert.equal(h.rows('SELECT since FROM presence_report')[0].since, since, 'and the row was not written again')
   h.bluetooth('DISCONNECTED', CAR)
   h.elapse()
@@ -1045,6 +1078,30 @@ await check('the phone says whether the owner is in a car: present with a car co
   h.bluetooth('CONNECTED', CAR)
   assert.deepEqual(reports(h), ['car car_bluetooth present 0.9 bluetooth'])
   assert.equal(h.rows('SELECT count(*) AS n FROM presence_report')[0].n, 1, 'one row, replaced in place')
+})
+
+await check('a connected phone renews its claim without recording another arrival', async () => {
+  const followWall = follower()
+  const h = await harness({ stored: CAR, connected: [CAR], followWall })
+  h.vm.call('start')
+  const report = () => h.rows('SELECT since, expires FROM presence_report')[0]
+  const before = report()
+  assert.ok(before.expires > before.since)
+  const fire = () => {
+    const [id, timer] = [...h.timers].find(([, timer]) => timer.delay === PRESENCE_HEARTBEAT)
+    h.later(timer.delay)
+    h.timers.delete(id)
+    h.vm.invoke(timer.fn)
+  }
+  fire()
+  const after = report()
+  assert.equal(after.since, before.since)
+  assert.ok(after.expires >= before.expires + 59_000)
+  h.bluetooth('DISCONNECTED', CAR)
+  h.elapse()
+  assert.equal(report().expires, 0)
+  assert.ok(![...h.timers.values()].some(timer => timer.delay === PRESENCE_HEARTBEAT))
+  followWall(1000)
 })
 
 await check('a phone already in the car when the app starts says so at once, and one that restarts at home does not wait', async () => {
@@ -1097,7 +1154,7 @@ await check('the car screen says how many cards are for the car; a tap lists the
   assert.equal(h.vm.call('press', 'car.checks'), true)
   assert.equal(h.vm.call('words'), 'To check in the car | Car screen | Hey Jevons from the driver’s seat | Back')
   assert.equal(h.vm.call('taps'), 'car.checks.back')
-  assert.deepEqual([...h.timers.values()].map(t => t.delay), [30], 'it goes by itself')
+  assert.deepEqual([...h.uiTimers().values()].map(t => t.delay), [30], 'it goes by itself')
   // Jevons starts listening: the state has the screen again at once.
   h.vm.call('phase', 'listening')
   assert.equal(h.vm.call('word'), 'Listening')
@@ -1106,14 +1163,14 @@ await check('the car screen says how many cards are for the car; a tap lists the
   h.vm.call('press', 'car.checks')
   h.vm.call('press', 'car.checks.back')
   assert.equal(h.vm.call('taps'), 'car.checks,car.leave')
-  assert.equal(h.timers.size, 0)
+  assert.equal(h.uiTimers().size, 0)
   h.vm.call('press', 'car.checks')
   h.elapse()
   assert.equal(h.vm.call('taps'), 'car.checks,car.leave', 'left alone, it went')
   // The list goes with the screen: leaving car mode with it up does not bring it back next time.
   h.vm.call('press', 'car.checks')
   h.vm.call('press', 'car.leave')
-  assert.equal(h.timers.size, 0)
+  assert.equal(h.uiTimers().size, 0)
   h.vm.call('press', 'car.enter')
   assert.equal(h.vm.call('taps'), 'car.checks,car.leave')
   // One card; one put away by the owner until a time is not for now.
@@ -1171,7 +1228,7 @@ await check('the in-the-car preview shows the cue with the real cards, car mode 
   assert.equal(h.vm.call('here'), true)
   assert.equal(h.vm.call('press', 'car.preview.close'), true)
   assert.equal(h.vm.call('word'), '', 'the screen is gone')
-  assert.equal(h.timers.size, 0)
+  assert.equal(h.uiTimers().size, 0)
   assert.deepEqual(h.calls, [], 'the phone was not kept awake, nor the media buttons or the sound taken')
   assert.equal(h.vm.call('did'), '', 'the microphone was not touched')
   assert.equal(JSON.stringify(reports(h)), before, 'and the phone did not say it was in a car')

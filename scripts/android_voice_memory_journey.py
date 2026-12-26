@@ -197,7 +197,7 @@ def run():
         assert len([n for n in files() if "voice-clips" in n]) == 2, "the old clips were planted"
         base.shell("logcat", "-c", check=False)
         base.launch_from_launcher()
-        base.wait_for("the purge logged", lambda _f: PURGED in logcat() or None)
+        base.wait_until("the purge logged", lambda: PURGED in logcat() or None)
         assert not any("voice-clips" in n for n in files()), f"the old clips remain: {files()}"
         assert run_as("ls", "no_backup", check=False).find("voice-clips") < 0, "the old store remains"
 

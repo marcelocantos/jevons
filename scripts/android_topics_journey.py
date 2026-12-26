@@ -46,17 +46,39 @@ def journey(scratch):
 
     # The open card drops no control the owner can reach: Settings opens over
     # it and its Done closes it (the card once swallowed Done, 2026-12-19).
-    send.tap(visible("Settings"))
-    send.tap(visible("Layout"))
+    # (Where it was in the dump before, too: a window that is still sliding in has it elsewhere.)
+    was = [None]
+
+    def settings_button(nodes):
+        button = base.with_description(nodes, "Settings")
+        if button is None or button.get("clickable") != "true":
+            return None
+        stood = button.get("bounds") == was[0]
+        was[0] = button.get("bounds")
+        return button if stood else None
+
+    gear = base.wait_for("the clickable Settings button", settings_button)
+    send.tap(gear)
+    try:
+        layout = visible("Layout")
+    except AssertionError as error:
+        device = send.pull_bytes(send.DEVICE_DB, scratch / "device")
+        settings = send.query(device, "SELECT value FROM view_state WHERE name = 'settings'")
+        raise AssertionError(f"Settings tap at {gear.get('bounds')} left view_state at {settings}: {error}") from error
+    send.tap(layout)
     visible("Left-handed")
+    base.shell("am", "force-stop", send.PACKAGE)
+    base.shell("am", "start", "-n", base.ACTIVITY)
+    visible("Left-handed")
+    print("PASS Settings is still open on Layout after a force-stop", flush=True)
     send.tap(visible("Done"))
-    base.wait_for("Settings closed", lambda nodes: None if send.find_text(nodes, "Left-handed") else nodes)
+    base.wait_for("Settings closed", lambda nodes: None if send.find_text(nodes, "Left-handed") is not None else nodes)
     visible(detail)
     print("PASS Settings opens and closes with a topic card up", flush=True)
 
     send.tap(visible("Sunday"))
     visible("Where shall we start?")
-    transcript = "SELECT value -> '$.messages' FROM conversation WHERE pk = 1"
+    transcript = "SELECT item_id, sender, text FROM message WHERE thread_id = (SELECT id FROM thread WHERE pk = 1) ORDER BY position, item_id"
     before = send.query(send.pull_bytes(send.CHAT_DB, scratch / "chat"), transcript)
     assert before
     send.tap(visible("under the bridge after lunch"))

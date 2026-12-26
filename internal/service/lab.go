@@ -4,7 +4,9 @@
 package service
 
 import (
+	"cmp"
 	"context"
+	"crypto/rand"
 	_ "embed"
 	"encoding/base64"
 	"encoding/json"
@@ -63,9 +65,9 @@ type action struct {
 	tried        map[string]bool // earlier messages this exchange has already tried
 	Method, Path string
 	Body         struct {
-		Text, Thread, Of, Was, Key, ID, Message, Setting, Voice, Option, Ask, Grant string
-		Data, Handle, Crop                                                          string
-		// Grant names the grant a relayed clip (POST /v1/speech) retries.
+		Text, Thread, Of, Was, Key, ID, Message, Setting, Voice, Option, Ask string
+		Data, Handle, Crop                                                   string
+
 		Sample      bool
 		Spoken      bool
 		Attachments []string
@@ -241,7 +243,7 @@ func (l *session) Control(line string) error {
 		const id = "notice:lab/disk"
 		items := map[string]contextTopic{}
 		if rest != "" {
-			items[id] = toolTopic(NoticeChange{Source: "lab", Key: "disk", Title: "Storage", Body: rest, Severity: "warning", Action: "machine"}, time.Now().UnixMilli())
+			items[id] = toolTopic(NoticeChange{Source: "lab", Key: "disk", Title: "Storage", Body: rest, Severity: "warning", Action: "machine", Kind: noticeState}, time.Now().UnixMilli())
 		}
 		if err := l.feed.replaceContext(id, false, items); err != nil {
 			return err
@@ -266,6 +268,60 @@ func (l *session) Control(line string) error {
 			log.Printf("lab: open request %s for %s", r.ID, r.Host)
 		}
 		return err
+	case "owner-call-status":
+		if err := l.settleOwnerCalls(time.Now()); err != nil {
+			return err
+		}
+		for row := range l.chat.db.Rows("SELECT state, outcome, answer FROM owner_call WHERE call_id = ?", rest) {
+			if err := row.Err(); err != nil {
+				return err
+			}
+			log.Printf("lab: owner-call-status %s %s %q %q", rest, row.Text(0), row.Text(1), row.Text(2))
+		}
+		return nil
+	case "owner-call-card":
+		// The card a missed ask becomes (sweepCalls), for the lab's own pad.
+		item, err := callCard(callAskRow{id: "lab", question: rest, expected: `["tea","coffee"]`}, "missed")
+		if err != nil {
+			return err
+		}
+		return l.feed.replaceContext(callTopicPrefix+"lab", false, map[string]contextTopic{callTopicPrefix + "lab": item})
+	case "owner-call":
+		var request struct {
+			OwnerCallCommand
+			Delay int
+			// Window is a shorter life in seconds than the real minute, for a
+			// journey that lets a call expire; it skips the call limits.
+			Window int
+		}
+		if err := json.Unmarshal([]byte(rest), &request); err != nil {
+			return err
+		}
+		now := time.Now()
+		c := request.OwnerCallCommand
+		if request.Delay > 0 {
+			c.At = now.Add(time.Duration(request.Delay) * time.Second)
+		}
+		var call OwnerCall
+		if request.Window > 0 {
+			at := now.Add(time.Duration(request.Delay) * time.Second)
+			call.ID = rand.Text()
+			expected := ""
+			if len(request.Answers) > 0 {
+				expected = encoded(request.Answers)
+			}
+			if err := l.chat.db.Exec(`INSERT INTO owner_call
+				(call_id, reason, address, scheduled_at, expires_at, state, mode, urgency, expected)
+				VALUES (?, ?, '', ?, ?, 'scheduled', ?, ?, ?)`, call.ID, request.Reason, at.UnixMilli(),
+				at.Add(time.Duration(request.Window)*time.Second).UnixMilli(),
+				cmp.Or(request.Mode, CallTalk), cmp.Or(request.Urgency, callNormal), expected); err != nil {
+				return err
+			}
+		} else if err := l.placeOwnerCall(c, now, &call); err != nil {
+			return err
+		}
+		log.Printf("lab: owner-call %s", call.ID)
+		return nil
 	case "show":
 		// The request pad_open makes (padshow.go), for the lab's own pad.
 		address, problem := padAddress(rest)
@@ -504,13 +560,15 @@ func (l *session) Control(line string) error {
 		if cmd == "say-new" {
 			id = fmt.Sprintf("said%d", len(l.messages))
 		}
+		text, cards := splitCards(string(words), false)
 		for _, m := range l.messages {
 			if m["message_id"] == id {
-				m["text"] = string(words)
+				m["text"], m["cards"] = text, strings.Join(cards, "\n")
 				return l.writeChat()
 			}
 		}
-		l.messages = append(l.messages, record{"from": "agent", "id": "i" + id, "message_id": id, "text": string(words), "position": len(l.messages), "at": labAt(0)})
+		l.messages = append(l.messages, record{"from": "agent", "id": "i" + id, "message_id": id, "text": text,
+			"cards": strings.Join(cards, "\n"), "position": len(l.messages), "at": labAt(0)})
 		return l.writeChat()
 	case "detail":
 		id, file, _ := strings.Cut(rest, " ")
@@ -679,6 +737,9 @@ func (l *session) consume() (problem error) {
 	if err := l.settleOpens(time.Now()); err != nil {
 		log.Printf("open requests: %v", err)
 	}
+	if err := l.settleOwnerCalls(l.lastDevice); err != nil {
+		log.Printf("owner calls: %v", err)
+	}
 	var ids []string
 	acks := map[string]bool{}
 	for r := range l.chat.db.Rows("SELECT id FROM ack") {
@@ -712,7 +773,14 @@ func (l *session) consume() (problem error) {
 		if json.Unmarshal([]byte(requests[id]), &a) == nil {
 			var err error
 			if requestable(a.Method, a.Path) {
-				status, result, err = l.execute(a)
+				if l.asksGoogle(&a) {
+					var asked bool
+					if asked, status, result = l.speakRequest(id, &a); asked {
+						continue
+					}
+				} else {
+					status, result, err = l.execute(a)
+				}
 			} else {
 				status, result = 404, "This action is unavailable."
 			}
@@ -771,15 +839,11 @@ func (l *session) consume() (problem error) {
 		return err
 	}
 	// The voice's control plane (voicefacts.go): the owner's choices made
-	// here, what the pad wants said, how its own fetches came out, and what
-	// the service can do, as this pad's rows.
+	// here, what the pad wants said, and what the service can do, as this pad's rows.
 	if err := l.takeVoiceSettings(); err != nil {
 		return err
 	}
 	if err := l.takeSpeechWishes(time.Now()); err != nil {
-		return err
-	}
-	if err := l.takeSpeechFetches(time.Now()); err != nil {
 		return err
 	}
 	if err := l.writeCapability(); err != nil {
@@ -850,6 +914,14 @@ func (l *session) consume() (problem error) {
 	return l.relayPadExits()
 }
 
+// asksGoogle is whether a pad's request is one Google is asked for: a clip of
+// the hosted voice, except the lab's canned one.
+func (l *session) asksGoogle(a *action) bool {
+	path, _, _ := strings.Cut(a.Path, "?")
+	return a.Method == "POST" && (path == "/v1/speech" || path == "/v1/speech/sample") &&
+		(l.user != nil || (l.live != nil && l.hearing == nil))
+}
+
 func (l *session) execute(a action) (int, any, error) {
 	if err := l.answerMetadata(&a); err != nil {
 		return 500, nil, err
@@ -861,9 +933,6 @@ func (l *session) execute(a action) (int, any, error) {
 	path, _, _ := strings.Cut(a.Path, "?")
 	switch a.Method + " " + path {
 	case "POST /v1/speech", "POST /v1/speech/sample":
-		if l.live != nil && l.hearing == nil {
-			return l.liveSpeech(path == "/v1/speech/sample", b.Thread, b.Message, b.Voice, b.Grant)
-		}
 		clip := silence
 		if l.labSpeech != nil {
 			clip = l.labSpeech
@@ -1008,16 +1077,16 @@ func LabOutages(lab *session, next http.Handler) http.Handler {
 func InterruptFirstSync(lab *session) http.Handler {
 	var device, chat atomic.Bool
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && (r.URL.Path == "/v1/pipe/chat" || r.URL.Path == "/v1/pipe/device") {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/pipe/sync" {
 			lab.mu.Lock()
 			allowed := lab.allow(w, r)
 			lab.mu.Unlock()
 			if !allowed {
 				return
 			}
-			first := &device
-			if r.URL.Path == "/v1/pipe/chat" {
-				first = &chat
+			first := &chat
+			if r.Header.Get(tablesHeader) != "" {
+				first = &device
 			}
 			if !first.Swap(true) {
 				http.Error(w, "Sync interrupted", 503)
@@ -1201,18 +1270,6 @@ func labReply(position int) record {
 // labThread is the lab conversation's thread id.
 const labThread = "mac-lab"
 
-// liveSpeech is the relayed hosted voice, in the lab with live providers.
-func (l *session) liveSpeech(sample bool, thread, message, chosen, grant string) (int, any, error) {
-	req := &credentialRequest{Kind: "speech", Thread: thread, Message: message, Sample: sample, Voice: chosen}
-	words, voiceID := l.speechRequest(req, labThread)
-	if words == "" || !(voice.Google{}).VoiceValid(voiceID) {
-		return 422, "No spoken paragraph.", nil
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-	defer cancel()
-	return l.live.relaySpeech(ctx, "lab", voiceID, words, grant, !sample)
-}
-
 // dictation is a host's report on a recognition grant (credential.go), in
 // the lab: counted against the live providers' allowance when it has them.
 func (l *session) dictation(w http.ResponseWriter, r *http.Request) {
@@ -1296,10 +1353,7 @@ func (l *session) credential(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	l.mu.Lock()
-	words, chosen := l.speechRequest(&req, labThread)
-	l.mu.Unlock()
-	status, result := live.grant(r.Context(), "lab", &req, words, chosen, l)
+	status, result := live.grant(r.Context(), "lab", &req, l)
 	sendGrant(w, "lab", req.Kind, status, result)
 }
 

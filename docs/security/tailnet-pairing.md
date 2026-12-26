@@ -122,8 +122,9 @@ limits are:
 - Any app on the device can send that extra. It is honoured only while the
   device is unpaired (or its stored token has been refused), and a forged
   code fails, because only the owner's Mac issues codes.
-- The extra is stripped before Luau sees the intent, and ignored when it is
-  replayed from Recents.
+- The extra is taken off the intent and kept by the host: Luau hears only that
+  a code came (docs/design/secret-cards.md, "Pairing"). It is ignored when it
+  is replayed from Recents.
 - Spyder passes it through `adb shell am start`, so a code is briefly
   visible in the Mac's process list and stays in Android's task record.
   A delivered code is therefore **bound to the device's tailnet node**

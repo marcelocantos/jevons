@@ -20,133 +20,6 @@ import (
 // what a device writes is untrusted, its clock and its strings included, and
 // what the service remembers of it is in memory.
 
-// rescan reads the pad's speech_fetch rows now, as a sync does.
-func (r *grantRig) rescan() {
-	r.t.Helper()
-	r.c.sync("device", r.dev)
-	r.l.mu.Lock()
-	defer r.l.mu.Unlock()
-	if err := r.l.takeSpeechFetches(time.Now()); err != nil {
-		r.t.Fatal(err)
-	}
-}
-
-// restart is the service starting again: it remembers no row as settled, and
-// holds no grant. The pad's rows stay.
-func (r *grantRig) restart() {
-	r.t.Helper()
-	r.l.mu.Lock()
-	r.l.fetchesTaken = nil
-	r.l.mu.Unlock()
-	r.s.grants.mu.Lock()
-	r.s.grants.spoken, r.s.grants.unnamed = nil, nil
-	r.s.grants.mu.Unlock()
-}
-
-func (r *grantRig) writeFetch(id, grant string, outcome string, code int, at int64) {
-	r.t.Helper()
-	r.dev.write(r.t, "INSERT INTO speech_fetch(id,grant_id,sample,voice,outcome,code,at) VALUES(?,?,1,?,?,?,?)", id, grant, r.chosen, outcome, code, at)
-}
-
-// The service forgets what it settled when it restarts, and the pad's rows of
-// the last half hour are read again. A row is the pad's account of a fetch
-// made before the grants of this run, so it settles none of them: a row that
-// names a grant names one of the old run (the pad's ids are its own, each
-// used once), and not the unnamed grant its words happen to be as long as
-// (the time of the row is all there is to tell them apart); and a replayed
-// 429 does not stop hosted speech for every pad.
-func TestAnOldSpeechFetchRowAfterARestartSettlesNothingNew(t *testing.T) {
-	logged := captureLog(t)
-	r := newGrantRig(t)
-	n := utf8.RuneCountInString(voice.SampleText)
-	old := time.Now().Add(-time.Minute).UnixMilli()
-	r.writeFetch("old-unnamed", "", "failed", 429, old)
-	r.writeFetch("old-named", "was", "failed", 429, old)
-	r.c.sync("device", r.dev)
-	r.restart()
-	r.sample("")
-	r.sample("a")
-	r.rescan()
-	if r.pendingUnnamed() != 1 || r.pending() != 1 || r.charged() != 2*n {
-		t.Fatalf("old rows settled new grants: %d unnamed and %d named pending, %d charged, want 1, 1 and %d", r.pendingUnnamed(), r.pending(), r.charged(), 2*n)
-	}
-	if why := r.s.speechCappedWords(time.Now()); why != "" {
-		t.Fatalf("a replayed 429 stopped hosted speech: %s", why)
-	}
-	if got := strings.Count(logged.String(), "written before the grant it would settle"); got != 1 {
-		t.Fatalf("%d lines said an old row was left, want 1 (the unnamed one; a named row names a grant of the old run):\n%s", got, logged.String())
-	}
-	// Read again, the same rows say nothing more.
-	r.rescan()
-	if got := strings.Count(logged.String(), "written before the grant it would settle"); got != 1 {
-		t.Fatalf("a row read again was logged again: %d lines", got)
-	}
-	// What the pad wrote after the grants settles them, in the same run.
-	now := time.Now().UnixMilli()
-	r.writeFetch("new-unnamed", "", "failed", 500, now)
-	r.writeFetch("new-named", "a", "failed", 500, now)
-	r.rescan()
-	if r.pendingUnnamed() != 0 || r.pending() != 0 || r.charged() != 0 {
-		t.Fatalf("true reports left grants: %d unnamed and %d named pending, %d charged", r.pendingUnnamed(), r.pending(), r.charged())
-	}
-}
-
-// A pad's clock a few seconds slow does not make its true report look old.
-func TestASlowPadClockStillSettlesItsGrant(t *testing.T) {
-	r := newGrantRig(t)
-	r.sample("a")
-	r.writeFetch("f1", "a", "failed", 500, time.Now().Add(-2*time.Second).UnixMilli())
-	r.rescan()
-	if r.pending() != 0 || r.charged() != 0 {
-		t.Fatalf("a report from a slow clock: %d pending, %d charged", r.pending(), r.charged())
-	}
-}
-
-// A row dated ahead of the service's clock is not taken: it is logged once,
-// not remembered (the set of rows settled stays as small as the rows the
-// service takes), and taken when the service's clock reaches it. The rows
-// read and remembered at once are bounded.
-func TestAFutureDatedSpeechFetchRowIsLeftAloneAndTheTakenSetIsBounded(t *testing.T) {
-	logged := captureLog(t)
-	r := newGrantRig(t)
-	r.sample("")
-	r.writeFetch("ahead", "", "failed", 500, time.Now().Add(time.Hour).UnixMilli())
-	r.c.sync("device", r.dev)
-	for range 3 {
-		r.rescan()
-	}
-	r.l.mu.Lock()
-	taken := len(r.l.fetchesTaken)
-	r.l.mu.Unlock()
-	if r.pendingUnnamed() != 1 || taken != 0 {
-		t.Fatalf("a row dated an hour ahead: %d unnamed pending, %d remembered", r.pendingUnnamed(), taken)
-	}
-	if got := strings.Count(logged.String(), "dated"); got != 1 || !strings.Contains(logged.String(), `speech fetch "ahead": dated`) {
-		t.Fatalf("a skipped row logged %d times:\n%s", got, logged.String())
-	}
-	// A flood of rows within the window.
-	r.dev.write(t, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 700)
-		INSERT INTO speech_fetch(id,grant_id,sample,voice,outcome,code,at) SELECT 'flood'||i,'',1,'v','made',0,? FROM n`, time.Now().UnixMilli())
-	r.c.sync("device", r.dev)
-	r.rescan()
-	r.l.mu.Lock()
-	taken = len(r.l.fetchesTaken)
-	r.l.mu.Unlock()
-	if taken > maxSpeechFetches {
-		t.Fatalf("%d rows remembered, at most %d", taken, maxSpeechFetches)
-	}
-	if got := strings.Count(logged.String(), "speech fetch accounts that name no grant in"); got != 1 {
-		t.Fatalf("the flood was logged %d times", got)
-	}
-	// An id too long to be one is not remembered at all.
-	r.writeFetch(strings.Repeat("x", 100_000), "", "made", 0, time.Now().UnixMilli())
-	r.c.sync("device", r.dev)
-	r.rescan()
-	if strings.Contains(logged.String(), strings.Repeat("x", 200)) {
-		t.Fatal("a long id reached the log whole")
-	}
-}
-
 // A setting row dated ahead of the service's clock does not stand over the
 // choices made on any pad until the clock reaches it; one a little ahead is
 // taken, a value that is not JSON is logged, and a setting of the pad's own
@@ -222,8 +95,8 @@ func TestRetiredRequestPathsAreUnavailable(t *testing.T) {
 			t.Errorf("%s answered %q", route, got)
 		}
 	}
-	if r.pending() != 0 || r.pendingUnnamed() != 0 || r.charged() != 0 {
-		t.Fatalf("a retired path granted or charged: %d, %d, %d", r.pending(), r.pendingUnnamed(), r.charged())
+	if r.charged() != 0 {
+		t.Fatalf("a retired path charged %d", r.charged())
 	}
 }
 
@@ -271,8 +144,9 @@ func TestTheSpeechKeyIsReadOnlyThroughItsAccessor(t *testing.T) {
 	}()
 	for range 100 {
 		r.uncap()
-		r.perform("/v1/speech/sample", func(a *action) { a.Body.Voice = r.chosen })
-		r.s.grant(t.Context(), r.l.user.dev.ID, &credentialRequest{Kind: "speech", Sample: true, Voice: r.chosen}, voice.SampleText, r.chosen, r.l)
+		r.s.forgetSamples()
+		r.speak("/v1/speech/sample", func(a *action) { a.Body.Voice = r.chosen })
+		r.s.lends(&voice.Grant{Provider: "soniox"})
 		r.s.makeVoiceCaps()
 	}
 	wg.Wait()
@@ -310,8 +184,7 @@ func TestTheCapabilitiesKeptAreTheLastMade(t *testing.T) {
 	}
 }
 
-// A pad's own string reaches a log bounded and quoted, and a report that
-// names no grant is not a request for a spoken form.
+// A pad's own string reaches a log bounded and quoted.
 func TestAPadsStringsReachTheLogBoundedAndQuoted(t *testing.T) {
 	logged := captureLog(t)
 	r := newGrantRig(t)
@@ -334,13 +207,6 @@ func TestAPadsStringsReachTheLogBoundedAndQuoted(t *testing.T) {
 		t.Fatalf("logField: %q", got)
 	}
 
-	// A nameless report of a reply the pad no longer has is not a request.
-	before := logged.Len()
-	r.sample("")
-	r.fetch(speechFetch{id: "x", thread: r.s.config.Thread, message: "gone", made: true})
-	if got := logged.String()[before:]; strings.Contains(got, "no spoken form") {
-		t.Fatalf("a nameless report logged as a request:\n%s", got)
-	}
 	// A kind of credential no service issues is logged bounded, too.
 	r.c.call("POST", "voice/credential", []byte(`{"kind":"`+strings.Repeat("k", 3000)+`"}`), 400)
 	if strings.Contains(logged.String(), strings.Repeat("k", 200)) {

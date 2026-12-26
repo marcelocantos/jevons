@@ -4,6 +4,7 @@
 package service
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -167,38 +169,46 @@ func TestPictureSendIsOneAtATime(t *testing.T) {
 	}
 	hash := strings.Repeat("ab", 32)
 	s := &Server{registry: Registry{Root: root}, config: Config{Thread: "scratch"}}
-	held := make(chan struct{})
-	release := make(chan struct{})
-	go func() {
-		slot, err := s.lockPicture("k", "📐 Lab: hello", []string{hash})
-		if err != nil {
-			t.Errorf("first lock: %v", err)
-			close(held)
-			return
-		}
-		close(held)
-		<-release
-		slot.send.Unlock()
-	}()
-	<-held
-	second := make(chan struct{})
-	go func() {
-		slot, err := s.lockPicture("k", "📐 Lab: hello", []string{hash})
-		if err != nil {
-			t.Errorf("second lock: %v", err)
-			close(second)
-			return
-		}
-		slot.send.Unlock()
-		close(second)
-	}()
-	select {
-	case <-second:
-		t.Fatal("a second send of the same message did not wait")
-	case <-time.After(50 * time.Millisecond):
+	first, err := s.lockPicture("k", "📐 Lab: hello", []string{hash})
+	if err != nil {
+		t.Fatal(err)
 	}
-	close(release)
-	<-second
+	unlock := sync.OnceFunc(first.send.Unlock)
+	defer unlock()
+	atLock := make(chan *sync.Mutex, 1)
+	s.beforePictureLock = func(mu *sync.Mutex) { atLock <- mu }
+	second := make(chan error, 1)
+	go func() {
+		slot, err := s.lockPicture("k", "📐 Lab: hello", []string{hash})
+		if err == nil {
+			slot.send.Unlock()
+		}
+		second <- err
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), patience)
+	defer cancel()
+	select {
+	case mu := <-atLock:
+		if mu != &first.send {
+			t.Fatal("the retry used a different send lock")
+		}
+		if mu.TryLock() {
+			mu.Unlock()
+			t.Fatal("the first send did not hold the lock")
+		}
+	case <-ctx.Done():
+		t.Fatal("the second send did not reach the lock")
+	}
+	unlock()
+	select {
+	case err := <-second:
+		if err != nil {
+			t.Fatalf("second send: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("the second send did not finish after the first released its lock")
+	}
+	s.beforePictureLock = nil
 	if _, err := s.lockPicture("k", "📐 Lab: other", []string{hash}); !errors.Is(err, errPictureChanged) {
 		t.Fatalf("a changed retry returned %v", err)
 	}
@@ -384,6 +394,33 @@ func stagePicture(t *testing.T, f fakeT3, dev, chat *link, id string) string {
 		t.Fatal("picture was not kept")
 	}
 	return stored.Handle
+}
+
+func TestAcceptedPictureSurvivesWithdrawalAndRestart(t *testing.T) {
+	t.Parallel()
+	f := isolatedT3(t)
+	p := pairPad(t, &f, "Fold")
+	f.c = *p.client
+	hash := stagePicture(t, f, p.dev, p.chat, "stage")
+	const body = "This reached T3."
+	p.dev.write(t, "INSERT INTO owner_message(id,thread_id,text,written_at,pictures) VALUES('photo','scratch',?,?,?)", body, time.Now().UnixMilli(), hash)
+	release := parkedExchange(t, f, "park image", p.both)
+	if err := f.server.words.withdraw("photo"); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	m, err := f.server.words.read("photo")
+	if err != nil || !m.withdrawn || m.what.T3 != "" || m.lateT3 == "" {
+		t.Fatalf("withdrawn picture receipt = %+v, error = %v", m, err)
+	}
+	s := serveAgain(t, &f, &p)
+	s.pictures.expire(s.pictureDir(), time.Now().Add(2*stagedPictureTTL))
+	if _, err := os.Stat(filepath.Join(s.pictureDir(), hash)); err != nil {
+		t.Fatalf("the picture T3 accepted is missing after restart: %v", err)
+	}
+	fresh := pairPad(t, &f, "Fresh pad")
+	assertSubmissionInTranscript(fresh, m.lateT3, "owner", body)
+	fresh.check("SELECT pictures FROM message WHERE sender='owner'", hash)
 }
 
 func TestReattachSentPicture(t *testing.T) {

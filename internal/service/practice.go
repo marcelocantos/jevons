@@ -219,7 +219,7 @@ func (b *practiceBook) apply(c practiceCommand, now int64) (string, error) {
 		}
 	}
 	if c.Op == "forget" && c.Name == "" && c.Place == nil && c.Rule == nil {
-		return "History cleared. Practice paused.", b.db.Tx(func(tx *sqlpipe.Tx) error { return erasePractice(tx, c.Device, now) })
+		return "History cleared. Practice paused.", inTx(b.db, func(tx *sqlpipe.Tx) error { return erasePractice(tx, c.Device, now) })
 	}
 	if !geoID.MatchString(c.Name) {
 		return "", badPractice
@@ -255,7 +255,7 @@ func (b *practiceBook) project(l *session, device string) error {
 	if err != nil {
 		return err
 	}
-	return l.chat.db.Tx(func(tx *sqlpipe.Tx) error {
+	return inTx(l.chat.db, func(tx *sqlpipe.Tx) error {
 		keep := map[[2]string]bool{}
 		for _, r := range rows {
 			keep[[2]string{r.kind, r.name}] = true
@@ -469,7 +469,7 @@ func (b *practiceBook) take(device string, incoming []practiceRow) (bool, error)
 	if len(changes) == 0 {
 		return false, nil
 	}
-	return true, b.db.Tx(func(tx *sqlpipe.Tx) error {
+	return true, inTx(b.db, func(tx *sqlpipe.Tx) error {
 		for _, r := range changes {
 			if r.kind == "erase" {
 				if err := erasePractice(tx, device, r.at); err != nil {

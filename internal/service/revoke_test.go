@@ -168,6 +168,11 @@ func TestAServiceDropsTheSessionOfARevokedDevice(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
+	// The watcher sweeps every two seconds: on a busy machine its sweep landed
+	// between the revoke and the file written again below, and the sweep under
+	// test then had no device left to judge (the gate, 2026-12-25).
+	s.stopTopics()
+	s.watchers.Wait()
 	gone, goneToken := pairForRevoke(t, s.registry, "Lost")
 	kept, keptToken := pairForRevoke(t, s.registry, "Mine")
 	standIn := Device{ID: "stand-in", Name: "Lab", Chat: true}
@@ -287,29 +292,19 @@ func TestARequestInFlightWhenTheDeviceIsRevokedIsToldItIsGone(t *testing.T) {
 	dev, token := pairForRevoke(t, s.registry, "Lost")
 	// Let in (paired), and tombstoned before the session or the grant.
 	s.revoked.Store(dev.ID, true)
-	pipe := httptest.NewRequest(http.MethodPost, "/v1/pipe/device", strings.NewReader(""))
-	pipe.SetPathValue("kind", "device")
+	pipe := httptest.NewRequest(http.MethodPost, "/v1/pipe/sync", strings.NewReader(""))
+	pipe.SetPathValue("kind", "sync")
 	pipe.Header.Set(tokenHeader, token)
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, pipe)
 	if w.Code != http.StatusGone {
 		t.Errorf("pipe: status %d, want 410", w.Code)
 	}
-	cred := httptest.NewRequest(http.MethodPost, "/v1/voice/credential", strings.NewReader(`{"kind":"speech"}`))
+	cred := httptest.NewRequest(http.MethodPost, "/v1/voice/credential", strings.NewReader(`{"kind":"recognition","session":"d1"}`))
 	cred.Header.Set(tokenHeader, token)
 	w = httptest.NewRecorder()
 	s.ServeHTTP(w, cred)
 	if w.Code != http.StatusGone {
-		t.Errorf("speech credential: status %d, want 410", w.Code)
-	}
-	// A device that is not revoked and has no session yet is still told to wait.
-	other, otherToken := pairForRevoke(t, s.registry, "Mine")
-	_ = other
-	cred = httptest.NewRequest(http.MethodPost, "/v1/voice/credential", strings.NewReader(`{"kind":"speech"}`))
-	cred.Header.Set(tokenHeader, otherToken)
-	w = httptest.NewRecorder()
-	s.ServeHTTP(w, cred)
-	if w.Code != http.StatusConflict {
-		t.Errorf("speech credential of a device without a session: status %d, want 409", w.Code)
+		t.Errorf("voice credential: status %d, want 410", w.Code)
 	}
 }

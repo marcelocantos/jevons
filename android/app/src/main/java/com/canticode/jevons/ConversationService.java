@@ -186,12 +186,18 @@ public final class ConversationService extends Service {
     audio.registerAudioDeviceCallback(devices, owner.main);
     audio.addOnModeChangedListener(getMainExecutor(), modes);
     watchingModes = true;
+    if (!PadCallService.onCall()) requestFocus();
+    checkAudio();
+    routeAudio();
+  }
+
+  private void requestFocus() {
     focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
         .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
         .setAcceptsDelayedFocusGain(true).setWillPauseWhenDucked(true)
         .setOnAudioFocusChangeListener(change -> {
-          if (running != this) return;
+          if (running != this || focus == null || PadCallService.onCall()) return;
           if (change == AudioManager.AUDIOFOCUS_LOSS) {
             finish("failed"); // A permanent loss has no matching gain.
             return;
@@ -203,13 +209,22 @@ public final class ConversationService extends Service {
     if (result == AudioManager.AUDIOFOCUS_REQUEST_FAILED)
       throw new IllegalStateException("audio focus denied");
     focusLost = result == AudioManager.AUDIOFOCUS_REQUEST_DELAYED;
-    checkAudio();
-    routeAudio();
+  }
+
+  static void enteredTelecomCall() {
+    ConversationService service = running;
+    if (service == null || service.audio == null) return;
+    AudioFocusRequest previous = service.focus;
+    service.focus = null;
+    service.focusLost = false;
+    if (previous != null) service.audio.abandonAudioFocusRequest(previous);
+    service.routeAudio();
+    service.checkAudio();
   }
 
   private void checkAudio() {
     if (running != this || owner == null) return;
-    boolean held = unavailable(focusLost, audio.getMode(), audio.getActiveRecordingConfigurations(),
+    boolean held = unavailable(focusLost, PadCallService.onCall(), audio.getMode(), audio.getActiveRecordingConfigurations(),
         owner.speech.recognizer != null, owner.hosted.recordingSession(), WakeService.recordingSession());
     if (held == interrupted) return;
     if (BuildConfig.LAB) HostLog.i("Conversation", "lab interrupted=" + held + " mode=" + audio.getMode());
@@ -229,9 +244,9 @@ public final class ConversationService extends Service {
     owner.emit("on_audio_session", held ? "interrupted" : "resumed");
   }
 
-  static boolean unavailable(boolean focusLost, int mode, List<AudioRecordingConfiguration> recordings,
-      boolean system, int own, int wake) {
-    if (focusLost || mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION)
+  static boolean unavailable(boolean focusLost, boolean ownCall, int mode,
+      List<AudioRecordingConfiguration> recordings, boolean system, int own, int wake) {
+    if (focusLost || mode == AudioManager.MODE_IN_CALL || (!ownCall && mode == AudioManager.MODE_IN_COMMUNICATION))
       return true;
     // The system speech recogniser can itself own one recorder in another process.
     for (AudioRecordingConfiguration c : recordings) {
@@ -250,6 +265,12 @@ public final class ConversationService extends Service {
 
   private void routeAudio() {
     if (running != this || interrupted || owner == null || notice == null) return;
+    if (PadCallService.onCall()) {
+      carMic.leave();
+      if (route != 0) audio.clearCommunicationDevice();
+      route = 0;
+      return; // Telecom owns the endpoint while a Jevons call is active.
+    }
     List<AudioDeviceInfo> available = audio.getAvailableCommunicationDevices();
     boolean recognition = CarMic.VOICE_RECOGNITION.equals(notice.get(CAR_MIC));
     for (Object name : list(notice.get("routes"))) {

@@ -124,9 +124,9 @@ type session struct {
 	// capability row as last written (voicefacts.go).
 	voiceBudgetWritten int
 	capsWritten        map[string]string
-	// fetchesTaken is the speech_fetch rows already settled, by id, with
-	// their time (voicefacts.go).
-	fetchesTaken map[string]int64
+	// speaking is the speech requests of this pad Google is being asked for,
+	// by request id (speakRequest).
+	speaking map[string]bool
 	// loggedOnce is the lines already logged about a row a device wrote
 	// (logOnce), so a row read again is not logged again.
 	loggedOnce     map[string]struct{}
@@ -135,9 +135,13 @@ type session struct {
 	// clock (aheadOfClock, maxAheadLogged).
 	aheadLogged map[string]int
 	carsChanged func()
+	// callsChanged tells the sweep of calls that an ask said something.
+	callsChanged func()
 	// Last authenticated chat pull, including held reads. Device
 	// facts may be unchanged for hours and Synced is persisted sparingly.
 	lastChat time.Time
+	// lastPadExchange is the last accepted chat or device sync request.
+	lastPadExchange time.Time
 	// location is the owner's live location shares, shown on every device
 	// (location.go). locationWritten is the version this pad's chat
 	// database holds. locationChanged writes that version to every other
@@ -239,6 +243,8 @@ type session struct {
 	machineWritten int64
 	// carWritten is the car facts' revision and problem already in this chat.
 	carWritten string
+	// carPlanWritten is the car plan's version already in this chat.
+	carPlanWritten int
 	// refuseVoice: the lab's own provider refuses the socket or the start
 	// (RefuseVoice).
 	refuseVoice string
@@ -422,13 +428,11 @@ func NewLab(code string, offline bool) (*session, error) {
 			}
 		}()
 	}
-	if l.device, err = openLink(":memory:", deviceDDL, false); err != nil {
-		return nil, err
-	}
-	if l.chat, err = openLink(":memory:", chatDDL, true); err != nil {
+	if l.chat, err = openChat(":memory:"); err != nil {
 		l.Close()
 		return nil, err
 	}
+	l.device = l.chat.deviceLink()
 	if err = l.seed(); err != nil {
 		l.Close()
 		return nil, err
@@ -647,87 +651,22 @@ func (l *session) pipe(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(413)
 		return
 	}
+	kind := r.PathValue("kind")
+	if kind == "sync" {
+		l.sync(w, r, raw, replica)
+		return
+	}
 	// Provider IO and conversation reads can take seconds. Neither is
 	// allowed to stall a stop, cancel, or frame on the microphone link.
-	kind := r.PathValue("kind")
-	lock := &l.mu
-	if kind == "mic" || kind == "words" {
-		lock = &l.audio
-	}
-	var tickers []AppletCommand
 	// A session closed after the request found it (its device was revoked)
-	// is gone: Close freed the handles every kind below uses.
-	if kind == "device" {
-		l.deviceMu.Lock()
-	}
-	if !l.lockOpen(lock) {
-		if kind == "device" {
-			l.deviceMu.Unlock()
-		}
+	// is gone: Close freed the handles a pipe uses.
+	if !l.lockOpen(&l.audio) {
 		w.WriteHeader(http.StatusGone)
 		return
 	}
-	defer func() {
-		if l.user == nil {
-			for _, t := range tickers {
-				if err := l.labTicker(t); err != nil {
-					log.Printf("lab ticker: %v", err)
-				}
-			}
-		}
-		changed := kind == "device" && l.topicChanged
-		if changed {
-			l.topicChanged = false
-		}
-		lock.Unlock()
-		if kind == "device" {
-			l.deviceMu.Unlock()
-		}
-		// Never hold two session locks. Finish the projection before returning
-		// the device exchange so a single pull on another pad sees the change.
-		if l.user != nil {
-			for _, t := range tickers {
-				if _, err := l.user.service.changeApplet(t); err != nil {
-					log.Printf("ticker: %v", err)
-				}
-			}
-		}
-		if changed && l.user != nil {
-			l.user.service.shareTopics()
-		}
-	}()
-	if kind == "chat" {
-		// The conversation is written when it changes, not while a pad syncs,
-		// so one pad's exchange never waits on T3 for the other.
-		if l.user == nil {
-			l.labPulls++
-			if l.labRefusals > 0 {
-				l.labRefusals--
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return
-			}
-			if len(raw) == 0 {
-				l.labEmpty++
-			}
-		}
-		l.shareAPK()
-		l.lastChat = time.Now()
-		l.serveChat(w, r, raw, replica)
-		return
-	}
-	if kind == "device" {
-		if l.user == nil {
-			l.labDevice++
-		}
-		defer l.storeBrief()
-		if l.user != nil {
-			l.user.synced()
-		}
-	}
+	defer l.audio.Unlock()
 	var p *link
 	switch kind {
-	case "device":
-		p = l.device
 	case "mic", "words":
 		if l.listen == nil || l.listen.id != replica {
 			// A device runs one listen at a time and opens a new one only
@@ -793,15 +732,7 @@ func (l *session) pipe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p.sink != nil && p.sink.State() == sqlpipe.ReplicaLive {
-		if p == l.device {
-			err = l.consume()
-			if err == nil {
-				tickers = l.tickerFacts()
-			}
-		} else {
-			err = l.listen.advance()
-		}
-		if err != nil {
+		if err := l.listen.advance(); err != nil {
 			http.Error(w, "Sync failed", 500)
 			return
 		}
@@ -810,37 +741,160 @@ func (l *session) pipe(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
+// sync is the one address of a device's database (docs/sqlpipe-model.md, "The
+// exchange"). A request says which channel it is about by who its messages
+// speak for, and may be about both: the device's own tables are taken in
+// first, under both of the session's locks, and its copy of the service's is
+// then answered under the session's lock alone, which a held read lets go of.
+func (l *session) sync(w http.ResponseWriter, r *http.Request, raw []byte, replica string) {
+	up, down, err := unpackBoth(raw)
+	if err != nil {
+		http.Error(w, "Invalid sync batch", 400)
+		return
+	}
+	tables, wait := r.Header.Get(tablesHeader), r.Header.Get(waitHeader)
+	if tables == "" && len(up) > 0 {
+		http.Error(w, "Missing table names", 400)
+		return
+	}
+	var reply []byte
+	if tables != "" {
+		out, status, words := l.takeDevice(tableNames(tables), up, len(raw) == 0)
+		if status != 0 {
+			http.Error(w, words, status)
+			return
+		}
+		reply = packFrom(reply, sqlpipe.RoleAsReplica, out)
+		if wait == "" && len(down) == 0 {
+			sendBatch(w, reply)
+			return
+		}
+		wait = "" // what this request brought is answered now
+	}
+	if !l.lockOpen(&l.mu) {
+		w.WriteHeader(http.StatusGone)
+		return
+	}
+	defer l.mu.Unlock()
+	// The conversation is written when it changes, not while a pad syncs,
+	// so one pad's exchange never waits on T3 for the other.
+	if l.user == nil {
+		l.labPulls++
+		if l.labRefusals > 0 {
+			l.labRefusals--
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if len(down) == 0 {
+			l.labEmpty++
+		}
+	}
+	l.shareAPK()
+	l.lastChat = time.Now()
+	l.serveChat(w, r, down, wait, replica, reply)
+}
+
+func sendBatch(w http.ResponseWriter, data []byte) {
+	w.Header().Set("Content-Type", "application/octet-stream")
+	_, _ = w.Write(data)
+}
+
+// takeDevice takes in what the device says of its own tables, acts on it, and
+// returns the answer, or the status and words to refuse it with. begin has the
+// channel start over (a request with no body).
+func (l *session) takeDevice(tables []string, msgs []sqlpipe.Message, begin bool) (out []sqlpipe.OutMessage, status int, words string) {
+	// Closed after the request found it: its device was revoked.
+	if !l.lockDevice() {
+		return nil, http.StatusGone, "Gone"
+	}
+	var tickers []AppletCommand
+	defer func() {
+		if l.user == nil {
+			for _, t := range tickers {
+				if err := l.labTicker(t); err != nil {
+					log.Printf("lab ticker: %v", err)
+				}
+			}
+		}
+		changed := l.topicChanged
+		l.topicChanged = false
+		l.unlockDevice()
+		// Never hold two session locks. Finish the projection before returning
+		// the device exchange so a single pull on another pad sees the change.
+		if l.user != nil {
+			for _, t := range tickers {
+				if _, err := l.user.service.changeApplet(t); err != nil {
+					log.Printf("ticker: %v", err)
+				}
+			}
+		}
+		if changed && l.user != nil {
+			l.user.service.shareTopics()
+		}
+	}()
+	if l.user == nil {
+		l.labDevice++
+	}
+	defer l.storeBrief()
+	if l.user != nil {
+		l.user.synced()
+	}
+	if err := l.device.claim(tables); err != nil {
+		l.refusedClaim(err)
+		return nil, http.StatusBadRequest, "Tables refused"
+	}
+	out, err := l.device.answer(msgs, begin)
+	if err != nil {
+		if errors.Is(err, errClaim) {
+			l.refusedClaim(err)
+		}
+		return nil, http.StatusBadRequest, "Invalid sync batch"
+	}
+	if l.device.sink.State() == sqlpipe.ReplicaLive {
+		if err := l.consume(); err != nil {
+			return nil, http.StatusInternalServerError, "Sync failed"
+		}
+		tickers = l.tickerFacts()
+	}
+	l.lastPadExchange = time.Now()
+	return out, 0, ""
+}
+
 // Only a live replica's otherwise-empty read may wait. Keep below the
 // tunnel's idle budget and bound recovery from a silently broken path.
 // The usual 30s server write deadline still applies to all other requests.
 const chatHold = 90 * time.Second
 const waitHeader = "X-Jevons-Wait"
 
-func (l *session) serveChat(w http.ResponseWriter, r *http.Request, raw []byte, replica string) {
+// serveChat answers the device's copy of the service's tables, after what is
+// already in reply. The caller holds l.mu.
+func (l *session) serveChat(w http.ResponseWriter, r *http.Request, msgs []sqlpipe.Message, mode, replica string, reply []byte) {
 	chat := l.chat
-	if l.closed {
-		w.WriteHeader(http.StatusGone)
-		return
-	}
 	// This request is the pad's word that the response before it arrived.
 	l.chatAcknowledged(replica)
 	watch := chat.watch
 	watch.interrupt() // a new exchange supersedes a stranded connection
-	mode := r.Header.Get(waitHeader)
-	hold := len(raw) == 0 && (mode == "active" || mode == "background")
+	hold := len(msgs) == 0 && (mode == "active" || mode == "background")
 	if hold {
 		if chat.replica != replica {
 			w.WriteHeader(http.StatusGone)
 			return
 		}
 		w.Header().Set(waitHeader, mode)
+	} else if len(msgs) == 0 || slices.ContainsFunc(msgs, opensRound) {
+		// A pad copies the tables it is told of, and one that has not been told
+		// of them all can match no schema: whatever it opens with, tell it.
+		w.Header().Set(tablesHeader, strings.Join(chat.tables, ","))
 	}
 	if chat.replica != replica {
 		chat.protocol = 0
 		chat.replica = replica
 	}
-	data, err := chat.exchange(raw)
-	if hold && err == nil && len(data) == 4 {
+	data, err := chat.answer(msgs, false)
+	if err == nil {
+		l.lastPadExchange = time.Now()
+	}
+	if hold && err == nil && len(data) == 0 {
 		deadline := time.Now().Add(chatHold)
 		if e := http.NewResponseController(w).SetWriteDeadline(deadline.Add(15 * time.Second)); e != nil && !errors.Is(e, http.ErrNotSupported) {
 			http.Error(w, "Cannot hold chat", 503)
@@ -865,7 +919,7 @@ func (l *session) serveChat(w http.ResponseWriter, r *http.Request, raw []byte, 
 		}
 		timer := time.NewTimer(time.Until(deadline))
 		defer timer.Stop()
-		for err == nil && len(data) == 4 {
+		for err == nil && len(data) == 0 {
 			l.mu.Unlock()
 			expired, checkAPK := false, false
 			select {
@@ -906,7 +960,7 @@ func (l *session) serveChat(w http.ResponseWriter, r *http.Request, raw []byte, 
 			if expired && l.user == nil {
 				l.labRenewals++
 			}
-			data, err = chat.exchange(nil)
+			data, err = chat.answer(nil, false)
 			if expired || !time.Now().Before(deadline) {
 				break
 			}
@@ -916,12 +970,21 @@ func (l *session) serveChat(w http.ResponseWriter, r *http.Request, raw []byte, 
 		http.Error(w, "Invalid sync batch", 400)
 		return
 	}
-	w.Header().Set("Content-Type", "application/octet-stream")
 	// What this response carries counts as the pad's only when its next
 	// request says it arrived: a write that returns no error is not a
 	// delivery, and a handshake round carries nothing (wake.go).
 	l.chatDelivered(replica, time.Now())
-	_, _ = w.Write(data)
+	sendBatch(w, packFrom(reply, sqlpipe.RoleAsMaster, data))
+}
+
+// opensRound is whether a replica starts to converge with this message: a
+// Hello, or what it holds, which one that has rows may say at once.
+func opensRound(m sqlpipe.Message) bool {
+	switch m.(type) {
+	case sqlpipe.HelloMsg, sqlpipe.BucketHashesMsg:
+		return true
+	}
+	return false
 }
 
 type threadWrite struct {

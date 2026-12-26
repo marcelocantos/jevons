@@ -72,11 +72,6 @@ func run() error {
 		// itself and does not read JEVONS_HOME.
 		return mcpMain(os.Args[2:])
 	}
-	if len(os.Args) > 1 && os.Args[1] == "review" {
-		// The conductor of review mode, beside the service: it holds no key
-		// and needs no JEVONS_HOME (review.go, internal/review).
-		return reviewCommand(os.Args[2:])
-	}
 	if len(os.Args) > 1 && os.Args[1] != "lab" {
 		return local(os.Args[1:])
 	}
@@ -87,6 +82,7 @@ func run() error {
 	home := fs.String("home", "", "empty scratch directory")
 	addr := fs.String("addr", "127.0.0.1:0", "loopback address")
 	stepUpSocket := fs.Bool("step-up", false, "answer `jevons stepup` requests on the notice socket in --home, as the service does, for the lab's own step-up")
+	cameraLook := fs.Bool("camera-look", false, "answer camera_look on the notice socket in --home, for `jevons mcp --home` to look at the lab pad's camera watch")
 	bundleJourney := fs.Bool("bundle-journey", false, "keep the synthetic pairing and publication across a lab restart")
 	offline := fs.Bool("offline-first", false, "fail the first bundle request")
 	interrupt := fs.Bool("interrupt-first-sync", false, "interrupt the first device and chat exchanges")
@@ -130,6 +126,13 @@ func run() error {
 	lab.LabAPK(*home)
 	if *stepUpSocket {
 		stop, err := lab.LabStepUp(*home)
+		if err != nil {
+			return err
+		}
+		defer stop()
+	}
+	if *cameraLook {
+		stop, err := lab.LabCameraLook(*home)
 		if err != nil {
 			return err
 		}
@@ -234,6 +237,9 @@ func local(args []string) error {
 		return status(root, args[1:], os.Stdout)
 	}
 	if args[0] == "notify" {
+		if len(args) == 2 && args[1] == "sample" {
+			return noticeSample(root, os.Stdout, service.Notify, service.Why, time.Sleep, time.Now)
+		}
 		return notify(root, args[1:])
 	}
 	if args[0] == "memory" {
@@ -311,6 +317,9 @@ func local(args []string) error {
 		st.stage("start commentary")
 		if err := srv.StartCommentary(ctx); err != nil {
 			return fmt.Errorf("start commentary: %w", err)
+		}
+		if err := srv.StartReviewCards(ctx); err != nil {
+			return fmt.Errorf("start review cards: %w", err)
 		}
 		st.stage("start usage, machine and car feeds")
 		srv.UseUsageTrend(ctx)
@@ -535,16 +544,7 @@ func local(args []string) error {
 			if err != nil {
 				return err
 			}
-			// Chat in the registry is chat asked for. Whether the pairing
-			// has it is the running service's to say (a fingerprint's
-			// approval, docs/design/step-up.md); a service that is not
-			// running, or needs none, says nothing here.
-			approval := map[string]service.StepUpPairingInfo{}
-			if reply, err := service.StepUp(root, service.StepUpCommand{Op: "pairings"}); err == nil && reply.Gated {
-				for _, p := range reply.Pairings {
-					approval[p.Device] = p
-				}
-			}
+			approval := chatApprovals(root, list, service.StepUp)
 			if len(args) == 3 {
 				out, err := padDevices(root, list, seen, windows, approval)
 				if err != nil {

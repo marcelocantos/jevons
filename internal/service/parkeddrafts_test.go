@@ -47,7 +47,7 @@ func TestAParkedDraftIsTheSameOnBothDevices(t *testing.T) {
 	}
 	held := func(p pad) string {
 		directSync(t, p.l.chat, p.chat)
-		return strings.Join(p.chat.column(t, "SELECT id || ':' || text || ':' || about || ':' || gone || ':' || device_id FROM parked_draft ORDER BY id"), ",")
+		return strings.Join(p.chat.column(t, "SELECT id || ':' || text || ':' || about || ':' || gone || ':' || device_id FROM parked_draft_shared ORDER BY id"), ",")
 	}
 	share := func(p pad) {
 		t.Helper()

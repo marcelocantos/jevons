@@ -95,6 +95,10 @@ local EVENTS: { [string]: { [string]: { [any]: any } } } = {
 		android = { "broadcast", "android.os.action.POWER_SAVE_MODE_CHANGED" },
 		ios = { "notification", "NSProcessInfoPowerStateDidChangeNotification" },
 	},
+	-- An app was installed, updated or removed. Android tells an app only of
+	-- the packages its manifest may see.
+	package_added = { android = { "broadcast", "android.intent.action.PACKAGE_ADDED" } },
+	package_removed = { android = { "broadcast", "android.intent.action.PACKAGE_REMOVED" } },
 	keyboard = { android = { "window" }, ios = { "window" } },
 	screen = { android = { "window" }, ios = { "window" } },
 	network = { android = { "network" }, ios = { "network" } },

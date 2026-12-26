@@ -146,7 +146,7 @@ def main():
         assert granted(ALWAYS), "Allow all the time did not grant background location"
         base.shell("input", "keyevent", "KEYCODE_BACK")
         base.wait_for("back in Jevons without the step card",
-                      lambda f: base.chat_marker(f) is not None and text_node(f, "Open location settings") is None, 30)
+                      lambda f: (base.chat_marker(f) is not None and text_node(f, "Open location settings") is None) or None, 30)
         assert control("stop")["state"] == "ended"
 
         # 2. Access revoked, app behind.

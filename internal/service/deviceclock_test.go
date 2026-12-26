@@ -14,31 +14,7 @@ import (
 
 // The second round of the review of the voice control plane: a time a device
 // wrote far ahead of the service's clock pins what is later-wins, hides what
-// a cursor has not read, and a clock a little slow loses a refund.
-
-// A named grant is settled by its name: the pad names each one by an id of its
-// own, so its account of the fetch finds the grant whatever the pad's clock
-// says. A clock more than speechReportSkew slow used to lose every refund.
-func TestANamedGrantIsRefundedWhateverTheClockOfThePad(t *testing.T) {
-	r := newGrantRig(t)
-	r.sample("a")
-	if r.charged() == 0 {
-		t.Fatal("the grant was not charged")
-	}
-	r.writeFetch("f1", "a", "failed", 500, time.Now().Add(-time.Minute).UnixMilli())
-	r.rescan()
-	if r.pending() != 0 || r.charged() != 0 {
-		t.Fatalf("a report from a clock a minute slow left the grant: %d pending, %d charged", r.pending(), r.charged())
-	}
-	// A report that names no grant has only its time to go by: a minute before
-	// the grant is not about it.
-	r.sample("")
-	r.writeFetch("f2", "", "failed", 500, time.Now().Add(-time.Minute).UnixMilli())
-	r.rescan()
-	if r.pendingUnnamed() != 1 {
-		t.Fatalf("an unnamed report written before the grant settled it")
-	}
-}
+// a cursor has not read.
 
 // What a session logs about rows a device wrote is bounded, and says when it
 // stops: a device that writes keys without end neither grows the service's
@@ -256,31 +232,5 @@ func TestARemovalDatedAheadDoesNotHideTheOnesAfterIt(t *testing.T) {
 	}
 	if left, _ := s.learning.snapshot(); len(left) != 0 {
 		t.Fatalf("the removal after one dated ahead was hidden by it: %v", left)
-	}
-}
-
-// Rows with an id too long to be one do not take the room of the rows that
-// are: they are filtered by the query, so a flood of them cannot push a true
-// account out of the window, and they are said once.
-func TestLongFetchIDsDoNotTakeTheRoomOfTheRowsThatAreIDs(t *testing.T) {
-	logged := captureLog(t)
-	r := newGrantRig(t)
-	r.sample("a")
-	now := time.Now().UnixMilli()
-	r.dev.write(t, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 700)
-		INSERT INTO speech_fetch(id,grant_id,sample,voice,outcome,code,at) SELECT 'flood'||i||?,'',1,'v','made',0,? FROM n`, strings.Repeat("x", maxFetchIDBytes), now-1000)
-	r.writeFetch("true", "a", "failed", 500, now)
-	r.rescan()
-	if r.pending() != 0 || r.charged() != 0 {
-		t.Fatalf("a flood of long ids pushed the true account out: %d pending, %d charged", r.pending(), r.charged())
-	}
-	if got := strings.Count(logged.String(), "an id longer than"); got != 1 {
-		t.Fatalf("long ids were logged %d times:\n%s", got, logged.String())
-	}
-	r.l.mu.Lock()
-	taken := len(r.l.fetchesTaken)
-	r.l.mu.Unlock()
-	if taken != 0 {
-		t.Fatalf("%d accounts remembered: one that names its grant needs no remembering, and a long id is not read", taken)
 	}
 }

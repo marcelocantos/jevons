@@ -29,7 +29,7 @@ func TestARolledBackBuildOpensTheDatabasesOnceTheNewerSchemaIsTakenOut(t *testin
 	}
 
 	home, tree := t.TempDir(), t.TempDir()
-	files := map[string]string{"chat.sql": olderChat, "notice.sql": noticeDDL, "applet.sql": appletDDL, "practice.sql": geoDDL, "presence.sql": presenceFactsDDL, "hold.sql": holdDDL, "wake.sql": wakeDDL}
+	files := map[string]string{"chat.sql": olderChat, "notice.sql": noticeDDL, "applet.sql": appletDDL, "practice.sql": geoDDL, "presence.sql": presenceFactsDDL, "hold.sql": holdDDL, "wake.sql": wakeDDL, "setting.sql": settingDDL, "commentary.sql": commentaryDDL, "trust.sql": trustDDL}
 	for _, name := range []string{"sync.go", "recognition_learning.go"} {
 		source, err := os.ReadFile(name)
 		if err != nil {
@@ -167,8 +167,8 @@ func TestTheRollbackToolKnowsEveryDatabaseThisServiceMakes(t *testing.T) {
 	defer stop()
 	s.openFor(t, "fold")
 	made, err := filepath.Glob(filepath.Join(home, "*.db"))
-	if err != nil || len(made) != 5 {
-		t.Fatalf("the service made %v (%v), want a chat, an applet, a recognition, an owner and a presence database", made, err)
+	if err != nil || len(made) != 6 {
+		t.Fatalf("the service made %v (%v), want a chat, an applet, a recognition, an owner, a presence and a trust database", made, err)
 	}
 	out, err := exec.Command("python3", "-B", "../../scripts/schema_rollback.py", "--home", home, "--tree", "../..").CombinedOutput()
 	if err != nil {

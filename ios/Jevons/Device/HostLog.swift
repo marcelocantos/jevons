@@ -77,7 +77,7 @@ enum HostLog {
 
     static let publicSegments: Set<String> = ["v1", "pad", "pair", "mcp", "healthz", "debug"]
     /// Field names whose text value is a credential, whatever it looks like.
-    static let secretFields: Set<String> = ["token", "pad_token", "daemon_token", "authorization",
+    static let secretFields: Set<String> = ["token", "pad_token", "authorization",
                                             "password", "secret", "pairing_code"]
     private static let padToken = try! NSRegularExpression(pattern: "opd_[A-Za-z0-9_-]{16,}")
     private static let bearer = try! NSRegularExpression(pattern: "(?i)\\b(bearer)\\s+[A-Za-z0-9._~+/=-]{8,}")

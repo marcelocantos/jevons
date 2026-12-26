@@ -168,11 +168,11 @@ func (l *session) writeCommandNotes() error {
 		return nil
 	}
 	notes, version := l.commands.snapshot()
-	if version == l.commandsWritten || !l.hasTable(l.chat, "command_note") {
+	if version == l.commandsWritten || !l.hasTable(l.chat, "command_note_shared") {
 		return nil
 	}
 	var gone []string
-	for row := range l.chat.db.Rows("SELECT id FROM command_note") {
+	for row := range l.chat.db.Rows("SELECT id FROM command_note_shared") {
 		if err := row.Err(); err != nil {
 			return err
 		}
@@ -181,14 +181,14 @@ func (l *session) writeCommandNotes() error {
 		}
 	}
 	for _, id := range gone {
-		if err := l.chat.db.Exec("DELETE FROM command_note WHERE id = ?", id); err != nil {
+		if err := l.chat.db.Exec("DELETE FROM command_note_shared WHERE id = ?", id); err != nil {
 			return err
 		}
 	}
 	for id, n := range notes {
-		if err := l.chat.db.Exec(`INSERT INTO command_note (id, thread_id, said, reply, at, position, updated, device_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		if err := l.chat.db.Exec(`INSERT INTO command_note_shared (id, thread_id, said, reply, at, position, updated, device_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(id) DO UPDATE SET reply = excluded.reply, updated = excluded.updated
-			WHERE excluded.updated > command_note.updated`, id, n.Thread, n.Said, n.Reply, n.At, n.Place, n.Updated, n.Device); err != nil {
+			WHERE excluded.updated > command_note_shared.updated`, id, n.Thread, n.Said, n.Reply, n.At, n.Place, n.Updated, n.Device); err != nil {
 			return err
 		}
 	}

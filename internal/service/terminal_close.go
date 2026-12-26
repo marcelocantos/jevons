@@ -35,8 +35,9 @@ const (
 	terminalCloseOK      = 2 * time.Minute
 	terminalCloseFailed  = 24 * time.Hour
 	terminalCloseUnended = terminalWatch
-	// terminalClosePass bounds one pass's talk with cmux.
-	terminalClosePass = time.Minute
+	// terminalClosePass bounds one pass's talk with cmux: room for its list
+	// asked twice (cmuxStep) and the closes.
+	terminalClosePass = 2 * time.Minute
 )
 
 // terminalClosePoll is how often the facts are read for a workspace that is

@@ -33,7 +33,7 @@ const ACCOUNT = 'owner.name+tag@example.com'
 // is how the host answers each open, in order (default: it opened).
 async function pad(platform, { account = ACCOUNT, cardLinks, launch, installed } = {}) {
   const chat = new DatabaseSync(':memory:')
-  for (const name of ['topic_identity', 'topic', 'topic_source', 'topic_selected', 'topic_choice', 'terminal_block', 'specialist_thread', 'remembered', 'open_request', 'command_note',
+  for (const name of ['topic_identity', 'topic', 'topic_source', 'topic_selected', 'topic_choice', 'terminal_block', 'specialist_thread', 'remembered', 'open_request', 'command_note_shared',
     'machine_status', 'machine_metric', 'machine_workload', 'machine_incident', 'machine_sample']) {
     chat.exec(ddl.match(new RegExp(`CREATE TABLE ${name} \\([\\s\\S]*?\\);\\n`))[0])
   }

@@ -114,6 +114,8 @@ def main():
     ap.add_argument("--device", default=DEFAULT_DEVICE, help="avdmanager hardware profile")
     ap.add_argument("--keep", action="store_true", help="keep the run directory afterwards")
     ap.add_argument("--no-sweep", action="store_true", help="leave run directories from earlier runs alone")
+    ap.add_argument("--emulator-arg", action="append", default=[], metavar="ARG",
+                    help="one more argument for the emulator itself (--emulator-arg=-camera-back --emulator-arg=virtualscene)")
     ap.add_argument("command", nargs=argparse.REMAINDER)
     args = ap.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -172,7 +174,7 @@ def main():
                         "--device", args.device], input="no\n", text=True, env=env, check=True, capture_output=True)
         emulator = subprocess.Popen(
             [str(EMULATOR), "-avd", avd, "-port", str(port), "-no-window", "-no-audio", "-no-snapshot",
-             "-no-boot-anim", "-gpu", "swiftshader_indirect"],
+             "-no-boot-anim", "-gpu", "swiftshader_indirect", *args.emulator_arg],
             env=env, stdout=open(run_dir / "emulator.log", "w"), stderr=subprocess.STDOUT)
         deadline = time.monotonic() + BOOT_TIMEOUT
         while True:

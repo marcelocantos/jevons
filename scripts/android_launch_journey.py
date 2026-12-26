@@ -56,7 +56,9 @@ def on_card(text):
         node = send.find_text(found, text)
         if node is not None:
             return node
-        last = send.find_text(found, "Open ") or send.find_text(found, "Close topic")
+        last = send.find_text(found, "Open ")
+        if last is None:
+            last = send.find_text(found, "Close topic")
         assert last is not None, f"no card to scroll for {text}; on screen: {base.visible_text(found)}"
         x, y = base.center(last)
         base.shell("input", "swipe", str(x), str(y), str(x), str(max(y - 500, 100)), "400")

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -148,14 +149,17 @@ func TestNearHomeSendsTheNoteOnce(t *testing.T) {
 		}
 	}
 	// The same rows again, as every replica change brings them, and a second
-	// end of any kind, send nothing more.
+	// end of any kind, send nothing more. The bubble waits until a send
+	// that did start has reached the sender, so a late one cannot hide.
 	row := nearHomeRow{ID: nearID(1), At: now.UnixMilli(), Ends: now.Add(nearHomeLongest).UnixMilli()}
-	s.location.noteNearHome("fold", []nearHomeRow{row}, []nearHomeRow{{ID: nearID(1), At: near.UnixMilli(), Reason: nearHomeNear}}, near.Add(2*time.Second), nil)
-	s.location.noteNearHome("fold", nil, []nearHomeRow{{ID: nearID(1), At: near.Add(time.Second).UnixMilli(), Reason: nearHomeNear}}, near.Add(3*time.Second), nil)
-	time.Sleep(50 * time.Millisecond)
-	if len(f.sent()) != 1 {
-		t.Fatal("a repeated row sent again")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		s.location.noteNearHome("fold", []nearHomeRow{row}, []nearHomeRow{{ID: nearID(1), At: near.UnixMilli(), Reason: nearHomeNear}}, near.Add(2*time.Second), nil)
+		s.location.noteNearHome("fold", nil, []nearHomeRow{{ID: nearID(1), At: near.Add(time.Second).UnixMilli(), Reason: nearHomeNear}}, near.Add(3*time.Second), nil)
+		synctest.Wait()
+		if len(f.sent()) != 1 {
+			t.Fatal("a repeated row sent again")
+		}
+	})
 }
 
 // Only a watch from the configured phone, ended as near home by that
@@ -165,7 +169,8 @@ func TestNearHomeOnlyThePhoneAndOnlyInTime(t *testing.T) {
 	now := time.Now()
 	sendsAfter := func(what string, want int) {
 		t.Helper()
-		time.Sleep(20 * time.Millisecond)
+		// endNearHome has already waited out a send it started, and a refusal
+		// starts none. The count is final when this is called.
 		if got := len(f.sent()); got != want {
 			t.Fatalf("%s: %d sends, want %d", what, got, want)
 		}

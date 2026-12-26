@@ -66,14 +66,25 @@ func TestADrivesRecordIsReadOnceItIsOver(t *testing.T) {
 	if d := ask(HeardCommand{Keep: true}); d.Forget != 0 || len(told()) != 0 {
 		t.Fatalf("a look that is not the reading: %+v, told %v", d, told())
 	}
+	before := time.Now()
 	d := ask(HeardCommand{})
+	after := time.Now()
 	if len(d.Routes) != 1 || d.Routes[0] != (HeardRoute{At: 1200, What: "car mic", Detail: "refused"}) {
 		t.Fatalf("%+v", d.Routes)
 	}
-	if wait := time.Until(time.UnixMilli(d.Forget)); wait < heardForget-time.Minute || wait > heardForget {
-		t.Fatalf("%+v: deleted in %s", d, wait)
+	if first, last := before.Add(heardForget).UnixMilli(), after.Add(heardForget).UnixMilli(); d.Forget < first || d.Forget > last {
+		t.Fatalf("%+v: deletion time outside [%d, %d]", d, first, last)
 	}
 	if again := ask(HeardCommand{}); again.Forget != d.Forget || len(told()) != 1 {
 		t.Fatalf("a second reading put the deletion off: %+v, told %v", again, told())
+	}
+	// A record with no words has nothing to delete, so reading it starts no
+	// clock: the clock is by drive name, and would take the words of the
+	// drive that name later holds.
+	write("INSERT INTO wake_drive (name, began_at, seen_at, ended_at, why) VALUES ('d2', 10000, 11000, 12000, 'no words heard (car mode ended)')")
+	write(`INSERT INTO wake_stretch (drive, at, ms, answer_ms, ended, busy, readings, written, partials, match, matched, said, trouble, near, checked, mic, level, peak, room, room_after)
+		VALUES ('d2', 10500, 1300, 200, 'quiet', 0, '', '', '', 'none', '', '', '', '', '', 'lab', 900, 2000, 300, 310)`)
+	if quiet := ask(HeardCommand{}); quiet.Drive != "d2" || len(quiet.Stretches) != 1 || quiet.Forget != 0 || len(told()) != 1 {
+		t.Fatalf("a record with no words: %+v, told %v", quiet, told())
 	}
 }

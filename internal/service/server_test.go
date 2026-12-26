@@ -129,7 +129,7 @@ func TestServiceGrantRecoveryAndReplay(t *testing.T) {
 	c.call("POST", "pad/pair", pair, 410) // spent: no code is active
 	c.token = answer.Token
 	c.call("GET", "status", nil, 200)
-	c.call("POST", "pipe/chat", nil, 403)
+	c.pipe("chat", nil, 403)
 	if err := reg.Set(answer.Device.ID, "on"); err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +184,7 @@ func TestServiceGrantRecoveryAndReplay(t *testing.T) {
 		t.Fatal("second pairing")
 	}
 	second.token = other.Token
-	second.call("POST", "pipe/chat", nil, 403)
+	second.pipe("chat", nil, 403)
 	if err := reg.Set(other.Device.ID, "on"); err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +197,7 @@ func TestServiceGrantRecoveryAndReplay(t *testing.T) {
 	if err := reg.Set(answer.Device.ID, "off"); err != nil {
 		t.Fatal(err)
 	}
-	c.call("POST", "pipe/device", nil, 403)
+	c.pipe("device", nil, 403)
 	if err := reg.Set(answer.Device.ID, "revoke"); err != nil {
 		t.Fatal(err)
 	}
@@ -320,12 +320,12 @@ func TestHostedStreamAndLimit(t *testing.T) {
 		t.Fatal("quota not reflected in status")
 	}
 	retry := &listen{backend: s}
-	var refused unavailable
-	if err := retry.begin(); !errors.As(err, &refused) || provider.opened.Load() != 1 {
+	var refused recognitionProblem
+	if err := retry.begin(); !errors.As(err, &refused) || refused.failure != "unavailable" || provider.opened.Load() != 1 {
 		t.Fatal("opened provider past the month's budget")
 	}
 	// The relay's dictation ends with the service's reason, as a direct grant's refusal says it.
-	if string(refused) != status["reason"] {
+	if refused.words != status["reason"] {
 		t.Fatalf("the relay's refusal is not the service's reason: %q", refused)
 	}
 }

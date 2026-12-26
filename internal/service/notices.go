@@ -32,15 +32,34 @@ type NoticeChange struct {
 	// Withheld are the card's lines for commands that were left out before
 	// the request was sent (screenNotice). The service adds its own.
 	Withheld []string `json:",omitempty"`
+	// Kind says what the owner's Dismiss does (notices.md, "Events and
+	// states"). An event is something that happened, with nothing more to
+	// do: dismissed, it is gone for good. A state is a condition that holds:
+	// dismissed, it is hidden until the condition changes or comes back. ""
+	// is a state, which can never hide a condition for good.
+	Kind string `json:",omitempty"`
+	// Revision is which event this is, or which state the condition is in: a
+	// level band, a failure's id, a session's. The same one raised again is
+	// the same card; another is a new one, and shows. "" goes by the title.
+	Revision string `json:",omitempty"`
+	// Level is how bad a state is where that is a scale, for the service's
+	// own notices: a rise is a changed state, a fall is not.
+	Level int `json:"-"`
 	// Anew says this is a new occurrence even under a key that stands, so the
 	// owner's snooze or dismissal of the last one does not hide it. Only the
 	// service's own notices say so.
 	Anew bool `json:"-"`
 }
 
+// The kinds of a notice (NoticeChange.Kind).
+const (
+	noticeEvent = "event"
+	noticeState = "state"
+)
+
 // given says a local request carries any notice field at all.
 func (n NoticeChange) given() bool {
-	return n.Op+n.Source+n.Key+n.Title+n.Body+n.Action+n.Severity != "" || n.Run != nil || n.TypeOnly || n.Withheld != nil
+	return n.Op+n.Source+n.Key+n.Title+n.Body+n.Action+n.Severity+n.Kind+n.Revision != "" || n.Run != nil || n.TypeOnly || n.Withheld != nil
 }
 
 // maxNoticeRun is the most commands one notice may offer.
@@ -185,7 +204,7 @@ func (n NoticeChange) validate() error {
 	if !validID("notice:" + n.Source + "/" + n.Key) {
 		return errors.New("a key has no spaces, brackets or other control characters")
 	}
-	if n.Op == "clear" && n.Title+n.Body+n.Severity+n.Action == "" && len(n.Run) == 0 && !n.TypeOnly && n.Withheld == nil {
+	if n.Op == "clear" && n.Title+n.Body+n.Severity+n.Action+n.Kind+n.Revision == "" && len(n.Run) == 0 && !n.TypeOnly && n.Withheld == nil {
 		return nil
 	}
 	if n.Op != "raise" {
@@ -204,6 +223,12 @@ func (n NoticeChange) validate() error {
 	default:
 		return errors.New("severity must be info, warning or critical")
 	}
+	if n.Kind != "" && n.Kind != noticeEvent && n.Kind != noticeState {
+		return errors.New("kind must be event or state")
+	}
+	if !utf8.ValidString(n.Revision) || len(n.Revision) > 256 || strings.IndexFunc(n.Revision, unicode.IsControl) >= 0 {
+		return errors.New("revision must be one line of at most 256 bytes")
+	}
 	if n.Action != "" {
 		u, err := url.Parse(n.Action)
 		if err != nil || !utf8.ValidString(n.Action) || !strings.HasPrefix(n.Action, "https://") || u.Hostname() == "" || u.User != nil || len(n.Action) > 2048 || strings.ContainsAny(n.Action, " \\") {
@@ -216,7 +241,7 @@ func (n NoticeChange) validate() error {
 // ownNoticeSources are the names the service raises its own notices under,
 // beside loadmon (validate). A local producer may not raise or clear under one:
 // it would stand in for the service's card, or take it away.
-var ownNoticeSources = []string{"car", "commentary", "jevons", "lab", "signal", "voice"}
+var ownNoticeSources = []string{"car", "commentary", "jevons", "lab", "review", "signal", "voice"}
 
 // noticeCommandRefused starts the refusal of a raise that asked for a command.
 // A producer raises again without --run only when it reads these words (or an
@@ -264,7 +289,7 @@ func (s *Server) standingNotice(source, key string) *NoticeChange {
 	if w := f.state.Snoozes[id]; !up || w.Dismissed && w.Hash == c.Hash {
 		return nil
 	}
-	return &NoticeChange{Op: "raise", Source: source, Key: key, Title: c.Badge, Body: c.Summary, Action: c.Action, Severity: c.Severity}
+	return &NoticeChange{Op: "raise", Source: source, Key: key, Title: c.Badge, Body: c.Summary, Action: c.Action, Severity: c.Severity, Kind: c.Kind, Revision: c.Revision}
 }
 
 func toolTopic(n NoticeChange, at int64) contextTopic {
@@ -273,7 +298,8 @@ func toolTopic(n NoticeChange, at int64) contextTopic {
 	if n.Severity == "info" {
 		purpose = "result"
 	}
-	return contextTopic{Title: n.Source + " · " + n.Title, Badge: n.Title, Summary: n.Body, Detail: noticeDetail(n.Run, n.TypeOnly, n.Withheld), Action: n.Action, Severity: n.Severity, Purpose: purpose, Raised: at, Anew: n.Anew}
+	return contextTopic{Title: n.Source + " · " + n.Title, Badge: n.Title, Summary: n.Body, Detail: noticeDetail(n.Run, n.TypeOnly, n.Withheld), Action: n.Action, Severity: n.Severity, Purpose: purpose, Raised: at,
+		Kind: n.Kind, Revision: n.Revision, Level: n.Level, Anew: n.Anew}
 }
 
 // Import once, even when there was no previous writer. Never resurrect

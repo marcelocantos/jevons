@@ -52,13 +52,9 @@
 --   nothing is sent that the owner did not intend: an explicit send, or a
 --     confirmed final in a turn they began and still control;
 --   nothing they wrote is lost;
---   a dictation is whole or it is not sent, and says nothing of it: the
---     host keeps the audio until its words are in and makes its link again
---     (MendedLink), so a drop makes it late. One that is broken off all the
---     same (the app was killed, no link for minutes) leaves its words in the
---     box, and the next listen parks them and starts clean: no warning, and
---     nothing to tap (the owner, 2026-12-25: "it shouldn't even be part of
---     the system");
+--   a recovering host keeps the audio and the turn owns its draft through
+--     changes of network. It sends only after a confirmed end. A genuine
+--     loss of the recording leaves its words to park when listening resumes;
 --   a typed send is never refused because of sends before it;
 --   a message is posted once and has one bubble;
 --   a send posts all the images staged with it or none of them, and an
@@ -113,9 +109,8 @@ local TICK = 0.25
 -- turn ends without them; the same for the hosted recogniser, whose last
 -- words come from the network.
 local STOP_GRACE = 1.5
--- Android drains the recorder for up to 1.5 s, then allows the link
--- 8 s, and 27 s for a recording to be heard again (HostedSpeech.stopLink).
--- It answers in every case: this is for a host that does not.
+-- Allow the capture tail and the hosted final. A recovering host also
+-- monitors its replay; the pad pauses this deadline while it is mending.
 local HOSTED_STOP_GRACE = 1.5 + 8 + 27 + 2 * TICK
 -- A continuation is a new connection. Its first partial may arrive
 -- later than the whole pause (3.84 s on the Fold, 22 December).
@@ -133,6 +128,20 @@ local MAX_RETRIES = 40
 local FAILED_START = 5
 -- How long a microphone opened by a tap or a key waits for a first word.
 local QUIET_ROOM = 30
+-- Cabin noise can keep a local detector open. Cap continuous hands-free
+-- capture during an outage at the old recovery limit even in a noisy car.
+local OUTAGE_CAPTURE = 120
+-- What the owner is told when a dictation ends unconfirmed or cut off and so
+-- is not sent: a failure is never silent.
+local UNFINISHED = "Transcription did not finish, so this was not sent."
+local NOTHING_CAME = "Nothing you said was transcribed, so nothing was sent."
+local SEALED = "Recording stopped, so this was not sent."
+local PARKED_HERE = " What was heard is saved as a parked draft."
+local IN_DRAFT = " Check the draft before sending."
+-- The owner's trial of the above (M.rehearse): how long it stays on unused,
+-- and what the notice of a dictation it ended adds.
+local REHEARSAL = 600
+local REHEARSED = " This was the test you turned on."
 -- The hardware key that talks, the volume step it makes otherwise, and how
 -- long it is held before the hold is talking.
 local TALK_KEY = "volume_down"
@@ -207,6 +216,8 @@ local MAX_REFUSED = 16
 --   front    the app is in front (false once a lifecycle event said not)
 --   visible  the chat is the sheet in front
 --   ready    it can send
+--   rehearsal  the next dictation is to give up, as a test the owner turned
+--            on, until this time (M.rehearse); nothing keeps it over a restart
 --   can_talk the talk key would open the microphone now
 --   captured the host was last asked for the talk key
 local Z: any = { outbox = {}, legacy = {}, under = {}, seq = 0, turns = 0, epoch = 0, presses = 0, visible = false, ready = false, can_talk = false, captured = false }
@@ -234,9 +245,17 @@ local env: any = {
 	confirms = function(): boolean
 		return false
 	end,
+	speech_resume = function(): boolean
+		return false
+	end,
 	-- Whether the open microphone has just heard what may be the owner
 	-- beginning to speak, before any word of it is back (voice.luau).
 	voice_heard = function(): boolean
+		return false
+	end,
+	-- Whether a call holds the microphone closed (voice.call_closed): nothing
+	-- may listen until the owner unmutes it.
+	call_closed = function(): boolean
 		return false
 	end,
 	can_listen = function(): boolean
@@ -305,7 +324,7 @@ local env: any = {
 	end,
 	-- Why a send of the draft may not start now (an image still uploading):
 	-- words to show, or nil.
-	refuse = function(_c: any): string?
+	refuse = function(_c: any, _shared: { string }): string?
 		return nil
 	end,
 	-- Whether the daemon takes edits of sent messages.
@@ -861,10 +880,10 @@ end
 -- them (present). A host without the device database keeps them for the
 -- run only.
 local HANDS_FREE_FACT = "jevonsHandsFree"
-local function remember(st: any)
+local function remember(st: any?)
 	local ok, facts = pcall(require, "facts")
 	if ok and facts.ready() then
-		pcall(facts.set_setting, HANDS_FREE_FACT, if not st.sticky then "off" elseif st.held then "held" else "on")
+		pcall(facts.set_setting, HANDS_FREE_FACT, if not st or not st.sticky then "off" elseif Z.owner_call then "call" elseif st.held then "held" else "on")
 	end
 end
 local function recalled(): any
@@ -875,7 +894,17 @@ local function recalled(): any
 	-- the chat's own tests run, has nothing to say.)
 	local read, v = pcall(facts.setting, HANDS_FREE_FACT, HANDS_FREE_FACT)
 	if not read then return nil end
-	return if v == "off" or v == "on" or v == "held" then v else nil
+	return if v == "off" or v == "on" or v == "held" or v == "call" then v else nil
+end
+
+-- What the owner has hands-free set to, as a number a row can keep: 0 off,
+-- 1 on, 2 on with the draft held. Asked as a call takes the microphone.
+function M.hands_free_chosen(c: any): number
+	local st = if c then c.voice else nil
+	if st and st.sticky then return if st.held then 2 else 1 end
+	if Z.hands_free == false then return 0 end
+	local fact = recalled()
+	return if fact == "held" then 2 elseif fact == "on" then 1 else 0
 end
 
 -- The selection belongs to the pad. Only the toggle and the owner's
@@ -955,12 +984,13 @@ function M.waiting(c: any): string?
 	if not c then return nil end
 	local st = c.voice
 	if not st or not st.sticky then return nil end
+	if env.call_closed() then return "the call is muted" end
 	if st.held then return HELD end
 	if not Z.visible then return "the chat is not in front" end
 	if S.mac_dictating() then return MAC_DICTATION end
 	if S.mic_elsewhere or S.audio_interrupted then return "another app is using the microphone" end
 	if not front() and not S.background_audio then return "the app is in the background" end
-	if S.background_audio and S.mac_away() then return "the Mac is unreachable" end
+	if S.background_audio and S.mac_away() and not (env.buffers_audio and env.buffers_audio()) then return "the Mac is unreachable" end
 	if not env.can_listen() or env.recogniser_unknown() then
 		return "waiting for recognition"
 	end
@@ -1078,6 +1108,24 @@ end
 
 local finish: (c: any, out: { any }, certain: boolean) -> ()
 
+-- What to say of a dictation that is not sent because it did not come whole.
+-- After an end nobody confirmed, words that are all this dictation's are put
+-- by as a parked draft, so they are never mistaken for a finished message;
+-- words typed into, or an edit of a message, stay where they are.
+local function tell_lost(c: any, out: { any }, t: any, heard: string, ours: boolean): string
+	local what = t.limit or (if t.full then SEALED elseif heard == "" then NOTHING_CAME else UNFINISHED)
+	local words = trim(c.draft or "")
+	if t.limit or heard == "" or not ours or words == "" then
+		return what
+	end
+	if t.unconfirmed and not t.full and t.fresh ~= false and not c.editing and #attachments_of(c) == 0
+		and type(c.thread_id) == "string" and c.thread_id ~= "" and park.put(c.thread_id, words, "", "") then
+		put_words_away(c, out, "words of a dictation that ended unconfirmed were parked")
+		return what .. PARKED_HERE
+	end
+	return what .. IN_DRAFT
+end
+
 -- Voice is off (env.device_ok): the owner chose hosted recognition, it
 -- cannot be used, and they would rather have no voice than the device's
 -- recogniser. The turn ends unsent; whatever it heard stays in the draft
@@ -1089,6 +1137,8 @@ local function voice_off(c: any, out: { any }, why: string)
 	c.draft = turn_words(t)
 	t.expect = c.draft
 	t.reason = why
+	-- (Voice off says its own reason, and leaves the words in the box.)
+	t.voice_off = true
 	failed(st, out)
 	finish(c, out, false)
 	fx(out, { type = "stop_listening" })
@@ -1108,6 +1158,11 @@ end
 
 local function listen_now(c: any, out: { any })
 	local t = c.turn
+	-- The one place a listen begins: whatever led here, a muted call ends it.
+	if env.call_closed() then
+		close_turn(c, out, "the call is muted")
+		return
+	end
 	t.hosting = env.hosted()
 	t.mending = nil
 	shut(t)
@@ -1198,7 +1253,10 @@ local function start_turn(c: any, out: { any }, how: string)
 		hears = 0,
 		tapped = env.now(),
 	}
-	st.note, st.fallback = nil, nil
+	-- (Hands-free listens again by itself at once: what it has to say of the
+	-- dictation it lost stays until the owner takes a turn or sends.)
+	if how ~= "free" or st.note ~= st.lost then st.note, st.lost = nil, nil end
+	st.fallback = nil
 	fx(out, { type = "phase", phase = "listening" })
 	log(out, "listening", { pause = env.pause(), sticky = st.sticky == true, how = how })
 	fx(out, { type = "cue", sent = false })
@@ -1280,18 +1338,10 @@ end
 local function suspend(c: any, out: { any }, why: string)
 	local t = c.turn
 	if t.phase == "suspended" then return end
-	if t.phase == "stopping" then
-		-- The stop was already asked for: its final cannot come now.
-		-- What there is ends the turn as the stop would have.
-		t.reason = t.reason or why
-		finish(c, out, true)
-		fx(out, { type = "stop_listening" })
-		return
-	end
 	settle_heard(c, out, t)
 	c.draft = turn_words(t)
 	t.expect = c.draft
-	t.phase, t.held, t.resuming = "suspended", false, nil
+	t.phase, t.held, t.resuming, t.mending = "suspended", false, nil, nil
 	fx(out, { type = "untimer", name = "tick" })
 	fx(out, { type = "untimer", name = "hear" })
 	fx(out, { type = "phase", phase = "idle" })
@@ -1325,13 +1375,13 @@ end
 -- A shared stage belongs to the current draft. Keep the other pad's
 -- pictures in the shared row until Send takes them. Copying them into
 -- every local draft on each render would resurrect removed pictures.
-function M.shared_handles(c: any): { string }
+function M.shared_handles(c: any): ({ string }?, { [string]: boolean }?)
 	if host.chat_query == nil or type(c.thread_id) ~= "string" or c.thread_id == "" then
 		return {}
 	end
 	local ok, rows = pcall(host.chat_query, "SELECT * FROM picture WHERE thread_id = ? AND message_id = ''", { c.thread_id })
 	if not ok or type(rows) ~= "table" then
-		return {}
+		return nil
 	end
 	local out: { string } = {}
 	local present: { [string]: boolean } = {}
@@ -1355,7 +1405,7 @@ function M.shared_handles(c: any): { string }
 			end
 		end
 	end
-	return out
+	return out, present
 end
 
 -- What is kept of the box.
@@ -1393,10 +1443,26 @@ end
 
 local BLANK = { text = "", voice = false, heard = "" }
 
+local function put_pictures_back(c: any, pictures: any, at: number?)
+	for _, ref in pictures or {} do
+		c.put_back = c.put_back or {}
+		c.put_back[crop.hash(ref)] = at or true
+	end
+end
+
+function M.putting_back(c: any, handle: string, removed_at: number): boolean
+	local at = c.put_back and c.put_back[handle]
+	return at == true or (type(at) == "number" and removed_at < at)
+end
+
 -- Empties the box: its words are in a message, or put away in their row.
 local function empty_box(c: any)
 	c.draft, c.caret, c.attachments, c.editing = "", nil, nil, nil
 	c.began = nil
+	-- (A picture whose taking was not written goes with the box: its row
+	-- still says it is on its way, and it is taken again from there.)
+	c.joins = nil
+	c.put_back = nil
 	local st = vstate(c)
 	st.note, st.handed, st.dictation = nil, nil, nil
 	st.tidied = nil
@@ -1412,6 +1478,10 @@ local function fill_box(c: any, out: { any }, r: any)
 	c.draft = r.text
 	c.attachments = if r.attachments then table.clone(r.attachments) else nil
 	c.editing = if r.editing then table.clone(r.editing) else nil
+	-- A kept picture supersedes an older removal. A newer removal may
+	-- still have to take the picture out of the kept revision.
+	put_pictures_back(c, c.attachments, r.updated_at)
+	if c.editing then put_pictures_back(c, c.editing.attachments, r.updated_at) end
 	if trim(r.text) ~= "" then
 		st.handed = if r.heard ~= "" then r.heard else nil
 		-- (The row keeps the last turn's words; earlier turns went with the app.)
@@ -1452,16 +1522,32 @@ local function keep(c: any): boolean
 		c.began = b
 		record.began_over, record.began_run = if b then b.over else nil, if b then b.run else ""
 	end
-	if c.kept and same_words(c.kept, record) and c.kept.voice == record.voice and c.kept.heard == record.heard
+	local joins = if type(c.joins) == "table" and #c.joins > 0 then c.joins else nil
+	local put_back = c.put_back
+	if put_back then
+		local spent = compose.removals_put_back(c.draft_of, put_back)
+		if not spent then return false end
+		if #spent > 0 then
+			joins = if joins then table.clone(joins) else {}
+			for _, id in spent do table.insert(joins, id) end
+		end
+	end
+	if not joins and c.kept and same_words(c.kept, record) and c.kept.voice == record.voice and c.kept.heard == record.heard
 		and c.kept.began_over == record.began_over then
+		c.put_back = nil
 		return true
 	end
+	record.joins = joins
 	-- Until the write is known to have been made, what the row holds is not.
 	c.kept = nil
 	for _ = 1, 2 do
 		local rev = (c.draft_rev or 0) + 1
 		if compose.keep(c.draft_of, rev, record) then
 			c.draft_rev, c.kept = rev, record
+			if c.dropped and put_back then
+				for hash in put_back do c.dropped[hash] = nil end
+			end
+			c.joins, c.put_back, record.joins = nil, nil, nil
 			return true
 		end
 		-- A write that was made and then cut off moved the row on.
@@ -1864,6 +1950,7 @@ local function end_edit(c: any)
 	-- is at their end until the host says otherwise.)
 	c.caret = nil
 	local staged: { any } = if type(ed.attachments) == "table" then ed.attachments else {}
+	put_pictures_back(c, staged)
 	if type(c.attachments) == "table" then
 		for _, handle in c.attachments do
 			if not crop.find(staged, handle) then
@@ -2056,14 +2143,18 @@ local function send(c: any, out: { any }, by_voice: boolean): boolean
 		-- The composer holds an earlier message: sending it saves the edit.
 		return save_edit(c, out)
 	end
-	for _, h in M.shared_handles(c) do
-		if not crop.find(attachments_of(c), h) and #attachments_of(c) < 8 then
-			c.attachments = c.attachments or {}
-			table.insert(c.attachments, h)
-		end
+	local shared = M.shared_handles(c)
+	if not shared then
+		local why = "Not sent: this device could not read the images on this message. Send again in a moment."
+		return refuse_send(c, out, why, "refused: " .. why)
 	end
 	local words = trim(c.draft or "")
-	local handles: { any } = if type(c.attachments) == "table" then c.attachments else {}
+	local handles = table.clone(attachments_of(c))
+	for _, h in shared do
+		if not crop.find(handles, h) then
+			table.insert(handles, h)
+		end
+	end
 	if words == "" and #handles == 0 then
 		return false
 	end
@@ -2082,13 +2173,14 @@ local function send(c: any, out: { any }, by_voice: boolean): boolean
 		empty_box(c)
 		return false
 	end
-	local why = env.refuse(c)
+	local why = env.refuse(c, shared)
 	if why then
 		-- Refused before it began: the draft and what is staged stay as
 		-- they were.
 		return refuse_send(c, out, why, "refused: " .. why)
 	end
 	c.error, c.notice = nil, nil
+	c.attachments = if #handles > 0 then handles else nil
 	return send_box(c, out, words, by_voice)
 end
 
@@ -2170,14 +2262,27 @@ function finish(c: any, out: { any }, certain: boolean)
 		hand(st, t, heard)
 		st.dictation = dictation_of(t)
 	end
-	if same and owned and not sent and not nothing and not t.cancel then
-		-- Unsent, and not by the owner's choice: the sheet says why, where
-		-- it is the owner's to settle. A dictation that broke off is not.
-		if lost then leave_broken(c, t) end
-		st.note = if echoed then ECHOED
-			elseif lost then nil
-			elseif editing and heard ~= "" then EDITING
-			else st.note
+	if same and not sent and not nothing and not t.cancel then
+		-- Unsent, and not by the owner's choice: the sheet says why. One that
+		-- did not come whole says so (on the screen, and in the car aloud).
+		local told = nil
+		if lost and not t.voice_off then
+			told = tell_lost(c, out, t, heard, owned) .. (if t.rehearsed then REHEARSED else "")
+			st.lost = told
+			fx(out, { type = "unconfirmed", text = told })
+		end
+		if owned then
+			if lost then leave_broken(c, t) end
+			-- (What became of the words comes first: a reply it may have heard
+			-- is parked like any words, so there is nothing here to send.)
+			st.note = if told then told
+				elseif echoed then ECHOED
+				elseif lost then nil
+				elseif editing and heard ~= "" then EDITING
+				else st.note
+		elseif told then
+			st.note = told
+		end
 	end
 	log(out, "listening ended: " .. reason .. (if sent then ", sent" else ", not sent"),
 		{ chars = if sent then chars else #(c.draft or ""), reason = reason, sent = sent, how = t.how, engine = t.engine })
@@ -2228,8 +2333,15 @@ local function stop_turn(c: any, out: { any }, cancel: boolean, reason: string, 
 	if t.phase ~= "stopping" then
 		t.phase = "stopping"
 		t.waited = 0
-		fx(out, { type = "stop_listening", hold = by_pause == true and t.hosting == true })
+		fx(out, { type = "stop_listening", hold = by_pause == true and t.hosting == true and t.mending == nil })
 	end
+end
+
+local function seal_turn(c: any, out: { any }, t: any, reason: string)
+	-- A forced stop may still bring back more words for the draft.
+	t.full, t.broken = true, true
+	fx(out, { type = "sealed" })
+	stop_turn(c, out, false, reason)
 end
 
 -- Whether a final is one the recogniser confirmed: a host that says which
@@ -2240,6 +2352,35 @@ local function confirmed(ev: any): boolean
 		return true
 	end
 	return ev.confirmed == true
+end
+
+-- Whether the owner's test is on: the next dictation gives up.
+function M.rehearsing(): boolean
+	return Z.rehearsal ~= nil and env.now() < Z.rehearsal
+end
+
+-- Turns that test on or off. It is spent by one dictation.
+function M.rehearse(on: boolean)
+	M.dispatch({ type = "rehearse", on = on })
+end
+
+-- With the test on, the final that ends a dictation is taken as the host
+-- giving up on one: everything after this point is what a real one does. Not
+-- spent on a dictation that would not have been sent anyway (cancelled,
+-- noise, a command, words in the box or an edit it was said into).
+local function rehearsed(c: any, t: any, ev: any): any
+	if not M.rehearsing() or ev.final ~= true or ev.error or t.phase ~= "stopping" or t.cancel or t.broken
+		or t.fresh ~= true or c.editing or t.thread ~= c.thread_id or c.draft ~= t.expect then
+		return ev
+	end
+	local text = trim(tostring(ev.text or ""))
+	if trim(t.heard or "") == "" then t.heard = text end
+	local heard = heard_words(t)
+	if heard == "" or env.noise(heard) or env.command(heard) then return ev end
+	Z.rehearsal, t.rehearsed = nil, true
+	c.draft = turn_words(t)
+	t.expect = c.draft
+	return { error = "hosted: the last words did not arrive (a test)", failure = "unconfirmed" }
 end
 
 local function on_speech(c: any, out: { any }, ev: any)
@@ -2270,6 +2411,24 @@ local function on_speech(c: any, out: { any }, ev: any)
 		t.started, t.open = true, true
 		return
 	end
+	if ev.capacity == true or ev.input_ended == true then
+		seal_turn(c, out, t, if ev.capacity then "recording full" else "microphone disconnected")
+		return
+	end
+	if type(ev.local_quiet) == "number" then
+		-- While the link is being made again no words come, so the
+		-- microphone's own silence stands in for the pause.
+		if t.mending and not stopping and not t.held and (st.sticky or env.pause() > 0) then
+			-- (Hands-free streams only once a voice was heard, so its quiet
+			-- is a pause even before the first word. A tap before its first
+			-- word waits as long as any.)
+			local configured = if st.sticky or t.first or t.continuation then env.pause() else 0
+			if ev.local_quiet >= (if configured > 0 then configured else QUIET_ROOM) then
+				stop_turn(c, out, false, "pause while reconnecting", true)
+			end
+		end
+		return
+	end
 	if ev.mending ~= nil then
 		-- The relay to the Mac went under this listen (the service restarting)
 		-- and the host keeps the audio while it dials again (MendedLink), or
@@ -2280,7 +2439,9 @@ local function on_speech(c: any, out: { any }, ev: any)
 			-- (Since when, for the line that says words are waited for.)
 			t.mending = if on then env.now() else nil
 			if not on then
-				t.waited = 0
+				-- (A stop's wait is not started again: a link that keeps
+				-- coming back and going must not hold the turn for ever.)
+				if not stopping then t.waited = 0 end
 				if t.left ~= nil then t.left = env.pause() end
 			end
 			log(out, if on then "the relay went: the host keeps the audio and dials again" else "the relay is back: listening goes on")
@@ -2288,10 +2449,20 @@ local function on_speech(c: any, out: { any }, ev: any)
 		return
 	end
 	collect(t, ev)
+	ev = rehearsed(c, t, ev)
 	if ev.error then
 		local err = tostring(ev.error)
 		local mic_busy = t.hosting and M.mic_failure(err)
 		-- (A busy microphone is another app's doing, not a failure to sound.)
+		if ev.failure == "unconfirmed" or ev.failure == "limit" then
+			if ev.failure == "limit" then
+				fx(out, { type = "sealed" })
+				t.limit = (string.gsub(err, "^hosted: ", ""))
+			end
+			t.broken, t.unconfirmed = true, true
+			finish(c, out, false)
+			return
+		end
 		if S.background_audio and (t.hosting or hopeless(err)) and not mic_busy then
 			fx(out, { type = "cue", off = true, failure = true })
 		end
@@ -2342,9 +2513,10 @@ local function on_speech(c: any, out: { any }, ev: any)
 		elseif t.hosting and err ~= "denied" then
 			-- The hosted recogniser cannot be used just now: the device's own
 			-- takes over, and the owner is told why (voice.luau).
-			fx(out, { type = "hosted_down", error = err })
+			fx(out, { type = "hosted_down", error = err, failure = ev.failure })
 			if stopping then
 				-- The listen was ending: its last words are lost with it.
+				t.unconfirmed = true
 				finish(c, out, false)
 			elseif not env.device_ok() then
 				voice_off(c, out, "voice is off: hosted recognition failed (" .. err .. ")")
@@ -2362,6 +2534,7 @@ local function on_speech(c: any, out: { any }, ev: any)
 			hear(c, out)
 		elseif stopping then
 			-- A failure instead of the final: the last words are not known.
+			t.unconfirmed = true
 			finish(c, out, false)
 		elseif not hopeless(err) and (t.retries < MAX_RETRIES or env.now() - (t.heard_at or 0) >= FAILED_START) then
 			if env.now() - (t.heard_at or 0) >= FAILED_START then
@@ -2443,6 +2616,7 @@ local function on_speech(c: any, out: { any }, ev: any)
 			-- heard all it was sent. An Android host asks again until it has
 			-- that, so this is a host that cannot.)
 			t.broken = true
+			if stopping then t.unconfirmed = true end
 		end
 	else
 		t.heard = text
@@ -2450,7 +2624,7 @@ local function on_speech(c: any, out: { any }, ev: any)
 	c.draft = turn_words(t)
 	t.expect = c.draft
 	if ev.final then
-		if spoke_again then
+		if spoke_again and not t.full then
 			-- The quiet ran out and the stop was asked for, and the final
 			-- brings words that were not there then: the owner was speaking
 			-- again. The turn is not over. Listening goes on, after these
@@ -2482,13 +2656,17 @@ local function on_tick(c: any, out: { any }, ev: any)
 		take_over(c, out, "the owner is editing the draft")
 		return
 	elseif t.mending then
-		-- The relay is being mended (on_speech): nothing is counted.
+		-- The audio detector applies the pause while the link is mended.
+		if st.sticky and t.phase ~= "stopping" and env.now() - t.mending >= OUTAGE_CAPTURE then
+			seal_turn(c, out, t, "recording stopped during a long outage")
+		end
 		fx(out, { type = "timer", name = "tick", delay = TICK, event = ev })
 		return
 	elseif t.phase == "stopping" then
 		t.waited += TICK
 		if t.waited >= (if t.hosting then HOSTED_STOP_GRACE else STOP_GRACE) then
 			t.reason = (t.reason or "") .. " (the host did not answer the stop)"
+			t.unconfirmed = true
 			finish(c, out, false)
 			return
 		end
@@ -2576,6 +2754,13 @@ local function on_hold(c: any?, out: { any }, ev: any)
 	end
 	press.timer = false
 	if not c or not Z.can_talk or c.turn or not env.can_listen() then
+		return
+	end
+	if env.call_closed() then
+		-- Said where the owner looks; the release is not a volume step.
+		press.stepped = true
+		vstate(c).note = "The call is muted. Unmute it to talk."
+		log(out, "the " .. TALK_KEY .. " key held during a muted call")
 		return
 	end
 	press.talking = true
@@ -2673,6 +2858,7 @@ local function on_restored(c: any?, out: { any })
 	end
 	local resume = t ~= nil and t.phase == "listening" and t.how ~= "key" and c.draft == t.expect
 		and t.thread == c.thread_id and env.can_listen() and may_dictate(t.how) and not S.mic_held()
+		and not env.call_closed()
 	if resume then
 		Z.turns += 1
 		t.id = Z.turns
@@ -2713,6 +2899,37 @@ local function reduce(c: any?, ev: any, out: { any }): any
 		on_hold(c, out, ev)
 	elseif kind == "restored" then
 		on_restored(c, out)
+	elseif kind == "call_start" then
+		Z.owner_call = true
+		if c then remember(vstate(c)) end
+	elseif kind == "call_end" or kind == "call_mute" or kind == "call_recover" and recalled() == "call" then
+		Z.owner_call = nil
+		Z.hands_free = false
+		Z.epoch += 1
+		if c then
+			local st = vstate(c)
+			close_turn(c, out, "Jevons call ended")
+			hands_free(st, out, false, nil, nil, true)
+		else
+			remember(nil)
+			fx(out, { type = "session", on = false })
+		end
+		fx(out, { type = "stop_listening", now = true })
+		if kind ~= "call_mute" then fx(out, { type = "hush" }) end
+	elseif kind == "hands_free_restore" then
+		-- The owner's tap after a call: hands-free as they had it before.
+		Z.hands_free = true
+		if c then
+			local st = vstate(c)
+			if not st.sticky then hands_free(st, out, true) end
+			st.held = if ev.held then "draft" else nil
+			remember(st)
+			-- The microphone goes back to them now, not at the next thing
+			-- that happens to ask for it.
+			if not st.held and not c.turn then return reduce(c, { type = "open", epoch = Z.epoch }, out) end
+		else
+			remember({ sticky = true, held = if ev.held then "draft" else nil })
+		end
 	elseif kind == "closed" then
 		-- The sheet closed (S.chat is gone already): nothing listens, and
 		-- the key is the system's.
@@ -2729,6 +2946,9 @@ local function reduce(c: any?, ev: any, out: { any }): any
 		-- an earlier bundle's saved state (M.resume): the edits among them ask
 		-- for their answers again.
 		reattach_edits(out)
+	elseif kind == "rehearse" then
+		Z.rehearsal = if ev.on == true then env.now() + REHEARSAL else nil
+		log(out, if ev.on == true then "test on: the next dictation gives up" else "test off: dictations end as usual")
 	elseif kind == "present" then
 		-- Which sheet is in front, said on every build of the screen.
 		Z.visible = ev.visible == true and c ~= nil
@@ -2739,7 +2959,7 @@ local function reduce(c: any?, ev: any, out: { any }): any
 		if c and Z.hands_free == nil then
 			local fact = recalled()
 			if fact then
-				Z.hands_free = fact ~= "off"
+				Z.hands_free = fact == "on" or fact == "held"
 				held = if fact == "held" then "draft" else nil
 			end
 		end
@@ -2863,14 +3083,24 @@ local function reduce(c: any?, ev: any, out: { any }): any
 		-- written is set aside with its images: one that lands now joins
 		-- them there, and comes back with them when the edit ends.)
 		local holder = if c.editing then c.editing else c
+		if kind == "stage" and type(ev.joins) == "string" then
+			-- The picture comes from a row on its way (compose.luau,
+			-- attaching): the write that keeps it says that row is spent.
+			c.joins = if type(c.joins) == "table" then c.joins else {}
+			table.insert(c.joins, ev.joins)
+		end
 		local list: { any } = table.clone(attachments_of(holder))
 		local at = if type(ev.handle) == "string" then crop.find(list, ev.handle) else nil
-		if kind == "stage" and not at and type(ev.handle) == "string" then
-			table.insert(list, ev.handle)
-			if type(c.dropped) == "table" then
-				c.dropped[crop.hash(ev.handle)] = nil
-			end
+		if kind == "stage" and type(ev.handle) == "string" then
+			put_pictures_back(c, { ev.handle })
+		end
+		if kind == "stage" and at and type(ev.ref) == "string" then
+			list[at] = ev.ref
+		elseif kind == "stage" and not at and type(ev.handle) == "string" then
+			-- (ref: the picture with its crop, crop.luau.)
+			table.insert(list, ev.ref or ev.handle)
 		elseif kind == "unstage" and type(ev.handle) == "string" then
+			if c.put_back then c.put_back[crop.hash(ev.handle)] = nil end
 			if at then
 				table.remove(list, at)
 			end
@@ -2965,7 +3195,7 @@ local function reduce(c: any?, ev: any, out: { any }): any
 		if c.turn then
 			-- A tap sends this turn. Only a hold changes hands-free.
 			stop_turn(c, out, false, "tap on the microphone")
-		elseif Z.visible and front() then
+		elseif Z.visible and front() and not env.call_closed() then
 			-- said: the turn was asked for by voice (ears.luau), and these
 			-- words came in the same breath, written down on the device.
 			-- They are the turn's first words: on an empty box they go with
@@ -3030,7 +3260,7 @@ local function reduce(c: any?, ev: any, out: { any }): any
 			fx(out, { type = "cue", off = true, quiet = true })
 		end
 	elseif kind == "hands_free" then
-		if not Z.visible or not front() or (not st.sticky and not env.can_listen()) then return nil end
+		if not Z.visible or not front() or (not st.sticky and (not env.can_listen() or env.call_closed())) then return nil end
 		st.note = nil
 		if st.sticky and S.background_audio then
 			return reduce(c, { type = "end_session" }, out)
@@ -3086,7 +3316,7 @@ local function reduce(c: any?, ev: any, out: { any }): any
 		-- The audio is back after an interruption: the same turn hears
 		-- again, after its words, and the pause is counted afresh.
 		local t = c.turn
-		if not st.sticky or not t or t.phase ~= "suspended" or S.mic_held()
+		if not st.sticky or not t or t.phase ~= "suspended" or S.mic_held() or env.call_closed()
 			or not may_dictate(t.how) or not env.can_listen()
 			or (st.retry_why ~= nil and env.now() < (st.retry_at or 0)) then return nil end
 		if c.draft ~= t.expect or t.thread ~= c.thread_id then
@@ -3095,6 +3325,12 @@ local function reduce(c: any?, ev: any, out: { any }): any
 		end
 		if st.held then return nil end
 		t.phase, t.waited, t.paused = "listening", 0, nil
+		-- A new recording: one sealed before the interruption is not sealed
+		-- now (the turn stays broken, and does not send itself).
+		if t.full then
+			t.full = nil
+			fx(out, { type = "unsealed" })
+		end
 		t.left = if env.pause() > 0 then math.max(FIRST_WORD_WAIT, env.pause()) else nil
 		Z.turns += 1
 		t.id = Z.turns
@@ -3119,7 +3355,7 @@ local function reduce(c: any?, ev: any, out: { any }): any
 		-- tap: a tapped microphone that was closed for a reply it had heard
 		-- nothing before (voice.luau, tap_over) listens again as the tap did.
 		local tap = ev.tap == true and not st.sticky
-		if not (st.sticky or tap) or c.turn or not may_dictate(if tap then "tap" else "free") or (ev.epoch and ev.epoch ~= Z.epoch) then return nil end
+		if not (st.sticky or tap) or c.turn or env.call_closed() or not may_dictate(if tap then "tap" else "free") or (ev.epoch and ev.epoch ~= Z.epoch) then return nil end
 		if st.sticky and M.waiting(c) == nil then clear_broken(c, out) end
 		-- The owner's draft is held, on its edge. Anything else that keeps
 		-- the microphone shut is M.waiting's, worked out now and not kept
@@ -3139,7 +3375,14 @@ local function reduce(c: any?, ev: any, out: { any }): any
 			start_turn(c, out, if tap then "tap" else "free")
 		end
 	elseif kind == "cancel" then
-		stop_turn(c, out, true, tostring(ev.reason or "cancelled on the status line"))
+		local reason = tostring(ev.reason or "cancelled on the status line")
+		if c.turn and c.turn.hosting and env.speech_resume() then
+			c.turn.cancel = true
+			fx(out, { type = "stop_listening", now = true })
+			finish(c, out, false)
+		else
+			stop_turn(c, out, true, reason)
+		end
 	elseif kind == "close" then
 		-- Something else needs the microphone shut (a voice about to speak,
 		-- the recognition source changed): nothing is sent.

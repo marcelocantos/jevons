@@ -56,7 +56,11 @@ def find_button(found, wanted):
 
 
 def tap_text(wanted):
-    node = base.wait_for(wanted, lambda f: find_button(f, wanted) or find_text(f, wanted))
+    def seen(found):
+        button = find_button(found, wanted)
+        return button if button is not None else find_text(found, wanted)
+
+    node = base.wait_for(wanted, seen)
     sendj.tap(node)
 
 
@@ -126,7 +130,7 @@ def start_share_from_chat():
         if find_text(found, "Share your location") is not None:
             break
         time.sleep(0.4)
-    share = base.wait_for("Share", lambda f: base.with_description(f, "liveloc.share") or find_button(f, "Share"))
+    share = base.wait_for("Share", lambda f: next((n for n in (base.with_description(f, "liveloc.share"), find_button(f, "Share")) if n is not None), None))
     sendj.tap(share)
     # The sheet follows the mint, which a loaded emulator takes some seconds over.
     deadline = time.monotonic() + 20
@@ -271,7 +275,7 @@ def main():
         write_lab_fix(-33.8568, 151.2153)
         base.adb("reverse", f"tcp:{relay_port}", f"tcp:{relay_port}")
         base.shell("am", "start", "-n", base.ACTIVITY)
-        base.wait_for("chat after relaunch", lambda f: any((n.get("content-desc") or "") in base.CHAT_MARKERS or (n.get("text") or "") in base.CHAT_MARKERS for n in f), timeout=45)
+        base.wait_for("chat after relaunch", lambda f: any((n.get("content-desc") or "") in base.CHAT_MARKERS or (n.get("text") or "") in base.CHAT_MARKERS for n in f) or None, timeout=45)
         wait_relay(relay_origin, share_id, 404, timeout=45)
         print("relay after relaunch:", relay_status(relay_origin, share_id), flush=True)
         time.sleep(1)

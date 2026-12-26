@@ -93,7 +93,7 @@ async function world(quirk = {}, env = {}) {
     wifi_network: cb => { w.named++; tell(cb, w.credential) },
     wifi_credential: cb => { w.fetched++; tell(cb, w.credential) },
     wifi_join: (options, cb) => {
-      assert.deepEqual(options, { prefix: 'Solar-WiFi', passphrase: '12345678', timeout: 90 })
+      assert.deepEqual(options, { prefix: 'Solar-WiFi', timeout: 90 })
       w.joined = w.join.joined === true
       tell(cb, w.join)
     },
@@ -149,7 +149,7 @@ async function world(quirk = {}, env = {}) {
   w.load = () => {
     w.vm.load({ state: source('state'), decide: source('decide'), clock: source('clock'), json: source('json'), facts: source('facts'), inverterwifi: source('inverterwifi'), probe: `
 local S = require("state")
-S.capabilities = { local_wifi = true }
+S.capabilities = { local_wifi = true, wifi_module_key = true }
 S.pad_id = "fold"
 local iw = require("inverterwifi")
 return { action = iw.action, sheet = iw.sheet, state = iw.state, section = iw.settings_section,

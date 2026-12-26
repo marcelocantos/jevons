@@ -116,9 +116,11 @@ func TestBrowserSignInIgnoresAStrangersAnswer(t *testing.T) {
 func TestBrowserSignInTimesOut(t *testing.T) {
 	t3 := fakeConsent(t, true)
 	defer t3.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	// The context ends once the browser has been asked, not after a set time
+	// that a busy machine can spend before the asking.
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	_, err := PairInBrowser(ctx, &BrowserArgs{URL: t3.URL, Access: "auto", ClientName: "Jevons test", Show: func(string) error { return nil }})
+	_, err := PairInBrowser(ctx, &BrowserArgs{URL: t3.URL, Access: "auto", ClientName: "Jevons test", Show: func(string) error { cancel(); return nil }})
 	if err == nil || !strings.Contains(err.Error(), "no answer from the browser") {
 		t.Fatalf("unapproved sign-in: %v", err)
 	}

@@ -99,8 +99,11 @@ enum Screenshots {
                 done.resume(returning: data)
             }
         }
-        guard let data, let image = UIImage(data: data) else { return ["error": "the screenshot could not be read"] }
+        guard let data else { return ["error": "the screenshot could not be read"] }
         do {
+            guard let image = try Media.decoded(data, maxPixels: maxPixels) else {
+                return ["error": "the screenshot could not be read"]
+            }
             // Always encoded again: what reaches the thread is the pixels alone.
             return ["image": try Media.image(image, maxPixels: maxPixels, png: true, filename: "screenshot.png")]
         } catch let e as MediaError {

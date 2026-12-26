@@ -146,7 +146,7 @@ func (l *session) writeTopicDrawings() error {
 	if !changed {
 		return nil
 	}
-	return l.chat.db.Tx(func(tx *sqlpipe.Tx) error {
+	return inTx(l.chat.db, func(tx *sqlpipe.Tx) error {
 		for k, h := range have {
 			if _, ok := want[k]; !ok {
 				if err := tx.Exec("DELETE FROM topic_drawing WHERE pk = ?", h.pk); err != nil {
@@ -370,7 +370,7 @@ func (s *Server) keepDrawingChecks(id string, checks []drawingCheck) (string, er
 	s.words.mu.Lock()
 	defer s.words.mu.Unlock()
 	kept := drawingTagsOf(checks)
-	err := s.ownerDB.Tx(func(tx *sqlpipe.Tx) error {
+	err := inTx(s.ownerDB, func(tx *sqlpipe.Tx) error {
 		var first []drawingCheck
 		decided := false
 		for r := range tx.Rows("SELECT doc, since, drew FROM owner_word_drawing WHERE id = ? ORDER BY pk", id) {

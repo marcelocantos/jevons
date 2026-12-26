@@ -48,6 +48,7 @@ func pipeRequest(kind string) *http.Request {
 	r := httptest.NewRequest(http.MethodPost, "/v1/pipe/"+kind, nil)
 	r.SetPathValue("kind", kind)
 	r.Header.Set(replicaHeader, "a-replica")
+	r.Header.Set(tablesHeader, "pad_log,pad_state")
 	return r
 }
 
@@ -60,7 +61,7 @@ func TestAHeldSessionOfARevokedDeviceAnswersGoneOnTheDevicePipe(t *testing.T) {
 	}
 	s.dropRevoked()
 	w := httptest.NewRecorder()
-	l.pipe(w, pipeRequest("device"))
+	l.pipe(w, pipeRequest("sync"))
 	if w.Code != http.StatusGone {
 		t.Errorf("status %d, want 410", w.Code)
 	}
@@ -68,7 +69,7 @@ func TestAHeldSessionOfARevokedDeviceAnswersGoneOnTheDevicePipe(t *testing.T) {
 
 // One test for each kind of pipe a session answers.
 func TestAHeldSessionOfARevokedDeviceAnswersGoneOnEveryPipeKind(t *testing.T) {
-	for _, kind := range []string{"device", "chat", "mic", "words", "nonsense"} {
+	for _, kind := range []string{"sync", "chat", "device", "mic", "words", "nonsense"} {
 		t.Run(kind, func(t *testing.T) {
 			s, l, dev := heldSession(t)
 			if err := Revoke(s.registry.Root, dev.ID); err != nil {
@@ -96,7 +97,7 @@ func TestAHeldSessionOfARevokedDeviceAnswersGoneOnEveryPipeKind(t *testing.T) {
 func TestAClosedSessionStillInTheMapAnswersGone(t *testing.T) {
 	_, l, _ := heldSession(t)
 	l.Close()
-	for _, kind := range []string{"device", "chat", "mic", "words"} {
+	for _, kind := range []string{"sync", "mic", "words"} {
 		w := httptest.NewRecorder()
 		l.pipe(w, pipeRequest(kind))
 		if w.Code != http.StatusGone {

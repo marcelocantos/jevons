@@ -186,7 +186,7 @@ func TestSettingsAreRememberedForEachKindOfPad(t *testing.T) {
 
 // A replay must find the same outcome after the bubble leaves the window.
 func TestOldSubmissionIdentitiesSurvive(t *testing.T) {
-	db, err := openOwnerDB(filepath.Join(t.TempDir(), "owner.db"))
+	db, err := openOwnerDB(filepath.Join(t.TempDir(), "owner.db"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -49,7 +49,11 @@ final class BusyState {
     }
 
     private func write() {
+        #if JEVONS_MAC_LAB
+        let dir = MacLab.directory(.documentDirectory)
+        #else
         guard let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        #endif
         let file = dir.appendingPathComponent(Self.fileName)
         let text = "state=\(state)\nat=\(Int64(Date().timeIntervalSince1970 * 1000))\n"
         do {

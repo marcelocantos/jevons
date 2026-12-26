@@ -6,7 +6,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.*;
 
-/** Single-owner chat or voice replica. The database adopts the remote schema. */
+/** A replica with one owner: the service's tables, or one listen's words. It adopts the remote schema. */
 final class SqlReplica implements AutoCloseable {
   static {
     System.loadLibrary("jevons_sqlpipe");
@@ -25,8 +25,22 @@ final class SqlReplica implements AutoCloseable {
   /** This replica's pipe session (X-Jevons-Replica); a new one after every reset. */
   String session = newSession();
 
+  /** The database is the pad's own, and stays open when this is closed. */
+  private final boolean borrowed;
+
   SqlReplica(String path, String[] tables) throws IOException {
     handle = open(path, tables);
+    borrowed = false;
+  }
+
+  private SqlReplica(long handle) {
+    this.handle = handle;
+    borrowed = true;
+  }
+
+  /** The replica of the service's tables in the pad's own database (ServiceTables). */
+  static SqlReplica on(long database) {
+    return new SqlReplica(database);
   }
 
   static String newSession() {
@@ -35,7 +49,7 @@ final class SqlReplica implements AutoCloseable {
 
   @Override
   public void close() {
-    if (handle != 0)
+    if (handle != 0 && !borrowed)
       close(handle);
     handle = 0;
   }
@@ -153,6 +167,38 @@ final class SqlReplica implements AutoCloseable {
     writeU32(out, messages.size());
     for (byte[] m : messages) out.writeBytes(m);
     return out.toByteArray();
+  }
+
+  /** The ends of a channel, as the one address names a message's sender (sqlpipe's PeerMessage). */
+  static final int AS_MASTER = 0, AS_REPLICA = 1;
+
+  /** A batch as the one address takes it: each message [u32 len][sender][body]. */
+  static byte[] sentAs(int sender, byte[] batch) {
+    List<byte[]> messages = split(batch);
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    writeU32(out, messages.size());
+    for (byte[] m : messages) {
+      writeU32(out, m.length - 4 + 1);
+      out.write(sender);
+      out.write(m, 4, m.length - 4);
+    }
+    return out.toByteArray();
+  }
+
+  /** The messages of an answer that `sender` sent, as a batch. */
+  static byte[] sentBy(int sender, byte[] answer) throws IOException {
+    if (answer.length < 4) throw new IOException("an answer cut short");
+    List<byte[]> all = split(answer), out = new ArrayList<>();
+    if (all.size() != count(answer)) throw new IOException("an answer cut short");
+    for (byte[] m : all) {
+      if (m.length < 6) throw new IOException("a message with no sender");
+      if (m[4] != sender) continue;
+      ByteArrayOutputStream plain = new ByteArrayOutputStream();
+      writeU32(plain, m.length - 4 - 1);
+      plain.write(m, 5, m.length - 5);
+      out.add(plain.toByteArray());
+    }
+    return batch(out);
   }
 
   /** The messages of a batch. */

@@ -21,6 +21,7 @@ local S = require("state")
 local theme = require("theme")
 local overlay = require("overlay")
 local intoview = require("intoview")
+local highlight = require("highlight")
 local clock = require("clock")
 
 local M = {}
@@ -315,7 +316,8 @@ function M.meter(): any?
 	elseif level then
 		label ..= " (" .. (if level == "critical" then "critical" else "warning") .. ")"
 	end
-	return { type = "drawing", id = "machine.open", on_tap = true, label = label, width = width, height = METER_HEIGHT, ops = ops }
+	-- (role: it is the way into the panel, whose chart is the one to keep.)
+	return { type = "drawing", id = "machine.open", role = "decor", on_tap = true, label = label, width = width, height = METER_HEIGHT, ops = ops }
 end
 
 -- MARK: The history chart
@@ -516,7 +518,6 @@ end
 -- (`mac/top-cpu`): each by a short key, its id and its words.
 local SCROLL = "machine"
 local TOP = "machine.top"
-local MARK = "#2563EB26"
 local PARTS = {
 	{ key = "now", id = "machine.now", title = "Now" },
 	{ key = "top-cpu", id = "machine.cpuTitle", title = "Top CPU" },
@@ -524,11 +525,11 @@ local PARTS = {
 	{ key = "incidents", id = "machine.incidents", title = "Open incidents" },
 }
 
--- A heading a link named is tinted for a moment.
+-- A heading a link named is tinted for a moment, and what it heads with it
+-- (highlight.luau; panel_rows).
 local function heading(value: string, id: string): any
-	local lit = intoview.lit(SCROLL, id)
-	return { type = "text", id = id, text = value, font = "headline", color = INK, align = "leading", max_width = "infinity",
-		padding = if lit then { 8, 8, 4, 8 } else { 8, 0, 0, 0 }, background = if lit then MARK else nil, corner = if lit then 8 else nil }
+	return highlight.node({ type = "text", id = id, text = value, font = "headline", color = INK, align = "leading", max_width = "infinity",
+		padding = { 8, 0, 0, 0 } }, SCROLL, { padding = { 8, 8, 4, 8 } })
 end
 
 -- A name that wraps as far as it needs, and its amount beside it.
@@ -636,6 +637,8 @@ local function keyed(id: string, metric: string, colour: string, name: string, a
 	}
 end
 
+local NO_LINE = "No line: no history for it."
+
 -- A series' name in the legend and what it reads now.
 local function reading(line: any): (string, string)
 	local m = snap.metrics
@@ -668,7 +671,7 @@ local function legend(add: (any) -> (), lines: { any }, drawn: { [string]: boole
 		local entry = keyed(id, line.metric, line.colour, name, amount)
 		if drawn and not drawn[line.metric] then
 			entry = { type = "vstack", id = id .. ".entry", spacing = 0, align = "leading", max_width = "infinity",
-				children = { entry, text("No line: no history for it.", "caption", MUTED, id .. ".noline") } }
+				children = { entry, text(NO_LINE, "caption", MUTED, id .. ".noline") } }
 		end
 		table.insert(held, entry)
 		about_internal = about_internal or line.metric == "storage_internal"
@@ -690,6 +693,32 @@ local function legend(add: (any) -> (), lines: { any }, drawn: { [string]: boole
 			about_internal = false
 		end
 	end
+end
+
+-- A picture of the chart (imagemenu.luau) holds what its lines are, and what
+-- each read when it was made: on the screen those are rows of their own.
+function M.figure(id: string): (string?, { any }?)
+	local drawn = chart_cache.value
+	local has = chart_cache.drawn
+	if id ~= "machine.history" or snap == nil or not drawn then
+		return nil, nil
+	end
+	local ROW = 20
+	local ext = snap.metrics.disk_io_external
+	local ops: { any } = {}
+	local y = 0
+	for _, line in series(ext ~= nil and ext >= -1) do
+		local name, amount = reading(line)
+		table.insert(ops, { op = "rect", x = 0, y = y + 5, w = 10, h = 10, r = 2, fill = line.colour })
+		table.insert(ops, { op = "text", text = name, x = 18, y = y, w = drawn.width * 0.55, h = ROW, size = 13, font = theme.text_font, color = INK, align = "left", valign = "center" })
+		table.insert(ops, { op = "text", text = amount, x = drawn.width * 0.55, y = y, w = drawn.width * 0.45, h = ROW, size = 13, font = theme.text_font, color = MUTED, align = "right", valign = "center" })
+		y += ROW
+		if has and not has[line.metric] then
+			table.insert(ops, { op = "text", text = NO_LINE, x = 18, y = y, w = drawn.width - 18, h = ROW, size = 12, font = theme.text_font, color = MUTED, align = "left", valign = "center" })
+			y += ROW
+		end
+	end
+	return "Mac, last week", { drawn, { width = drawn.width, height = y, ops = ops } }
 end
 
 local function panel_rows(width: number): { any }
@@ -728,6 +757,12 @@ local function panel_rows(width: number): { any }
 			},
 		})
 	end
+	highlight.section(rows, SCROLL, 6, function(node: any): boolean
+		for _, p in PARTS do
+			if p.id == node.id then return true end
+		end
+		return false
+	end)
 	return rows
 end
 
@@ -747,63 +782,55 @@ function M.overlay(sheet_width: number?): any?
 	if reveal == TOP then
 		reveal = rows[1].id
 	end
-	return {
-		type = "zstack",
-		id = "machine.dismiss",
-		on_tap = true,
-		label = "Close Mac status",
-		background = SCRIM,
-		padding = SCRIM_MARGIN,
+	return overlay.scrimmed("machine.dismiss", "Close Mac status", SCRIM, SCRIM_MARGIN, {
+		type = "vstack",
+		id = "machinePanel",
+		spacing = 6,
+		align = "leading",
+		background = theme.chrome.surface,
+		border = theme.panel_edge(S.appearance),
+		corner = 16,
+		shadow = 14,
+		padding = { 8, CARD_PADDING, 0, CARD_PADDING },
 		max_width = "infinity",
 		max_height = "infinity",
 		children = {
 			{
-				type = "vstack",
-				id = "machinePanel",
-				spacing = 6,
-				align = "leading",
-				background = theme.chrome.surface,
-				border = theme.panel_edge(S.appearance),
-				corner = 16,
-				shadow = 14,
-				padding = { 8, CARD_PADDING, 0, CARD_PADDING },
+				type = "hstack",
+				spacing = 10,
 				max_width = "infinity",
-				max_height = "infinity",
 				children = {
-					{
-						type = "hstack",
-						spacing = 10,
-						max_width = "infinity",
-						children = {
-							{ type = "text", text = "Mac", font = "headline", color = INK },
-							{ type = "text", id = "machineStanding", text = words, font = "caption", color = colour, max_width = "infinity", align = "leading" },
-							{ type = "button", id = "machine.close", icon = "close", label = "Close Mac status", min_width = METER_HEIGHT, min_height = METER_HEIGHT },
-						},
-					},
-					{
-						type = "scroll",
-						id = "machineScroll",
-						spacing = 6,
-						max_width = "infinity",
-						max_height = "infinity",
-						padding = { 0, 0, CARD_PADDING, 0 },
-						-- A link to the panel or to one of its headings (M.show).
-						reveal = reveal,
-						reveal_token = token,
-						children = rows,
-					},
+					{ type = "text", text = "Mac", font = "headline", color = INK },
+					{ type = "text", id = "machineStanding", text = words, font = "caption", color = colour, max_width = "infinity", align = "leading" },
+					{ type = "button", id = "machine.close", icon = "close", label = "Close Mac status", min_width = METER_HEIGHT, min_height = METER_HEIGHT },
 				},
 			},
+			{
+				type = "scroll",
+				id = "machineScroll",
+				spacing = 6,
+				max_width = "infinity",
+				max_height = "infinity",
+				padding = { 0, 0, CARD_PADDING, 0 },
+				-- A link to the panel or to one of its headings (M.show).
+				reveal = reveal,
+				reveal_token = token,
+				children = rows,
+			},
 		},
-	}
+	})
 end
 
 -- A widget fired; true when it was one of this module's.
 function M.action(id: string): boolean
 	if id == "machine.open" then
+		overlay.chose("machine.panel")
 		U.open = not U.open
 	elseif id == "machine.close" or id == "machine.dismiss" then
+		overlay.chose("machine.panel")
 		U.open = false
+	elseif id == "machinePanel" then -- a tap on the card itself
+		return true
 	else
 		return false
 	end
@@ -830,6 +857,7 @@ function M.show(part: string?): boolean
 		end
 	end
 	U.open = true
+	overlay.chose("machine.panel")
 	intoview.ask(SCROLL, row, part == nil)
 	redraw()
 	return true
@@ -854,6 +882,16 @@ overlay.layer({
 	close = function()
 		M.action("machine.close")
 	end,
+	view = {
+		read = function(): string
+			return if U.open then "open" else ""
+		end,
+		restore = function(state: string): boolean
+			if not S.chat then return false end
+			U.chat, U.open = S.chat, state == "open"
+			return true
+		end,
+	},
 })
 
 return M

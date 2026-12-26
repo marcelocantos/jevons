@@ -29,6 +29,7 @@ public class TranscriptAnchorTest {
     String settledRow = "";
     String anchor = "";
     int anchorOffset;
+    int shortBy;
 
     Model(int... hs) {
       for (int i = 0; i < hs.length; i++)
@@ -61,6 +62,7 @@ public class TranscriptAnchorTest {
     void settle(int y) {
       scrollY = Math.max(0, Math.min(y, content() - viewport));
       stand = PadViews.standAt(scrollY, end(), bottom(), NEAR);
+      shortBy = !stand.follows() ? 0 : (stand == PadViews.Stand.AT_BOTTOM ? bottom() : end()) - scrollY;
       settledRow = newest();
       anchor = "";
       for (int i = 0; i < ids.size(); i++)
@@ -80,14 +82,14 @@ public class TranscriptAnchorTest {
       int rows = ids.size();
       String last = ids.get(rows - 1);
       int lastHeight = heights.get(rows - 1);
-      int room = viewport;
+      int room = viewport, was = content();
       change.run();
       boolean aboveEnd = room == viewport && rows == ids.size()
           && last.equals(ids.get(ids.size() - 1)) && lastHeight == heights.get(ids.size() - 1);
       // The ScrollView clamps its offset to the new content first.
       int clamped = Math.max(0, Math.min(scrollY, content() - viewport));
       settle(PadViews.settleTarget(stand, !newest().equals(settledRow), pulls, readerCaused,
-          aboveEnd, end(), bottom(), clamped, topOf(anchor), anchorOffset));
+          aboveEnd, was == content() ? shortBy : 0, end(), bottom(), clamped, topOf(anchor), anchorOffset));
     }
 
     void update(Runnable change) {
@@ -156,6 +158,31 @@ public class TranscriptAnchorTest {
     m.update(() -> m.heights.set(1, 1500));
     m.update(() -> m.add("m6", 400));
     atEnd(m, "a message after an earlier one grew");
+  }
+
+  /** The owner, 2026-12-25: "Why does opening a card change the vertical scroll position?" */
+  @Test
+  public void aReaderJustShortOfTheEndStaysThereUntilTheConversationChanges() {
+    Model m = new Model(400, 900, 300, 1200);
+    int justShort = m.end() - NEAR / 2;
+    m.settle(justShort);
+    assertEquals(PadViews.Stand.AT_END, m.stand);
+    m.update(() -> {});
+    assertEquals("a row redrawn as tall as it was", justShort, m.scrollY);
+    m.update(() -> m.viewport -= 45);
+    assertEquals("the strip above growing: where it was on the screen", justShort + 45, m.scrollY);
+    m.update(() -> m.viewport += 45);
+    assertEquals("and shrinking", justShort, m.scrollY);
+    m.update(() -> m.add("m4", 250));
+    atEnd(m, "and a message is still followed");
+  }
+
+  @Test
+  public void aViewPushedFromAboveSaysByHowMuch() {
+    assertEquals("the strip grew a line", 45, PadViews.topPushed(200, 1700, 245, 1700));
+    assertEquals("and shrank", -45, PadViews.topPushed(245, 1700, 200, 1700));
+    assertEquals("the keyboard", 0, PadViews.topPushed(200, 1700, 200, 900));
+    assertEquals("a sheet sliding in", 0, PadViews.topPushed(900, 2400, 200, 1700));
   }
 
   /**

@@ -161,7 +161,7 @@ class Journey(composer.Journey):
         loc.write_lab_fix(-33.8568, 151.2153)
         assert self.hub("share")["state"] in ("requested", "sharing", "sent")
         self.until("original viewer sees a fix", lambda: self.hub("position")[0] > 0)
-        self.proxy.offline = ("/v1/pipe/device",)
+        self.proxy.offline = composer.OWN_ROWS
         self.type(PENDING)
         self.send()
         self.until("pending message", lambda: self.messages(PENDING))

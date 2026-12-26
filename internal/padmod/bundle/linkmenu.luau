@@ -46,6 +46,7 @@ if not has_places then
 end
 local facts = require("facts")
 local links = require("links")
+local overlay = require("overlay")
 local theme = require("theme")
 local S = require("state")
 
@@ -65,9 +66,9 @@ local KEPT = 20
 -- can't open late and a second tap can't make a second tab.
 local CUE_SECONDS = 2
 local GIVE_UP_SECONDS = 65
--- A menu left up over a restart is dropped after this long, and an answer
--- older than this is not announced.
-local STALE_MS = 10 * 60 * 1000
+-- The spoken result of an old request is no longer useful. The menu itself
+-- stays up until the owner dismisses it or chooses an item.
+local ANSWER_STALE_MS = 10 * 60 * 1000
 local SCRIM = "#0B1B3359"
 local SCRIM_PADDING = 24
 local CARD_WIDTH = 420
@@ -97,9 +98,9 @@ end
 -- A menu left up when the pad last ran, read once the device's tables are
 -- there (without asking for them: a view must not declare them).
 local function restore()
-	local rows = facts.query("SELECT urls, at FROM link_menu WHERE pk = 1", {})
+	local rows = facts.query("SELECT urls FROM link_menu WHERE pk = 1", {})
 	local row = rows and rows[1]
-	if not row or shown ~= nil or type(row.at) ~= "number" or now() - row.at > STALE_MS then
+	if not row or shown ~= nil then
 		return
 	end
 	local urls: { string } = {}
@@ -123,9 +124,21 @@ end
 
 local offered: (url: string) -> { any }
 
+-- A place with a sheet of its own for a hold, by its kind (`game/...`):
+-- true when it took the hold (play.luau lends one).
+M.sheets = {} :: { [string]: (address: string) -> boolean }
+
 -- Puts the menu up for these addresses: the web ones and the places, each
 -- once. A place with nothing to offer now (no message box) puts up nothing.
 function M.open(urls: { string })
+	if #urls == 1 and deeplink.is(urls[1]) then
+		local address = deeplink.address_of(urls[1])
+		local kind = string.match(address, "^([%a%-]+)/")
+		local sheet = if kind then M.sheets[kind] else nil
+		if sheet and sheet(address) then
+			return
+		end
+	end
 	local list: { string } = {}
 	local seen: { [string]: boolean } = {}
 	local place = false
@@ -186,7 +199,7 @@ function M.sync()
 		local row = if ok and type(rows) == "table" then rows[1] else nil
 		if row and row.state ~= "opening" then
 			facts.exec("UPDATE browse_request SET seen = 1 WHERE id = ?", { r.id })
-			if now() - (tonumber(r.at) or 0) <= STALE_MS then
+			if now() - (tonumber(r.at) or 0) <= ANSWER_STALE_MS then
 				if row.state == "opened" then
 					S.show_toast("Opened on Mac")
 				else
@@ -399,23 +412,16 @@ function M.overlay(): any?
 	if shown == nil then
 		return nil
 	end
-	return {
-		type = "zstack",
-		id = DISMISS,
-		on_tap = true,
-		label = "Close link menu",
-		background = SCRIM,
-		padding = SCRIM_PADDING,
-		max_width = "infinity",
-		max_height = "infinity",
-		children = { card(shown) },
-	}
+	return overlay.scrimmed(DISMISS, "Close link menu", SCRIM, SCRIM_PADDING, card(shown))
 end
 
 -- A widget fired; true when it was the menu's, or a held link's.
 function M.action(id: string): boolean
 	if id == DISMISS or id == CLOSE then
 		M.close()
+		return true
+	end
+	if id == "linkMenu" then -- a tap on the card itself
 		return true
 	end
 	if string.sub(id, -#HOLD) == HOLD then

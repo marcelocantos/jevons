@@ -175,8 +175,12 @@ func isolatedT3(t *testing.T) fakeT3 {
 			result = record{"messageId": id, "threadId": "scratch", "status": "steered"}
 		case "t3_thread_read":
 			reads.Add(1)
+			history := raw.Params.Arguments["view"] == "messages" && raw.Params.Arguments["maxCharsPerItem"] == float64(1)
+			// Only the parked proof sees the receipt on release. The watcher
+			// stays behind until the test has observed the proof's outcome.
+			reveal := history && mode.CompareAndSwap("park lost history", "lost")
 			if mode.CompareAndSwap("slow read", "up") ||
-				raw.Params.Arguments["view"] == "messages" && raw.Params.Arguments["maxCharsPerItem"] == float64(1) && mode.CompareAndSwap("park history", "up") {
+				reveal || history && mode.CompareAndSwap("park history", "up") {
 				started <- struct{}{}
 				<-release
 			}
@@ -192,7 +196,7 @@ func isolatedT3(t *testing.T) fakeT3 {
 				return
 			}
 			items := []record{}
-			if modeNow != "lost" {
+			if reveal || modeNow != "lost" && modeNow != "park lost history" {
 				items = thread.items
 				if older {
 					items = items[:int(before)-1]

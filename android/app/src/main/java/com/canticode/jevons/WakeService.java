@@ -494,6 +494,13 @@ public final class WakeService extends Service {
         WakeService.this.heard(readings, busy, partial);
       }
       @Override
+      public boolean continuing(String readings) {
+        Config c = config;
+        if (c == null) return false;
+        PhraseMatch.Hit hit = PhraseMatch.first(c.phrases, readings, inFront && listener != null);
+        return hit != null && !hit.rest.isBlank();
+      }
+      @Override
       public boolean carries(String readings, boolean first) {
         Config c = config;
         boolean front = inFront && listener != null;

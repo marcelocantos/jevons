@@ -475,6 +475,9 @@ func (s *Server) lockPicture(id, text string, refs []string) (*pictureSlot, erro
 		s.pictureSlots[id] = slot
 	}
 	s.pictureMu.Unlock()
+	if s.beforePictureLock != nil {
+		s.beforePictureLock(&slot.send)
+	}
 	slot.send.Lock()
 	if slot.intent.ID != "" {
 		if slot.intent.Text != text || !sameHashes(slot.intent.refs(), intent.refs()) {
@@ -527,7 +530,7 @@ func (s *Server) finishPictureSend(slot *pictureSlot, t3, body string) error {
 		return errors.New("conflicting picture send")
 	}
 	next.T3, next.Body = t3, &body
-	if err := s.words.settle(next.ID, landing{T3: t3, At: time.Now().UnixMilli()}); err != nil {
+	if _, err := s.record(next.ID, landing{T3: t3}); err != nil {
 		return err
 	}
 	slot.intent = next

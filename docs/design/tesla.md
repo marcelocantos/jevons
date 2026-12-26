@@ -9,7 +9,7 @@ owner's own Fly app. Research: `~/work/research/2026-12-23-tesla-api/report.md`.
 While the owner drives: the nav destination, minutes and distance to
 arrival, the traffic delay, and the battery expected at arrival. Any
 time: state of charge, range, the detailed charge state, time to full and
-the charge limit. A notice when charging finishes. Sending places to the
+the charge limit. A notice when a car runs low. Sending places to the
 car's nav comes later (below).
 
 ## The path
@@ -65,10 +65,55 @@ car ─mTLS─▶ issuepipe on Fly (car.db, sqlpipe master)
   Every way the Mac's round can fail (transport, a message the replica
   refuses, an error state) waits a doubling backoff, 2 s to 2 min, before
   starting again.
-- **Charging finished** raises a notice (`notice:car/<id>/charging`, info)
-  when the replica sees a car go from charging to complete. A restart that
-  finds a car already charged raises nothing. The notice clears when the
-  car charges again or is unplugged.
+- **A low car** raises the one car notice (`notice:car/<id>/low`, warning;
+  `carlow.go`): the battery is at or below the level (30%, above the 20%
+  where the car starts limiting features), nothing is plugged in and it is
+  not in a driving gear. No fact says a car is at home yet, so parked stands
+  for that. It works from the facts as they are, so a car already low at a
+  restart is warned about. It clears when the car is plugged in, or is 3
+  points above the level. The level is the row `car_warn_below` of
+  `service_setting` in `presence.db`. Its words change only when the battery
+  falls, or rises 2 points, so a dismissal holds and a jittering reading
+  does not notify again. The link `car/low` raises a sample.
+- Nothing else about a car is a notice: finishing charging asks nothing of
+  the owner (a card for it was removed, 2026-12-25). The battery level is
+  data, asked about in conversation.
+
+## History
+
+Neither `car.db` nor the replica keeps a past: a new value replaces the old
+one. So the service writes every value it is sent into `car-history.db`
+(`car_reading`, `carhistory.go`): every field, unfiltered and append-only,
+with the car's time and the Mac's, from the replica's changes rather than its
+state, so no value in a reply is passed over. It is never thinned or expired.
+
+- **It stays on this Mac.** It holds places. No pad is given a row of it and
+  nothing replicates it; anything a pad is told is worked out from it first.
+- **What it misses.** The relay appends every value to `car.db`'s `reading`
+  table (the newest 60,000 rows, more than a day of both cars at their
+  busiest), and the Mac writes those down when it comes back. Away longer
+  than that holds, only the newest rows and the last values are caught up.
+- **If it cannot be written**, a notice says so and it is tried again at the
+  next value.
+
+## Which car to plug in
+
+Two cars share one charger, at home. `chargeplan` learns each car's days from
+`car_reading` (charge, charge port and the car's own "at home"; no places),
+and needs 14 whole days of a car before it advises on it. `carplan.go` runs
+it at each change and every minute, writes `car_plan` for the pads, and keeps
+one card: what to plug in, why, and what can wait. It appears when a car is
+home and unplugged and the time to plug in has come; it goes when the car is
+plugged in, leaves or no longer needs it. Dismiss holds until the next day
+(04:00), unless it becomes urgent. It is not newly raised from 23:00 to 07:00
+unless urgent. While it shows, the low-charge card says nothing of the cars it
+speaks for. `[[car/plan]]` shows what it would say now.
+
+## Tesla's free signals
+
+1.5 million signals a month are free. `carsignals.go` projects the month from
+`car_reading` (the last seven days, or what there is, at least one) and raises
+a card past 80%. It never changes a billing limit.
 
 ## On the pad
 
@@ -92,6 +137,19 @@ nothing to read while driving.
 | OAuth refresh token (later) | login keychain | the Mac's Fleet API calls |
 
 The private key is not a Fly secret: nothing on Fly signs anything.
+
+## A car left on an old config
+
+Tesla holds a car's config until the car takes it (`synced`), and nothing
+the car sends says it has not: on 2026-12-26 one car sent 16 fields against
+the other's 234, its new config still untaken 100 minutes after it was sent,
+while online. Sending it again was taken within a minute. So while a car is
+connected the service runs `tesla-auth -reconcile` (hourly while a car lacks
+the config, six-hourly otherwise), which sends it again to each online,
+paired car that lacks it. A car still lacking it after a drive, or without
+the paired key, raises a car card (`carconfig.go`). `tesla-auth -status`
+prints what Tesla holds for each car. After changing the field list, copy
+`deploy/fleet-telemetry-config.json` to `~/.local/share/tesla-auth/deploy/`.
 
 ## Polling, and a sleeping car
 

@@ -47,9 +47,7 @@ def now_iso(delta=timedelta()):
 
 
 def dump(out, name):
-    j.shell("uiautomator", "dump", j.DUMP_FILE, check=False)
-    text = j.adb("exec-out", "cat", j.DUMP_FILE, check=False)
-    (Path(out) / f"{name}.xml").write_text(text)
+    (Path(out) / f"{name}.xml").write_text(j.screen_xml())
 
 
 def header(found):

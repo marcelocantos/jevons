@@ -155,7 +155,7 @@ func spokenPlace(whole string) string {
 		}
 		return words
 	}
-	return strings.TrimPrefix(inner, "topic/")
+	return strings.TrimPrefix(strings.TrimPrefix(inner, "topic/"), "game/")
 }
 
 // Parts is the spoken form s split for saying: each part its longest run

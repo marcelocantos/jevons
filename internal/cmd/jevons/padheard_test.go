@@ -56,6 +56,15 @@ func TestPadHeardCommand(t *testing.T) {
 	if s := out.String(); !(strings.Index(s, "hey seven") < strings.Index(s, "car mic: call link instead: refused") && strings.Index(s, "car mic: ") < strings.Index(s, "hey evans") && strings.Index(s, "matched (wake") < strings.Index(s, "back from the call link")) {
 		t.Errorf("not in the order it happened:\n%s", s)
 	}
+	drives = []service.HeardDrive{{DeviceID: "y4", Name: "Fold", Connected: true, Knows: true, Drive: "d1", Began: 1_800_000_000_000,
+		Ended: 1_800_000_060_000, Why: "no words heard (car mode ended)",
+		Stretches: []service.HeardStretch{{At: 1_800_000_001_000, Ms: 12000, Ended: "at its longest"}}}}
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+	if s := out.String(); !strings.Contains(s, "The next time in car mode is recorded too.") || strings.Contains(s, "Recording is off") {
+		t.Errorf("a record with no words is not the drive:\n%s", s)
+	}
 	if err := run("--what"); err == nil {
 		t.Fatal("an unknown flag was taken")
 	}

@@ -305,4 +305,11 @@ public final class HostedSpeechTest {
     assertEquals(400, PadViews.followTarget(false, 2000, 2000, 800, 500, 400));
     assertEquals(1200, PadViews.followTarget(false, 2400, 2000, 800, 800, 1800));
   }
+
+  @Test public void aParkedCheckOwnsEveryEventEvenAfterTheScreenIsGone() {
+    for (String key : List.of("started", "error", "mending", "text", "final")) {
+      assertEquals("parked", HostedSpeech.tagged("parked", Values.map(key, true)).get("check"));
+      assertFalse(HostedSpeech.tagged("", Values.map(key, true)).containsKey("check"));
+    }
+  }
 }

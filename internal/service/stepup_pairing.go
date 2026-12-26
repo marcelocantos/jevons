@@ -48,6 +48,9 @@ const (
 	// stepUpWarnOpen is the warning that step_up_devices came to name no
 	// device, so that nothing asks for a fingerprint any more.
 	stepUpWarnOpen = "open"
+	// stepUpWarnReplaced is the warning that the whole record of who approves
+	// was replaced by a step-up.json found beside it (takeLegacyStepUp).
+	stepUpWarnReplaced = "replaced"
 	// stepUpPairAgain is how long a pairing whose card lapsed unanswered
 	// waits before it is put up again: when its device asks for chat, or
 	// when the Mac does (jevons pad trust).
@@ -73,6 +76,7 @@ func stepUpTrustAction(action string) bool {
 // stepUpPairing is one paired device that wants chat, and whether it has
 // it.
 type stepUpPairing struct {
+	Device string
 	// Cred is the pairing's credential (stepUpPairCred), Name and Node what
 	// the registry calls the device and the tailnet node it paired from.
 	Cred, Name, Node string
@@ -89,6 +93,9 @@ type stepUpPairing struct {
 	// Problem why it could not be.
 	Challenge string `json:",omitempty"`
 	Asked     int64  `json:",omitempty"`
+	// Knocked is when its device asked for chat, once enough time had passed
+	// after Asked for the card to be put up again.
+	Knocked   int64  `json:",omitempty"`
 	Problem   string `json:",omitempty"`
 	Text      string `json:",omitempty"`
 	Signature string `json:",omitempty"`
@@ -122,39 +129,46 @@ func stepUpForgetSubject(device, publicKey string) string {
 // up (a device is named in step_up_devices) and the pairings there were
 // then have been taken stock of (reviewPairings). The caller holds b.mu.
 func (b *stepUpBook) gateOnLocked() bool {
-	return b.devices != nil && len(b.devices()) > 0 && b.state.PairingGate != 0
+	return b.devices != nil && len(b.devices()) > 0 && b.metaLocked().PairingGate != 0
 }
 
 // pairingOKLocked says the device's chat stands, by its id: for the book's
 // own question of who may approve. The caller holds b.mu.
 func (b *stepUpBook) pairingOKLocked(id string) bool {
-	return !b.gateOnLocked() || b.state.Pairings[id].State == "trusted"
+	p, _ := b.pairing(id)
+	return !b.gateOnLocked() || p.State == "trusted"
 }
 
 // chatTrusted says this pairing has chat. knock says the device itself is
 // asking: one that has no chat is then noted as having asked, so a card
-// that lapsed is put up again.
-func (b *stepUpBook) chatTrusted(id, cred string, knock bool) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.gateOnLocked() {
-		return true
+// that lapsed is put up again. An error is a book that cannot be read: the
+// pairing has no chat then, and it is not known to have lost it.
+func (b *stepUpBook) chatTrusted(id, cred string, knock bool) (bool, error) {
+	b.lock()
+	defer b.unlock()
+	gated := b.gateOnLocked()
+	p, have := b.pairing(id)
+	if err := b.unread(); err != nil {
+		return false, err
 	}
-	if p := b.state.Pairings[id]; p.State == "trusted" && p.Cred == cred {
-		return true
+	if !gated || p.State == "trusted" && p.Cred == cred {
+		return true, nil
 	}
-	if knock {
-		if b.knocks == nil {
-			b.knocks = map[string]int64{}
+	if knock && have {
+		// Only the first time it would put the card up again: a device that
+		// asks and asks writes one row.
+		now, due := b.now().UnixMilli(), b.pairAskedLocked(id, p)+stepUpPairAgain.Milliseconds()
+		if p.Knocked < due && now >= due {
+			p.Knocked = now
+			b.keepPairing(p)
 		}
-		b.knocks[id] = b.now().UnixMilli()
 	}
-	return false
+	return false, nil
 }
 
 // pendingLocked is the waiting challenge with this id, or nil.
 func (b *stepUpBook) pendingLocked(id string) *stepUpRecord {
-	if c := b.state.Challenges[id]; c != nil && c.Status == "pending" {
+	if c := b.challenge(id); c != nil && c.Status == "pending" {
 		return c
 	}
 	return nil
@@ -181,12 +195,12 @@ func (b *stepUpBook) noteApproversLocked() bool {
 		return false
 	}
 	has := len(b.approversLocked("")) > 0
-	if has == b.state.Approving {
+	if has == b.metaLocked().Approving {
 		return false
 	}
-	b.state.Approving = has
+	b.metaLocked().Approving = has
 	if !has {
-		b.state.NobodySince = b.now().UnixMilli()
+		b.metaLocked().NobodySince = b.now().UnixMilli()
 		log.Printf("step-up: no device approves with a fingerprint any more; the Mac's word is not taken for %s", stepUpCoolOff)
 	}
 	return true
@@ -202,7 +216,9 @@ func (b *stepUpBook) noteApproversLocked() bool {
 // on every pad, so that a book taken away to have this happen again is not
 // silent.
 func (b *stepUpBook) reviewPairings(paired []pairedDevice) {
-	b.mu.Lock()
+	if b.begin() != nil {
+		return // the service looks every two seconds
+	}
 	now := b.now().UnixMilli()
 	restore := b.snapshotLocked()
 	changed := false
@@ -220,27 +236,28 @@ func (b *stepUpBook) reviewPairings(paired []pairedDevice) {
 	}
 	slices.Sort(ids)
 	switch {
-	case len(named) == 0 && b.state.PairingGate != 0:
+	case len(named) == 0 && b.metaLocked().PairingGate != 0:
 		// Fingerprint approval was set up and no longer is. Nothing asks for
 		// a fingerprint now, so that is said where the owner sees it, and
 		// stock is taken afresh (with its warnings) when a device is named
 		// again: what was paired meanwhile had nothing to pass.
-		for _, p := range b.state.Pairings {
+		for _, p := range b.facts.pairing.all() {
 			if c := b.pendingLocked(p.Challenge); c != nil {
 				c.Status, c.At, c.Detail = "cancelled", now, nil
 			}
 		}
-		b.state.Pairings, b.state.PairingGate, b.knocks = map[string]stepUpPairing{}, 0, nil
+		dropAll(&b.facts.pairing)
+		b.metaLocked().PairingGate = 0
 		b.warnLocked(stepUpWarning{Kind: stepUpWarnOpen, Proof: "mac"})
 		log.Printf("step-up: step_up_devices names no device any more: pairings need no fingerprint, and every pad is warned")
 		changed = true
 	case len(named) == 0:
 		// Never set up: pairing is as it was.
 	default:
-		if b.state.PairingGate == 0 {
+		if b.metaLocked().PairingGate == 0 {
 			for _, id := range ids {
 				d := chat[id]
-				b.state.Pairings[id] = stepUpPairing{Cred: d.Cred, Name: d.Name, Node: d.Node, State: "trusted", How: "existing", At: now}
+				b.keepPairing(stepUpPairing{Device: id, Cred: d.Cred, Name: d.Name, Node: d.Node, State: "trusted", How: "existing", At: now})
 				log.Printf("step-up: device %s (%q) keeps the chat it had before pairings needed a fingerprint", id, d.Name)
 				if !slices.Contains(named, id) {
 					// A device named to approve is the owner's own choice, and
@@ -249,27 +266,27 @@ func (b *stepUpBook) reviewPairings(paired []pairedDevice) {
 					b.warnLocked(stepUpWarning{Device: id, Pairing: d.Cred, Kind: stepUpWarnKept, Proof: "mac"})
 				}
 			}
-			b.state.PairingGate = now
+			b.metaLocked().PairingGate = now
 			changed = true
 		}
-		for id, p := range b.state.Pairings {
+		for _, p := range b.facts.pairing.all() {
+			id := p.Device
 			if d, ok := chat[id]; ok && d.Cred == p.Cred {
 				continue
 			}
 			if c := b.pendingLocked(p.Challenge); c != nil {
 				c.Status, c.At, c.Detail = "cancelled", now, nil
 			}
-			delete(b.state.Pairings, id)
-			delete(b.knocks, id)
+			b.facts.pairing.drop(id)
 			changed = true
 			log.Printf("step-up: device %s is no longer paired with chat as it was; what was held of its chat (%s) is dropped", id, p.State)
 		}
 		for _, id := range ids {
 			d := chat[id]
-			old, have := b.state.Pairings[id]
+			old, have := b.pairing(id)
 			p := old
 			if !have {
-				p = stepUpPairing{Cred: d.Cred, Name: d.Name, Node: d.Node, State: "asked", At: now}
+				p = stepUpPairing{Device: id, Cred: d.Cred, Name: d.Name, Node: d.Node, State: "asked", At: now}
 			}
 			// The name as the registry has it now: a card put up from here on,
 			// and the Mac's lists, say that one.
@@ -277,11 +294,11 @@ func (b *stepUpBook) reviewPairings(paired []pairedDevice) {
 			// Never put up yet (nobody could be asked), or its card lapsed (or was
 			// cancelled with the pairing's chat turned off) and the device has
 			// asked for chat since, long enough after it.
-			if last := b.pairAskedLocked(id, p); p.State == "asked" && b.pendingLocked(p.Challenge) == nil && (last == 0 || b.knocks[id]-last >= stepUpPairAgain.Milliseconds() || b.refusedAtLocked(id, p) != 0) {
+			if last := b.pairAskedLocked(id, p); p.State == "asked" && b.pendingLocked(p.Challenge) == nil && (last == 0 || p.Knocked-last >= stepUpPairAgain.Milliseconds() || b.refusedAtLocked(id, p) != 0) {
 				p = b.askPairingLocked(id, p)
 			}
 			if p != old {
-				b.state.Pairings[id] = p
+				b.keepPairing(p)
 				changed = true
 			}
 		}
@@ -299,7 +316,7 @@ func (b *stepUpBook) reviewPairings(paired []pairedDevice) {
 			restore()
 		}
 	}
-	b.mu.Unlock()
+	b.unlock()
 	if changed {
 		b.notify()
 	}
@@ -312,7 +329,7 @@ func (b *stepUpBook) reviewPairings(paired []pairedDevice) {
 // cannot bring a new card sooner than the device's own asking would. 0 is
 // never. The caller holds b.mu.
 func (b *stepUpBook) pairAskedLocked(id string, p stepUpPairing) int64 {
-	return max(p.Asked, b.state.PairAsked[stepUpPair(stepUpPairDevice, stepUpPairSubject(id, p.Cred, p.Node))])
+	return max(p.Asked, b.heldAt(stepUpPairAsked, stepUpPair(stepUpPairDevice, stepUpPairSubject(id, p.Cred, p.Node))))
 }
 
 // refusedAtLocked is when a refusal of this pairing, which still stands, was
@@ -320,7 +337,7 @@ func (b *stepUpBook) pairAskedLocked(id string, p stepUpPairing) int64 {
 // one is answered as refused however recently its card was put up. The
 // caller holds b.mu.
 func (b *stepUpBook) refusedAtLocked(id string, p stepUpPairing) int64 {
-	refused := b.state.Refused[stepUpPair(stepUpPairDevice, stepUpPairSubject(id, p.Cred, p.Node))]
+	refused := b.heldAt(stepUpRefused, stepUpPair(stepUpPairDevice, stepUpPairSubject(id, p.Cred, p.Node)))
 	if p.State == "refused" {
 		refused = max(refused, p.At)
 	}
@@ -374,10 +391,7 @@ func (b *stepUpBook) askPairingLocked(id string, p stepUpPairing) stepUpPairing 
 		default:
 			c.Pairs = id
 			p.Challenge, p.Asked = c.ID, b.now().UnixMilli()
-			if b.state.PairAsked == nil {
-				b.state.PairAsked = map[string]int64{}
-			}
-			b.state.PairAsked[stepUpPair(stepUpPairDevice, stepUpPairSubject(id, p.Cred, p.Node))] = p.Asked
+			b.hold(stepUpPairAsked, stepUpPair(stepUpPairDevice, stepUpPairSubject(id, p.Cred, p.Node)), p.Asked)
 			log.Printf("step-up: device %s (%q) wants chat; waiting for a fingerprint (step-up %s)", id, p.Name, stepUpRef(c.ID))
 		}
 	}
@@ -392,13 +406,13 @@ func (b *stepUpBook) askPairingLocked(id string, p stepUpPairing) stepUpPairing 
 // neither). The caller holds b.mu.
 func (b *stepUpBook) trustWhyNotLocked(c *stepUpRecord) string {
 	if c.Pairs != "" {
-		p := b.state.Pairings[c.Pairs]
+		p, _ := b.pairing(c.Pairs)
 		if p.State != "asked" || p.Challenge != c.ID || c.Subject != stepUpPairSubject(c.Pairs, p.Cred, p.Node) {
 			return "That device is no longer paired as it was when this was asked."
 		}
 	}
 	if c.Forgets != "" {
-		k := b.state.Keys[c.Forgets]
+		k := b.device(c.Forgets).stepUpKey
 		if k.PublicKey == "" || c.Subject != stepUpForgetSubject(c.Forgets, k.PublicKey) {
 			return "That device's key is no longer the one this was asked about."
 		}
@@ -412,14 +426,14 @@ func (b *stepUpBook) trustWhyNotLocked(c *stepUpRecord) string {
 // and commits.
 func (b *stepUpBook) trustApprovedLocked(c *stepUpRecord, device, signature string) {
 	if c.Pairs != "" {
-		p := b.state.Pairings[c.Pairs]
+		p, _ := b.pairing(c.Pairs)
 		p.State, p.How, p.By, p.At = "trusted", "fingerprint", b.name(device), b.now().UnixMilli()
 		p.Challenge, p.Problem, p.Text, p.Signature = "", "", c.Text, signature
-		b.state.Pairings[c.Pairs] = p
+		b.keepPairing(p)
 		// An answered card holds nothing back: the throttle is for a card
 		// nobody answered. Chat turned off and on after an approval is asked
 		// afresh, and that card, unanswered, is then what the throttle holds.
-		delete(b.state.PairAsked, stepUpPair(stepUpPairDevice, c.Subject))
+		b.let(stepUpPairAsked, stepUpPair(stepUpPairDevice, c.Subject))
 		c.Redeemed = true
 		log.Printf("step-up: device %s (%q) has chat, approved with a fingerprint on device %s", c.Pairs, p.Name, device)
 	}
@@ -437,9 +451,9 @@ func (b *stepUpBook) pairingRefusedLocked(c *stepUpRecord) {
 	if c.Pairs == "" {
 		return
 	}
-	if p, ok := b.state.Pairings[c.Pairs]; ok && p.Challenge == c.ID {
+	if p, ok := b.pairing(c.Pairs); ok && p.Challenge == c.ID {
 		p.State, p.Challenge, p.At = "refused", "", b.now().UnixMilli()
-		b.state.Pairings[c.Pairs] = p
+		b.keepPairing(p)
 		log.Printf("step-up: device %s (%q) was refused chat on a pad", c.Pairs, p.Name)
 	}
 }
@@ -475,20 +489,23 @@ func (b *stepUpBook) pairingRefusedLocked(c *stepUpRecord) {
 // The caller has just reviewed the pairings.
 func (b *stepUpBook) trust(id string, confirm bool) StepUpReply {
 	reply := StepUpReply{StepUp: true}
-	b.mu.Lock()
+	if err := b.begin(); err != nil {
+		reply.Problem = stepUpUnreadError(err).Error()
+		return reply
+	}
 	if !b.gateOnLocked() {
-		b.mu.Unlock()
+		b.unlock()
 		reply.Status, reply.Note = "open", "Fingerprint approval is not set up (step_up_devices names no device), so chat needs no approval."
 		return reply
 	}
-	p, ok := b.state.Pairings[id]
+	p, ok := b.pairing(id)
 	if !ok {
-		b.mu.Unlock()
+		b.unlock()
 		reply.Problem = "no device with that id is paired with chat on (jevons pad list; jevons pad chat ID on)"
 		return reply
 	}
 	if p.State == "trusted" {
-		b.mu.Unlock()
+		b.unlock()
 		reply.Status, reply.Note = "trusted", p.Name+" has chat: "+p.words(nil, "")+"."
 		return reply
 	}
@@ -499,13 +516,13 @@ func (b *stepUpBook) trust(id string, confirm bool) StepUpReply {
 	finish := func() StepUpReply {
 		changed := p != old || noted
 		if changed {
-			b.state.Pairings[id] = p
+			b.keepPairing(p)
 			if err := b.commitLocked(); err != nil {
 				restore()
 				reply = StepUpReply{StepUp: true, Problem: "the Mac could not record it (" + err.Error() + "); nothing changed"}
 			}
 		}
-		b.mu.Unlock()
+		b.unlock()
 		if changed {
 			b.notify()
 		}
@@ -579,7 +596,7 @@ func (b *stepUpBook) trust(id string, confirm bool) StepUpReply {
 			p.Name + " then waits for its fingerprint."
 		return finish()
 	}
-	if since := b.state.NobodySince; since != 0 && now-since < stepUpCoolOff.Milliseconds() {
+	if since := b.metaLocked().NobodySince; since != 0 && now-since < stepUpCoolOff.Milliseconds() {
 		reply.Status = "blocked"
 		reply.Note = "A device approved with a fingerprint until " + clock(since) + ", and none does now. The Mac's word is not taken until " +
 			clock(since+stepUpCoolOff.Milliseconds()) + ", an hour after, so that you see that device stop approving before another is given chat. " +
@@ -609,11 +626,15 @@ func (w stepUpWarning) trustWords() string {
 		return w.Name + " (pairing " + w.Device + ") kept the chat it had when pairings first needed a fingerprint, on " +
 			time.UnixMilli(w.At).Format("2 January 2006 at 15:04") + ". No fingerprint approved it. " +
 			"It reads every conversation and can send messages to your agents. If you do not know this device, end it now (jevons revoke " + w.Device +
-			" on the Mac, or Devices in Settings). If you have dismissed this warning for it before, the Mac's record of approvals (step-up.json) was lost or removed since: find out what did that."
+			" on the Mac, or Devices in Settings). If you have dismissed this warning for it before, the Mac's record of approvals (trust.db) was lost or removed since: find out what did that."
 	case stepUpWarnOpen:
 		return "Fingerprint approval was turned off on the Mac on " + time.UnixMilli(w.At).Format("2 January 2006 at 15:04") +
 			": step_up_devices in jevons.json came to name no device. Until one is named again, a newly paired device has chat with no fingerprint, and nothing else asks for one. " +
 			"If that was not you, something on the Mac did it: name your device again and find out what."
+	case stepUpWarnReplaced:
+		return "The Mac's record of whose fingerprints approve, and of which devices have chat, was replaced on " + time.UnixMilli(w.At).Format("2 January 2006 at 15:04") +
+			" by an older kind of file (step-up.json). That is expected only when Jevons was just put back to an earlier version and then updated again. " +
+			"If it was not, something on the Mac did it: run jevons stepup keys and jevons pad list there, and approve nothing until every device they name is yours."
 	}
 	return ""
 }
@@ -629,6 +650,8 @@ func (w stepUpWarning) trustPrompt(name string) string {
 		return "Dismiss the warning that " + name + " (pairing " + w.Device + ") kept its chat with no fingerprint"
 	case stepUpWarnOpen:
 		return "Dismiss the warning that fingerprint approval was turned off on the Mac"
+	case stepUpWarnReplaced:
+		return "Dismiss the warning that the Mac's record of who approves was replaced"
 	}
 	return ""
 }
@@ -673,24 +696,27 @@ type StepUpPairingInfo struct {
 
 // pairings is every pairing that wants chat, and Gate whether they need an
 // approval at all.
-func (b *stepUpBook) pairings() ([]StepUpPairingInfo, bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+func (b *stepUpBook) pairings() ([]StepUpPairingInfo, bool, error) {
+	if err := b.begin(); err != nil {
+		return nil, false, err
+	}
+	defer b.unlock()
 	if !b.gateOnLocked() {
-		return nil, false
+		return nil, false, nil
 	}
 	var names []string
 	for _, a := range b.approversLocked("") {
 		names = append(names, b.name(a))
 	}
 	out := []StepUpPairingInfo{}
-	for id, p := range b.state.Pairings {
+	for _, held := range b.facts.pairing.all() {
+		p, id := *held, held.Device
 		p.Asked = b.pairAskedLocked(id, p)
 		out = append(out, StepUpPairingInfo{Device: id, Name: p.Name, Chat: p.State == "trusted",
 			Words: strings.ReplaceAll(p.words(b.pendingLocked(p.Challenge), strings.Join(names, ", ")), " ID", " "+id)})
 	}
 	slices.SortFunc(out, func(a, c StepUpPairingInfo) int { return strings.Compare(a.Device, c.Device) })
-	return out, true
+	return out, true, nil
 }
 
 // askForget is `jevons stepup forget DEVICE`. While another device
@@ -701,11 +727,18 @@ func (b *stepUpBook) pairings() ([]StepUpPairingInfo, bool) {
 // is recovered, it enrols nothing by itself, and every pad is warned.
 func (b *stepUpBook) askForget(device string) StepUpReply {
 	reply := StepUpReply{StepUp: true}
-	b.mu.Lock()
-	k := b.state.Keys[device]
+	if err := b.begin(); err != nil {
+		reply.Problem = "nothing was dropped: " + stepUpUnreadError(err).Error()
+		return reply
+	}
+	k := b.device(device).stepUpKey
 	if k.PublicKey == "" || len(b.approversLocked(device)) == 0 {
-		b.mu.Unlock()
-		found, err := b.forget(device)
+		// In the operation that saw that nobody else approves.
+		found, err := b.dropLocked(device)
+		b.unlock()
+		if found {
+			b.notify()
+		}
 		switch {
 		case !found:
 			reply.Problem = "no key is enrolled for that device"
@@ -722,15 +755,15 @@ func (b *stepUpBook) askForget(device string) StepUpReply {
 		names = append(names, b.name(a))
 	}
 	reply.Approvers = strings.Join(names, ", ")
-	for _, c := range b.state.Challenges {
+	for _, c := range b.facts.challenge.all() {
 		if c.Status == "pending" && c.Forgets == device && c.Subject == subject {
 			reply.ID, reply.Status, reply.Expires = c.ID, "pending", c.Expires
-			b.mu.Unlock()
+			b.unlock()
 			return reply
 		}
 	}
-	if at, refused := b.state.Refused[stepUpPair(stepUpForgetKey, subject)]; refused && b.now().UnixMilli()-at < stepUpStands.Milliseconds() {
-		b.mu.Unlock()
+	if at := b.heldAt(stepUpRefused, stepUpPair(stepUpForgetKey, subject)); at != 0 && b.now().UnixMilli()-at < stepUpStands.Milliseconds() {
+		b.unlock()
 		reply.Status = "refused"
 		return reply
 	}
@@ -750,13 +783,13 @@ func (b *stepUpBook) askForget(device string) StepUpReply {
 		}
 	}
 	if err != nil {
-		b.mu.Unlock()
+		b.unlock()
 		reply.Problem = "the forget could not be put up for a fingerprint: " + err.Error()
 		return reply
 	}
 	reply.ID, reply.Status, reply.Expires = c.ID, "pending", c.Expires
 	log.Printf("step-up: forgetting device %s's key waits for a fingerprint (step-up %s)", device, stepUpRef(c.ID))
-	b.mu.Unlock()
+	b.unlock()
 	b.notify()
 	return reply
 }
@@ -788,12 +821,16 @@ func (s *Server) reviewPairings() {
 // gateChat is a device as the service treats it: chat only if this pairing
 // has an approval. tokenDigest is the registry's key for it, and asking
 // says the device itself made the request. It is never called under the
-// registry's lock: the book reads the registry under its own.
-func (s *Server) gateChat(dev Device, tokenDigest string, asking bool) Device {
-	if dev.Chat && s.stepup != nil && !s.stepup.chatTrusted(dev.ID, stepUpPairCred(tokenDigest), asking) {
-		dev.Chat = false
+// registry's lock: the book reads the registry under its own. On an error
+// (the approvals cannot be read) it has no chat in what is answered, and
+// whoever would take something from it for that must not.
+func (s *Server) gateChat(dev Device, tokenDigest string, asking bool) (Device, error) {
+	if !dev.Chat || s.stepup == nil {
+		return dev, nil
 	}
-	return dev
+	var err error
+	dev.Chat, err = s.stepup.chatTrusted(dev.ID, stepUpPairCred(tokenDigest), asking)
+	return dev, err
 }
 
 // chatDevices is the paired devices as the service treats them (gateChat):
@@ -811,7 +848,11 @@ func (s *Server) chatDevices() ([]Device, error) {
 	}
 	out := make([]Device, 0, len(hashes))
 	for hash, dev := range hashes {
-		out = append(out, s.gateChat(dev, hash, false))
+		dev, err := s.gateChat(dev, hash, false)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, dev)
 	}
 	return out, nil
 }

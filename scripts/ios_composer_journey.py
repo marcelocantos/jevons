@@ -28,7 +28,7 @@ from pathlib import Path
 
 import android_early_tap as tap
 import android_resume_journey as base
-from android_composer_journey import OTHER, QUIET, Proxy, bundle, deaf_once, publish, stalling
+from android_composer_journey import OTHER, OWN_ROWS, QUIET, Proxy, bundle, deaf_once, publish, stalling
 
 APP = "com.canticode.jevons.simlab"
 ROOT = base.ROOT
@@ -64,8 +64,8 @@ class Journey:
     def simctl(self, *args, **kw):
         return run("xcrun", "simctl", *args, **kw)
 
-    def cli(self, *args, check=True):
-        return run(*self.args.mobilecli.split(), *args, "--device", self.udid, check=check, timeout=90).stdout
+    def cli(self, *args, check=True, timeout=90):
+        return run(*self.args.mobilecli.split(), *args, "--device", self.udid, check=check, timeout=timeout).stdout
 
     # --- the simulator, the lab and the app
 
@@ -76,8 +76,8 @@ class Journey:
         self.simctl("boot", self.udid)
         self.simctl("bootstatus", self.udid, "-b", timeout=600)
         self.simctl("install", self.udid, self.args.app)
-        self.cli("agent", "install")
-        self.cli("dump", "ui")  # (starts the agent, which comes to the front once)
+        self.cli("agent", "install", timeout=300)
+        self.cli("dump", "ui", timeout=300)  # (starts the agent, which comes to the front once; minutes on a busy Mac)
         self.say("a private simulator is up")
 
     def fixture(self):
@@ -116,7 +116,8 @@ class Journey:
 
     # --- what the app holds
 
-    def rows(self, name, sql, args):
+    def copy(self, name):
+        """One of the app's databases, with its write-ahead log."""
         home = Path(self.simctl("get_app_container", self.udid, APP, "data").stdout.strip())
         into = self.folder / name
         for suffix in ("", "-wal"):
@@ -125,13 +126,16 @@ class Journey:
             copy.unlink(missing_ok=True)
             if source.exists():
                 shutil.copyfile(source, copy)
-        return tap.read_rows(into, sql, args)
+        return into
+
+    def rows(self, name, sql, args):
+        return tap.read_rows(self.copy(name), sql, args)
 
     def device(self, sql, *args):
         return self.rows("jevons-device.db", sql, args)
 
     def chat(self, sql, *args):
-        return self.rows("jevons-chat.db", sql, args)
+        return self.rows("jevons-device.db", sql, args)
 
     def messages(self, text):
         return self.device("SELECT id FROM owner_message WHERE text = ?", text)
@@ -309,7 +313,7 @@ class Journey:
     def reload(self):
         self.swap(bundle("plain"))
         self.type("on its way")
-        self.proxy.offline = ("/v1/pipe/device",)
+        self.proxy.offline = OWN_ROWS
         self.send()
         self.until("the message is written", lambda: self.messages("on its way"))
         self.type("half a thought")

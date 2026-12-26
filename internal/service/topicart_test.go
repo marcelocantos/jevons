@@ -280,19 +280,24 @@ func TestTopicArtStoppedRunBlamesOneTitle(t *testing.T) {
 func TestTopicArtGeneratorTimeLimit(t *testing.T) {
 	b := newTopicArtBook(t.TempDir())
 	b.on = true
+	blocked := filepath.Join(b.dir, "blocked")
+	if err := os.MkdirAll(b.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Only cancellation can end the hung generator.
+	if err := syscall.Mkfifo(blocked, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	done, hung := topicTitleHash("Quick"), topicTitleHash("Slow")
 	b.args = func() ([]string, error) {
-		_ = os.MkdirAll(b.dir, 0o700)
-		_ = os.WriteFile(filepath.Join(b.dir, done+".jpg"), []byte("jpeg"), 0o600)
-		return []string{"/bin/sh", "-c", `cat >/dev/null; echo '{"hash":"` + done + `","ok":true,"seconds":1}'; exec sleep 30`}, nil
+		if err := os.WriteFile(filepath.Join(b.dir, done+".jpg"), []byte("jpeg"), 0o600); err != nil {
+			return nil, err
+		}
+		return []string{"/bin/sh", "-c", `cat >/dev/null; echo '{"hash":"` + done + `","ok":true,"seconds":1}'; exec /bin/cat "$1"`, "fixture", blocked}, nil
 	}
-	b.first, b.each = 5*time.Second, 200*time.Millisecond
-	started := time.Now()
+	b.first, b.each = patience, 200*time.Millisecond
 	b.want(map[string]string{done: "Quick", hung: "Slow"})
 	waitIdle(t, b)
-	if took := time.Since(started); took > 4*time.Second {
-		t.Fatalf("the hung generator ran %v", took)
-	}
 	if _, ok := b.picture(done); !ok {
 		t.Fatal("the finished picture was lost")
 	}

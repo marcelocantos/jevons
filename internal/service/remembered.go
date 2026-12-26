@@ -43,6 +43,84 @@ type rememberedFacts struct {
 	mu      *sync.Mutex
 	db      *sqlpipe.Database
 	version int
+	// names follows the rows that say who a nickname means, whoever writes
+	// them: named is told of the rows there are and of each change.
+	names       *sqlpipe.QueryWatch
+	named       func([]record)
+	dataVersion int64
+}
+
+const nicknameRows = "SELECT key, value, at FROM remembered WHERE device = '' AND source = '" + nicknameSource + "' ORDER BY key"
+
+func (f *rememberedFacts) close() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.names != nil {
+		_ = f.names.Close()
+		f.names = nil
+	}
+}
+
+// followNames has fn told of the nickname rows, now and whenever they change.
+func (f *rememberedFacts) followNames(fn func([]record)) error {
+	f.mu.Lock()
+	watch, err := sqlpipe.NewQueryWatch(f.db)
+	if err != nil {
+		f.mu.Unlock()
+		return err
+	}
+	first, err := watch.Subscribe(nicknameRows)
+	if err != nil {
+		_ = watch.Close()
+		f.mu.Unlock()
+		return err
+	}
+	f.names, f.named, f.dataVersion = watch, fn, dataVersion(f.db)
+	f.mu.Unlock()
+	fn(rowsOf(first))
+	return nil
+}
+
+// dataVersion changes when another connection writes to the database, which a
+// QueryWatch does not see.
+func dataVersion(db *sqlpipe.Database) int64 {
+	for r := range db.Rows("PRAGMA data_version") {
+		if r.Err() == nil {
+			return r.Int64(0)
+		}
+	}
+	return 0
+}
+
+// refresh tells whoever follows the names if they have changed, with no lock
+// held.
+func (f *rememberedFacts) refresh() {
+	f.mu.Lock()
+	if f.names == nil {
+		f.mu.Unlock()
+		return
+	}
+	results, err := f.names.Notify()
+	if v := dataVersion(f.db); v != f.dataVersion {
+		f.dataVersion = v
+		if len(results) == 0 && err == nil {
+			var all sqlpipe.QueryResult
+			if all, err = f.db.Query(nicknameRows); err == nil {
+				results = append(results, all)
+			}
+		}
+	}
+	if err != nil {
+		log.Printf("nicknames: %v", err)
+	}
+	if len(results) > 0 {
+		f.version++
+	}
+	named := f.named
+	f.mu.Unlock()
+	for _, r := range results {
+		named(rowsOf(r))
+	}
 }
 
 type rememberedRow struct {
@@ -53,32 +131,38 @@ type rememberedRow struct {
 
 // note keeps each row that is later than the one held. It says whether any was.
 func (f *rememberedFacts) note(device string, rows []rememberedRow) (bool, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	changed := false
-	for _, row := range rows {
-		of := device
-		if row.shared {
-			of = ""
-		}
-		later := true
-		for r := range f.db.Rows("SELECT at FROM remembered WHERE device = ? AND source = ? AND key = ?", of, row.source, row.key) {
-			if err := r.Err(); err != nil {
+	changed, err := func() (bool, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		changed := false
+		for _, row := range rows {
+			of := device
+			if row.shared {
+				of = ""
+			}
+			later := true
+			for r := range f.db.Rows("SELECT at FROM remembered WHERE device = ? AND source = ? AND key = ?", of, row.source, row.key) {
+				if err := r.Err(); err != nil {
+					return changed, err
+				}
+				later = row.at > r.Int64(0)
+			}
+			if !later {
+				continue
+			}
+			if err := f.db.Exec(`INSERT INTO remembered (device, source, key, value, at) VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT(device, source, key) DO UPDATE SET value = excluded.value, at = excluded.at`, of, row.source, row.key, row.value, row.at); err != nil {
 				return changed, err
 			}
-			later = row.at > r.Int64(0)
+			changed = true
+			f.version++
 		}
-		if !later {
-			continue
-		}
-		if err := f.db.Exec(`INSERT INTO remembered (device, source, key, value, at) VALUES (?, ?, ?, ?, ?)
-			ON CONFLICT(device, source, key) DO UPDATE SET value = excluded.value, at = excluded.at`, of, row.source, row.key, row.value, row.at); err != nil {
-			return changed, err
-		}
-		changed = true
-		f.version++
+		return changed, nil
+	}()
+	if changed {
+		f.refresh()
 	}
-	return changed, nil
+	return changed, err
 }
 
 // hold holds every remembered time to the clock (heldTime), as the service
@@ -169,6 +253,7 @@ func (l *session) writeRemembered() error {
 		return nil
 	}
 	f := l.user.service.remembered
+	f.refresh()
 	// The capabilities are made, if no one has yet, before f.mu is taken:
 	// making them reads the month's usage under the same lock (f.mu is the
 	// words lock), and writeCapability below asks for them.

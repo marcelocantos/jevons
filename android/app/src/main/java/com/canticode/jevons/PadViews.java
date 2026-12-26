@@ -25,6 +25,7 @@ import java.util.*;
 /** Android widgets for the shared module view-tree contract. */
 final class PadViews implements PadSession.UI {
   private java.lang.ref.WeakReference<MapNode> lastMap = new java.lang.ref.WeakReference<>(null);
+  private java.lang.ref.WeakReference<CameraNode> lastCamera = new java.lang.ref.WeakReference<>(null);
 
   static final int INK = 0xff26364b, MUTED = 0xff65758b, ACCENT = 0xff2563eb, SELECTED = 0xffe8efff,
                    SURFACE = 0xfffafcff, BORDER = 0xffdfe6ee;
@@ -277,6 +278,8 @@ final class PadViews implements PadSession.UI {
    * left in it is answered as none (start = end), and nothing is quoted that was not shown.
    */
   Object fieldCommand(String id, Map<String, Object> command) {
+    if (secretIds.contains(id))
+      return null;
     if (!editors.containsKey(id) && identified.get(id) instanceof MessageText words && words.isAttachedToWindow()) {
       CharSequence shown = words.getText();
       int from = Math.max(0, Math.min(words.getSelectionStart(), words.getSelectionEnd())),
@@ -287,11 +290,16 @@ final class PadViews implements PadSession.UI {
           "end", (double) FieldEdit.bytes(shown, to), "unit", FIELD_UNIT, "focused", words.isFocused());
     }
     EditText editor = editors.get(id);
-    // No field command reaches a secret field: a module neither moves focus onto one nor off
-    // it, and what is in it is not the module's.
-    if (editor == null || secretIds.contains(id))
-      return null;
     String what = s(command, "command");
+    boolean restore = Boolean.TRUE.equals(command.get("restore"));
+    if (editor == null) {
+      // The bundle restores focus before the first rendering of its editor.
+      if (what.equals("focus") && restore && !typingSecret())
+        focusWhenEnabled.add(id);
+      else if (what.equals("blur"))
+        focusWhenEnabled.remove(id);
+      return null;
+    }
     // Nor does one move focus or the keyboard anywhere while a secret field has the keys:
     // what is typed next would be the module's.
     if ((what.equals("focus") || what.equals("blur")) && typingSecret())
@@ -302,9 +310,8 @@ final class PadViews implements PadSession.UI {
     InputMethodManager keyboard = activity.getSystemService(InputMethodManager.class);
     switch (what) {
       case "focus":
-        // A disabled editor refuses requestFocus. Keep the id and apply it in the
-        // same pass that enables the field (applyPendingFocus).
-        if (!editor.isEnabled()) {
+        // Apply a pending request in the pass that enables and attaches the field.
+        if (!editor.isEnabled() || (restore && !editor.isAttachedToWindow())) {
           focusWhenEnabled.add(id);
           break;
         }
@@ -320,6 +327,7 @@ final class PadViews implements PadSession.UI {
           keyboard.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT);
         break;
       case "blur":
+        focusWhenEnabled.remove(id);
         asking = true;
         try {
           editor.clearFocus();
@@ -439,6 +447,8 @@ final class PadViews implements PadSession.UI {
   }
   // The content types each text field last declared (`accepts`), null for none.
   final Map<String, String[]> contentTypes = new HashMap<>();
+  /** Each such field's content_tag, as last drawn. */
+  final Map<String, String> contentTags = new HashMap<>();
   final Map<String, View> identified = new HashMap<>();
   Dialog dialog;
   String sheetID = "", lastTree = "", sheetStructure = "";
@@ -546,8 +556,35 @@ final class PadViews implements PadSession.UI {
       for (int i = 0; i < group.getChildCount(); i++) repaintDrawings(group.getChildAt(i));
     }
   }
+  private boolean callAboveLock, callExitPending;
+
+  boolean showingCall() {
+    return callAboveLock && PadCallService.onCall();
+  }
+
+  boolean callExitPending() {
+    return callExitPending;
+  }
+
   @Override
   public void changed() {
+    boolean call = PadCallService.onCall() && "ownerCallScreen".equals(s(obj(session.tree.get("root")), "id"));
+    if (!call && callAboveLock) {
+      // Take the call surface off the lock screen before rendering the private conversation.
+      root.setVisibility(View.INVISIBLE);
+      activity.setShowWhenLocked(false);
+      activity.setTurnScreenOn(false);
+      callAboveLock = false;
+      callExitPending = true;
+    }
+    if (!call && callExitPending && activity.getSystemService(android.app.KeyguardManager.class).isKeyguardLocked())
+      return;
+    if (call != callAboveLock || callExitPending) {
+      lastTree = "";
+      draggingID = "";
+      closeMenu();
+    }
+    callExitPending = false;
     // Whatever this pass does to the window's views is the host's own doing: a field it takes
     // out and puts back (regraft, a rebuilt sheet, a refilled scroll, the sheet laid out again
     // for a new width) loses and regains the focus and has its caret moved, and none of that is
@@ -557,6 +594,13 @@ final class PadViews implements PadSession.UI {
     hostRebuild++;
     try {
       changedTree();
+      root.setVisibility(View.VISIBLE);
+      if (call && !callAboveLock && "ownerCallScreen".equals(s(treeNode, "id"))
+          && (dialog == null || !dialog.isShowing())) {
+        activity.setShowWhenLocked(true);
+        activity.setTurnScreenOn(true);
+        callAboveLock = true;
+      }
     } finally {
       hostRebuild--;
       if (held != null && hostRebuild == 0)
@@ -753,7 +797,7 @@ final class PadViews implements PadSession.UI {
       root.addView(waiting);
       return;
     }
-    if (dialog == null) {
+    if (dialog == null && !"ownerCallScreen".equals(s(node, "id"))) {
       // A text field of the tree itself is in use, as a sheet's may be (below): a rebuild takes
       // the field out of the window, which cancels the tap before it has placed the caret, so
       // the next word typed went wherever the caret was before. What there is takes
@@ -806,10 +850,12 @@ final class PadViews implements PadSession.UI {
     Map<String, View> previousWidgets = new HashMap<>(identified);
     long rebuilt = timing.begin("apply.root");
     binding = true;
+    Map<String, Integer> stood = stood(previousWidgets);
     identified.clear();
     root.removeAllViews();
     View screen = build(node, 0);
     root.addView(screen, new FrameLayout.LayoutParams(-1, -1));
+    standAgain(stood, previousWidgets);
     treeStructure = json(structure(node, true));
     treeNode = node;
     timing.end("apply.root", rebuilt);
@@ -886,6 +932,7 @@ final class PadViews implements PadSession.UI {
       } else if (rebuild) {
         sheetRebuildWaiting = false;
       }
+      Map<String, Integer> sheetStood = rebuild ? stood(previousWidgets) : new HashMap<>();
       // The structure changed: only the nodes that changed are built again, each where it
       // was (regraft). The bar's widgets redraw every few seconds; none of that is a reason
       // to take the message box out of its window, which closes the keyboard.
@@ -921,6 +968,7 @@ final class PadViews implements PadSession.UI {
         // editor from its IME. Reuse the existing native widget hierarchy.
         bindExisting(content, previousWidgets);
       }
+      standAgain(sheetStood, previousWidgets);
       timing.end(rebuild ? "apply.sheet_build" : "apply.sheet_bind", sheetStart);
       if (!dialog.isShowing()) {
         // A sheet is a window over whatever is up. Over an approval's screen, before its
@@ -1074,6 +1122,37 @@ final class PadViews implements PadSession.UI {
     }, 100);
   }
 
+  /**
+   * Where each list stands, by id, before views are built again (a rebuild, or a graft of the
+   * part that changed): a list scrolled down came back at its top. An agent opened the Mac's
+   * status at a heading; the panel went there, and jumped back to its top 2.5 seconds later,
+   * when the words saying an agent had opened it left the screen, which is a change of structure.
+   * A transcript is not here: it keeps its own place (EndFollower).
+   */
+  Map<String, Integer> stood(Map<String, View> widgets) {
+    Map<String, Integer> stood = new HashMap<>();
+    for (Map.Entry<String, View> was : widgets.entrySet())
+      if (was.getValue() instanceof ScrollView && was.getValue().isAttachedToWindow()
+          && was.getValue().getScrollY() > 0 && endFollower((ScrollView) was.getValue()) == null)
+        stood.put(was.getKey(), was.getValue().getScrollY());
+    return stood;
+  }
+
+  /** Puts each list back where it stood, before the next frame is drawn (one that was not built
+   * again is where it was already). */
+  void standAgain(Map<String, Integer> stood, Map<String, View> before) {
+    for (Map.Entry<String, Integer> was : stood.entrySet()) {
+      View now = identified.get(was.getKey());
+      if (now == null)
+        now = before.get(was.getKey());
+      if (!(now instanceof ScrollView) || !now.isAttachedToWindow() && now.getParent() == null)
+        continue;
+      ScrollView scroll = (ScrollView) now;
+      if (endFollower(scroll) == null && scroll.getChildAt(0) instanceof LinearLayout)
+        settleScroll(scroll, (LinearLayout) scroll.getChildAt(0), was.getValue());
+    }
+  }
+
   /** The activity is being recreated for a configuration change: leave its scroll offsets and focused field for the next. */
   void keepState() {
     Map<String, Integer> scrolled = new HashMap<>();
@@ -1130,6 +1209,7 @@ final class PadViews implements PadSession.UI {
       return;
     }
     InputMethodManager keyboard = activity.getSystemService(InputMethodManager.class);
+    focusWhenEnabled.removeAll(secretIds);
     for (String id : new ArrayList<>(focusWhenEnabled)) {
       EditText editor = editors.get(id);
       if (editor == null || !editor.isEnabled() || !editor.isAttachedToWindow())
@@ -1812,7 +1892,8 @@ final class PadViews implements PadSession.UI {
         easeToEnd(scroll, group, node);
         return;
       }
-      if (widget instanceof ScrollView && s(node, "type").equals("scroll")) {
+      if (widget instanceof ScrollView && (s(node, "type").equals("scroll")
+          || (widget instanceof FormScroll && node.containsKey("reveal_token")))) {
         if (endFollower((ScrollView) widget) != null) {
           endFollower((ScrollView) widget).bindEnd(node);
           endFollower((ScrollView) widget).bindPlace(node);
@@ -1903,15 +1984,22 @@ final class PadViews implements PadSession.UI {
       @Override
       public boolean onPreDraw() {
         scroll.getViewTreeObserver().removeOnPreDrawListener(this);
-        for (int i = 0; i < group.getChildCount(); i++) {
-          View row = group.getChildAt(i);
-          if (!target.equals(str(row.getTag())))
-            continue;
-          int room = scrollRoom(scroll.getHeight(), scroll.getPaddingTop(), scroll.getPaddingBottom());
-          int to = revealOffset(row.getTop(), group.getHeight(), room);
+        int room = scrollRoom(scroll.getHeight(), scroll.getPaddingTop(), scroll.getPaddingBottom());
+        // A list built again in this pass is first put where it stood (standAgain), here and
+        // not by settleScroll's own listener, which runs after this one: the move starts from
+        // there, and is not undone by it. (Asked for its top while a rebuild put it back where
+        // it stood, the usage charts stayed at the provider they were on.)
+        Integer stood = settleOffsets.remove(scroll);
+        if (stood != null)
+          scroll.scrollTo(0, restoredOffset(stood, group.getHeight(), room));
+        View row = group.findViewWithTag(target);
+        if (row != null) {
+          android.graphics.Rect bounds = new android.graphics.Rect();
+          row.getDrawingRect(bounds);
+          group.offsetDescendantRectToMyCoords(row, bounds);
+          int to = revealOffset(bounds.top, group.getHeight(), room);
           if (to != scroll.getScrollY())
             ObjectAnimator.ofInt(scroll, "scrollY", scroll.getScrollY(), to).setDuration(REVEAL_MILLIS).start();
-          break;
         }
         return true;
       }
@@ -2276,13 +2364,31 @@ final class PadViews implements PadSession.UI {
    * </ul>
    *
    * anchorTop is negative when the row is gone; the offset is then held as it was.
+   *
+   * <p>A reader a few dp short of the end counts as at it. Until the conversation itself changes
+   * they stay short of it by as much (shortBy; 0 when it has changed): a row redrawn as tall as it
+   * was, or the view alone resized (the keyboard, the strip of topics), took them those few dp down.
    */
   static int settleTarget(Stand stand, boolean newRow, boolean pulls, boolean readerCaused,
-      boolean aboveEndOnly, int end, int bottom, int scrollY, int anchorTop, int anchorOffset) {
+      boolean aboveEndOnly, int shortBy, int end, int bottom, int scrollY, int anchorTop,
+      int anchorOffset) {
+    if (shortBy != 0 && !newRow && stand.follows())
+      return Math.max(0, Math.min((stand == Stand.AT_BOTTOM ? bottom : end) - shortBy, bottom));
     boolean follow = stand.follows() || (stand == Stand.WITHIN && newRow && pulls);
     if (follow && !(readerCaused && aboveEndOnly))
       return stand == Stand.AT_BOTTOM && !newRow ? bottom : end;
     return Math.max(0, Math.min(anchorTop >= 0 ? anchorTop - anchorOffset : scrollY, bottom));
+  }
+
+  /**
+   * How far down the screen a scroll view's top edge was pushed by what is above it (the strip of
+   * topics growing a line, a notice coming or going): its top moved and its bottom did not. A
+   * reader away from the end keeps their row where it was on the screen, so the row's place below
+   * the view's top changes by as much. 0 when the whole view moved or was resized from below (the
+   * keyboard, a sheet sliding in, the device unfolding).
+   */
+  static int topPushed(int oldTop, int oldBottom, int newTop, int newBottom) {
+    return oldBottom == newBottom ? newTop - oldTop : 0;
   }
 
   /**
@@ -2333,6 +2439,10 @@ final class PadViews implements PadSession.UI {
     /** The blank room kept above that row when it is taller than the view: the rows' spacing. */
     int gap;
     int contentHeight, viewportHeight;
+    /** The view's top and bottom edges in the window as of the last settled layout. */
+    int edgeTop, edgeBottom;
+    /** How far short of the end (or past it) a reader who counts as at it stands. */
+    int shortBy;
     boolean pending;
     /** The rows as of the last settled layout: how many, and the heights of the last few. */
     int rowCount;
@@ -2459,6 +2569,8 @@ final class PadViews implements PadSession.UI {
     /** Notes where the reader stands now. */
     void noteStand() {
       stand = standAt(scroll.getScrollY(), end(), bottom(), dp(FOLLOW_WITHIN_DP));
+      shortBy = !stand.follows() ? 0
+          : (stand == Stand.AT_BOTTOM ? bottom() : end()) - scroll.getScrollY();
       String id = str(scroll.getTag());
       if (stand == Stand.AT_BOTTOM)
         readThrough.put(id, endRow);
@@ -2611,8 +2723,15 @@ final class PadViews implements PadSession.UI {
           if (resumed && topOf(anchorTag) < 0)
             stand = Stand.AT_END;
           resumed = false;
+          int[] at = new int[2];
+          scroll.getLocationInWindow(at);
+          int nowBottom = at[1] + scroll.getHeight();
+          if (contentHeight > 0)
+            anchorOffset -= topPushed(edgeTop, edgeBottom, at[1], nowBottom);
+          edgeTop = at[1];
+          edgeBottom = nowBottom;
           int target = settleTarget(stand, !endRow.equals(settledRow), endRowPulls,
-              readerCaused(), aboveEnd, end(), bottom(),
+              readerCaused(), aboveEnd, group.getHeight() == contentHeight ? shortBy : 0, end(), bottom(),
               heldOffset >= 0 ? heldOffset : scroll.getScrollY(), topOf(anchorTag), anchorOffset);
           settledRow = endRow;
           heldOffset = -1;
@@ -2660,8 +2779,10 @@ final class PadViews implements PadSession.UI {
       public boolean onPreDraw() {
         scroll.getViewTreeObserver().removeOnPreDrawListener(this);
         Integer kept = settleOffsets.remove(scroll);
-        scroll.scrollTo(0, restoredOffset(kept == null ? 0 : kept, group.getHeight(),
-            scrollRoom(scroll.getHeight(), scroll.getPaddingTop(), scroll.getPaddingBottom())));
+        // (None: a row asked for in the same pass took it, and moves on from there: revealRow.)
+        if (kept != null)
+          scroll.scrollTo(0, restoredOffset(kept, group.getHeight(),
+              scrollRoom(scroll.getHeight(), scroll.getPaddingTop(), scroll.getPaddingBottom())));
         return true;
       }
     });
@@ -2925,6 +3046,7 @@ final class PadViews implements PadSession.UI {
         scroll.setFillViewport(true);
         scroll.setBackgroundColor(FORM);
         scroll.addView(group);
+        revealRow(scroll, group, n);
         view = scroll;
         break;
       }
@@ -2942,7 +3064,11 @@ final class PadViews implements PadSession.UI {
           group.addView(header, new LinearLayout.LayoutParams(-1, -2));
         }
         LinearLayout card = column();
-        card.setBackground(surface(Color.WHITE, SECTION_CORNER, false));
+        // `card_tint`: the card washed with a translucent colour (a part of a page a link named).
+        int paper = n.containsKey("card_tint")
+            ? androidx.core.graphics.ColorUtils.compositeColors(color(n.get("card_tint"), Color.TRANSPARENT), Color.WHITE)
+            : Color.WHITE;
+        card.setBackground(surface(paper, SECTION_CORNER, false));
         card.setPadding(dp(SECTION_INSET), dp(2), dp(SECTION_INSET), dp(2));
         for (Object child : children) {
           if (card.getChildCount() > 0) {
@@ -3224,6 +3350,13 @@ final class PadViews implements PadSession.UI {
         // holds (text) is left to the field. Set whenever it changes, not only when the field
         // is made: the chat's draft exists before the chat knows it may take images, and a
         // field that declared nothing was told "does not support image pasting here".
+        // content_tag: the module's own name for what the field is for now (the conversation). It
+        // is read when content arrives, and goes back with the images, so that they are not taken
+        // for whatever the field is for by the time they have been read.
+        if (n.get("content_tag") instanceof String tag)
+          contentTags.put(id, tag);
+        else
+          contentTags.remove(id);
         List<Object> accepts = list(n.get("accepts"));
         String[] types = accepts.isEmpty() ? null : Media.mimeTypes(accepts);
         if (!Arrays.equals(types, contentTypes.get(id))) {
@@ -3253,8 +3386,9 @@ final class PadViews implements PadSession.UI {
             }
             if (uris.isEmpty())
               return payload;
+            final String tag = contentTags.get(key);
             session.mediaRequests.receiveImages(
-                uris, limits, images -> session.action(key + ".content", images));
+                uris, limits, images -> session.action(key + ".content", Media.tagged(images, tag)));
             if (rest.isEmpty())
               return null;
             ClipData left = new ClipData(clip.getDescription(), rest.get(0));
@@ -3313,6 +3447,13 @@ final class PadViews implements PadSession.UI {
               if (editors.get(key) == field && SecretAnswer.blank(field.getText()))
                 session.action(key, false);
             });
+            // The keyboard's Done, for a field with one thing to do next (submit = true).
+            if (yes(n.get("submit")))
+              editor.setOnEditorActionListener((v, code, event) -> {
+                if (code == EditorInfo.IME_ACTION_DONE || (event != null && event.getAction() == KeyEvent.ACTION_DOWN))
+                  session.action(key + ".submit", null);
+                return true;
+              });
             editor.addTextChangedListener(new TextWatcher() {
               boolean filled;
               public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
@@ -3352,8 +3493,10 @@ final class PadViews implements PadSession.UI {
         // What the button's own text and plain background are, by style and role
         //; a node's background, corner and colour
         // override them below, as on any node.
-        int ink = s(n, "role").equals("destructive") ? DESTRUCTIVE
-            : style.equals("prominent")              ? Color.WHITE
+        // (Prominent first: a prominent destructive button's fill is the destructive colour, so
+        // that colour on it would leave no label to read.)
+        int ink = style.equals("prominent")          ? Color.WHITE
+            : s(n, "role").equals("destructive")     ? DESTRUCTIVE
             : s(n, "tint").equals("secondary")       ? INK
                                                      : color(n.get("tint"), ACCENT);
         int fill = style.equals("prominent")
@@ -3661,6 +3804,22 @@ final class PadViews implements PadSession.UI {
         view = map;
         break;
       }
+      case "camera": {
+        if (measuring) {
+          view = new View(activity);
+          break;
+        }
+        CameraNode camera = lastCamera.get();
+        if (camera == null || !id.equals(camera.identity)) {
+          camera = new CameraNode(activity, session);
+          camera.identity = id;
+          lastCamera = new java.lang.ref.WeakReference<>(camera);
+        }
+        detach(camera);
+        camera.update(n);
+        view = camera;
+        break;
+      }
       case "image":
       case "label":
       case "text":
@@ -3789,6 +3948,19 @@ final class PadViews implements PadSession.UI {
     }
     if (n.get("rotate") instanceof Number)
       view.setRotation((float) Math.toDegrees(n(n, "rotate", 0)));
+    if (yes(n.get("on_press")) && !id.isEmpty()) {
+      view.setOnTouchListener((target, event) -> {
+        switch (event.getActionMasked()) {
+          case MotionEvent.ACTION_DOWN -> session.action(id + ".press", true);
+          case MotionEvent.ACTION_UP ->
+              // View posts its click after this listener returns. Give it
+              // that turn before a strip reorder can detach the target.
+              target.post(() -> target.post(() -> session.action(id + ".press", false)));
+          case MotionEvent.ACTION_CANCEL -> target.post(() -> session.action(id + ".press", false));
+        }
+        return false;
+      });
+    }
     if (n.containsKey("on_tap"))
       view.setOnClickListener(v -> session.action(id, null));
     // `on_long_press = true` on a node that is not a button or a link (they have their own
@@ -3872,6 +4044,17 @@ final class PadViews implements PadSession.UI {
     return n.getOrDefault("color", n.get("foreground"));
   }
 
+  /**
+   * The colour of a link in a node's words, or null for the platform's own. Words given a light
+   * colour are on a dark surface (the owner's blue bubble), where the platform's blue link is
+   * invisible: their links take the words' colour, marked by the underline alone.
+   */
+  static Integer linkColor(Map<String, Object> n) {
+    int words = color(inherited(n), INK);
+    int light = 299 * (words >> 16 & 0xff) + 587 * (words >> 8 & 0xff) + 114 * (words & 0xff);
+    return light > 750 * 255 ? words : null;
+  }
+
   /** A view colour: the tree's names for the platform's roles, a named colour, or "#…". */
   static int color(Object v, int fallback) {
     switch (str(v)) {
@@ -3936,6 +4119,10 @@ final class PadViews implements PadSession.UI {
       return;
     }
     text.setTag(R.id.text_spans, null);
+    // (Underlined by the span itself; unset, the theme's blue.)
+    Integer onWords = linkColor(n);
+    if (onWords != null)
+      text.setLinkTextColor(onWords);
     CharSequence next = yes(n.get("markdown")) ? markdown(shown, this::link) : shown;
     if (previous == null && TextUtils.equals(text.getText(), next))
       return;

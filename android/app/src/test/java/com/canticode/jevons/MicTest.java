@@ -105,4 +105,31 @@ public class MicTest {
     assertEquals(0f, AudioHost.clamp(-1), 0f);
     assertEquals(1f, AudioHost.clamp(Double.NaN), 0f);
   }
+
+  @Test public void aHeldPauseDrainsAfterTheRecorderIsReleased() {
+    List<Mic.Tap> released = new ArrayList<>();
+    Mic.Tap tap = new Mic.Tap(released::add);
+    tap.holdForContinuation();
+    for (int n = 0; n < Mic.TAP_FRAMES * 2; n++) tap.give(frame(n));
+    assertFalse(tap.ended());
+    tap.close();
+    assertEquals(List.of(tap), released);
+    tap.give(frame(127));
+    assertFalse(tap.drained());
+    List<Byte> firsts = new ArrayList<>();
+    assertTrue(HostedSpeech.pump(tap, () -> true, f -> firsts.add(f[0])));
+    assertTrue(tap.drained());
+    assertEquals(Mic.TAP_FRAMES * 2, firsts.size());
+    for (int n = 0; n < firsts.size(); n++) assertEquals((byte) n, (byte) firsts.get(n));
+  }
+
+  @Test public void aRouteChangeBetweenReadsKeepsTheWholeSamples() {
+    Mic.Tap tap = new Mic.Tap(t -> {});
+    tap.give(new byte[]{42, 9, 77, 6, 1});
+    tap.end();
+    List<byte[]> sent = new ArrayList<>();
+    assertTrue(HostedSpeech.pump(tap, () -> true, sent::add));
+    assertEquals(1, sent.size());
+    assertArrayEquals(new byte[]{42, 9, 77, 6}, sent.get(0));
+  }
 }

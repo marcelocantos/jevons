@@ -19,6 +19,28 @@ final class Segments {
   private String found, after = "", latest = "";
   private boolean ended;
   private int finished;
+  private int follow;
+  private boolean following;
+
+  /**
+   * A recogniser need not pause or offer alternatives. Once a phrase has continuing
+   * words, give it the same short follow time as a completed segment. A revision
+   * that withdraws it disarms the timer. Never freeze a partial as a segment:
+   * each new partial replaces it, including the words after the phrase.
+   */
+  int follow(boolean continuing) {
+    if (!found() && !continuing) {
+      following = false;
+      return 0;
+    }
+    if (following) return 0;
+    following = true;
+    return ++follow;
+  }
+
+  String due(int timer) {
+    return following && follow == timer ? result("") : "";
+  }
 
   /** carries: whether a segment's readings (one a line, best first) are something to act on. */
   Segments(Predicate<String> carries) {

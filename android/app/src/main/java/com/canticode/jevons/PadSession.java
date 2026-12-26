@@ -25,19 +25,25 @@ final class PadSession implements AutoCloseable {
   static final long SECRETS_FLUSH_MS = 3000;
   /** How long going to the background waits for the log to reach the device database. */
   static final long LOG_FLUSH_MS = 500;
-  static final String[] HOSTS = {"request", "refresh", "after", "cancel", "invalidate", "event",
-      "keyboard", "pref", "set_pref", "legacy_composer", "open_connection", "now", "log",
+  static final String[] HOSTS = {"refresh", "after", "cancel", "invalidate", "event",
+      "keyboard", "pref", "set_pref", "legacy_composer", "now", "log",
       "connection", "retry", "screen", "clipboard", "clipboard_peek",
       "measure_text",
-      "set_pad_token", "keychain_get", "keychain_set", "keychain_delete", "keyed_hash",
+      // Pairing: this host holds the code and the token, and the module hears what came of it.
+      "pair", "unpair",
+      "keyed_hash",
+      // The cars the module was told are in its own table now.
+      "cars_kept",
       // Device capabilities.
-      "set_clipboard", "take_photo", "pick_photo", "scan_document", "share", "save_file",
+      "set_clipboard", "take_photo", "pick_photo", "camera_frame", "scan_document", "share", "save_file",
+      // A picture the service keeps, a display list as a picture, and one into the photos.
+      "fetch_image", "draw_image", "save_image",
       // Screenshots to attach.
       "read_image", "capture_view", "latest_screenshot", "read_screenshot", "screenshot_access",
       "open_file", "haptic", "play_audio", "stop_audio", "audio_gain", "listen",
       "stop_listening", "prepare_listen", "mic", "background_audio", "speak", "stop_speaking", "voices", "notify", "power", "allow_notifications",
       // The chat replica: the topics.
-      "apk_update", "chat_info", "chat_query", "pad_state", "request_id",
+      "apk_update", "chat_info", "chat_query", "owner_call", "pad_state", "request_id",
       // This device's own facts (the device database), declared by the bundle.
       "device_schema", "device_exec", "device_query", "device_watch", "device_unwatch",
       // Hardware keys.
@@ -157,7 +163,7 @@ final class PadSession implements AutoCloseable {
   /** Whether the host call now running asked for file handles in place of base64 media. */
   private boolean wantsHandles;
   /** The calls whose first argument may carry media as {file = handle} in place of {data}. */
-  static final Set<String> TAKES_MEDIA = Set.of("share", "save_file", "set_clipboard", "play_audio");
+  static final Set<String> TAKES_MEDIA = Set.of("share", "save_file", "save_image", "set_clipboard", "play_audio");
   /** How earlier processes ended, and which build this is. */
   final ExitReporter exits;
   /**
@@ -263,7 +269,6 @@ final class PadSession implements AutoCloseable {
     speaker = new Speaker(this);
     notifications = new Notifications(this);
     surface = new HostSurface(this);
-    chatReplica = ChatSync.open(this);
     exits = ExitReporter.get(this.context);
     appearance = appearance(this.context.getResources().getConfiguration());
     this.context.registerComponentCallbacks(configuration);
@@ -272,9 +277,11 @@ final class PadSession implements AutoCloseable {
         + Settings.Secure.getString(context.getContentResolver(), Settings.Secure.ANDROID_ID);
     base = origin();
     device = new DeviceSync(this);
+    chatReplica = new ChatSync(this);
     apk = new ApkUpdate(this);
     busyState.changed = this::followServedBundle;
     meter = new PowerMeter(this);
+    secrets.retireModules(cars -> main.post(() -> earlierCars(cars)));
   }
 
   // Earlier builds saved the whole interface on Home. Only the composer can
@@ -332,6 +339,16 @@ final class PadSession implements AutoCloseable {
     } catch (Exception problem) {
       fail("restore", problem);
     }
+  }
+  /**
+   * Puts up an interface that can pair this device. One kept from before pairing was this host's
+   * (2026-12-25) knows no host.pair; the one in the app does.
+   */
+  private void pairable() {
+    if (vm == null || vm.defines("on_pairing"))
+      return;
+    HostLog.i("PadSession", "the running interface cannot pair this device; the app's own is used");
+    load(packaged());
   }
   void attach(UI ui) {
     this.ui = ui;
@@ -516,20 +533,24 @@ final class PadSession implements AutoCloseable {
     }
     // The voice clock continues ticking while locked. Rebuild the window
     // once on return instead of laying it out behind the keyguard.
-    if (BACKGROUND.equals(lifecycle) && backgroundAudio()) return;
+    if (BACKGROUND.equals(lifecycle) && backgroundAudio() && !PadCallService.onCall()) return;
     tree = obj(call("view"));
     changed();
     timing.endUpdate();
   }
   void button(String id) {
-    if (vm != null && active && ACTIVE.equals(lifecycle))
+    boolean gesture = vm != null && active && ACTIVE.equals(lifecycle);
+    if (gesture)
       vm.audio.userGesture();
-    action(id, null);
+    action(id, null, gesture ? "gesture" : null);
   }
   void action(String id, Object value) {
+    action(id, value, null);
+  }
+  private void action(String id, Object value, String origin) {
     // What the owner pressed is for the words on screen. The failure has been said if not.
     if (vm == null || typed.settle())
-      call("on_action", id, value);
+      call("on_action", id, value, origin);
     update();
   }
   /** The owner changed a field's text. */
@@ -551,6 +572,45 @@ final class PadSession implements AutoCloseable {
       call("on_open_url", url);
       update();
     }
+  }
+  /**
+   * The owner's cars, from the moment they arrive until a module says they are in its table
+   * (cars_kept). Until then each bundle that starts is told them again, and an earlier version's
+   * stay in the keystore (SecureStore.retireModules), so a hand-over cut short loses nothing.
+   */
+  private String keptCars;
+  /** The Mac named a list this run: it stands over the keystore's. */
+  private boolean carsNamed;
+  /**
+   * The list the owner's Mac names now. The keystore's goes at once: a bundle from before
+   * cars_kept writes this list and never says so, and the next start would put the old one back.
+   */
+  void namedCars(String cars) {
+    carsNamed = true;
+    keptCars = cars;
+    secrets.forgetModules();
+    tellCars();
+  }
+  /** The list an earlier version kept in the keystore. */
+  private void earlierCars(String cars) {
+    if (carsNamed)
+      return;
+    keptCars = cars;
+    tellCars();
+  }
+  private void tellCars() {
+    if (vm != null && keptCars != null)
+      openURL(carsURL(keptCars));
+  }
+  private void carsKept() {
+    keptCars = null;
+    secrets.forgetModules();
+  }
+  /** The owner's cars as the module hears of them; each address is blanked from every log line from here on. */
+  static String carsURL(String cars) {
+    for (String car : cars.split("[,\n]"))
+      HostLog.secret(car.trim());
+    return new android.net.Uri.Builder().scheme("jevons-env").authority("cars").appendQueryParameter("addresses", cars.trim()).build().toString();
   }
   private String stage, loadError;
   private boolean load(BundleFollow.Verified bundle) {
@@ -624,11 +684,13 @@ final class PadSession implements AutoCloseable {
       error = "";
       call("on_status", status);
       update();
+      tellPairing();
       if (pendingURL != null) {
         String url = pendingURL;
         pendingURL = null;
         openURL(url);
       }
+      tellCars();
       lastPower = json(power.snapshot());
       if (!lifecycle.isEmpty())
         emitLifecycle();
@@ -796,12 +858,13 @@ final class PadSession implements AutoCloseable {
     apk.follow();
     observeHold();
     reportRunning();
-    if (chatReplica == null || !secrets.has("pad-token"))
+    // A pad the service refuses follows nothing: it is showing the interface that can pair it.
+    if (chatReplica == null || !secrets.has("pad-token") || "pairing_required".equals(status.get("state")))
       return;
     try {
       String served = pairedHash;
       long at = 0;
-      if (chatReplica.replica.live()) {
+      if (chatReplica.live()) {
         List<Map<String, Object>> rows = chatReplica.query(
             "SELECT hash, at FROM served_bundle WHERE pk = 1", new Object[0]);
         if (!rows.isEmpty()) {
@@ -825,6 +888,11 @@ final class PadSession implements AutoCloseable {
         writeFact(d.fact());
       if (d.action() == BundleFollow.Action.FETCH) {
         fetchBundle(served);
+      } else if (d.action() == BundleFollow.Action.LOAD && vm != null
+          && vm.defines("picture_write_pending") && Boolean.TRUE.equals(vm.call("picture_write_pending"))) {
+        // The writer's callback still belongs to this VM. Give it time to
+        // finish the draft's rows before the new bundle reads them.
+        main.postDelayed(checkBundle, 1000);
       } else if (d.action() == BundleFollow.Action.LOAD && !busyState.turnActive()
           && SystemClock.elapsedRealtime() >= retryAt && !load(candidate)) {
         BundleFollow.Fact failure = records.failure(candidate, at, stage, loadError);
@@ -1062,38 +1130,124 @@ final class PadSession implements AutoCloseable {
       return new Reply(false, unreachable(), 0);
     }
   }
-  void request(String method, String path, Object body, Luau.Fn callback) {
-    Luau owner = vm;
-    boolean pairing = "/v1/pad/pair".equals(path) || "/v1/pad/pair/tailnet".equals(path);
-    if (pairing && pairingRequests++ == 0) {
+  final Pairing pairing = new Pairing();
+  /** The ways a code came that no module has been told of yet, with whether there was one. */
+  private final Map<String, Boolean> untold = new LinkedHashMap<>();
+
+  /**
+   * A pairing code from outside the app: put in its launch by a device tool, or in a
+   * jevons://pair link. It is kept here, and the module hears only that one came.
+   */
+  void offerPairing(String via, String code) {
+    // A paired device takes no delivered code: any app can put one on a launch.
+    if (via.equals(Pairing.DELIVERED) && connected)
+      return;
+    boolean held = pairing.keep(via, code);
+    if (!held && via.equals(Pairing.DELIVERED))
+      return;
+    untold.put(via, held);
+    tellPairing();
+  }
+
+  private void tellPairing() {
+    // One that cannot hear it is replaced when this device has to pair (pairable).
+    if (vm == null || untold.isEmpty() || !vm.defines("on_pairing"))
+      return;
+    Map<String, Boolean> told = new LinkedHashMap<>(untold);
+    untold.clear();
+    for (Map.Entry<String, Boolean> e : told.entrySet())
+      call("on_pairing", map("via", e.getKey(), "filled", e.getValue()));
+    update();
+  }
+
+  /**
+   * host.pair({via = "field" | "link" | "delivered" | "tailnet"}, cb, stored): trades the code that
+   * came by via, or this device's place on the owner's tailnet, for its token. cb hears
+   * {status = "paired", device = {id, name}} or {status = "failed", http, reason}, at once;
+   * stored, when given, hears {stored} once the Keystore has answered (setPadToken).
+   */
+  private void pair(Map<String, Object> ask, Answer answer, Answer stored) {
+    String via = s(ask, "via");
+    PadViews views = ui instanceof PadViews ? (PadViews) ui : null;
+    String code = pairing.code(via, views == null ? null : views.secretText(Pairing.FIELD));
+    if (code.isEmpty() && !via.equals(Pairing.TAILNET)) {
+      answer.send(Pairing.refused("There is no pairing code to use.").told());
+      return;
+    }
+    if (via.equals(Pairing.TYPED))
+      HostLog.hold(code);
+    byte[] body = Pairing.body(code, padID, Build.MODEL);
+    if (pairingRequests++ == 0) {
       pairingSince = android.os.SystemClock.elapsedRealtime();
       observeHold();
     }
     network.execute(() -> {
-      Reply reply = "POST".equals(method) && pairing
-          ? fetch(method, path, body) : new Reply(false, "Only pairing uses host.request", 400);
+      Pairing.Outcome got = Pairing.unreachable();
+      try {
+        // Built here: its header reads the Keystore, which a handler must not wait for.
+        Request request = requestBuilder(code.isEmpty() ? Pairing.TAILNET_PATH : Pairing.CODE_PATH)
+                              .post(RequestBody.create(body, MediaType.get("application/json")))
+                              .build();
+        try (Response response = DirectVoice.call(this, request, Pairing.CALL_MS)) {
+          got = Pairing.outcome(response.code(),
+              new String(readCapped(response.body(), Pairing.MAX_REPLY_BYTES), StandardCharsets.UTF_8), code);
+        }
+      } catch (IOException | RuntimeException failed) {
+        HostLog.w("PadSession", "pairing was not answered: " + failed.getClass().getSimpleName());
+      } finally {
+        java.util.Arrays.fill(body, (byte) 0);
+      }
+      Pairing.Outcome outcome = got;
       main.post(() -> {
+        pairing.ended(via, code, outcome);
+        if (via.equals(Pairing.TYPED))
+          HostLog.release(code);
         if (closed)
           return;
-        if (pairing && --pairingRequests == 0)
+        if (--pairingRequests == 0)
           pairingSince = 0;
-        if (pairing && reply.ok && owner == vm)
-          pairedHash = s(obj(reply.value), "bundle_hash");
-        if (callback != null && owner == vm) {
-          try {
-            owner.invoke(callback, reply.ok, reply.value, reply.status);
-          } catch (RuntimeException problem) {
-            fail("callback", problem);
-          } finally {
-            owner.release(callback);
-          }
+        if (outcome.paired()) {
+          // Kept whatever became of the module that asked: the code is spent.
+          pairedHash = outcome.bundleHash;
+          if (views != null)
+            views.clearSecrets(List.of(Pairing.FIELD));
+          setPadToken(outcome.token, kept -> stored.send(map("stored", kept)));
         }
-        update();
-        if (pairing)
-          followServedBundle();
+        answer.send(outcome.told());
+        followServedBundle();
       });
     });
   }
+
+  /**
+   * Takes this pad's token (null: forgets it). It is in use at once, and the Keystore write, which
+   * takes about half a second on a wiped device, runs on its own thread: kept hears whether it was
+   * kept, and when it was not the token lasts until the app quits (🎯T1461).
+   */
+  private void setPadToken(String token, java.util.function.Consumer<Boolean> kept) {
+    secrets.setLater("pad-token", token, kept);
+    // Unpaired or paired anew: what the old pairing fetched goes with it.
+    apk.reset();
+    localWifi.forget();
+    if (token == null) {
+      regions.watch(Collections.emptyList());
+      fixes.stop();
+      pairedHash = "";
+    }
+    generation++;
+    cancelDownload();
+    refreshing = false;
+    main.post(() -> {
+      if (chatReplica != null)
+        chatReplica.reconnect();
+      connected = false;
+      refresh();
+      device.reconnect();
+      syncChat();
+      followServedBundle();
+    });
+  }
+
   static String unreachable() {
     return "Can't reach Jevons. Connect this device and your Mac to Tailscale. "
         + "Check that Jevons is running on the Mac.";
@@ -1124,6 +1278,7 @@ final class PadSession implements AutoCloseable {
         refreshing = false;
         if (remote.status == 401) {
           connected = false;
+          pairable();
           state("pairing_required");
           return;
         }
@@ -1134,6 +1289,8 @@ final class PadSession implements AutoCloseable {
         }
         boolean first = !connected;
         connected = true;
+        // The stored token works: a code delivered meanwhile is not needed.
+        pairing.drop(Pairing.DELIVERED);
         state("connected");
         if (first) {
           if (pairedHash.isEmpty())
@@ -1157,6 +1314,8 @@ final class PadSession implements AutoCloseable {
     c.put("device_schema_async", true);
     c.put("device_watch", true);
     c.put("local_wifi", true);
+    // host.wifi_join knows the passphrase a module's own network has out of the box.
+    c.put("wifi_module_key", true);
     return c;
   }
 
@@ -1356,6 +1515,11 @@ final class PadSession implements AutoCloseable {
     c.put("receive_content", true);
     if (MediaRequests.canTakePhoto(context))
       c.put("camera", true);
+    // The `camera` node and host.camera_frame: the camera shown in the app, and a frame of it.
+    if (CameraNode.available(context)) {
+      c.put("camera_view", true);
+      c.put("camera_text", true);
+    }
     if (MediaRequests.canPickPhoto(context))
       c.put("photo_library", true);
     if (MediaRequests.canShare(context))
@@ -1365,6 +1529,11 @@ final class PadSession implements AutoCloseable {
     // host.latest_screenshot / read_screenshot / screenshot_access: the newest screenshot
     // the system saved, from any app.
     c.put("recent_screenshot", true);
+    // host.fetch_image(path): a picture the service keeps, as media. host.draw_image(spec): a
+    // display list as a PNG. host.save_image(media): into the device's photos.
+    c.put("fetch_image", true);
+    c.put("draw_image", true);
+    c.put("save_image", true);
     if (MediaRequests.canSaveFile(context))
       c.put("save_file", true);
     if (MediaRequests.canOpenFile(context))
@@ -1416,14 +1585,11 @@ final class PadSession implements AutoCloseable {
       // The hosted finals may carry doubts: the words the recogniser was unsure of.
       c.put("speech_doubts", true);
       // host.listen({hosted = true, direct = true, session = id}) streams to the provider itself
-      // and host.play_audio({speech = ...}) fetches a spoken reply itself, each with a
-      // credential only this host holds (DirectVoice). Finals say engine = "direct", or carry
-      // relayed = why when the relay through the Mac stood in.
+      // with a credential only this host holds (DirectVoice). Finals say engine = "direct", or
+      // carry relayed = why when the relay through the Mac stood in.
       c.put("speech_direct", true);
-      // The credential request of a spoken reply carries the pad's name for the fetch
-      // ("grant", DirectVoice.speech), which the Mac keeps for the grant. A host without this
-      // flag drops the name, and the pad then gives the Mac none to settle the grant by.
-      c.put("speech_grant_id", true);
+      c.put("speech_resume", true);
+      c.put("speech_outage_check", true);
     }
     // host.mic(on) and host.listen({preroll_ms = n}): one echo-cancelled microphone that may stay
     // open while Jevons speaks, reports its level (on_mic), and gives a listen the words said
@@ -1445,6 +1611,10 @@ final class PadSession implements AutoCloseable {
     c.put("multi_touch", true);
     // The calls that hand over a picture take max_area, and host.read_image opens a shared one.
     c.put("image_area", true);
+    // A text field's content_tag comes back with the content put in it ("<id>.content", tag): as it
+    // was when the content arrived, however long reading the images then took.
+    c.put("content_tag", true);
+    c.put("pad_state_commit_async", true);
     // A bottom-anchored scroll takes end_row (and end_row_pulls) in place.
     c.put("end_row", true);
     // A bottom-anchored scroll says where the reader stands (on_place) and puts a row at an
@@ -1698,10 +1868,6 @@ final class PadSession implements AutoCloseable {
               ui.keyboard(yes(a));
           });
         return null;
-      case "request":
-        request(str(a), str(b), args.length > 2 ? args[2] : null,
-            args.length > 3 && args[3] instanceof Luau.Fn ? (Luau.Fn) args[3] : null);
-        return null;
       case "refresh":
         main.post(this::refresh);
         return null;
@@ -1709,60 +1875,12 @@ final class PadSession implements AutoCloseable {
         connected = false;
         main.post(this::reconnect);
         return null;
-      case "set_pad_token": {
-        // host.set_pad_token(token, cb): the token is in use at once, and the Keystore write,
-        // which takes about half a second on a wiped device where a handler has 250 ms, runs on
-        // its own thread. cb({stored}) says whether it was kept; when it was not, the token
-        // lasts until the app quits (🎯T1461).
-        Answer answer = new Answer(b);
-        secrets.setLater("pad-token", a == null ? null : str(a),
-            kept -> answer.send(map("stored", kept)));
-        // Unpaired or paired anew: what the old pairing fetched goes with it.
-        apk.reset();
-        localWifi.forget();
-        if (a == null) regions.watch(Collections.emptyList());
-        if (a == null) fixes.stop();
-        generation++;
-        cancelDownload();
-        if (a == null) pairedHash = "";
-        refreshing = false;
-        main.post(() -> {
-          if (chatReplica != null)
-            chatReplica.reconnect();
-          connected = false;
-          refresh();
-          device.reconnect();
-          syncChat();
-          followServedBundle();
-        });
+      case "pair":
+        pair(obj(a), new Answer(b), new Answer(args.length > 2 ? args[2] : null));
+        return null;
+      case "unpair":
+        setPadToken(null, null);
         return true;
-      }
-      case "keychain_get": {
-        // host.keychain_get(name, cb): cb({value}). Without cb it waits for the Keystore, which
-        // a handler must not: kept for modules written before the callback form.
-        if (!(b instanceof Luau.Fn))
-          return secrets.get("module." + str(a));
-        Answer answer = new Answer(b);
-        secrets.getLater("module." + str(a), found -> {
-          if (found instanceof RuntimeException)
-            answer.error(str(((RuntimeException) found).getMessage()));
-          else
-            answer.send(found == null ? map() : map("value", found));
-        });
-        return null;
-      }
-      case "keychain_set":
-      case "keychain_delete": {
-        // host.keychain_set(name, value, cb) and host.keychain_delete(name, cb): cb({stored}).
-        boolean delete = name.equals("keychain_delete");
-        Answer answer = new Answer(delete ? b : args.length > 2 ? args[2] : null);
-        secrets.setLater("module." + str(a), delete || b == null ? null : str(b),
-            kept -> answer.send(map("stored", kept)));
-        return null;
-      }
-      case "open_connection":
-        main.post(() -> action("connection.open", null));
-        return null;
       case "event":
         event(str(a), str(b), args.length > 2 ? args[2] : map());
         return null;
@@ -1823,6 +1941,12 @@ final class PadSession implements AutoCloseable {
         main.post(() -> mediaRequests.takePhoto(options, answer));
         return null;
       }
+      case "camera_frame": {
+        Answer answer = new Answer(b instanceof Luau.Fn ? b : a);
+        Map<String, Object> options = a instanceof Map ? obj(a) : map();
+        main.post(() -> CameraNode.frame(this, options, answer));
+        return null;
+      }
       case "pick_photo": {
         Answer answer = new Answer(b instanceof Luau.Fn ? b : a);
         Map<String, Object> options = obj(a);
@@ -1872,6 +1996,23 @@ final class PadSession implements AutoCloseable {
         main.post(() -> mediaRequests.saveFile(file, answer));
         return null;
       }
+      case "fetch_image": {
+        Answer answer = new Answer(b);
+        mediaRequests.fetchImage(str(a), answer);
+        return null;
+      }
+      case "draw_image": {
+        Answer answer = new Answer(b);
+        Map<String, Object> spec = obj(a);
+        main.post(() -> mediaRequests.drawImage(spec, answer));
+        return null;
+      }
+      case "save_image": {
+        Answer answer = new Answer(b);
+        Map<String, Object> image = obj(a);
+        mediaRequests.saveImage(image, answer);
+        return null;
+      }
       case "open_file": {
         Answer answer = new Answer(b instanceof Luau.Fn ? b : a);
         Map<String, Object> options = obj(a);
@@ -1894,18 +2035,8 @@ final class PadSession implements AutoCloseable {
         Answer answer = new Answer(b);
         Map<String, Object> source = obj(a);
         // A lab build: a reply's clip begins (not a cue or an alert, which are WAVs).
-        if (BuildConfig.LAB && (source.get("speech") instanceof Map || "audio/mpeg".equals(source.get("mime"))))
+        if (BuildConfig.LAB && "audio/mpeg".equals(source.get("mime")))
           mic.labCue();
-        if (source.get("speech") instanceof Map) {
-          // host.play_audio({speech = {thread, message} | {sample = true, voice}}): the reply's
-          // first paragraph, fetched by this host from the speech provider with a credential the
-          // service issues for it (DirectVoice). Luau never sees the credential or the request.
-          Map<String, Object> what = obj(source.get("speech"));
-          double lead = n(source, "lead", 0);
-          String playback = s(source, "playback");
-          postAudio(answer, () -> audio.playFetched(() -> DirectVoice.speech(this, what), lead, playback, answer));
-          return null;
-        }
         postAudio(answer, () -> audio.play(source, answer));
         return null;
       }
@@ -1920,19 +2051,20 @@ final class PadSession implements AutoCloseable {
         return null;
       }
       case "listen": {
+        Map<String, Object> options = obj(a);
+        String check = s(options, "check");
         if (apk.committing()) {
-          main.post(() -> emit("on_speech", map("error", UNAVAILABLE)));
+          main.post(() -> emit("on_speech", HostedSpeech.tagged(check, map("error", UNAVAILABLE))));
           return null;
         }
         // The always-open microphone (host.phrases) lets go before this listen opens its own.
-        Map<String, Object> options = obj(a);
         WakeService.stepAside(yes(options.get("hosted")));
         if (yes(options.get("hosted"))) {
           // host.listen({hosted = true, topic?, thread?}): the daemon's hosted recognition, never the
           // platform's recogniser as a fallback.
           postAudio(null, () -> {
             if (!HostedSpeech.available(context)) {
-              emit("on_speech", map("error", UNAVAILABLE));
+              emit("on_speech", HostedSpeech.tagged(check, map("error", UNAVAILABLE)));
               return;
             }
             speech.close();
@@ -2012,6 +2144,29 @@ final class PadSession implements AutoCloseable {
       case "voices": {
         Answer answer = new Answer(a);
         main.post(() -> speaker.voices(answer));
+        return null;
+      }
+      case "owner_call": {
+        Map<String, Object> spec = obj(b);
+        String id = s(spec, "id");
+        switch (String.valueOf(a)) {
+          case "status": return PadCallService.status(context, id);
+          case "current": return PadCallService.current(context);
+          case "ring": main.post(() -> PadCallService.ring(context, spec)); break;
+          case "end": main.post(() -> PadCallService.act(id, "end")); break;
+          case "route": main.post(() -> PadCallService.route(id, s(spec, "endpoint"))); break;
+          case "missed": {
+            Answer answer = new Answer(args.length > 2 ? args[2] : null);
+            main.post(() -> answer.send(map("shown", PadCallService.missed(context, id, s(spec, "reason")))));
+            break;
+          }
+          case "settings": {
+            Answer answer = new Answer(args.length > 2 ? args[2] : null);
+            main.post(() -> PadCallService.settings(this, s(spec, "setting"), s(spec, "tone"), answer));
+            break;
+          }
+          default: break;
+        }
         return null;
       }
       case "notify": {
@@ -2140,6 +2295,9 @@ final class PadSession implements AutoCloseable {
         return liveLocation.contactsMatch(str(a));
       case "request_id":
         return UUID.randomUUID().toString();
+      case "cars_kept":
+        carsKept();
+        return true;
       case "keyed_hash":
         return KeyedHash.of(secrets, str(a));
       case "apk_update":
@@ -2153,6 +2311,13 @@ final class PadSession implements AutoCloseable {
           busyState.dictating(b != null);
         else if (!key.equals("permission") && !key.equals("visibility") && !key.startsWith("request/"))
           return false;
+        if (key.startsWith("request/") && args.length > 2 && args[2] instanceof Luau.Fn done) {
+          Luau owner = vm;
+          return device.stateLater(key, b, kept -> answer(owner, done, kept));
+        }
+        // Existing bundles used a return value for committed request writes.
+        if (key.startsWith("request/") && b != null)
+          return device.stateKept(key, b);
         device.state(key, b);
         return true;
       case "device_schema": {

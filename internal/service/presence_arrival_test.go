@@ -33,6 +33,8 @@ func TestPresenceArrivalRowsGivenToAPad(t *testing.T) {
 		{"id": "at-mac", "title": "Presence", "state": "in_progress", needsPresence: presenceMac},
 		{"id": "mac-notes", "title": "Notes for the desk", "state": "in_progress", needsPresence: presenceMac},
 		{"id": "car-screen", "title": "Car screen", "state": "in_progress", needsPresence: presenceCar},
+		// No tag: it is for the Mac by the command in it.
+		{"id": "try-cmd", "title": "Try it", "state": "in_progress", "detail": "Run this:\n\n```sh run\necho hi\n```"},
 	})
 
 	var mu sync.Mutex
@@ -65,9 +67,10 @@ func TestPresenceArrivalRowsGivenToAPad(t *testing.T) {
 	}
 	inCar := func(state, signal string) {
 		t.Helper()
-		car.dev.write(t, `INSERT INTO presence_report (context, source, state, since, confidence, signal) VALUES ('car', 'car_bluetooth', ?, ?, 0.9, ?)
-			ON CONFLICT(context, source) DO UPDATE SET state=excluded.state, since=excluded.since, signal=excluded.signal`,
-			state, time.Now().UnixMilli(), signal)
+		now := time.Now()
+		car.dev.write(t, `INSERT INTO presence_report (context, source, state, since, confidence, signal, expires) VALUES ('car', 'car_bluetooth', ?, ?, 0.9, ?, ?)
+			ON CONFLICT(context, source) DO UPDATE SET state=excluded.state, since=excluded.since, signal=excluded.signal, expires=excluded.expires`,
+			state, now.UnixMilli(), signal, now.Add(presenceLease).UnixMilli())
 		car.sync("device", car.dev)
 		projectTopics(t, f.server)
 	}
@@ -174,6 +177,9 @@ func (a *arrivalRows) take(t *testing.T, name string, chat *link) {
 		rows := rowsOf(result)
 		for _, row := range rows {
 			delete(row, "pk")
+			// Lease renewal has its own clock test. These stages hold the
+			// order of arrivals independently of heartbeat scheduling.
+			delete(row, "expires")
 			of := fmt.Sprint(table, row["id"], row["topic"], row["topic_id"], row["context"], row["source"])
 			if table == "topic_source" || table == "topic_selected" {
 				row["pk"] = 1

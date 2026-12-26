@@ -4,7 +4,10 @@
 package service
 
 import (
-	"encoding/json"
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -12,11 +15,8 @@ import (
 	"github.com/marcelocantos/jevons/internal/voice"
 )
 
-// A direct speech grant is settled by its own id, the name the pad gave the
-// fetch, and never by the voice and words it was for: the pad's report and
-// its relayed retry name the grant, so grants of the same words coexist, and
-// a voice change or an edited paragraph between the grant and the report
-// does not lose it.
+// A grantRig is a service with both voice providers and one paired pad, for
+// what a pad is lent and what is charged for what it asks.
 type grantRig struct {
 	t       *testing.T
 	s       *Server
@@ -47,7 +47,7 @@ func (r *grantRig) charged() int {
 	return u.Characters
 }
 
-// uncap lets the next grant through: past the pace, and not in a minute Google capped.
+// uncap lets the next speech through: past the pace, and not in a minute Google capped.
 func (r *grantRig) uncap() {
 	r.advance(time.Hour)
 	r.s.voice.mu.Lock()
@@ -55,63 +55,25 @@ func (r *grantRig) uncap() {
 	r.s.voice.mu.Unlock()
 }
 
-// sample grants the voice sample in direct to the device as grant id.
-func (r *grantRig) sample(id string) {
-	r.t.Helper()
-	r.uncap()
-	r.c.call("POST", "voice/credential", []byte(`{"kind":"speech","sample":true,"voice":"`+r.chosen+`","grant":"`+id+`"}`), 200)
-}
+const blue = "The square is blue."
 
-// reply grants the reply message of the thread to the device as grant id.
-func (r *grantRig) reply(message, id string) {
-	r.t.Helper()
-	r.uncap()
-	r.c.call("POST", "voice/credential", []byte(`{"kind":"speech","thread":"`+r.s.config.Thread+`","message":"`+message+`","grant":"`+id+`"}`), 200)
-}
-
-func (r *grantRig) perform(path string, body func(*action)) (int, any) {
-	r.t.Helper()
-	var a action
-	a.Method, a.Path = "POST", path
+// speak has the pad ask for a clip by its path, as a request row does, and
+// waits for Google's answer.
+func speak(l *session, path string, body func(*action)) (int, any) {
+	a := action{Method: "POST", Path: path}
 	body(&a)
-	r.l.mu.Lock()
-	status, result, err := r.l.perform(a)
-	r.l.mu.Unlock()
-	if err != nil {
-		r.t.Fatal(err)
+	l.mu.Lock()
+	ask, status, result := l.speech(&a)
+	l.mu.Unlock()
+	if ask == nil {
+		return status, result
 	}
-	return status, result
+	return ask()
 }
 
-// fetch is a pad's speech_fetch row that names no grant, as the service settles it.
-func (r *grantRig) fetch(f speechFetch) {
+func (r *grantRig) speak(path string, body func(*action)) (int, any) {
 	r.t.Helper()
-	if f.at == 0 {
-		f.at = time.Now().UnixMilli()
-	}
-	r.l.mu.Lock()
-	r.l.settleUnnamedFetch(r.s, r.l.user.dev.ID, f)
-	r.l.mu.Unlock()
-}
-
-// report is the pad's account of grant id's fetch.
-func (r *grantRig) report(id, outcome string, code int) {
-	r.t.Helper()
-	r.s.grants.reportSpeech(r.l.user.dev.ID, id, outcome != "failed", code)
-}
-
-// relay is the pad's relayed retry of grant id, for message m1 of the thread.
-func (r *grantRig) relay(id string) int {
-	r.t.Helper()
-	status, _ := r.perform("/v1/speech", func(a *action) { a.Body.Thread, a.Body.Message, a.Body.Grant = r.s.config.Thread, "m1", id })
-	return status
-}
-
-// pending is how many direct grants wait for their report.
-func (r *grantRig) pending() int {
-	r.s.grants.mu.Lock()
-	defer r.s.grants.mu.Unlock()
-	return len(r.s.grants.spoken)
+	return speak(r.l, path, body)
 }
 
 func (r *grantRig) setMessages(m ...record) {
@@ -120,331 +82,164 @@ func (r *grantRig) setMessages(m ...record) {
 	r.l.mu.Unlock()
 }
 
-func (r *grantRig) setVoice(v string) {
-	r.l.mu.Lock()
-	r.l.voice["voice"] = v
-	r.l.mu.Unlock()
+// No request a pad can make has the service's own keys in its answer: Google
+// has no short-lived credential to lend, so there is no speech credential, and
+// a bundle that still asks for one is told so in the words its host takes as
+// "not offered", whatever else it names. Nothing is charged for asking.
+func TestThereIsNoSpeechCredential(t *testing.T) {
+	logged := captureLog(t)
+	r := newGrantRig(t)
+	r.setMessages(record{"from": "agent", "id": "m1", "text": "The square is blue."})
+	for _, body := range []string{
+		`{"kind":"speech"}`,
+		`{"kind":"speech","sample":true,"voice":"` + r.chosen + `","grant":"g1"}`,
+		`{"kind":"speech","thread":"` + r.s.config.Thread + `","message":"m1"}`,
+	} {
+		if got := string(r.c.call("POST", "voice/credential", []byte(body), 404)); strings.Contains(got, serviceGoogle) {
+			t.Fatal("the service's Google key is in an answer to a pad")
+		}
+	}
+	if r.charged() != 0 {
+		t.Fatalf("%d characters charged for speech nobody was asked for", r.charged())
+	}
+	if strings.Contains(logged.String(), serviceGoogle) {
+		t.Fatal("the service's Google key is in the log")
+	}
 }
 
-// Two grants of the same words (a sample tapped twice, two replies with the
-// same paragraph) are two pending charges, each settled by its own grant's
-// report, in whatever order the reports come.
-func TestTwoGrantsOfTheSameWordsAreSettledEachByItsOwnReport(t *testing.T) {
-	n := utf8.RuneCountInString(voice.SampleText)
-	for _, inOrder := range []bool{true, false} {
-		name := "out of order"
-		if inOrder {
-			name = "in order"
-		}
+// Whatever makes a grant, one with no end, one that stays good for long, and
+// one with a key of the service's own in it stay on the Mac, the seconds held
+// for it are given back, and the pad is told so that it relays.
+func TestAGrantWithNoEndStaysOnTheMac(t *testing.T) {
+	good := voice.Grant{Provider: "soniox", URL: "wss://stt-rt.soniox.com/x", Header: map[string]string{"Authorization": "Bearer " + tempSoniox}, Body: "{}"}
+	for name, spoil := range map[string]func(*voice.Grant){
+		"no end":            func(g *voice.Grant) { g.Expires = time.Time{} },
+		"good for a day":    func(g *voice.Grant) { g.Expires = time.Now().Add(24 * time.Hour) },
+		"the Soniox key":    func(g *voice.Grant) { g.Header = map[string]string{"Authorization": "Bearer " + serviceSoniox} },
+		"the Google key":    func(g *voice.Grant) { g.Header = map[string]string{"X-Goog-Api-Key": serviceGoogle} },
+		"a key in the body": func(g *voice.Grant) { g.Body = `{"api_key":"` + serviceSoniox + `"}` },
+	} {
 		t.Run(name, func(t *testing.T) {
+			logged := captureLog(t)
 			r := newGrantRig(t)
-			r.sample("a")
-			r.sample("b")
-			if r.pending() != 2 || r.charged() != 2*n {
-				t.Fatalf("two grants of the same words: %d pending, %d charged, want 2 and %d", r.pending(), r.charged(), 2*n)
-			}
-			if inOrder {
-				r.report("a", "made", 0)
-				if r.pending() != 1 || r.charged() != 2*n {
-					t.Fatalf("grant a made: %d pending, %d charged, want 1 and %d", r.pending(), r.charged(), 2*n)
+			g := good
+			g.Expires = time.Now().Add(voice.GrantOpenWindow)
+			spoil(&g)
+			r.s.granter = granterFunc(func() voice.Grant { return g })
+			got := string(r.c.call("POST", "voice/credential", []byte(`{"kind":"recognition","session":"d1"}`), 500))
+			for _, key := range []string{serviceSoniox, serviceGoogle, tempSoniox} {
+				if strings.Contains(got, key) || strings.Contains(logged.String(), key) {
+					t.Fatal("a key left the Mac or was logged")
 				}
-				r.report("b", "failed", 429)
-			} else {
-				r.report("b", "failed", 429)
-				if r.pending() != 1 || r.charged() != n {
-					t.Fatalf("grant b failed first: %d pending, %d charged, want 1 and %d", r.pending(), r.charged(), n)
-				}
-				r.report("a", "made", 0)
 			}
-			// a's clip was made and b's was refused with 429, whichever was reported first.
-			if r.pending() != 0 || r.charged() != n {
-				t.Fatalf("both reported: %d pending, %d charged, want 0 and %d", r.pending(), r.charged(), n)
+			if !strings.Contains(got, unlendable) {
+				t.Fatalf("the pad was told %q", got)
 			}
-			if r.s.speechCappedWords(time.Now()) == "" {
-				t.Fatal("the second fetch's 429 never reached noteSpeechFailure")
+			u, err := r.s.usageAt(time.Now())
+			if err != nil || len(u.Grants) != 0 || u.Samples != 0 {
+				t.Fatalf("the seconds held for it stand: %+v %v", u, err)
 			}
 		})
 	}
 }
 
-// The reply's own grant is settled by its report after the voice has been
-// changed and the paragraph edited, and after the message is gone: the
-// report names the grant and the Mac reads nothing else of it.
-func TestAReportSettlesItsGrantAfterTheVoiceAndTheParagraphChange(t *testing.T) {
+// Soniox answering with a key and no end: the key is not used, the pad is told in words it shows
+// (not quietly) so that it relays, and the seconds held for it are given back.
+func TestASonioxKeyWithNoEndStaysOnTheMac(t *testing.T) {
+	logged := captureLog(t)
 	r := newGrantRig(t)
-	r.setMessages(record{"from": "agent", "id": "m1", "text": "The square is blue.\n\nMore."})
-	r.reply("m1", "r1")
-	n := utf8.RuneCountInString("The square is blue.")
-	if r.charged() != n {
-		t.Fatalf("the grant charged %d, want %d", r.charged(), n)
+	soniox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		sendJSON(w, record{"api_key": tempSoniox})
+	}))
+	defer soniox.Close()
+	r.s.granter = voice.SonioxAt("ws"+strings.TrimPrefix(soniox.URL, "http"), soniox.URL)
+	got := string(r.c.call("POST", "voice/credential", []byte(`{"kind":"recognition","session":"d1"}`), 502))
+	if !strings.Contains(got, "without saying when it ends") || strings.Contains(got, "quiet") {
+		t.Fatalf("the pad was told %q", got)
 	}
-	r.setVoice("en-AU-Chirp3-HD-Leda")
-	r.setMessages(record{"from": "agent", "id": "m1", "text": "The square is now red and quite large.\n\nMore."})
-	r.report("r1", "failed", 500)
-	if r.pending() != 0 || r.charged() != 0 {
-		t.Fatalf("a report after a voice change and an edit: %d pending, %d charged, want none", r.pending(), r.charged())
+	if strings.Contains(got+logged.String(), tempSoniox) || !strings.Contains(logged.String(), "without saying when it ends") {
+		t.Fatal("the key was told or logged, or the refusal was not")
 	}
-	// A reply no longer in the conversation: its report is answered, and settles its grant.
-	r.setMessages(record{"from": "agent", "id": "m1", "text": "The square is blue.\n\nMore."})
-	r.reply("m1", "r2")
-	r.setMessages()
-	r.report("r2", "made", 0)
-	if r.pending() != 0 {
-		t.Fatal("a report for a reply no longer in the conversation left its grant pending")
+	if u, err := r.s.usageAt(time.Now()); err != nil || len(u.Grants) != 0 {
+		t.Fatalf("the seconds held for it stand: %+v %v", u, err)
 	}
 }
 
-// The relay of a grant takes over that grant's charge, whatever the voice
-// has become: the speech is charged once.
-func TestARelayTakesOverItsGrantAfterTheVoiceChanges(t *testing.T) {
-	r := newGrantRig(t)
-	r.setMessages(record{"from": "agent", "id": "m1", "text": "The square is blue."})
-	r.reply("m1", "r1")
-	n := utf8.RuneCountInString("The square is blue.")
-	r.setVoice("en-AU-Chirp3-HD-Leda")
-	if r.relay("r1") != 200 || r.charged() != n || r.pending() != 0 {
-		t.Fatalf("a relay after a voice change: %d charged, %d pending, want %d and none", r.charged(), r.pending(), n)
-	}
-	// The pad's report, after the relay, changes nothing.
-	r.report("r1", "failed", 0)
-	if r.charged() != n {
-		t.Fatalf("the report after the relay undid its charge: %d", r.charged())
-	}
-	// A relay naming no grant (the pad made no direct try) is charged as asked.
-	if r.relay("") != 200 || r.charged() != 2*n {
-		t.Fatalf("a relay with no grant charged %d, want %d", r.charged(), 2*n)
-	}
+type granterFunc func() voice.Grant
+
+func (f granterFunc) Grant(context.Context, string, *voice.GrantArgs) (voice.Grant, error) {
+	return f(), nil
 }
 
-// A paragraph edited between the grant and its relay is charged for the words
-// the relay speaks, not the words the grant was for.
-func TestARelayOfAnEditedParagraphIsChargedForWhatItSpeaks(t *testing.T) {
+// Google takes seconds to make a clip, and every spoken reply now comes this
+// way: the pad's own facts and its conversation go on meanwhile, a row read
+// again asks Google no second time, and the answer reaches the pad when it is
+// there.
+func TestAClipBeingMadeHoldsNothingElse(t *testing.T) {
 	r := newGrantRig(t)
 	r.setMessages(record{"from": "agent", "id": "m1", "text": "The square is blue."})
-	r.reply("m1", "r1")
-	edited := "The square is now red and quite large."
-	r.setMessages(record{"from": "agent", "id": "m1", "text": edited})
-	if r.relay("r1") != 200 {
-		t.Fatal("the relay was refused")
+	making, made := make(chan struct{}, 4), make(chan struct{})
+	r.s.speaker = speakerFunc(func() error { making <- struct{}{}; <-made; return nil })
+	r.dev.write(t, "INSERT INTO pad_state(pad_id,key,value,at) VALUES('lab','request/clip',?,1)",
+		`{"method":"POST","path":"/v1/speech","body":{"thread":"`+r.s.config.Thread+`","message":"m1"}}`)
+	r.c.sync("device", r.dev)
+	<-making
+	// Google has not answered: another fact of the pad's is taken, and the
+	// clip's row, read again with it, starts nothing.
+	r.dev.write(t, "INSERT INTO pad_state(pad_id,key,value,at) VALUES('lab','request/other',?,2)", `{"method":"POST","path":"/v1/none"}`)
+	r.c.sync("device", r.dev)
+	acks := func() string {
+		r.l.mu.Lock()
+		defer r.l.mu.Unlock()
+		return r.l.chat.scalar(t, "SELECT coalesce(group_concat(id||' '||status,', '),'') FROM (SELECT id,status FROM ack ORDER BY id)")
 	}
-	if want := utf8.RuneCountInString(edited); r.charged() != want || r.pending() != 0 {
-		t.Fatalf("an edited paragraph: %d charged, %d pending, want %d and none", r.charged(), r.pending(), want)
+	if got := acks(); got != "other 404" {
+		t.Fatalf("answered while a clip was made: %q", got)
 	}
-	if u, _ := r.s.usageAt(time.Now()); u.Unanswered != 1 {
-		t.Fatalf("the grant's reply was counted again: %d unanswered", u.Unanswered)
+	// The answer wakes the pad's held read of the conversation (chatWatch).
+	woken := make(chan struct{}, 1)
+	r.l.mu.Lock()
+	r.l.chat.watch.waiting = woken
+	r.l.mu.Unlock()
+	close(made)
+	ctx, cancel := context.WithTimeout(t.Context(), patience)
+	defer cancel()
+	select {
+	case <-woken:
+	case <-ctx.Done():
+		t.Fatalf("the clip was not answered: %q", acks())
+	}
+	if got := acks(); got != "clip 200, other 404" {
+		t.Fatalf("woken with %q", got)
+	}
+	if len(making) != 0 || r.charged() != utf8.RuneCountInString("The square is blue.") {
+		t.Fatalf("asked %d more times, %d characters charged", len(making), r.charged())
 	}
 }
 
-// A grant is its device's: another device's report or relay names a grant
-// it does not have.
-func TestAGrantIsSettledOnlyByItsOwnDevice(t *testing.T) {
+// A pad that asks for replies in a loop is paced, and Google is not asked: it
+// bills for each. The pad is told in words it shows, not that the reply is
+// not to be read.
+func TestRepliesAskedForInALoopArePaced(t *testing.T) {
 	r := newGrantRig(t)
-	r.sample("a")
-	n := r.charged()
-	r.s.grants.reportSpeech("another-device", "a", false, 0)
-	if r.s.grants.claim("another-device", "a") != nil || r.charged() != n || r.pending() != 1 {
-		t.Fatalf("another device settled the grant: %d charged, %d pending", r.charged(), r.pending())
+	r.setMessages(record{"from": "agent", "id": "m1", "text": "The square is blue."})
+	ask := func() (int, any) {
+		return r.speak("/v1/speech", func(a *action) { a.Body.Thread, a.Body.Message = r.s.config.Thread, "m1" })
 	}
-}
-
-// pendingUnnamed is how many devices have a direct grant with no name waiting
-// for a nameless report or relay.
-func (r *grantRig) pendingUnnamed() int {
-	r.s.grants.mu.Lock()
-	defer r.s.grants.mu.Unlock()
-	return len(r.s.grants.unnamed)
-}
-
-// reportBare is a host built before the grant name: its pad's report names
-// no grant, only the words it fetched (message m1 of the thread, or the
-// sample).
-func (r *grantRig) reportBare(sample bool, outcome string, code int) {
-	r.t.Helper()
-	f := speechFetch{sample: sample, voice: r.chosen, made: outcome != "failed", code: code}
-	if !sample {
-		f.thread, f.message = r.s.config.Thread, "m1"
+	n := int(paces["speech"].burst)
+	for i := range n {
+		if status, result := ask(); status != 200 {
+			t.Fatalf("reply %d: %d %v", i, status, result)
+		}
 	}
-	r.fetch(f)
-}
-
-const blue = "The square is blue."
-
-// A host built before the grant name sends none, and its pad (which gives the
-// name only to a host that passes it on) sends none in the report or the relay.
-// The grant is kept in the device's unnamed slot and settled by those. The
-// direct fetch failing and the relay standing in is charged once, and the
-// report of the failed fetch that comes before or after it changes nothing
-// more.
-func TestAGrantWithNoNameIsSettledByANamelessRelay(t *testing.T) {
-	r := newGrantRig(t)
-	r.setMessages(record{"from": "agent", "id": "m1", "text": blue})
-	n := utf8.RuneCountInString(blue)
-	r.reply("m1", "")
-	if r.pending() != 0 || r.pendingUnnamed() != 1 || r.charged() != n {
-		t.Fatalf("a grant with no name: %d named, %d unnamed pending, %d charged, want 0, 1 and %d", r.pending(), r.pendingUnnamed(), r.charged(), n)
+	charged := r.charged()
+	status, result := ask()
+	if why, _ := result.(record); status != 503 || why["reason"] == nil || r.charged() != charged {
+		t.Fatalf("one too many: %d %v, %d charged, want %d", status, result, r.charged(), charged)
 	}
-	// The direct fetch failed: the pad reports it and the relay speaks the reply.
-	r.reportBare(false, "failed", 0)
-	if r.pendingUnnamed() != 0 || r.charged() != 0 {
-		t.Fatalf("the report of the failed fetch: %d pending, %d charged, want none", r.pendingUnnamed(), r.charged())
-	}
-	if r.relay("") != 200 || r.charged() != n {
-		t.Fatalf("the relay after the report charged %d, want %d", r.charged(), n)
-	}
-	// The other order (the relay stands in before the report is heard): one charge, and the
-	// report after it changes nothing.
-	r.reply("m1", "")
-	if r.charged() != 2*n {
-		t.Fatalf("the second grant charged %d, want %d", r.charged(), 2*n)
-	}
-	if r.relay("") != 200 || r.charged() != 2*n || r.pendingUnnamed() != 0 {
-		t.Fatalf("the relay of a grant with no name charged %d with %d pending, want %d and none: the reply was charged twice", r.charged(), r.pendingUnnamed(), 2*n)
-	}
-	r.reportBare(false, "failed", 0)
-	if r.charged() != 2*n {
-		t.Fatalf("the report after the relay undid its charge: %d", r.charged())
-	}
-	if u, _ := r.s.usageAt(time.Now()); u.Unanswered != 2 {
-		t.Fatalf("a relay of a grant with no name counted its reply again: %d unanswered, want 2", u.Unanswered)
-	}
-}
-
-// The report of a grant with no name settles it by what Google did, as the
-// report of a named one does.
-func TestAGrantWithNoNameIsSettledByANamelessReport(t *testing.T) {
-	r := newGrantRig(t)
-	n := utf8.RuneCountInString(voice.SampleText)
-	r.sample("")
-	r.reportBare(true, "made", 0)
-	if r.pendingUnnamed() != 0 || r.charged() != n {
-		t.Fatalf("a made fetch: %d pending, %d charged, want none and %d", r.pendingUnnamed(), r.charged(), n)
-	}
-	r.sample("")
-	r.reportBare(true, "failed", 429)
-	if r.pendingUnnamed() != 0 || r.charged() != n {
-		t.Fatalf("a refused fetch: %d pending, %d charged, want none and %d", r.pendingUnnamed(), r.charged(), n)
-	}
-	if r.s.speechCappedWords(time.Now()) == "" {
-		t.Fatal("the 429 never reached noteSpeechFailure")
-	}
-}
-
-// A report or a relay that names a grant never settles the unnamed one, whether
-// the name is unknown or not: a grant is settled by its name or, if it has
-// none, by a message that names none.
-func TestANamedReportOrRelayNeverTakesTheUnnamedGrant(t *testing.T) {
-	r := newGrantRig(t)
-	r.setMessages(record{"from": "agent", "id": "m1", "text": blue})
-	n := utf8.RuneCountInString(blue)
-	r.reply("m1", "")
-	r.report("gone", "failed", 500)
-	if r.pendingUnnamed() != 1 || r.charged() != n {
-		t.Fatalf("a named report took the unnamed grant: %d pending, %d charged, want 1 and %d", r.pendingUnnamed(), r.charged(), n)
-	}
-	// A relay naming a grant the Mac does not have (it was kept, or the Mac restarted) is
-	// charged as asked, and leaves the unnamed grant for its own report.
-	if r.relay("gone") != 200 || r.pendingUnnamed() != 1 || r.charged() != 2*n {
-		t.Fatalf("a named relay: %d unnamed pending, %d charged, want 1 and %d", r.pendingUnnamed(), r.charged(), 2*n)
-	}
-	r.reportBare(false, "failed", 0)
-	if r.pendingUnnamed() != 0 || r.charged() != n {
-		t.Fatalf("the nameless report: %d pending, %d charged, want none and %d", r.pendingUnnamed(), r.charged(), n)
-	}
-}
-
-// A device that has an old host's grant and a new host's side by side
-// (the same device, a host updated between two replies) keeps each settled by
-// its own kind of message.
-func TestAnUnnamedAndANamedGrantAreSettledEachByItsOwnKind(t *testing.T) {
-	r := newGrantRig(t)
-	r.setMessages(record{"from": "agent", "id": "m1", "text": blue})
-	n := utf8.RuneCountInString(blue)
-	r.reply("m1", "")
-	r.reply("m1", "g1")
-	if r.pending() != 1 || r.pendingUnnamed() != 1 || r.charged() != 2*n {
-		t.Fatalf("one of each: %d named, %d unnamed, %d charged, want 1, 1 and %d", r.pending(), r.pendingUnnamed(), r.charged(), 2*n)
-	}
-	r.reportBare(false, "failed", 0)
-	if r.pending() != 1 || r.pendingUnnamed() != 0 || r.charged() != n {
-		t.Fatalf("the nameless report: %d named, %d unnamed, %d charged, want 1, 0 and %d", r.pending(), r.pendingUnnamed(), r.charged(), n)
-	}
-	r.report("g1", "failed", 0)
-	if r.pending() != 0 || r.charged() != 0 {
-		t.Fatalf("the named report: %d named, %d charged, want none", r.pending(), r.charged())
-	}
-}
-
-// The unnamed grant is its device's; a nameless relay or report of other words is not
-// that grant's retry or account: the superseded fetch of an earlier utterance does not
-// refund the grant that replaced it.
-func TestTheUnnamedGrantIsSettledOnlyByItsOwnDeviceAndWords(t *testing.T) {
-	r := newGrantRig(t)
-	r.setMessages(record{"from": "agent", "id": "m1", "text": blue}, record{"from": "agent", "id": "m2", "text": "The square is now red and quite large."})
-	n := utf8.RuneCountInString(blue)
-	r.reply("m1", "")
-	r.s.grants.reportUnnamed("another-device", n, false, 0, time.Now().UnixMilli())
-	if r.s.grants.claimUnnamed("another-device", n) != nil || r.pendingUnnamed() != 1 || r.charged() != n {
-		t.Fatalf("another device settled the grant: %d pending, %d charged", r.pendingUnnamed(), r.charged())
-	}
-	// A report of words of another length (m2's), as a superseded fetch's would be.
-	if r.fetch(speechFetch{thread: r.s.config.Thread, message: "m2"}); r.pendingUnnamed() != 1 || r.charged() != n {
-		t.Fatalf("the report of other words settled the grant: %d pending, %d charged", r.pendingUnnamed(), r.charged())
-	}
-	// A relay of other words is charged as asked and leaves the grant for its own report.
-	if status, _ := r.perform("/v1/speech", func(a *action) { a.Body.Thread, a.Body.Message = r.s.config.Thread, "m2" }); status != 200 ||
-		r.pendingUnnamed() != 1 || r.charged() != n+utf8.RuneCountInString("The square is now red and quite large.") {
-		t.Fatalf("a relay of other words: %d pending, %d charged", r.pendingUnnamed(), r.charged())
-	}
-}
-
-// A second grant with no name before the first was settled takes the slot, and the
-// first is taken to have been made.
-func TestASecondUnnamedGrantKeepsTheFirst(t *testing.T) {
-	r := newGrantRig(t)
-	n := utf8.RuneCountInString(voice.SampleText)
-	r.sample("")
-	r.sample("")
-	if r.pendingUnnamed() != 1 || r.charged() != 2*n {
-		t.Fatalf("two grants with no name: %d pending, %d charged, want 1 and %d", r.pendingUnnamed(), r.charged(), 2*n)
-	}
-}
-
-// A charge nobody settled in spokenFor is kept, whichever slot it is in.
-func TestAnUnnamedGrantNobodySettledIsKept(t *testing.T) {
-	r := newGrantRig(t)
-	n := utf8.RuneCountInString(voice.SampleText)
-	r.sample("")
-	r.s.grants.mu.Lock()
-	for d, p := range r.s.grants.unnamed {
-		p.at = time.Now().Add(-spokenFor - time.Minute)
-		r.s.grants.unnamed[d] = p
-	}
-	r.s.grants.mu.Unlock()
-	r.s.grants.pend("another-device", "x", &speechCharge{s: r.s, characters: 0})
-	if r.pendingUnnamed() != 0 || r.charged() != n {
-		t.Fatalf("an unreported grant: %d pending, %d charged, want none and %d", r.pendingUnnamed(), r.charged(), n)
-	}
-	r.reportBare(true, "failed", 0)
-	if r.charged() != n {
-		t.Fatalf("a report after the grant was kept gave it back: %d", r.charged())
-	}
-}
-
-// A name that cannot be one is refused before anything is charged: the pad would report on a
-// grant the Mac never kept.
-func TestAnUnusableGrantNameIsRefused(t *testing.T) {
-	r := newGrantRig(t)
 	r.uncap()
-	r.c.call("POST", "voice/credential", []byte(`{"kind":"speech","sample":true,"voice":"`+r.chosen+`","grant":"has a space"}`), 400)
-	if r.charged() != 0 || r.pending() != 0 || r.pendingUnnamed() != 0 {
-		t.Fatalf("a refused name left %d charged, %d and %d pending", r.charged(), r.pending(), r.pendingUnnamed())
-	}
-	var g voice.Grant
-	if err := json.Unmarshal(r.c.call("POST", "voice/credential", []byte(`{"kind":"speech","sample":true,"voice":"`+r.chosen+`"}`), 200), &g); err != nil {
-		t.Fatal(err)
-	}
-	if g.ID != "" {
-		t.Fatalf("a grant with no name was given one: %q", g.ID)
+	if status, _ := ask(); status != 200 {
+		t.Fatalf("after a wait: %d", status)
 	}
 }
 
@@ -453,10 +248,10 @@ func TestAnUnusableGrantNameIsRefused(t *testing.T) {
 func TestARefundLeavesTheSignsLatestAsTheLatestThatStands(t *testing.T) {
 	s := recognitionServer(t)
 	setSpeechKey(s, serviceGoogle)
+	stepVoiceClock(s)
 	var charges []*speechCharge
 	const replies = runawayUnanswered + 3
 	for i := range replies {
-		time.Sleep(2 * time.Millisecond) // each reply is counted at a time of its own
 		c, status, why := s.chargeSpeech(&speechAsk{Device: "d", Words: words(10), Reply: true})
 		if c == nil {
 			t.Fatalf("reply %d refused: %d %s", i, status, why)
@@ -516,9 +311,9 @@ func TestARefundOfAReplyWhoseTimeIsGoneTakesNoOtherRepliesTime(t *testing.T) {
 func TestASignKeepsItsLatestWhenARefundedRepliesTimeIsGone(t *testing.T) {
 	s := recognitionServer(t)
 	setSpeechKey(s, serviceGoogle)
+	stepVoiceClock(s)
 	charge := func() *speechCharge {
 		t.Helper()
-		time.Sleep(2 * time.Millisecond)
 		c, status, why := s.chargeSpeech(&speechAsk{Device: "d", Words: words(10), Reply: true})
 		if c == nil {
 			t.Fatalf("refused: %d %s", status, why)
@@ -535,9 +330,7 @@ func TestASignKeepsItsLatestWhenARefundedRepliesTimeIsGone(t *testing.T) {
 	}
 	// Cleared: a reply of one turn is given back after the owner spoke and another reply was counted.
 	old := charge()
-	time.Sleep(2 * time.Millisecond)
 	s.ownerTurn()
-	time.Sleep(2 * time.Millisecond)
 	var last *speechCharge
 	for range runawayUnanswered + 1 {
 		last = charge()

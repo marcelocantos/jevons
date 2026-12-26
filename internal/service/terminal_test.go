@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -352,9 +353,9 @@ func TestOpenOnMacIsRateLimited(t *testing.T) {
 // The Mac's failure is the owner's to read, and a request the service had
 // begun when it stopped is refused by the next process, never run again.
 func TestOpenOnMacFailuresAreToldAndNeverRetried(t *testing.T) {
-	pad, s := terminalFixture(t, goLiveTopics(), []string{"fold"}, "fold", errors.New("The Mac hasn't let Jevons control Terminal."))
+	pad, s := terminalFixture(t, goLiveTopics(), []string{"fold"}, "fold", errors.New("cmux didn't respond; tap to try again."))
 	pad.ask(t, "r1", "go-live", "", 1, terminalDigest(goLive, true, ""), time.Now())
-	if got := pad.answer(t, "r1"); got != "refused:The Mac hasn't let Jevons control Terminal." {
+	if got := pad.answer(t, "r1"); got != "refused:cmux didn't respond; tap to try again." {
 		t.Fatalf("answer %q", got)
 	}
 	// As if the service stopped between "opening" and the Mac's answer.
@@ -441,6 +442,48 @@ func TestOpenOnMacReportsHowTheCommandEnded(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+func TestTypedShellCompletionSurvivesRequestRemoval(t *testing.T) {
+	old := terminalPoll
+	terminalPoll = 10 * time.Millisecond
+	t.Cleanup(func() { terminalPoll = old })
+	topics := []record{{"id": "install", "title": "Install", "detail": "```sh type-only\nprintf ready\n```\n\n```console\noutput\n```"}}
+	pad, s := terminalFixture(t, topics, []string{"fold"}, "fold", nil)
+	store, err := openPresence(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.terminal.stop(); _ = store.close() })
+	if err := s.topics.followStore(store); err != nil {
+		t.Fatal(err)
+	}
+	s.store = store
+	s.terminal.store = store
+	s.terminal.ended = func(string) (terminalEnd, bool) { return terminalEnd{}, false }
+	pad.ask(t, "typed", "install", "", 1, terminalDigest("printf ready", false, ""), time.Now())
+	if got := pad.answer(t, "typed"); got != "opened:" {
+		t.Fatalf("answer %q", got)
+	}
+	s.terminal.stop()
+	s.terminal = newTerminalBook(s.terminal.open)
+	s.terminal.store, s.terminal.wake = store, s.wakeTerminal
+	s.terminal.ended = func(string) (terminalEnd, bool) { return terminalEnd{At: 1000, Code: 0}, true }
+	pad.l.mu.Lock()
+	pad.l.device.write(t, "DELETE FROM terminal_request WHERE id='typed'")
+	err = pad.l.takeTerminalRequests(time.Now())
+	pad.l.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the resumed shell completion reached the shared store", func() bool {
+		pad.l.mu.Lock()
+		defer pad.l.mu.Unlock()
+		if err := pad.l.projectTopics(); err != nil {
+			t.Fatal(err)
+		}
+		return slices.Equal(pad.l.chat.column(t, "SELECT n || ':' || done FROM terminal_command WHERE topic_id='install' ORDER BY n"), []string{"1:1"})
+	})
 }
 
 // A service that restarts between the window and the command's end still hears
@@ -620,5 +663,67 @@ func TestReadTerminalEndTakesTheNoteOnce(t *testing.T) {
 	}
 	if a, b := terminalToken("fold", "r1"), terminalToken("pippa", "r1"); a == b || len(a) != 32 {
 		t.Fatalf("tokens %q %q", a, b)
+	}
+}
+
+func TestTerminalCompletionRetriesAfterStoreFailure(t *testing.T) {
+	t.Parallel()
+	store, err := openPresence(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.close() })
+	book := newTerminalBook(nil)
+	book.store = store
+	now := time.Now()
+	w := terminalWatching{
+		device: "fold", request: "typed", token: terminalToken("fold", "typed"),
+		block: "install\x00\x00" + terminalOccurrencePrefix + "1\x00hash", since: now,
+	}
+	book.watching[w.device+"\x00"+w.request] = w
+	consumed := false
+	book.ended = func(string) (terminalEnd, bool) {
+		return terminalEnd{Code: 0, At: now.UnixMilli()}, !consumed
+	}
+	book.consumeEnd = func(string) { consumed = true }
+	l := &session{chat: clientLink(t, chatDDL, true)}
+	l.chat.write(t, "INSERT INTO terminal_run (request, via, note, ended, code, took) VALUES (?, 'cmux', '', 0, 0, 0)", w.request)
+	padResult := func(query string) string { return l.chat.scalar(t, query) }
+	if err := store.db.Exec("PRAGMA query_only=ON"); err != nil {
+		t.Fatal(err)
+	}
+	if book.pollOnce(func() time.Time { return now }) {
+		t.Error("polling stopped after a failed completion save")
+	}
+	if err := l.writeTerminalEnds(book, w.device); err != nil {
+		t.Fatal(err)
+	}
+	if got := padResult("SELECT ended || ':' || completion_problem FROM terminal_run WHERE request = 'typed'"); !strings.HasPrefix(got, strconv.FormatInt(now.UnixMilli(), 10)+":Jevons couldn't save Done") {
+		t.Errorf("the requesting pad was not told how its command ended: %q", got)
+	}
+	if consumed {
+		t.Error("the shell's completion note was removed before the shared save")
+	}
+	if err := store.db.Exec("PRAGMA query_only=OFF"); err != nil {
+		t.Fatal(err)
+	}
+	if !book.pollOnce(func() time.Time { return now.Add(terminalPoll) }) {
+		t.Error("polling kept going after the completion was saved")
+	}
+	if err := l.writeTerminalEnds(book, w.device); err != nil {
+		t.Fatal(err)
+	}
+	if got := padResult("SELECT ended || ':' || completion_problem FROM terminal_run WHERE request = 'typed'"); got != strconv.FormatInt(now.UnixMilli(), 10)+":" || !consumed {
+		t.Errorf("the requesting pad was not told saving recovered, or the shell note was kept: row %q, consumed %t", got, consumed)
+	}
+	var saved bool
+	for row := range store.db.Rows("SELECT topic_id FROM terminal_block_completion") {
+		if err := row.Err(); err != nil {
+			t.Fatal(err)
+		}
+		saved = row.Text(0) == "install"
+	}
+	if !saved {
+		t.Fatal("the next poll did not record the successful completion")
 	}
 }

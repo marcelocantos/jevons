@@ -15,6 +15,9 @@ import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.drawable.Drawable;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
@@ -26,6 +29,7 @@ import android.net.Uri;
 import android.os.*;
 import android.provider.Settings;
 import android.text.format.DateFormat;
+import android.util.Base64;
 import android.view.Choreographer;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -39,6 +43,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -65,13 +70,14 @@ final class HostSurface {
       "system_ui", "field", "cancel_notification", "notifications", "set_badge",
       "notification_categories", "audio_session", "set_volume", "tone", "media_session",
       "file_stat", "file_read", "file_release", "logs",
-      "next_frame", "measure", "frame", "wake_lock", "phrases", "takes", "rehear", "confirm_phrase"};
+      "next_frame", "measure", "frame", "wake_lock", "phrases", "takes", "rehear", "confirm_phrase",
+      "packages", "app_icon"};
   /** What each of these adds to env.capabilities, so a bundle can tell an older host. */
   static final String[] CAPABILITIES = {"watch", "facts", "permission", "open", "intent",
       "system_ui", "screen_events", "field", "notification_actions", "audio_session",
       "media_session", "file_handles", "haptic_patterns", "logs",
       "next_frame", "key_events", "hover", "scroll", "measure", "pointer", "bluetooth",
-      "facts_callback", "wake_lock", "phrases", "rehear"};
+      "facts_callback", "wake_lock", "phrases", "rehear", "packages"};
   static final String PERMISSION_PREFIX = "android.permission.";
   /** Where earlier builds kept "the owner has been asked" (AskedFlags takes it up once). */
   static final String ASKED = "permission.asked.";
@@ -561,6 +567,50 @@ final class HostSurface {
     }
   }
 
+  /**
+   * host.packages(names): what of these is installed, by package: {version, code, installer,
+   * updated}. Only what the manifest lets this app see; a name not here is not installed.
+   */
+  private Map<String, Object> installedPackages(List<Object> names) {
+    PackageManager pm = context.getPackageManager();
+    Map<String, Object> out = new LinkedHashMap<>();
+    for (Object o : names) {
+      String name = str(o);
+      try {
+        PackageInfo info = pm.getPackageInfo(name, 0);
+        String installer = null;
+        try {
+          installer = pm.getInstallSourceInfo(name).getInstallingPackageName();
+        } catch (PackageManager.NameNotFoundException | IllegalArgumentException unknown) {
+          // No record of who installed it.
+        }
+        out.put(name, map("version", str(info.versionName), "code", (double) info.getLongVersionCode(),
+            "installer", str(installer), "updated", (double) info.lastUpdateTime));
+      } catch (PackageManager.NameNotFoundException | IllegalArgumentException absent) {
+        // Not installed (or not visible to this app, or no Android package name): the
+        // others are still read.
+      }
+    }
+    return out;
+  }
+
+  /** host.app_icon(name): the installed app's icon as a base64 PNG, or nil. */
+  private String appIcon(String name) {
+    final int size = 192;
+    try {
+      Drawable icon = context.getPackageManager().getApplicationIcon(name);
+      Bitmap bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+      icon.setBounds(0, 0, size, size);
+      icon.draw(new Canvas(bitmap));
+      ByteArrayOutputStream png = new ByteArrayOutputStream();
+      bitmap.compress(Bitmap.CompressFormat.PNG, 100, png);
+      bitmap.recycle();
+      return Base64.encodeToString(png.toByteArray(), Base64.NO_WRAP);
+    } catch (PackageManager.NameNotFoundException absent) {
+      return null;
+    }
+  }
+
   /** Any broadcast action, by its string. Its extras reach the module as a table. */
   private void register(String action) {
     BroadcastReceiver receiver = new BroadcastReceiver() {
@@ -572,10 +622,15 @@ final class HostSurface {
         bluetooth.later(() -> system("broadcast", action, intentTable(intent)));
       }
     };
+    IntentFilter filter = new IntentFilter(action);
+    // A package broadcast (added, removed, replaced) names its package in a "package:" address,
+    // and reaches only a filter that takes that scheme.
+    if (action.startsWith("android.intent.action.PACKAGE_"))
+      filter.addDataScheme("package");
     broadcasts.put(action, receiver);
     // Exported: system broadcasts come from other processes. A module must not treat a
     // broadcast as proof of who sent it.
-    context.registerReceiver(receiver, new IntentFilter(action), Context.RECEIVER_EXPORTED);
+    context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
   }
   private void network(boolean on) {
     ConnectivityManager cm = context.getSystemService(ConnectivityManager.class);
@@ -1416,6 +1471,10 @@ final class HostSurface {
       }
       case "can_open":
         return canOpen(a);
+      case "packages":
+        return installedPackages(list(a));
+      case "app_icon":
+        return appIcon(str(a));
       case "system_ui":
         return a instanceof Map ? systemUi(obj(a)) : ui.current();
       case "field":

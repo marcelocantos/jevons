@@ -121,6 +121,38 @@ public class SecretGatesTest {
     verify(draft).clearFocus();
   }
 
+  @Test
+  public void restoredFocusWaitsForAnAttachedEditor() throws Exception {
+    set(views, "identified", new HashMap<>());
+    views.editors.remove("chat.draft");
+    views.fieldCommand("chat.draft", map("command", "focus", "restore", true));
+    assertEquals(Set.of("chat.draft"), focusWhenEnabled);
+    views.editors.put("chat.draft", draft);
+    views.fieldCommand("chat.draft", map("command", "focus", "restore", true));
+    views.applyPendingFocus();
+    verify(draft, never()).requestFocus();
+    when(draft.isAttachedToWindow()).thenReturn(true);
+    views.applyPendingFocus();
+    views.applyPendingFocus();
+    verify(draft).requestFocus();
+    assertTrue(focusWhenEnabled.isEmpty());
+  }
+
+  @Test
+  public void aPendingRestoreCannotFocusAnEditorThatAppearsAsSecret() throws Exception {
+    set(views, "identified", new HashMap<>());
+    views.editors.remove(FIRST);
+    views.secretIds.remove(FIRST);
+    views.fieldCommand(FIRST, map("command", "focus", "restore", true));
+    assertEquals(Set.of(FIRST), focusWhenEnabled);
+    when(secret.isAttachedToWindow()).thenReturn(true);
+    views.editors.put(FIRST, secret);
+    views.secretIds.add(FIRST);
+    views.applyPendingFocus();
+    verify(secret, never()).requestFocus();
+    assertTrue(focusWhenEnabled.isEmpty());
+  }
+
   // MARK: keys, in the activity's window
 
   @Test

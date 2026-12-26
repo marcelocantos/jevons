@@ -43,7 +43,7 @@ final class HostSurface {
         "authenticate", "next_frame", "key_events", "hover", "measure", "pointer",
     ]
     /// The calls whose first argument may carry media as {file = handle}.
-    static let takesMedia: Set<String> = ["share", "save_file", "set_clipboard", "play_audio"]
+    static let takesMedia: Set<String> = ["share", "save_file", "save_image", "set_clipboard", "play_audio"]
 
     weak var runtime: PadRuntime?
     weak var model: SceneModel?
@@ -158,6 +158,13 @@ final class HostSurface {
             }
         }
         window.addGestureRecognizer(watch)
+    }
+
+    static func watchPresses(in region: PressRegionView) {
+        guard let window = region.window else { return }
+        currentSurface?.installPointer(on: window)
+        let watch = window.gestureRecognizers?.first { $0 is PointerWatch } as? PointerWatch
+        watch?.pressRegions.add(region)
     }
 
     /// Makes the platform hold what `to` asks for where it differs from `from`.
@@ -865,6 +872,27 @@ final class HostSurface {
     }
 }
 
+/// A frame observed by the window's passive pointer recognizer.
+final class PressRegionView: UIView {
+    var onPress: ((Bool) -> Void)?
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        HostSurface.watchPresses(in: self)
+    }
+
+    func containsPress(at point: CGPoint, in window: UIWindow) -> Bool {
+        guard self.window === window, bounds.contains(convert(point, from: window)) else { return false }
+        var view: UIView? = self
+        while let current = view {
+            if current.isHidden || current.alpha < 0.01 { return false }
+            if current.clipsToBounds && !current.bounds.contains(current.convert(point, from: window)) { return false }
+            view = current.superview
+        }
+        return true
+    }
+}
+
 /// Touches on a window, reported and never taken. The recognizer does not
 /// cancel or delay the view's own touches, so a long press still starts
 /// the system's text selection. Down, up, cancel and one scroll (after the
@@ -873,12 +901,14 @@ final class HostSurface {
 private final class PointerWatch: UIGestureRecognizer, UIGestureRecognizerDelegate {
     var onCurrent: ((Int) -> Void)?
     var onPhase: ((String, Int, String) -> Void)?
+    let pressRegions = NSHashTable<PressRegionView>.weakObjects()
 
     private var seq = 0
     private var gestureOf: [ObjectIdentifier: Int] = [:]
     private var live: [ObjectIdentifier] = []
     private var origin: [ObjectIdentifier: CGPoint] = [:]
     private var reportedScroll: Set<ObjectIdentifier> = []
+    private var presses: [ObjectIdentifier: (Bool) -> Void] = [:]
 
     override init(target: Any?, action: Selector?) {
         super.init(target: nil, action: nil)
@@ -918,6 +948,14 @@ private final class PointerWatch: UIGestureRecognizer, UIGestureRecognizerDelega
         live.append(key)
         origin[key] = touch.location(in: nil)
         onCurrent?(seq)
+        if let window = touch.window {
+            let point = touch.location(in: window)
+            let region = pressRegions.allObjects.first { $0.containsPress(at: point, in: window) }
+            if let press = region?.onPress {
+                presses[key] = press
+                press(true)
+            }
+        }
         onPhase?("down", seq, hitID(touch))
     }
 
@@ -925,6 +963,10 @@ private final class PointerWatch: UIGestureRecognizer, UIGestureRecognizerDelega
         let key = ObjectIdentifier(touch)
         let gesture = gestureOf[key] ?? 0
         onPhase?(phase, gesture, hitID(touch))
+        if let press = presses.removeValue(forKey: key) {
+            // Native tap handlers must finish before releasing a pinned row.
+            DispatchQueue.main.async { press(false) }
+        }
         live.removeAll { $0 == key }
         gestureOf[key] = nil
         origin[key] = nil

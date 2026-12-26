@@ -148,7 +148,9 @@ const phrases = [
 ]
 for (const [text, wanted] of phrases) {
   const p = await pad()
+  const before = Date.now()
   const taken = p.vm.call('take', text)
+  const after = Date.now()
   if (typeof wanted === 'number') {
     assert.equal(taken, true, text)
     assert.equal(p.starts.length, 1, text)
@@ -156,7 +158,7 @@ for (const [text, wanted] of phrases) {
     assert.equal(options.recipient, 'your wife', text)
     assert.equal(options.signal_wife, true, text)
     assert.equal(options.signal_self, false, text)
-    assert.ok(Math.abs(options.until_ms - Date.now() - wanted) < 5000, text)
+    assert.ok(options.until_ms >= before + wanted - 1000 && options.until_ms <= after + wanted + 1000, text)
     assert.equal(p.vm.call('card'), null, 'nothing to tap: ' + text)
   } else {
     assert.equal(p.starts.length, 0, 'must not start: ' + text)

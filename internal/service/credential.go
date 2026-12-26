@@ -4,17 +4,16 @@
 package service
 
 import (
-	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
 	"net/http"
 	"regexp"
-	"slices"
 	"sync"
 	"time"
 
@@ -22,9 +21,11 @@ import (
 )
 
 // The direct voice link (owner, 2026-12-14): a paired device with chat
-// streams the owner's voice to the recognition provider, and fetches
-// spoken replies from the speech provider, itself. The keys stay in the
-// service's keychain. A device's native host asks here, over the
+// streams the owner's voice to the recognition provider itself. The
+// service's keys stay in its keychain, and what a device is lent expires
+// (voice.Grant.Lends). Spoken replies have no such link: Google offers no
+// short-lived credential for the key the service holds, so the Mac asks
+// Google itself (relaySpeech). A device's native host asks here, over the
 // authenticated HTTPS channel and never through sqlpipe, for a credential
 // for one session, holds it in memory only and asks again for the next.
 // The pad's Luau never sees it. Dictation's state, its words and its
@@ -36,8 +37,9 @@ import (
 //	{"kind":"recognition"}                        dictation is likely: the service keeps a key
 //	                                              ready on the Mac for this device's next tap
 //	                                              (warm.go) and answers 204; no key leaves
-//	{"kind":"speech","thread":T,"message":M}      the reply's first paragraph, as a Google request
-//	{"kind":"speech","sample":true,"voice":V}     the voice sample, the same way
+//	{"kind":"speech",...}                         404: no such credential is lent. A pad still
+//	                                              running a bundle that asks for one is told
+//	                                              "not offered" and relays (POST /v1/speech)
 //
 // The answer is a voice.Grant. A refusal is {"problem": words the owner can act on}.
 // A recognition grant's body is the stream's start message, telling the
@@ -100,8 +102,9 @@ type pace struct {
 
 var paces = map[string]pace{
 	"recognition": {burst: 6, every: 20 * time.Second},
-	"speech":      {burst: 4, every: 2 * time.Second},
-	"context":     {burst: 8, every: 5 * time.Second},
+	// speech is a reply the Mac has Google speak (relaySpeech).
+	"speech":  {burst: 4, every: 2 * time.Second},
+	"context": {burst: 8, every: 5 * time.Second},
 	// likely is the note that dictation is likely: about one every 20 s.
 	"likely": {burst: 4, every: 10 * time.Second},
 	// wake is a near-miss sent to be heard again: a few tries in a row,
@@ -143,13 +146,6 @@ const legacyReportGrace = 90 * time.Second
 // and the same grace: its key can no longer be used.
 const reportGrace = 10 * time.Minute
 
-// spokenFor is how long a direct speech grant's charge waits for the pad's
-// account of its own fetch (reportSpeech), or for the relayed retry of that
-// grant to take it over (claim), before it is kept: the host falls
-// back at once, so a retry is seconds behind, and a report queued while the
-// pad had no link is minutes behind at most.
-const spokenFor = 10 * time.Minute
-
 // A dictation session id is the pad's own name for the dictation, which its
 // sqlpipe row will carry: short, printable, no spaces.
 var sessionID = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,64}$`)
@@ -161,15 +157,6 @@ type credentialRequest struct {
 	Message string `json:"message"`
 	Sample  bool   `json:"sample"`
 	Voice   string `json:"voice"`
-	// Grant is the pad's own name for a speech fetch (a request id). The
-	// grant carries it back as its id, and the pad's report of the fetch and
-	// its relayed retry name it: a speech grant is settled by this name and
-	// never by the voice and words it was for. A host that does not send it
-	// (one built before the name, which the pad then does not give to
-	// report or relay either: voice.luau, speech_grant_id) is granted with
-	// no name, and the grant is kept in the device's unnamed slot
-	// (grantBook.unnamed) for the device's next nameless report or relay.
-	Grant string `json:"grant,omitempty"`
 	// Wake asks for a few seconds of a near-miss to be heard again. The
 	// start message then names nothing. A term for the wake word makes
 	// Soniox write a near name as that word, and the host would take the
@@ -179,35 +166,16 @@ type credentialRequest struct {
 	Wake bool `json:"wake,omitempty"`
 }
 
-// grantBook paces credentials and keeps the charges of speech grants
-// pending (voicebudget.go, speechCharge). Recognition grants and their
-// holds live in the usage file (heldGrant), so a restart keeps them.
+// grantBook paces what a device asks the voice providers for. Recognition
+// grants and their holds live in the usage file (heldGrant), so a restart
+// keeps them.
 type grantBook struct {
 	mu      sync.Mutex
 	buckets map[string]*bucket
-	spoken  map[speechKey]pendingSpeech
-	// unnamed is each device's latest direct speech grant that came with no
-	// name (a host built before the name was sent: its pad sends no name in
-	// the report or the relay either). It is settled by the device's
-	// report or relay that names none, and by nothing that names a grant:
-	// that would settle a grant by a guess, which is what names are for.
-	unnamed map[string]pendingSpeech
 	// clock is the pacing clock; nil is time.Now. A test moves it by hand: a pacing window of a
 	// few hundred milliseconds is shorter than a stall on a busy machine, and the gate got a grant
 	// where it wanted a refusal (cv 7728, load 80).
 	clock func() time.Time
-}
-
-// A speechKey names a direct speech grant: the device it was made for and
-// the grant's id. Grants of the same voice and words are distinct grants,
-// each with its own pending charge.
-type speechKey struct{ device, grant string }
-
-// A pendingSpeech is a direct speech grant's charge, kept unless the pad's
-// report of the grant or its relayed retry settles it within spokenFor.
-type pendingSpeech struct {
-	at     time.Time
-	charge *speechCharge
 }
 
 type bucket struct {
@@ -253,223 +221,6 @@ func (g *grantBook) take(device, kind string) bool {
 	}
 	b.tokens--
 	return true
-}
-
-// pend keeps the charge of direct speech grant id, made for device,
-// pending while the pad asks Google itself. It ends in the pad's report of
-// how its fetch came out (reportSpeech), in the relayed retry of the same
-// grant taking it over (claim), or, when neither comes within spokenFor,
-// kept. Grants of the same words coexist, each by its id.
-func (g *grantBook) pend(device, id string, c *speechCharge) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.keepOld()
-	k := speechKey{device, id}
-	if was, ok := g.spoken[k]; ok {
-		// The same id granted twice (a pad that reuses one): the first
-		// grant's speech is taken to have been made.
-		was.charge.settle(nil)
-	}
-	if g.spoken == nil {
-		g.spoken = map[speechKey]pendingSpeech{}
-	}
-	g.spoken[k] = pendingSpeech{at: time.Now(), charge: c}
-}
-
-// pendingNamed is the names of device's direct speech grants whose charge is
-// still pending, the oldest first, at most limit of them: what a pad's account
-// of a fetch can still settle (session.takeSpeechFetches reads the accounts
-// that name these, and only these, whatever time the pad wrote on them).
-func (g *grantBook) pendingNamed(device string, limit int) []string {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.keepOld()
-	type named struct {
-		id string
-		at time.Time
-	}
-	var pending []named
-	for k, p := range g.spoken {
-		if k.device == device {
-			pending = append(pending, named{k.grant, p.at})
-		}
-	}
-	slices.SortFunc(pending, func(a, b named) int {
-		if c := a.at.Compare(b.at); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.id, b.id)
-	})
-	if len(pending) > limit {
-		pending = pending[:limit]
-	}
-	ids := make([]string, len(pending))
-	for i, p := range pending {
-		ids[i] = p.id
-	}
-	return ids
-}
-
-// keepOld keeps the charges nobody has settled for spokenFor. The caller
-// holds g.mu.
-func (g *grantBook) keepOld() {
-	for k, p := range g.spoken {
-		if time.Since(p.at) > spokenFor {
-			p.charge.settle(nil)
-			delete(g.spoken, k)
-		}
-	}
-	for d, p := range g.unnamed {
-		if time.Since(p.at) > spokenFor {
-			p.charge.settle(nil)
-			delete(g.unnamed, d)
-		}
-	}
-}
-
-// claim takes over the pending charge of direct grant id, for its relayed
-// retry to settle by its own outcome; nil when there is none (no id, a
-// grant of another device, one settled or kept already). However late it
-// comes, it takes the charge over while it is still pending: charging the
-// retry anew would charge the speech twice. It answers a charge once.
-func (g *grantBook) claim(device, id string) *speechCharge {
-	if id == "" {
-		return nil
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	k := speechKey{device, id}
-	p, ok := g.spoken[k]
-	delete(g.spoken, k)
-	g.keepOld()
-	if !ok {
-		return nil
-	}
-	return p.charge
-}
-
-// reportSpeech settles the pending charge of direct grant id by what the
-// pad's own fetch came to: the speech was made (also when the clip was then
-// stopped or not played, for Google had made it), or it failed, with the
-// status Google answered, if there was one. It reads nothing but the id: the
-// voice and the reply may have changed since the grant. A report for a
-// charge a relayed retry took over, or that was settled already, changes
-// nothing. A report that names no grant is reportUnnamed's.
-//
-// A named account is judged by its name alone, never by its time: the pad
-// names each grant by an id of its own that no other grant has, so an account
-// the pad kept across a restart of the service, read again, names a grant this
-// run never made and finds nothing to settle. Its time would only be a second
-// test, and a pad whose clock runs more than speechReportSkew slow would fail
-// it on every true report and lose every refund. An account that names no
-// grant has only its time to go by (reportUnnamed).
-func (g *grantBook) reportSpeech(device, id string, made bool, code int) reportResult {
-	if id == "" {
-		return reportNone
-	}
-	g.mu.Lock()
-	k := speechKey{device, id}
-	p, ok := g.spoken[k]
-	delete(g.spoken, k)
-	g.mu.Unlock()
-	if !ok {
-		return reportNone
-	}
-	p.charge.settleReport(made, code)
-	return reportSettled
-}
-
-// A reportResult is what a pad's account of a fetch did to the grant book.
-type reportResult int
-
-const (
-	reportNone    reportResult = iota // no pending grant to settle
-	reportSettled                     // the grant's charge was settled
-	reportStale                       // no grant named, and written before the one in the slot: not about it
-)
-
-// speechReportSkew is how far behind the service's clock a pad's may run
-// before an account of a fetch that names no grant looks written before the
-// grant in the device's unnamed slot. The pad writes the account after the
-// grant came back and Google answered; the time between is short, so a clock
-// a few seconds slow must not make a true report look stale, and a replayed
-// row, written before a restart of the service, is older than the grant by
-// more than that. (An account that names its grant is not held to it.)
-const speechReportSkew = 5 * time.Second
-
-// before is whether an account the pad wrote at wrote (milliseconds) was
-// written before this grant was made, beyond the pad's allowed clock error.
-func (p pendingSpeech) before(wrote int64) bool {
-	return time.UnixMilli(wrote).Add(speechReportSkew).Before(p.at)
-}
-
-// settleReport settles a charge by a pad's report of its fetch.
-func (c *speechCharge) settleReport(made bool, code int) {
-	switch {
-	case made:
-		c.settle(nil)
-	case code != 0:
-		c.settle(&voice.DeclinedError{Provider: "Google", Code: code})
-	default:
-		c.settle(errDirectFailed)
-	}
-}
-
-// pendUnnamed keeps the charge of a direct speech grant made for device
-// with no name, in the device's unnamed slot. A grant already there was
-// never reported: it is taken to have been made, as a grant named twice is.
-func (g *grantBook) pendUnnamed(device string, c *speechCharge) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.keepOld()
-	if was, ok := g.unnamed[device]; ok {
-		was.charge.settle(nil)
-	}
-	if g.unnamed == nil {
-		g.unnamed = map[string]pendingSpeech{}
-	}
-	g.unnamed[device] = pendingSpeech{at: time.Now(), charge: c}
-}
-
-// claimUnnamed is claim for a relay that names no grant: it takes over the
-// charge in device's unnamed slot if the speech is as long as the slot's
-// charge. A relay of other words is not that grant's retry (the pad made no
-// direct try for it, or the grant has been superseded), and the charge stays
-// for its own report.
-func (g *grantBook) claimUnnamed(device string, characters int) *speechCharge {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.keepOld()
-	p, ok := g.unnamed[device]
-	if !ok || p.charge.characters != characters {
-		return nil
-	}
-	delete(g.unnamed, device)
-	return p.charge
-}
-
-// reportUnnamed is reportSpeech for a report that names no grant (a host
-// built before the name): it settles the charge in device's unnamed slot if
-// the words it reports are as long as the slot's charge, as a nameless report
-// of a superseded fetch is not about the grant that replaced it, and the
-// account was not written before that grant. A nameless account matches by
-// length alone, so the time is all that keeps one the pad kept across a
-// restart of the service from settling a grant made since.
-func (g *grantBook) reportUnnamed(device string, characters int, made bool, code int, wrote int64) reportResult {
-	g.mu.Lock()
-	p, ok := g.unnamed[device]
-	if !ok || p.charge.characters != characters {
-		g.mu.Unlock()
-		return reportNone
-	}
-	if p.before(wrote) {
-		g.mu.Unlock()
-		return reportStale
-	}
-	delete(g.unnamed, device)
-	g.mu.Unlock()
-	p.charge.settleReport(made, code)
-	return reportSettled
 }
 
 // A heldGrant is a recognition grant the service issued, kept in the usage
@@ -527,7 +278,10 @@ func (s *Server) hold(device, session string, wake bool) (id string, seconds, st
 	}
 	seconds = min(longest, s.budgetSeconds(&u))
 	if seconds < 1 {
-		return "", 0, 503, s.budgetReason(sonioxBudget.key, &u)
+		if s.recognitionBudgetHeld(&u, now) {
+			return "", 0, 503, heldReason
+		}
+		return "", 0, 503, recognitionProblem{words: s.budgetReason(sonioxBudget.key, &u), failure: "unavailable"}
 	}
 	u.Grants[id] = &heldGrant{Device: device, Session: session, Seconds: seconds, Minted: now, Held: now, Day: u.Day}
 	u.charge(seconds*voice.SampleRate, u.Day)
@@ -647,7 +401,8 @@ type granter interface {
 }
 
 // paired is the device a request's pad token names, or the status to
-// answer with: 401 for no such device, 503 when the registry cannot be read.
+// answer with: 401 for no such device, 503 when the registry or the approvals
+// cannot be read.
 func (s *Server) paired(r *http.Request) (Device, int) {
 	token := r.Header.Get(tokenHeader)
 	var dev Device
@@ -673,7 +428,12 @@ func (s *Server) paired(r *http.Request) (Device, int) {
 	}
 	// Chat is the registry's word and an approval of this pairing
 	// (stepup_pairing.go): every route that asks dev.Chat asks both.
-	return s.gateChat(dev, digest(token), true), 0
+	dev, err := s.gateChat(dev, digest(token), true)
+	if err != nil {
+		// Not that it has no chat: the device tries again.
+		return Device{}, 503
+	}
+	return dev, 0
 }
 
 // pairedGap runs once a request is let in as a paired device, before anything
@@ -696,31 +456,18 @@ func (s *Server) credential(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(400)
 		return
 	}
-	var words, chosen string
-	l := s.sessionOf(dev.ID)
-	if req.Kind == "speech" {
-		// A reply is spoken only from the conversation this device has
-		// been served, in the voice it chose.
-		// A device revoked since the request was let in has no conversation
-		// to speak from, and is told it is gone, not that it should wait.
-		if l == nil || !l.lockOpen(&l.mu) {
-			revoked, err := s.deviceRevoked(dev.ID)
-			if err != nil {
-				log.Printf("credential request: %v", err)
-				sendProblem(w, http.StatusServiceUnavailable, "The Mac could not check this device. Try again.")
-				return
-			}
-			if revoked {
-				sendProblem(w, http.StatusGone, "This device has been revoked.")
-				return
-			}
-			sendProblem(w, 409, "This device has not loaded the conversation yet.")
-			return
-		}
-		words, chosen = l.speechRequest(&req, s.config.Thread)
-		l.mu.Unlock()
+	// A device revoked since the request was let in is lent nothing.
+	revoked, err := s.deviceRevoked(dev.ID)
+	if err != nil {
+		log.Printf("credential request: %v", err)
+		sendProblem(w, http.StatusServiceUnavailable, "The Mac could not check this device. Try again.")
+		return
 	}
-	status, result := s.grant(r.Context(), dev.ID, &req, words, chosen, l)
+	if revoked {
+		sendProblem(w, http.StatusGone, "This device has been revoked.")
+		return
+	}
+	status, result := s.grant(r.Context(), dev.ID, &req, s.sessionOf(dev.ID))
 	sendGrant(w, dev.ID, req.Kind, status, result)
 }
 
@@ -740,6 +487,12 @@ func sendGrant(w http.ResponseWriter, device, kind string, status int, result an
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(status)
 			_ = json.NewEncoder(w).Encode(record{"problem": string(why), "quiet": true})
+			return
+		}
+		if p, ok := result.(recognitionProblem); ok {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(record{"problem": p.words, "failure": p.failure})
 			return
 		}
 		sendProblem(w, status, result.(string))
@@ -812,9 +565,17 @@ func sendProblem(w http.ResponseWriter, status int, problem string) {
 	_ = json.NewEncoder(w).Encode(record{"problem": problem})
 }
 
-// speechRequest is the words a speech credential is for and the voice to
-// say them in. The caller holds l.mu.
-func (l *session) speechRequest(req *credentialRequest, thread string) (words, chosen string) {
+// A spokenAsk names what a pad wants Google to say: a reply of a
+// conversation, or the sample of a voice.
+type spokenAsk struct {
+	Thread, Message string
+	Sample          bool
+	Voice           string
+}
+
+// speechRequest is the words asked for and the voice to say them in. The
+// caller holds l.mu.
+func (l *session) speechRequest(req *spokenAsk, thread string) (words, chosen string) {
 	if req.Sample {
 		return voice.SampleText, req.Voice
 	}
@@ -828,8 +589,8 @@ func (l *session) speechRequest(req *credentialRequest, thread string) (words, c
 // spokenWords is what is said of an agent reply the device has been
 // served, finished and whole; empty for anything else. It is the whole
 // reply as voice.Speech reads it: nothing is held back (the owner,
-// 2026-12-22). Every way a reply is spoken takes its words from here: a
-// direct grant, the relay and the lab, and the device's own voice, which
+// 2026-12-22). Every way a reply is spoken takes its words from here: the
+// relay, the lab, and the device's own voice, which
 // asks for them by name (a speech_wish row, answered in speech_outcome) and
 // says nothing when it cannot
 // have them (voice.luau, device()).
@@ -904,7 +665,7 @@ func (l *session) spokenWordsWhy(thread, message, want string) (string, string) 
 // grant is a credential for one session of kind, or why not in words. A
 // recognition grant's start message carries what the recogniser is told for
 // a dictation from l's device (recognition.go); the caller does not hold l.mu.
-func (s *Server) grant(ctx context.Context, device string, req *credentialRequest, words, chosen string, l *session) (int, any) {
+func (s *Server) grant(ctx context.Context, device string, req *credentialRequest, l *session) (int, any) {
 	switch req.Kind {
 	case "recognition":
 		if req.Session == "" {
@@ -922,6 +683,9 @@ func (s *Server) grant(ctx context.Context, device string, req *credentialReques
 		}
 		if st := s.recognitionStatus(); st["available"] != true {
 			reason, _ := st["reason"].(string)
+			if failure, _ := st["failure"].(string); failure != "" {
+				return 503, recognitionProblem{words: reason, failure: failure}
+			}
 			return 503, reason
 		}
 		// No key leaves without its hold on record: the hold comes first,
@@ -951,6 +715,10 @@ func (s *Server) grant(ctx context.Context, device string, req *credentialReques
 					// The start message is made now, at the tap.
 					g.ID, g.Body, g.Warm = id, start, true
 					s.chargeContext(len(start))
+					if !s.lends(g) {
+						s.release(id)
+						return 500, unlendable
+					}
 					log.Printf("voice: key %s handed to device %s (warm, %d s)", id, device, seconds)
 					return 200, *g
 				}
@@ -975,9 +743,22 @@ func (s *Server) grant(ctx context.Context, device string, req *credentialReques
 			if voice.Transient(err) {
 				return 502, quiet(err.Error())
 			}
-			return 502, err.Error()
+			// "unavailable" ends the host's dictation: only for what the
+			// hosts themselves take as permanent (the key refused, unpaid
+			// or forbidden). Anything else they still relay, with words.
+			problem := recognitionProblem{words: err.Error()}
+			var declined *voice.DeclinedError
+			if errors.As(err, &declined) && (declined.Code == http.StatusUnauthorized ||
+				declined.Code == http.StatusPaymentRequired || declined.Code == http.StatusForbidden) {
+				problem.failure = "unavailable"
+			}
+			return 502, problem
 		}
 		g.ID = id
+		if !s.lends(&g) {
+			s.release(id)
+			return 500, unlendable
+		}
 		s.noteSonioxRefusal(nil)
 		s.chargeContext(len(g.Body))
 		sort := "fresh"
@@ -987,50 +768,25 @@ func (s *Server) grant(ctx context.Context, device string, req *credentialReques
 		log.Printf("voice: key %s handed to device %s (%s, %d s)", id, device, sort, seconds)
 		return 200, g
 	case "speech":
-		google := voice.Google{}
-		key := s.speechKey()
-		if key == "" {
-			return 503, "Hosted speech is not configured"
-		}
-		if words == "" {
-			return 422, "No spoken paragraph."
-		}
-		if !google.VoiceValid(chosen) {
-			if !req.Sample {
-				return 503, "The expert’s voice is unavailable."
-			}
-			return 400, "Choose a voice from the list."
-		}
-		// A grant is named by the pad's own id, which its report and its
-		// relayed retry carry back. Without one (a host built before the
-		// name) it is kept in the device's unnamed slot. An id that cannot
-		// be one is refused, before anything is charged: the pad would
-		// report on a name the Mac never kept.
-		if req.Grant != "" && !sessionID.MatchString(req.Grant) {
-			return 400, "Unusable grant name."
-		}
-		// Charged before the pad asks Google; pending until the pad's
-		// report or a relayed retry settles it (voicebudget.go, speechCharge).
-		charge, status, why := s.chargeSpeech(&speechAsk{Device: device, Voice: chosen, Words: words, Reply: !req.Sample, Pace: true})
-		if charge == nil {
-			log.Printf("speech: device %s refused: %s", device, why)
-			return status, why
-		}
-		g, err := google.Grant(&voice.Request{Key: key, Voice: chosen, Text: words})
-		if err != nil {
-			charge.settle(err)
-			log.Printf("speech: device %s direct grant failed: %s", device, voice.ErrorKind(err))
-			return 500, "Hosted speech is unavailable."
-		}
-		if req.Grant == "" {
-			s.grants.pendUnnamed(device, charge)
-			return 200, g
-		}
-		g.ID = req.Grant
-		s.grants.pend(device, req.Grant, charge)
-		return 200, g
+		// A bundle from before 2026-12-25 asks for one. The hosts take 404 as
+		// "not offered" and the bundle relays the reply.
+		return 404, "Spoken replies come through the Mac."
 	}
 	return 400, "Unknown kind of voice credential."
+}
+
+// unlendable is a grant the service made and must not send. The host shows
+// it and relays the dictation.
+const unlendable = "the Mac made a voice link without an end and kept it"
+
+// lends is whether a grant may leave the Mac (voice.Grant.Lends), said in the
+// log when it may not.
+func (s *Server) lends(g *voice.Grant) bool {
+	if g.Lends(time.Now(), s.config.Soniox, s.speechKey()) {
+		return true
+	}
+	log.Printf("voice: a %s grant with no end, or with a key of the service's own, was not sent", logText(g.Provider))
+	return false
 }
 
 // secondsLeft is what remains of the month's Soniox budget, in seconds:

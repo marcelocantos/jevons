@@ -319,6 +319,15 @@ func TestTheSameCommandIsNotRunTwiceAtOnce(t *testing.T) {
 	terminalPoll = 10 * time.Millisecond
 	t.Cleanup(func() { terminalPoll = old })
 	pad, s := terminalFixture(t, goLiveTopics(), []string{"fold"}, "fold", nil)
+	store, err := openPresence(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.close() })
+	s.terminal.store = store
+	if err := pad.l.feed.followStore(store); err != nil {
+		t.Fatal(err)
+	}
 	var mu sync.Mutex
 	ends := map[string]terminalEnd{}
 	s.terminal.ended = func(token string) (terminalEnd, bool) {
@@ -342,7 +351,7 @@ func TestTheSameCommandIsNotRunTwiceAtOnce(t *testing.T) {
 	mu.Lock()
 	ends[terminalToken("fold", "r1")] = terminalEnd{Code: 0, Took: 10, At: 1}
 	mu.Unlock()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(patience)
 	for {
 		pad.l.mu.Lock()
 		got := pad.l.chat.scalar(t, "SELECT ended FROM terminal_run WHERE request = 'r1'")
@@ -355,7 +364,14 @@ func TestTheSameCommandIsNotRunTwiceAtOnce(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	pad.ask(t, "r3", "go-live", "", 1, hash, now.Add(10*time.Second))
+	topics := goLiveTopics()
+	topics[0]["detail"] = "```text\noutput\n```\n\n" + topics[0]["detail"].(string)
+	writeTopics(t, s, topics)
+	projectTopics(t, s)
+	if got := pad.l.chat.scalar(t, "SELECT done FROM terminal_command WHERE n=2"); got != "1" {
+		t.Fatalf("successful command after the edit: done=%q, want 1", got)
+	}
+	pad.ask(t, "r3", "go-live", "", 2, hash, now.Add(10*time.Second))
 	if got := pad.answer(t, "r3"); got != "opened:" {
 		t.Fatalf("a tap after it ended: %q", got)
 	}
@@ -366,6 +382,45 @@ func TestTheSameCommandIsNotRunTwiceAtOnce(t *testing.T) {
 	ends[terminalToken("fold", "r3")] = terminalEnd{Code: 0, Took: 10, At: 2}
 	mu.Unlock()
 	waitUntilQuiet(t, s.terminal)
+}
+
+func TestAShellEndReachesThePadWhenSavingDoneFails(t *testing.T) {
+	old := terminalPoll
+	terminalPoll = 10 * time.Millisecond
+	t.Cleanup(func() { terminalPoll = old })
+	pad, s := terminalFixture(t, goLiveTopics(), []string{"fold"}, "fold", nil)
+	s.terminal.store = &factStore{} // closed, so a completion cannot be saved
+	s.terminal.ended = func(string) (terminalEnd, bool) {
+		return terminalEnd{Code: 0, At: 5}, true
+	}
+	reported := make(chan struct{}, 1)
+	s.terminal.wake = func(device string) {
+		s.wakeTerminal(device)
+		pad.l.mu.Lock()
+		defer pad.l.mu.Unlock()
+		if pad.l.chat.scalar(t, "SELECT ended FROM terminal_run WHERE request = 'r1'") == "5" {
+			select {
+			case reported <- struct{}{}:
+			default:
+			}
+		}
+	}
+	pad.ask(t, "r1", "go-live", "", 1, terminalDigest(goLive, true, ""), time.Now())
+	if got := pad.answer(t, "r1"); got != "opened:" {
+		t.Fatal(got)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), patience)
+	defer cancel()
+	select {
+	case <-reported:
+	case <-ctx.Done():
+		t.Fatal("the pad was never told the command ended")
+	}
+	pad.l.mu.Lock()
+	defer pad.l.mu.Unlock()
+	if got := pad.l.chat.scalar(t, "SELECT completion_problem FROM terminal_run WHERE request = 'r1'"); !strings.Contains(got, "couldn't save Done") {
+		t.Fatalf("the pad got no completion failure: %q", got)
+	}
 }
 
 // A command asked to run that the shell did not start is not left saying
@@ -393,7 +448,7 @@ func TestACommandThatDidNotStartIsHeldAndIsToldWhenItDoes(t *testing.T) {
 	}
 	waitFor := func(want string) {
 		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(patience)
 		for mode() != want {
 			if time.Now().After(deadline) {
 				t.Fatalf("mode %q, want %q", mode(), want)
@@ -436,7 +491,7 @@ func TestACommandTheShellDidNotRunAsShownEndsWithoutAnEnd(t *testing.T) {
 	if got := pad.answer(t, "r1"); got != "opened:" {
 		t.Fatal(got)
 	}
-	for deadline := time.Now().Add(5 * time.Second); ; {
+	for deadline := time.Now().Add(patience); ; {
 		pad.l.mu.Lock()
 		got := pad.l.chat.scalar(t, "SELECT mode || ' ' || ended FROM terminal_run WHERE request = 'r1'")
 		pad.l.mu.Unlock()
@@ -461,7 +516,7 @@ func TestACommandTheShellDidNotRunAsShownEndsWithoutAnEnd(t *testing.T) {
 // timing does not put it back while the goroutine still reads it.
 func waitUntilQuiet(t *testing.T, book *terminalBook) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(patience)
 	for {
 		book.mu.Lock()
 		polling := book.polling
@@ -671,7 +726,7 @@ func TestARestartMidRunKeepsRunning(t *testing.T) {
 	}
 	waitFor := func(want string) {
 		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(patience)
 		for mode() != want {
 			if time.Now().After(deadline) {
 				t.Fatalf("mode %q, want %q", mode(), want)
@@ -686,7 +741,6 @@ func TestARestartMidRunKeepsRunning(t *testing.T) {
 	if err := writeSynced(filepath.Join(dir, terminalStartName(token)), []byte("ran\n")); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(5 * terminalPoll)
 	waitFor("run:0")
 
 	// The process stops; a new one, with a new book, opens the session.
@@ -694,6 +748,9 @@ func TestARestartMidRunKeepsRunning(t *testing.T) {
 	next := newTerminalBook(nil)
 	next.ended, next.started, next.wake = s.terminal.ended, s.terminal.started, s.wakeTerminal
 	next.consumeEnd = s.terminal.consumeEnd
+	// This book is driven by the test. Resume still registers the watch;
+	// stopping its background group prevents it from starting a second driver.
+	next.stop()
 	s.terminal = next
 	pad.l.mu.Lock()
 	err := pad.l.resumeTerminal(next, nil, time.Now())
@@ -702,25 +759,28 @@ func TestARestartMidRunKeepsRunning(t *testing.T) {
 		t.Fatal(err)
 	}
 	next.mu.Lock()
-	_, watched := next.watching["fold\x00r1"]
+	watch, watched := next.watching["fold\x00r1"]
 	next.mu.Unlock()
 	if !watched {
 		t.Fatal("the new process does not watch the running command")
 	}
-	// Well past terminalStart, it is still running, not "didn't start".
-	time.Sleep(4 * terminalStart)
-	waitFor("run:0")
+	// The resumed watch remembers that the command ran, even if the
+	// start note is temporarily unreadable after the deadline.
+	started := next.started
+	next.started = func(string) (string, bool) { return "", false }
+	pastStart := watch.since.Add(terminalStart + time.Second)
+	next.pollOnce(func() time.Time { return pastStart })
+	next.started = started
+	if got := mode(); got != "run:0" {
+		t.Fatalf("past terminalStart it is %q, want run:0", got)
+	}
 	// It ends, and the new process says so.
 	// Whole or not at all, as the window's shell writes it.
 	if err := writeSynced(filepath.Join(dir, terminalDoneName(token)), []byte("0 100 101\n")); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for strings.HasSuffix(mode(), ":0") {
-		if time.Now().After(deadline) {
-			t.Fatalf("the end was never written: %s", mode())
-		}
-		time.Sleep(10 * time.Millisecond)
+	if !next.pollOnce(time.Now) || strings.HasSuffix(mode(), ":0") {
+		t.Fatalf("the end was never written: %s", mode())
 	}
 	if _, err := os.Stat(filepath.Join(dir, terminalStartName(token))); !os.IsNotExist(err) {
 		t.Fatal("the start note outlived the end")

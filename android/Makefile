@@ -39,7 +39,7 @@ host-vm:
 # that fail on demand, for ReplicaResetTest.
 .PHONY: host-replica
 host-replica: $(HOST_VM)/libjevons_sqlpipe.dylib
-$(HOST_VM)/libjevons_sqlpipe.dylib: app/src/main/cpp/replica.cpp app/src/test/cpp/replica_faults.cpp ../ios/Jevons/Pad/PadSQL.h ../ios/Jevons/Pad/PadSchema.h $(SQLPIPE_LIB)
+$(HOST_VM)/libjevons_sqlpipe.dylib: app/src/main/cpp/replica.cpp app/src/test/cpp/replica_faults.cpp ../ios/Jevons/Pad/PadSQL.h ../ios/Jevons/Pad/PadChannels.h ../ios/Jevons/Pad/PadSchema.h $(SQLPIPE_LIB)
 	mkdir -p $(HOST_VM)
 	xcrun clang++ -std=c++2b -O1 -shared -fPIC -w $(SQLPIPE_INCLUDES) -I$(JDK_HOME)/include -I$(JDK_HOME)/include/darwin \
 		$(filter %.cpp,$^) $(SQLPIPE_LIB) -o $@
@@ -58,3 +58,10 @@ callback-test:
 		$(HOST_BUILD)/libLuau.VM.a $(HOST_BUILD)/libLuau.Common.a \
 		-o $(abspath ../build/unpack-callback-test)
 	$(SANDBOX) $(abspath ../build/unpack-callback-test)
+
+# Paid, explicit opt-in only. The private lab, its pairing and the silent clips live in the
+# sandbox's temporary directory. No device or audio output. See docs/design/dictation-outages.md.
+.PHONY: voice-outages
+voice-outages: host-replica
+	@test "$$JEVONS_KEYCHAIN_TESTS" = 1 || { echo "Live Soniox needs JEVONS_KEYCHAIN_TESTS=1"; exit 1; }
+	JEVONS_ORIGIN=https://verify.jevons.invalid $(SANDBOX) $(GRADLE) -PvoiceOutages :app:testDebugUnitTest $(foreach c,$(if $(CASES),$(CASES),.*),--tests 'com.canticode.jevons.SonioxOutageTest$(c)')

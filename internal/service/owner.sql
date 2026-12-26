@@ -41,7 +41,9 @@ CREATE TABLE owner_words (
   -- thread has landed since it failed (it then holds nothing back).
   waiting_why TEXT NOT NULL DEFAULT '',
   passed INTEGER NOT NULL DEFAULT 0,
-  binding TEXT NOT NULL DEFAULT ''
+  binding TEXT NOT NULL DEFAULT '',
+  -- T3 accepted the attempt after Jevons had already decided this submission.
+  late_t3_message_id TEXT NOT NULL DEFAULT ''
 );
 
 -- What the owner chose on a kind of device (device: the name it pairs

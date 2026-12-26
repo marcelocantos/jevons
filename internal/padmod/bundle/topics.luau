@@ -22,6 +22,8 @@ local json = require("json")
 local system = require("system")
 local chrome = require("theme")
 local overlay = require("overlay")
+local viewstate = require("viewstate")
+local encode = require("onscreen").encode
 local decide = require("decide")
 local buttons_rules = require("buttons")
 local icons = require("icons")
@@ -31,6 +33,7 @@ local held = require("held")
 local topicart = require("topicart")
 local voice = require("voice")
 local intoview = require("intoview")
+local highlight = require("highlight")
 -- Topic notifications on this pad (🎯T171); a bundle without the module
 -- simply has none.
 local has_notice, notice = pcall(require, "topicnotice")
@@ -65,6 +68,9 @@ local RESULT_ACTION = "topics.result"
 local CLEAR_ACTION = "topics.clear"
 -- A tap on the scrim around the open card. It puts the card away and
 -- leaves the shared choice where it is.
+local pressed_chip: string? = nil
+local strip_order: { any } = {}
+local presence_timer: any = nil
 local CARD_DISMISS = "topics.card.dismiss"
 local CARD_HEAD = "topics.cardhead." -- .<topic id>: the card's heading, held for the link menu
 local REPLY_HEAD = "topics.replyhead." -- .<message key>.<topic id>: the same, of a card under a reply
@@ -81,20 +87,13 @@ local CONFIRM_NO = "topics.confirm.no"
 -- (notify.ForPad), so a pad is never shown a topic it cannot act on. Name a
 -- capability here in the same commit as the module that renders it.
 local PAD_CAPABILITIES = "secret_card"
--- A private request that ended unanswered (internal/service/secretcards.go).
-local ENDED = "context:private/ended/"
--- The notice of who one of the owner's names now means
--- (internal/service/outbound.go, nicknameNotice): read, then dismissed.
-local NAMED = "notice:signal/nickname-"
 -- A topic's own questions (its asks): an answer's button, the pager's back
--- (up one level of a tree, or the question before) and next, and the More
--- of a question's detail.
+-- (up one level of a tree, or the question before) and next.
 local ASK_OPTION = "topics.ask"
 local ASK_BACK = "topics.ask.back"
 local ASK_NEXT = "topics.ask.next"
 -- Offers a decided question's answers again, to change the decision.
 local ASK_CHANGE = "topics.ask.change"
-local ASK_DETAIL_MORE = "topics.askdetail.more"
 local ASK_DETAIL_PREFIX = "topics.askdetail"
 -- The service reads the three limits below from this embedded module
 -- when validating a feed. The pad also caps older, unchecked feeds.
@@ -272,11 +271,7 @@ local CHIP_LINE_H = 19
 local CHIP_SPACING = 4
 local CHIP_SLACK = 1
 local OPEN_CARET = "▾"
-local DETAIL_MORE = "topics.detail.more"
 local DETAIL_PREFIX = "topics.detail"
--- A detail this short is shown in place; a longer one can fold behind More.
-local DETAIL_SHORT_LINES = 4
-local DETAIL_SHORT_CHARS = 400
 local DETAIL_TEXT_SIZE = 16
 
 -- What outlives the sheet, and a hot swap: the order topics were last
@@ -565,6 +560,9 @@ local function asks_of(raw: any, depth: number): { any }?
 						id = id,
 						label = if type(a.label) == "string" and string.match(a.label, "%S") then a.label else nil,
 						ask = a.ask,
+						-- One check of a try card: shown with the others, and
+						-- its answer can be changed.
+						check = top and a.check == true,
 						detail = if type(a.detail) == "string" and a.detail ~= "" then a.detail else nil,
 						options = options,
 						decided = if type(a.decided) == "string" and a.decided ~= "" then a.decided else nil,
@@ -696,6 +694,7 @@ local function pick(t: any, id: string, how: "tap" | "answer"): boolean
 	-- The owner's choice is applied here and now; the shared row catches
 	-- up when the service has taken it (see own_choice).
 	t.mine, t.shared_at = { topic_id = id, at = at }, at
+	t.mine_read, t.pick_unread = true, nil
 	return true
 end
 
@@ -835,7 +834,7 @@ local function read_feed(c: any, t: any, front: boolean, source: any): boolean
 	-- fast are strays now, and are withdrawn below.
 	local key = tostring(source.version) .. "|" .. tostring(selected.at) .. "|" .. selected.topic_id .. "|" .. clock.turned_back()
 	local wall = clock.wall_ms()
-	if key == t.replica_key and (not t.wake_at or t.wake_at > wall) then
+	if key == t.replica_key and not t.pick_unread and (not t.wake_at or t.wake_at > wall) then
 		-- Even an unchanged read repairs a missed alert cancellation.
 		notice.sync(t.list or {}, false, front)
 		return true
@@ -856,8 +855,21 @@ local function read_feed(c: any, t: any, front: boolean, source: any): boolean
 	local newest = 0
 	for _, at in arrivals do newest = math.max(newest, at) end
 	clock.replicated("hold_lifted", newest)
+	local present, expires = held.present(wall)
+	if presence_timer then
+		host.cancel(presence_timer)
+		presence_timer = nil
+	end
+	if expires and host.after then
+		presence_timer = host.after((expires - wall) / 1000, function()
+			-- This read expires the current lease and arms the next one.
+			presence_timer = nil
+			t.replica_key = nil
+			M.on_chat(nil)
+		end)
+	end
 	apply(c, t, { topics = topics, version = source.version, focus = source.focus, selection = selected, arrivals = arrivals,
-		snoozed = snoozed, snooze_options = json.decode(source.snooze_options), icons = json.decode(source.icons) }, front)
+		present = present, snoozed = snoozed, snooze_options = json.decode(source.snooze_options), icons = json.decode(source.icons) }, front)
 	return true
 end
 
@@ -938,6 +950,7 @@ local function own_choice(t: any, list: { any }, row: any): any
 	if t.mine == nil and t.shared and not t.mine_read then
 		local rows = facts.query("SELECT topic_id, at FROM topic_pick WHERE pk = 1 AND how IN ('tap','answer')", {})
 		t.mine_read = rows ~= nil
+		t.pick_unread = rows == nil and not facts.unsupported()
 		local r = rows and rows[1]
 		-- Kept: the next pick is later than it. A stray is no choice (withdraw_strays).
 		if r and type(r.at) == "number" and r.at > 0 and clock.kept(r.at) then t.mine = { topic_id = r.topic_id or "", at = r.at } end
@@ -1035,6 +1048,8 @@ local function make_topic(raw: any, shared: boolean, selection: any, icons: any)
 	if topic.asks then
 		topic.options = nil
 	end
+	-- Where the owner has to be for it (the topic file's word; here_cards).
+	topic.needs_presence = if type(raw.needs_presence) == "string" and raw.needs_presence ~= "" then raw.needs_presence else nil
 	local labels: { string } = {}
 	for _, o in topic.options or {} do
 		table.insert(labels, o.label .. "=" .. o.send)
@@ -1105,6 +1120,7 @@ function apply(c: any, t: any, res: any, front: boolean)
 	end
 	t.snoozed = snoozed
 	t.arrivals = res.arrivals or {}
+	t.present = res.present or {}
 	if #snoozed == 0 then
 		t.snoozed_open = false
 	end
@@ -1309,6 +1325,7 @@ end
 -- this pad is showing the topics, so it pushes them only where they are
 -- not on screen.
 function M.on_lifecycle(_state: string)
+	if _state ~= "active" then pressed_chip = nil end
 	if S.platform == "mac" and S.app_cli == "jevons" and _state == "active" then
 		notice.shown()
 	end
@@ -1499,7 +1516,16 @@ local function ask_answer(topic: any, ask: any): string?
 	local mine = memory.asked[topic.id]
 	local note = if type(mine) == "table" then mine[ask.id] else nil
 	if stands(note, tostring(ask.ask_hash)) and type(note.path) == "string" then
-		return note.path
+		if not ask.check then
+			return note.path
+		end
+		-- A check's answer can be changed from any pad: this pad's own note
+		-- speaks only while its tap is on the way, or before the daemon has
+		-- said anything. One that did not get through does not speak at all.
+		local status = M.answer_status(topic.id, ask.ask_hash)
+		if not (status and status.failed) and (status or ask.answer == nil) then
+			return note.path
+		end
 	end
 	return ask.answer
 end
@@ -1792,7 +1818,7 @@ local function arrive(t: any)
 			end
 		end
 	end
-	if not best then
+	if not best or (t.selected and t.owned) then
 		return
 	end
 	if not t.selected or t.selected.id ~= best.id then
@@ -1807,13 +1833,52 @@ local function arrive(t: any)
 	show_card(t)
 end
 
+-- The cards for where the owner is now, which stand at the front for as long
+-- as they are there (the owner: "Can we auto-advance cards that are relevant
+-- to when I'm at the Mac?"): those whose needs_presence names a context that
+-- is present, and, at the Mac, those with a command still to run there. Those
+-- that need the owner first, then the agent's order. Nothing is kept: the
+-- order is read from the presence and topic rows each time, so a card drops
+-- back to its place when they leave.
+local function here_cards(t: any): { any }
+	local present = t.present
+	if not present or next(present) == nil then
+		return {}
+	end
+	local wall = clock.wall_ms()
+	local at_mac = (present.mac or 0) > wall
+	local function belongs(topic: any): boolean
+		if topic.needs_presence then
+			return (present[topic.needs_presence] or 0) > wall
+		end
+		if not at_mac or topic.resolved or answered(topic) then return false end
+		local parts = terminal.outstanding(topic.id)
+		if not parts then return false end
+		if parts[""] then return true end
+		for _, a in topic.asks or {} do
+			if parts[a.id] and ask_open(topic, a) then return true end
+		end
+		return false
+	end
+	local first, rest = {}, {}
+	for _, topic in t.list do
+		if belongs(topic) then
+			table.insert(if needs(topic) then first else rest, topic)
+		end
+	end
+	for _, topic in rest do
+		table.insert(first, topic)
+	end
+	return first
+end
+
 -- The chips in the order they are shown: the open topic, those that have just
--- come back, the one the agent marked as under discussion, then the topics that need the owner,
+-- come back, those for where the owner is, the one the agent marked as under discussion, then the topics that need the owner,
 -- in the order they asked, then most recently chosen, then the agent's
 -- order. A topic that starts waiting therefore moves ahead of topics that
 -- do not need the owner. An answer does not move a chip (owner session,
 -- 2026-12-14: the answered chip went to the back and returned).
-local function ranked(t: any): { any }
+local function ranked(t: any, here: { any }?): { any }
 	read_own()
 	local out: { any } = {}
 	local placed: { [string]: boolean } = {}
@@ -1827,6 +1892,9 @@ local function ranked(t: any): { any }
 		put(find_topic(t, t.selected.id))
 	end
 	for _, topic in arrived(t) do
+		put(topic)
+	end
+	for _, topic in here or {} do
 		put(topic)
 	end
 	if t.focus then
@@ -1852,7 +1920,7 @@ end
 
 -- Keep the open topic and focus pinned. Interleave the two lists in
 -- their existing order so a burst cannot bury the conversation.
-local function display_order(t: any): { any }
+local function display_order(t: any, here: { any }?): { any }
 	local out, regular, other = {}, {}, {}
 	local named: { [string]: boolean } = {}
 	for _, id in memory.surfaced or {} do
@@ -1861,7 +1929,10 @@ local function display_order(t: any): { any }
 	for _, topic in arrived(t) do
 		named[topic.id] = true
 	end
-	for _, topic in ranked(t) do
+	for _, topic in here or {} do
+		named[topic.id] = true
+	end
+	for _, topic in ranked(t, here) do
 		if (SELECTED_FIRST and t.selected and topic.id == t.selected.id) or topic.id == t.focus or named[topic.id] then
 			table.insert(out, topic)
 		else
@@ -2034,15 +2105,23 @@ function M.step(c: any)
 				elseif a.waited then
 					memory.answered[id] = nil
 				end
-				if o.reason and (not again or again.answered or (t.selected and t.selected.id ~= id)
+				-- The answer's clear may have reached the replica by now.
+				-- Restore that choice only while its clear is still current.
+				local overtaken = (t.selected and t.selected.id ~= id)
+					or (a.folded_at ~= nil and t.shared_at ~= a.folded_at and not t.selected)
+				if o.reason and (not again or again.answered or overtaken
 					or (not a.ask and again.ask_hash ~= a.hash)) then
 					S.show_toast(o.reason)
 				elseif again then
-					if not t.selected or t.selected.id == id then
-						t.selected, t.subject, t.owned, t.auto = again, true, false, false
+					if not overtaken then
+						local owned = t.selected ~= nil and t.owned == true
+						t.fault = nil
+						if a.owned and a.folded_at ~= nil and t.shared_at == a.folded_at then
+							owned = pick(t, id, "tap")
+						end
+						t.selected, t.subject, t.owned, t.auto = again, true, owned, false
 						show_card(t)
 					end
-					t.fault = nil
 				end
 			end
 		end
@@ -2339,6 +2418,7 @@ local function chip(topic: any, open: boolean, subject: boolean, asking: boolean
 		-- The packer and each host use the identical measured hit rectangle.
 		width = chip_width(topic, open),
 		on_tap = true,
+		on_press = true,
 		on_long_press = true,
 		align = "topLeading",
 		-- The whole of it is the touch target: the face and the room above it.
@@ -2549,48 +2629,25 @@ end
 -- Where the chosen topic stands: its summary and the decision wanted, a
 -- link to the thread doing the work if there is one, and the close that
 -- unchooses it.
--- The topic's detail: Markdown as in a reply, shown in place when short,
--- else folded behind More. The complete panel scrolls when it is tall.
--- text folded as a topic's detail is: key names it in t.detail_open, more
--- is its More button's id, prefix its rows'. pinned: the detail is the facts
--- for a question the owner is being asked: it is never folded away from the
--- question and so has no More.
--- The detail is one fold, this one: its Markdown carries none of its own
--- (bare), so there is never a second Less beside it.
--- Keep each block and its controls in the card's own scroll area. A second
+-- A card's detail, or one of its questions': Markdown as in a reply, always
+-- whole. The card is the thing the owner opened to read, so nothing in it is
+-- folded away (the owner, 2026-12-26: "there's zero value in an expandable
+-- 'more' section in a card"), and its Markdown carries no fold of its own
+-- (bare, expand_all). The complete panel scrolls when it is tall: a second
 -- viewport here could cut a command button in half above visible answers.
--- code_extra: what to draw under each fenced block (terminal.extra), or nil.
-local function folded_rows(t: any, text: string?, key: string, more: string, prefix: string, pinned: boolean, code_extra: ((any) -> any?)?): { any }
-	local rows: { any } = {}
+-- prefix is the rows'; code_extra: what to draw under each fenced block
+-- (terminal.extra), or nil.
+local function text_rows(text: string?, prefix: string, room: number, code_extra: ((any) -> any?)?): { any }
 	if not text then
-		return rows
+		return {}
 	end
-	local _, newlines = string.gsub(text, "\n", "")
-	local short = newlines + 1 <= DETAIL_SHORT_LINES and #text <= DETAIL_SHORT_CHARS
-	t.detail_open = t.detail_open or {}
-	short = short or pinned
-	local open = short or t.detail_open[key] == true
-	if open then
-		local body = markdown.view(text, { level = 1, expand_all = true, bare = true, open = {}, prefix = prefix, size = DETAIL_TEXT_SIZE, color = "primary", room = panel_room - 22, code_extra = code_extra })
-		table.insert(rows, { type = "vstack", align = "leading", spacing = 6, max_width = "infinity", frame_align = "leading", children = body })
-	end
-	if not short then
-		table.insert(rows, {
-			type = "button",
-			id = more,
-			title = if open then "Less" else "More",
-			style = "borderless",
-			min_height = TOUCH_MIN,
-		})
-	end
-	return rows
+	local body = markdown.view(text, { level = 1, expand_all = true, bare = true, open = {}, prefix = prefix, size = DETAIL_TEXT_SIZE, color = "primary", room = room, code_extra = code_extra })
+	return { { type = "vstack", align = "leading", spacing = 6, max_width = "infinity", frame_align = "leading", children = body } }
 end
 
-local function detail_rows(t: any, topic: any): { any }
-	-- A service card's detail is the commands it asks the owner to run: never
-	-- folded away.
+local function detail_rows(topic: any): { any }
 	local options = if needs(topic) and not topic.asks then topic.options else nil
-	return folded_rows(t, topic.detail, topic.id, DETAIL_MORE, DETAIL_PREFIX, needs(topic) or topic.ephemeral == true, terminal.extra(topic.id, "", options))
+	return text_rows(topic.detail, DETAIL_PREFIX, panel_room - 22, terminal.extra(topic.id, "", options))
 end
 
 
@@ -2685,7 +2742,7 @@ local function ask_rows(t: any, topic: any): { any }
 	table.insert(rows, panel_text(q.ask, "semibold", "card.question." .. topic.id))
 	-- (Open on Mac is offered for the question's own detail, not a follow-up's.)
 	local code_extra = if #labels == 0 then terminal.extra(topic.id, ask.id, q.options) else nil
-	for _, row in folded_rows(t, q.detail, topic.id .. "\0" .. ask.id .. "\0" .. tostring(#labels), ASK_DETAIL_MORE, ASK_DETAIL_PREFIX, ask_open(topic, ask), code_extra) do
+	for _, row in text_rows(q.detail, ASK_DETAIL_PREFIX, panel_room - 22, code_extra) do
 		table.insert(rows, row)
 	end
 	-- The step of the answer given that this level's buttons would repeat.
@@ -2718,6 +2775,46 @@ local function ask_rows(t: any, topic: any): { any }
 		}))
 	end
 	return rows
+end
+
+-- A try card's checks, all at once: one piece of work with several things to
+-- try, each with its own ask, trial and three answers, answered on its own
+-- and changed by tapping another (the owner, 2026-12-25: "it'd be good to
+-- support multiple options on a single card"). The card resolves when every
+-- check has an answer.
+local function check_rows(t: any, topic: any): { any }
+	local rows: { any } = {}
+	t.bound = {}
+	for n, ask in topic.asks do
+		local given = ask_answer(topic, ask)
+		local status = M.answer_status(topic.id, ask.ask_hash)
+		local block: { any } = {
+			panel_text(ask.ask, "semibold", "card.check." .. topic.id .. "." .. ask.id),
+		}
+		for _, row in text_rows(ask.detail, ASK_DETAIL_PREFIX .. "." .. tostring(n), panel_room - 22, terminal.extra(topic.id, ask.id, ask.options)) do
+			table.insert(block, row)
+		end
+		local buttons: { any } = {}
+		for i, o in ask.options do
+			local id = ASK_OPTION .. "." .. topic.id .. "#" .. ask.id .. "#0#" .. tostring(i)
+			t.bound[id] = { topic = topic.id, ask = ask.id, hash = ask.ask_hash, where = "", label = o.label, index = i }
+			table.insert(buttons, answer_button(id, o.label, o.send, given == o.label, status ~= nil and status.waiting == true, answer_danger(ask.ask, o)))
+		end
+		table.insert(block, button_rows(buttons))
+		local fault = if type(ask.answer_problem) == "string" and ask.answer_problem ~= "" then ask.answer_problem
+			elseif status then status.reason or "Answer saved on this pad. Check the connection to the service."
+			else nil
+		if fault then
+			table.insert(block, { type = "text", text = fault, color = "#B91C1C", font = { size = 14 } })
+		end
+		table.insert(rows, { type = "vstack", id = "topics.check." .. topic.id .. "." .. ask.id, align = "leading", spacing = 8, max_width = "infinity",
+			frame_align = "leading", padding = { if n > 1 then 14 else 0, 0, 0, 0 }, children = block })
+	end
+	return rows
+end
+
+local function has_checks(topic: any): boolean
+	return topic.asks ~= nil and topic.asks[1] ~= nil and topic.asks[1].check == true
 end
 
 -- A topic's links, whatever its state: an agent asks the owner to check
@@ -2807,6 +2904,20 @@ function M.alerts(): any?
 	return notice.row()
 end
 
+-- Every card can be put away from itself (the owner, 2026-12-25: "I have no
+-- way to dismiss it without talking to you"). This is the one place that
+-- decides the control, and both places a card is drawn ask it, so a new kind
+-- of card has it without doing anything. A card goes without this button
+-- only when its own module draws a Dismiss that does more (own_dismiss).
+M.own_dismiss = nil :: ((any) -> boolean)?
+local DISMISS_CARD = "topics.dismiss."
+
+local function dismiss_button(topic: any, night: boolean): any?
+	if M.own_dismiss and M.own_dismiss(topic) then return nil end
+	return { type = "button", id = DISMISS_CARD .. topic.id, title = "Dismiss", label = "Dismiss this card",
+		tint = if night then "#C5E2FF" else nil, style = "borderless", min_height = TOUCH_MIN }
+end
+
 -- id: the heading's own (CARD_HEAD or REPLY_HEAD: a card is drawn in more
 -- than one place at once).
 local function card_heading(topic: any, id: string): any
@@ -2855,24 +2966,24 @@ local function panel(t: any, topic: any, width: number): any
 		tint = if night then "#C5E2FF" else nil, style = "borderless", min_height = TOUCH_MIN }
 	-- The topic's drawings (drawings.luau).
 	local corner = if M.card_corner then M.card_corner(topic, night) else nil
+	-- Dismiss sits under Snooze and Close, where every card has it in view
+	-- without scrolling and it takes nothing from the title's width.
+	local top: { any } = { snooze, close }
+	local side: { any } = { { type = "hstack", spacing = TOUCH_GAP, align = "top", children = top } }
+	local put_away = dismiss_button(topic, night)
+	if put_away then table.insert(side, put_away) end
 	if corner and width < CORNER_ROW_FROM then
-		table.insert(head, { type = "vstack", spacing = 8, align = "trailing", children = {
-			{ type = "hstack", spacing = TOUCH_GAP, align = "top", children = { snooze, close } },
-			corner,
-		} })
-	else
-		if corner then
-			table.insert(head, corner)
-		end
-		table.insert(head, snooze)
-		table.insert(head, close)
+		table.insert(side, corner)
+	elseif corner then
+		table.insert(top, 1, corner)
 	end
+	table.insert(head, { type = "vstack", spacing = 8, align = "trailing", children = side })
 	local rows: { any } = { { type = "hstack", spacing = TOUCH_GAP, align = "top", children = head } }
 	for _, row in link_rows(topic) do
 		table.insert(rows, row)
 	end
 	local fault = t.fault
-	if show_prompt(topic) and not topic.answered then
+	if show_prompt(topic) and not topic.answered and not has_checks(topic) then
 		local q = if topic.asks then current_ask(t, topic) else topic
 		local status = q and M.answer_status(topic.id, q.ask_hash)
 		if q and type(q.answer_problem) == "string" and q.answer_problem ~= "" then
@@ -2907,10 +3018,7 @@ local function panel(t: any, topic: any, width: number): any
 			else
 				table.insert(rows, { type = "text", text = "Waiting for the message to sync." })
 			end
-			table.insert(buttons, { type = "button", id = "topics.dismiss." .. topic.id, title = "Dismiss" })
-			table.insert(rows, decide.row(buttons))
-		elseif string.sub(topic.id, 1, #ENDED) == ENDED or string.sub(topic.id, 1, #NAMED) == NAMED then
-			table.insert(rows, decide.row({ { type = "button", id = "topics.dismiss." .. topic.id, title = "Dismiss" } }))
+			if #buttons > 0 then table.insert(rows, decide.row(buttons)) end
 		elseif M.body then
 			local node = M.body(topic)
 			if node then table.insert(rows, node) end
@@ -2921,14 +3029,14 @@ local function panel(t: any, topic: any, width: number): any
 	if show_prompt(topic) and topic.ask then
 		table.insert(rows, panel_text("**Wanted from you:**" .. (if string.find(topic.ask, "^%s*>") then "\n" else " ") .. topic.ask, nil, "card.ask." .. topic.id))
 	end
-	for _, row in detail_rows(t, topic) do
+	for _, row in detail_rows(topic) do
 		table.insert(rows, row)
 	end
 	if show_prompt(topic) and type(topic.secret) == "table" then
 		table.insert(rows, panel_text("Use the Private input topic to answer this request.", nil, "card.secret." .. topic.id))
 	end
 	if show_prompt(topic) and not topic.answered then
-		for _, row in (if topic.asks then ask_rows(t, topic) else option_rows(t, topic)) do
+		for _, row in (if has_checks(topic) then check_rows(t, topic) elseif topic.asks then ask_rows(t, topic) else option_rows(t, topic)) do
 			table.insert(rows, row)
 		end
 	end
@@ -2993,7 +3101,7 @@ local function panel(t: any, topic: any, width: number): any
 end
 
 -- Every topic this one could wait for: unresolved, lasting, and not itself
--- waiting for this one. In the strip's order, the snoozed after them.
+-- waiting for this one. In the regular topic order, the snoozed after them.
 local function after_choices(t: any, id: string): { any }
 	local waits: { [string]: { string } }, all = {}, {}
 	for _, topic in display_order(t) do
@@ -3168,38 +3276,6 @@ function M.scrim(width: number?): any?
 	}
 end
 
--- The fenced blocks of a topic's detail, each with the line that introduces
--- it, so that "Run on Mac" is drawn under the words it runs. All of the
--- blocks, in order: the service names a block by its place among them.
-local BACKTICK = string.char(96)
-local function fenced_only(text: string): string
-	local out: { string } = {}
-	local fence: string? = nil
-	local before = ""
-	for line in string.gmatch(text .. "\n", "(.-)\n") do
-		-- (By their code: no backtick is written in this bundle.)
-		local mark = string.match(line, "^%s*(" .. BACKTICK .. BACKTICK .. BACKTICK .. "+)") or string.match(line, "^%s*(~~~+)")
-		if fence then
-			table.insert(out, line)
-			if mark and string.sub(mark, 1, 1) == string.sub(fence, 1, 1) and #mark >= #fence then
-				fence = nil
-				table.insert(out, "")
-			end
-		elseif mark then
-			if before ~= "" then
-				table.insert(out, before)
-				table.insert(out, "")
-				before = ""
-			end
-			fence = mark
-			table.insert(out, line)
-		elseif string.match(line, "%S") then
-			before = line
-		end
-	end
-	return table.concat(out, "\n")
-end
-
 -- Which message is the latest to name each card: its block there is whole,
 -- and earlier mentions are one line (a button is drawn once).
 function M.reply_index(messages: { any }): { [string]: any }
@@ -3278,9 +3354,9 @@ local function reply_card(row_id: string, rows: { any }, across: number): any
 	return card
 end
 
--- What is drawn under a reply that names cards: each card's ask, its answers
--- and its commands, so that it arrives with the reply. room: the width in
--- points a reply's words have. across: the full width of a transcript row.
+-- What is drawn under a reply that names cards: each card's ask, its detail
+-- whole (with its commands) and its answers, so that it arrives with the
+-- reply. room: the width in points a reply's words have. across: the full width of a transcript row.
 function M.reply_cards(c: any, m: any, latest: { [string]: any }, room: number?, across: number): { any }
 	local out: { any } = {}
 	local t = c and c.topics
@@ -3329,13 +3405,17 @@ function M.reply_cards(c: any, m: any, latest: { [string]: any }, room: number?,
 			if asking and type(topic.ask) == "string" and topic.ask ~= "" then
 				table.insert(rows, panel_text(topic.ask, "semibold", row_id, room))
 			end
+			if asking and has_checks(topic) and not open then
+				for _, ask in topic.asks do
+					local given = ask_answer(topic, ask)
+					table.insert(rows, { type = "text", text = (if given then "✓ " .. given .. " · " else "○ ") .. ask.ask, font = { size = 14 }, color = "secondary" })
+				end
+			end
 			-- While its card is up, the buttons are there.
 			if not open then
-				local code = if type(topic.detail) == "string" then fenced_only(topic.detail) else ""
-				if code ~= "" then
-					local options = if asking and not topic.asks then topic.options else nil
-					local body = markdown.view(code, { level = 1, expand_all = true, bare = true, open = {}, prefix = row_id, size = DETAIL_TEXT_SIZE, color = "primary", room = room, code_extra = terminal.extra(id, "", options) })
-					table.insert(rows, { type = "vstack", align = "leading", spacing = 6, max_width = "infinity", frame_align = "leading", children = body })
+				local options = if asking and not topic.asks then topic.options else nil
+				for _, row in text_rows(topic.detail, row_id .. ".detail", room or panel_room - 22, terminal.extra(id, "", options)) do
+					table.insert(rows, row)
 				end
 				if asking and topic.options and not topic.asks and not topic.ephemeral then
 					local buttons: { any } = {}
@@ -3355,6 +3435,9 @@ function M.reply_cards(c: any, m: any, latest: { [string]: any }, room: number?,
 					end
 					panel_room = had
 				end
+				-- An open card has the button above; this one stands alone.
+				local put_away = dismiss_button(topic, S.platform ~= "android" and S.appearance == "dark")
+				if put_away then table.insert(rows, put_away) end
 			end
 			table.insert(out, reply_card(row_id, rows, across))
 		end
@@ -3503,9 +3586,13 @@ local function strip_row(id: string, chips: { any }, chev: any?): any
 	}
 end
 
+-- The open list's scroll, to intoview.luau and highlight.luau.
+local STRIP_LIST = "topics.list"
+
 -- The quiet button at the strip's end that lists the snoozed topics.
 local function snoozed_button(count: number, open: boolean): any
-	return {
+	-- Tinted when a link named the list it heads (M.show_list).
+	return highlight.node({
 		type = "button",
 		id = SNOOZED_ACTION,
 		style = "borderless",
@@ -3513,7 +3600,7 @@ local function snoozed_button(count: number, open: boolean): any
 		label = if open then "Hide snoozed topics" else tostring(count) .. " snoozed topics",
 		tint = "#FFFFFF",
 		min_height = TOUCH_MIN,
-	}
+	}, STRIP_LIST, { dark = true })
 end
 
 -- The button's drawn width: measured where the host can, so the strip wraps
@@ -3548,30 +3635,24 @@ local function goes_in(at: number, wall: number): string
 end
 
 -- One snoozed topic: its title, when it wakes (or goes), and Wake.
--- A snoozed topic's row in the list, by its id, and the tint of the one a
--- link named. STRIP_LIST is the open list's scroll, to intoview.luau; LIST_TOP
--- asks it for its first row.
+-- A snoozed topic's row in the list, by its id (a link's one is tinted,
+-- highlight.luau). LIST_TOP asks the list for its first row.
 local SNOOZED_ROW = "topics.snoozed.row."
-local ROW_MARK = "#FFFFFF33"
-local STRIP_LIST = "topics.list"
 local LIST_TOP = "topics.top"
 
-local function snoozed_row(item: any, lit: boolean?): any
+local function snoozed_row(item: any): any
 	local until_text = if type(item.goes) == "number" then goes_in(item.goes, clock.wall_ms())
 		elseif item.when ~= "" then "until " .. item.when else ""
 	-- It comes back when all it waits for has come: what holds it, in the
 	-- service's words, and a time of its own.
 	local waiting = item.why or ""
-	return {
+	return highlight.node({
 		type = "hstack",
 		id = SNOOZED_ROW .. item.id,
 		spacing = TOUCH_GAP,
 		align = "center",
 		max_width = "infinity",
 		min_height = TOUCH_MIN,
-		-- The one a link named, for a moment (M.open_card).
-		background = if lit then ROW_MARK else nil,
-		corner = if lit then 8 else nil,
 		children = {
 			-- Whole, wrapped: Wake beside it wakes this one (never cut off).
 			{ type = "text", text = item.title, color = "#FFFFFF", font = { size = CHIP_TEXT_SIZE }, max_width = "infinity", frame_align = "leading" },
@@ -3582,7 +3663,7 @@ local function snoozed_row(item: any, lit: boolean?): any
 				else { type = "text", id = if item.goes then "topics.snoozed.goes." .. item.id else nil, text = until_text, lines = 1, color = "#FFFFFF", font = { size = 14 } },
 			{ type = "button", id = WAKE_PREFIX .. "." .. item.id, title = "Wake", tint = "#FFFFFF", label = "Wake " .. item.title, style = "borderless", min_height = TOUCH_MIN },
 		},
-	}
+	}, STRIP_LIST, { dark = true })
 end
 
 -- A node and what it holds, as another copy on the same sheet (LIST_PREFIX).
@@ -3673,8 +3754,12 @@ function M.strip(c: any, width: number?): ({ any }, any?)
 	local t = c and c.topics
 	local selected = if type(t) == "table" then t.selected else nil
 	local nodes: { any } = {}
-	local ordered: { any } = if type(t) == "table" then display_order(t) else {}
+	if not pressed_chip then
+		strip_order = if type(t) == "table" then display_order(t, here_cards(t)) else {}
+	end
+	local ordered = strip_order
 	if M.applet_badge then
+		ordered = table.clone(ordered)
 		for i = #ordered, 1, -1 do
 			local topic = ordered[i]
 			local name = string.match(topic.action or "", "^applet:(.+)$")
@@ -3867,12 +3952,17 @@ function M.strip(c: any, width: number?): ({ any }, any?)
 			end
 			if snoozed_open then
 				local asked = if type(t.reveal) == "string" and string.sub(t.reveal, 1, #SNOOZED_ROW) == SNOOZED_ROW then t.reveal else nil
-				local lit = asked ~= nil and clock.uptime() - (t.reveal_at or 0) < intoview.SHOWN
 				for _, item in snoozed do
 					local mine = asked == SNOOZED_ROW .. item.id
-					table.insert(rows, snoozed_row(item, mine and lit))
+					table.insert(rows, snoozed_row(item))
 					-- A topic a link named: its own row, not just the list's start.
 					if mine then reveal = asked end
+				end
+				-- A link named the list: the topics under its button.
+				if header_row then
+					highlight.section(rows, STRIP_LIST, CHIP_GAP, function(row: any): boolean
+						return row.id == WAKE_FAULT_ID
+					end, { id = SNOOZED_ACTION, row = header_row, dark = true })
 				end
 				if t.wake_fault then
 					table.insert(rows, { type = "text", id = WAKE_FAULT_ID, text = t.wake_fault, color = "#B91C1C", font = { size = 14 } })
@@ -4047,9 +4137,12 @@ local function pick_option(t: any, topic: any, index: number, label: string, wor
 		return
 	end
 	t.answering = t.answering or {}
-	t.answering[topic.id] = { waited = waited, hash = topic.ask_hash }
+	t.answering[topic.id] = { waited = waited, hash = topic.ask_hash, owned = t.owned }
 	if t.selected and t.selected.id == topic.id then
-		if pick(t, "", "answer") then fold(t) end
+		if pick(t, "", "answer") then
+			t.answering[topic.id].folded_at = t.shared_at
+			fold(t)
+		end
 	end
 end
 
@@ -4089,6 +4182,14 @@ local function pick_ask(t: any, topic: any, ask: any, labels: { string })
 	local note = note_of(tostring(ask.ask_hash))
 	note.path = path
 	memory.asked[topic.id][ask.id] = note
+	-- A check's send words name it ("voice: Still wrong"), so they are the
+	-- whole message; a question's are said after its name.
+	local words = answer_words(ask, labels)
+	if ask.check then
+		for _, o in ask.options do
+			if o.label == labels[1] then words = o.send end
+		end
+	end
 	local f = flow_of(t, topic)
 	f.cursor = nil
 	set_path(t, topic, ask, {})
@@ -4106,7 +4207,7 @@ local function pick_ask(t: any, topic: any, ask: any, labels: { string })
 		ask = { id = ask.id, ask_hash = ask.ask_hash, labels = table.clone(labels) },
 		index = #labels,
 		label = labels[#labels],
-		words = answer_words(ask, labels),
+		words = words,
 		print = topic.print,
 	})
 	if not went then
@@ -4119,10 +4220,19 @@ local function pick_ask(t: any, topic: any, ask: any, labels: { string })
 		return
 	end
 	t.answering = t.answering or {}
-	t.answering[topic.id] = { ask = ask.id, hash = ask.ask_hash, labels = table.clone(labels) }
-	if t.selected and t.selected.id == topic.id and answered(topic) then
+	t.answering[topic.id] = { ask = ask.id, hash = ask.ask_hash, labels = table.clone(labels), owned = t.owned }
+	if ask.check and labels[1] == "Still wrong" then
+		-- As on a try card with one question: the card makes way, still the
+		-- chosen topic, and the message box asks what is wrong. The check is
+		-- recorded failed as well, and the others wait on the card.
+		M.hide_card()
+		if host.field then host.field("chat.draft", { command = "focus" }) end
+	elseif t.selected and t.selected.id == topic.id and answered(topic) then
 		-- Nothing left to ask: the card closes, as for a topic's one answer.
-		if pick(t, "", "answer") then fold(t) end
+		if pick(t, "", "answer") then
+			t.answering[topic.id].folded_at = t.shared_at
+			fold(t)
+		end
 	end
 end
 
@@ -4224,7 +4334,8 @@ end
 -- the token it had: the hosts take a scroll's first token as shown already
 -- (intoview.luau).
 local function reveal_in_strip(t: any, what: string)
-	t.reveal, t.reveal_at = what, clock.uptime()
+	t.reveal = what
+	highlight.clear(STRIP_LIST)
 	intoview.change(STRIP_LIST, function()
 		local c = S.chat
 		local now = c and c.topics
@@ -4251,6 +4362,15 @@ end
 
 -- A widget fired; true when it was one of this module's.
 function M.action(id: string, value: any): boolean
+	if type(value) == "boolean" and string.sub(id, 1, #PICK_ACTION + 1) == PICK_ACTION .. "."
+		and string.sub(id, -6) == ".press" then
+		if value then
+			pressed_chip = id
+		elseif pressed_chip == id then
+			pressed_chip = nil
+		end
+		return true
+	end
 	local c = S.chat
 	local t = c and c.topics
 	if type(t) == "table" then
@@ -4260,11 +4380,8 @@ function M.action(id: string, value: any): boolean
 	if terminal.action(id) then
 		return true
 	end
-	local dismiss_id = string.match(id, "^topics%.dismiss%.(context:send/.+)$")
-		or string.match(id, "^topics%.dismiss%.(" .. ENDED .. ".+)$")
-		or string.match(id, "^topics%.dismiss%.(notice:signal/nickname%-.+)$")
-	if dismiss_id and t and t.selected and t.selected.id == dismiss_id then
-		snooze_topic(t, dismiss_id, "dismiss")
+	if string.sub(id, 1, #DISMISS_CARD) == DISMISS_CARD and type(t) == "table" then
+		snooze_topic(t, string.sub(id, #DISMISS_CARD + 1), "dismiss")
 		return true
 	end
 	if notice.action(id) then
@@ -4423,23 +4540,23 @@ function M.action(id: string, value: any): boolean
 		end
 		return true
 	end
-	if id == ASK_DETAIL_MORE then
-		local topic = if type(t) == "table" and t.selected then find_topic(t, t.selected.id) else nil
-		if topic and topic.asks then
-			local ask = current_ask(t, topic)
-			local key = topic.id .. "\0" .. ask.id .. "\0" .. tostring(#path_of(t, topic, ask))
-			t.detail_open = t.detail_open or {}
-			t.detail_open[key] = not t.detail_open[key]
-		end
-		return true
-	end
 	if string.sub(id, 1, #ASK_DETAIL_PREFIX + 1) == ASK_DETAIL_PREFIX .. "." then
 		return true
 	end
 	if string.sub(id, 1, #ASK_OPTION + 1) == ASK_OPTION .. "." then
 		local b = if type(t) == "table" and t.bound then t.bound[id] else nil
 		local topic = if b and t.selected and t.selected.id == b.topic then find_topic(t, b.topic) else nil
-		if b and topic and topic.asks and not answering(topic.id) then
+		-- A check waits only for its own answer, not for another's.
+		local sending = false
+		if b and topic then
+			if has_checks(topic) then
+				local status = M.answer_status(topic.id, b.hash)
+				sending = status ~= nil and status.waiting == true
+			else
+				sending = answering(topic.id)
+			end
+		end
+		if b and topic and topic.asks and not sending then
 			local ask: any = nil
 			for _, a in topic.asks do
 				if a.id == b.ask then
@@ -4448,7 +4565,7 @@ function M.action(id: string, value: any): boolean
 			end
 			-- Only for the question as it was drawn, at the level it was drawn.
 			local labels = if ask and ask.ask_hash == b.hash then path_of(t, topic, ask) else nil
-			if ask and not ask.answer and labels and table.concat(labels, "\0") == b.where then
+			if ask and (ask.check or not ask.answer) and labels and table.concat(labels, "\0") == b.where then
 				local q = walk(ask, labels)
 				local option = q and q.options[b.index]
 				if option and option.label == b.label then
@@ -4481,15 +4598,8 @@ function M.action(id: string, value: any): boolean
 		end
 		return true
 	end
-	if id == DETAIL_MORE then
-		if type(t) == "table" and t.selected then
-			t.detail_open = t.detail_open or {}
-			t.detail_open[t.selected.id] = not t.detail_open[t.selected.id]
-		end
-		return true
-	end
 	if string.sub(id, 1, #DETAIL_PREFIX + 1) == DETAIL_PREFIX .. "." then
-		-- A fold row inside the detail was touched: it is shown open.
+		-- Something inside the detail was touched: nothing to do here.
 		return true
 	end
 	if id == PANEL_ACTION then
@@ -4691,9 +4801,7 @@ function M.open_card(id: string): (boolean, string?)
 			t.snoozed_open, t.wake_fault = true, nil
 			-- Its own row, marked for a moment: the list may be longer than the screen.
 			reveal_in_strip(t, SNOOZED_ROW .. id)
-			if host.after and host.invalidate then
-				host.after(intoview.SHOWN + 0.1, function() host.invalidate() end)
-			end
+			highlight.show(STRIP_LIST, SNOOZED_ROW .. id)
 			return true, "“" .. tostring(item.badge or item.title) .. "” is put away. Wake it from this list."
 		end
 	end
@@ -4714,6 +4822,7 @@ function M.show_list(snoozed: boolean): boolean
 		end
 		t.snoozed_open, t.wake_fault = true, nil
 		reveal_in_strip(t, SNOOZED_ACTION)
+		highlight.show(STRIP_LIST, SNOOZED_ACTION)
 		return true
 	end
 	if #(t.list or {}) == 0 then
@@ -4742,6 +4851,12 @@ local function topics_state(): any?
 	local c = S.chat
 	local t = c and c.topics
 	return if type(t) == "table" then t else nil
+end
+
+-- The replica can arrive while Android is declaring its local tables. Its
+-- selection is provisional until the local pick has been read and applied.
+function M.view_ready(t: any): boolean
+	return type(t) == "table" and (t.version ~= nil or t.listed == true) and not t.awaiting_pick and not t.pick_unread
 end
 local function tree_level(t: any): (any?, any?, { string })
 	local topic = if t.selected then find_topic(t, t.selected.id) else nil
@@ -4822,6 +4937,84 @@ overlay.layer({
 		end
 	end,
 })
+
+-- The question page and a path through it belong to a specific question
+-- revision. Store the choices, and use the current card to rebuild the
+-- words. An open confirmation is a question the owner still has to answer.
+do
+	local last_topic, last_ask, last_path, last_confirm, encoded
+	viewstate.fact("topic_question", function(): string?
+		local t = topics_state()
+		if not M.view_ready(t) then return nil end
+		local topic = t.selected
+		-- A plain answer that wants a confirmation first (a card's button, or
+		-- one pressed on a notification) has no page or path: the question
+		-- is the option itself, of the topic as it was printed then.
+		local plain = t.confirm
+		if topic and plain and not plain.ask and plain.topic == topic.id then
+			if last_confirm ~= plain then
+				last_topic, last_ask, last_path, last_confirm = topic.id, nil, nil, plain
+				encoded = encode({ topic = topic.id, option = plain.index, label = plain.label, print = plain.print })
+			end
+			return encoded
+		end
+		local f = topic and t.flow and t.flow[topic.id]
+		if not f or not f.cursor or type(topic.asks) ~= "table" then return "" end
+		local ask = current_ask(t, topic)
+		if not ask or ask.id ~= f.cursor then return "" end
+		local saved_path = f.paths[ask.id]
+		local confirm = t.confirm
+		local pending = if confirm and confirm.topic == topic.id and confirm.ask == ask.id and confirm.hash == ask.ask_hash then confirm.labels else nil
+		if last_topic ~= topic.id or last_ask ~= ask or last_path ~= saved_path or last_confirm ~= pending then
+			last_topic, last_ask, last_path, last_confirm = topic.id, ask, saved_path, pending
+			encoded = encode({ topic = topic.id, ask = ask.id, revision = ask.ask_hash,
+				path = path_of(t, topic, ask), pending = pending })
+		end
+		return encoded
+	end, function(value: string): boolean
+		local t = topics_state()
+		if not M.view_ready(t) then return false end
+		local saved = json.decode(value)
+		local topic = t.selected
+		if type(saved) ~= "table" or not topic or topic.id ~= saved.topic then return true end
+		if saved.option ~= nil then
+			-- Only for the topic as it was when the answer was tapped, still
+			-- asked and not answered: the same test a tap on the button makes.
+			local n = tonumber(saved.option)
+			local option = if n and type(topic.options) == "table" then topic.options[n] else nil
+			local done = t.chosen and t.chosen[topic.id]
+			if option and option.confirm and option.label == saved.label and topic.print == saved.print
+				and not answering(topic.id) and not answered(topic) and not (done and done.print == topic.print) then
+				t.confirm = { topic = topic.id, index = n, label = option.label, send = option.send, print = topic.print }
+			end
+			return true
+		end
+		if type(saved.path) ~= "table" then return true end
+		for _, ask in topic.asks or {} do
+			if ask.id ~= saved.ask or ask.ask_hash ~= saved.revision then continue end
+			local question, good = walk(ask, saved.path)
+			if not question or good ~= #saved.path then break end
+			flow_of(t, topic).cursor = ask.id
+			set_path(t, topic, ask, saved.path)
+			if ask.answer or answering(topic.id) or type(saved.pending) ~= "table" or #saved.pending ~= good + 1 then break end
+			for i = 1, good do
+				if saved.pending[i] ~= saved.path[i] then return true end
+			end
+			local next_question, accepted = walk(ask, saved.pending)
+			if not next_question and accepted == #saved.pending then
+				for _, option in question.options do
+					if option.confirm and option.label == saved.pending[accepted] then
+						t.confirm = { topic = topic.id, ask = ask.id, hash = ask.ask_hash, labels = saved.pending,
+							send = answer_words(ask, saved.pending), print = topic.print }
+						break
+					end
+				end
+			end
+			break
+		end
+		return true
+	end)
+end
 
 -- What a glance needs (nowplaying.luau): the topic the conversation is on
 -- (the one the owner opened, else the one the agent marked), and how many

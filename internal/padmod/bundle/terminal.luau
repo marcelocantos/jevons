@@ -3,9 +3,8 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 -- Open on Mac (docs/design/open-on-mac.md): under a shell block of a topic's
--- detail, a button that has the Mac open a new cmux workspace (a Terminal
--- window when cmux can't be used, and the pad says why) and run the block
--- there. A block the Overseer marked type-only is not run: it is typed in at
+-- detail, a button that has the Mac open a new cmux workspace and run the
+-- block there. When cmux doesn't respond the pad says so, and a tap asks again. A block the Overseer marked type-only is not run: it is typed in at
 -- the prompt for the owner to read and run, and put on the Mac's clipboard,
 -- and its button says so.
 --
@@ -52,6 +51,7 @@ local TOUCH_MIN = 44
 -- by key; this device's latest request for each; the service's answers by
 -- request id. bound is what each drawn button names.
 local blocks: { [string]: any } = {}
+local outstanding: { [string]: { [string]: boolean } } = {}
 local latest: { [string]: any } = {}
 local answers: { [string]: any } = {}
 local runs: { [string]: any } = {}
@@ -74,7 +74,7 @@ end
 -- Reads the tables again. A table that is not there (an older
 -- service, an older host) is read as empty: no button is drawn.
 function M.read()
-	blocks, answers, latest, runs = {}, {}, {}, {}
+	blocks, answers, latest, runs, outstanding = {}, {}, {}, {}, {}
 	local h: any = host
 	if not h.chat_query then
 		return
@@ -83,7 +83,10 @@ function M.read()
 	-- One that predates `prompt` or `detail` has no words for the fingerprint
 	-- prompt to show (the line, and the command whole under it), so nothing
 	-- is run from here against it.
-	local ok, rows = pcall(h.chat_query, "SELECT topic_id, part, n, text, hash, run, prompt, detail, detail_digest, done FROM terminal_block", {})
+	local ok, rows = pcall(h.chat_query, "SELECT topic_id, part, n, text, hash, run, prompt, detail, detail_digest, done, completion_ref FROM terminal_block", {})
+	if not ok then
+		ok, rows = pcall(h.chat_query, "SELECT topic_id, part, n, text, hash, run, prompt, detail, detail_digest, done FROM terminal_block", {})
+	end
 	if not ok then
 		ok, rows = pcall(h.chat_query, "SELECT topic_id, part, n, text, hash, run, prompt, detail, detail_digest FROM terminal_block", {})
 	end
@@ -96,8 +99,22 @@ function M.read()
 	if ok and type(rows) == "table" then
 		for _, r in rows do
 			if type(r.topic_id) == "string" and type(r.part) == "string" and type(r.n) == "number" and type(r.text) == "string" and type(r.hash) == "string" then
-				blocks[key(r.topic_id, r.part, r.n)] = { text = r.text, hash = r.hash, run = r.run == 1, done = r.done == 1, can_mark_done = r.done ~= nil, prompt = if type(r.prompt) == "string" then r.prompt else "",
+				blocks[key(r.topic_id, r.part, r.n)] = { topic = r.topic_id, text = r.text, hash = r.hash, run = r.run == 1, done = r.done == 1, can_mark_done = r.done ~= nil, prompt = if type(r.prompt) == "string" then r.prompt else "",
+					completion_ref = if type(r.completion_ref) == "string" and r.completion_ref ~= "" then r.completion_ref else DONE_PREFIX .. r.hash,
 					detail = if type(r.detail) == "string" then r.detail else "", detail_digest = if type(r.detail_digest) == "string" then r.detail_digest else "" }
+			end
+		end
+	end
+	ok, rows = pcall(h.chat_query, "SELECT topic_id, part FROM terminal_command WHERE done = 0", {})
+	if ok and type(rows) == "table" then
+		for _, r in rows do
+			if type(r.topic_id) == "string" and type(r.part) == "string" then
+				local parts = outstanding[r.topic_id]
+				if not parts then
+					parts = {}
+					outstanding[r.topic_id] = parts
+				end
+				parts[r.part] = true
 			end
 		end
 	end
@@ -111,7 +128,10 @@ function M.read()
 	end
 	-- Absent from a service that predates it: where the words went is then
 	-- Terminal, and nothing is said of how the command ended.
-	ok, rows = pcall(h.chat_query, "SELECT request, via, note, ended, code, took, mode FROM terminal_run", {})
+	ok, rows = pcall(h.chat_query, "SELECT request, via, note, ended, code, took, mode, completion_problem FROM terminal_run", {})
+	if not ok then
+		ok, rows = pcall(h.chat_query, "SELECT request, via, note, ended, code, took, mode FROM terminal_run", {})
+	end
 	if not ok then
 		ok, rows = pcall(h.chat_query, "SELECT request, via, note, ended, code, took, 'type' AS mode FROM terminal_run", {})
 	end
@@ -128,6 +148,18 @@ function M.read()
 			latest[key(r.topic_id, r.part, r.n)] = r
 		end
 	end
+end
+
+local function successful_run(k: string, hash: string): boolean
+	local request = latest[k]
+	local result = if request and request.hash == hash then runs[request.id] else nil
+	return result ~= nil and type(result.ended) == "number" and result.ended > 0 and result.code == 0
+		and (result.completion_problem == nil or result.completion_problem == "")
+end
+
+-- Which parts of this topic still have a shell block to run.
+function M.outstanding(topic: string): { [string]: boolean }?
+	return outstanding[topic]
 end
 
 -- A time the owner can read: "under a second", "12 s", "3 min 5 s".
@@ -165,7 +197,11 @@ local function describe(request: any): (string?, boolean)
 		local note = if run and type(run.note) == "string" and run.note ~= "" then " " .. run.note else ""
 		if run and type(run.ended) == "number" and run.ended > 0 then
 			if run.code == 0 then
-				return "Ran in " .. via .. " on the Mac. It succeeded, in " .. took(run.took) .. "." .. note, false
+				local said = "Ran in " .. via .. " on the Mac. It succeeded, in " .. took(run.took) .. "." .. note
+				if type(run.completion_problem) == "string" and run.completion_problem ~= "" then
+					return said .. " " .. run.completion_problem, true
+				end
+				return said, false
 			end
 			return "Ran in " .. via .. " on the Mac. It failed with exit status " .. tostring(run.code) .. ", after " .. took(run.took) .. "." .. note, true
 		end
@@ -204,16 +240,10 @@ local function unsigned(offered: any): string?
 	return stepup.cannot()
 end
 
-local function successful_run(k: string, hash: string): boolean
-	local request = latest[k]
-	local result = if request and request.hash == hash then runs[request.id] else nil
-	return result ~= nil and type(result.ended) == "number" and result.ended > 0 and result.code == 0
-end
-
 local function completion(topic: string, k: string, offered: any): (boolean, any?)
+	if offered.done or (offered.run and successful_run(k, offered.hash)) then return true, nil end
 	if not offered.run then return false, nil end
-	if offered.done or successful_run(k, offered.hash) then return true, nil end
-	local status = if offered.can_mark_done and done_status then done_status(topic, DONE_PREFIX .. offered.hash) else nil
+	local status = if offered.can_mark_done and done_status then done_status(topic, offered.completion_ref) else nil
 	return status ~= nil and (status.waiting == true or status.landed == true), status
 end
 
@@ -264,12 +294,13 @@ function M.extra(topic: string?, part: string?, options: { any }?): ((any) -> an
 		local finished, status = completion(topic, k, offered)
 		local binding = { topic = topic, part = part, n = b.n, hash = offered.hash, run = run, key = k }
 		bound[id] = binding
-		local title = if run then "Run on Mac" else "Open on Mac"
+		local title = if run then (if finished then "Run again on Mac" else "Run on Mac") else "Open on Mac"
 		local label = if run then "Run this command on the Mac, with your fingerprint" else "Open this command on the Mac, not run"
 		local button: any = { type = "button", id = id, title = title, label = label, style = "bordered", min_height = TOUCH_MIN, disabled = signing[k] == true }
 		local children: { any } = {}
 		if finished then
 			table.insert(children, { type = "text", text = "✓ Done", color = "secondary" })
+			table.insert(children, if run then stepup.button(button) else button)
 		elseif run and offered.can_mark_done and send_done and not has_answer then
 			bound[done_id] = binding
 			table.insert(children, { type = "hstack", spacing = BUTTON_GAP, children = {
@@ -304,7 +335,7 @@ function M.extra(topic: string?, part: string?, options: { any }?): ((any) -> an
 		if status and status.failed then
 			table.insert(children, { type = "text", text = status.reason, color = "red", font = { size = 13 } })
 		end
-		if said and (not finished or successful_run(k, offered.hash)) then
+		if said then
 			table.insert(children, { type = "text", text = said, color = if failed then "red" else "secondary", font = { size = 13 } })
 		end
 		return { type = "vstack", align = "leading", frame_align = "leading", spacing = 4, children = children }
@@ -329,13 +360,16 @@ function M.action(id: string): boolean
 		host.invalidate()
 		return true
 	end
-	if completion(b.topic, b.key, offered) or signing[b.key] then
+	if signing[b.key] then
 		return true
 	end
 	if string.sub(id, -5) == ".done" then
+		if completion(b.topic, b.key, offered) then
+			return true
+		end
 		if b.run and offered.can_mark_done and send_done then
 			local tick = string.char(96)
-			if not send_done({ topic = { id = b.topic, ask_hash = DONE_PREFIX .. b.hash }, words = "Done: " .. tick .. offered.text .. tick }) then
+			if not send_done({ topic = { id = b.topic, ask_hash = offered.completion_ref }, words = "Done: " .. tick .. offered.text .. tick }) then
 				S.show_toast("Couldn't mark this command Done. Try again.")
 			end
 			host.invalidate()

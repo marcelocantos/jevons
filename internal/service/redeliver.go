@@ -4,6 +4,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"log"
 	"time"
@@ -179,10 +180,13 @@ func (s *Server) deliver(ctx context.Context, client *conversation.Client, m own
 		t3, err := s.prove(ctx, client, m)
 		if aside {
 			s.submission.Lock()
+			if current, why := s.resumeDelivery(m.id, t3); !current {
+				return why
+			}
 		}
 		switch {
 		case t3 != "":
-			if _, err := s.record(m, t3); err != nil {
+			if _, err := s.record(m.id, landing{T3: t3}); err != nil {
 				s.storageProblem()
 				return cannotRead
 			}
@@ -192,10 +196,25 @@ func (s *Server) deliver(ctx context.Context, client *conversation.Client, m own
 			return s.stillWaiting(device, m, "history unreadable", "")
 		}
 	}
+	if m.resends != "" {
+		prior, err := s.words.priorReceipt(m.resends)
+		if err != nil {
+			s.storageProblem()
+			return cannotRead
+		}
+		if prior.T3 != "" {
+			if _, err := s.record(m.id, prior); err != nil {
+				s.storageProblem()
+				return cannotRead
+			}
+			delete(s.redeliver, m.id)
+			return ""
+		}
+	}
 	if err := s.words.change(m.id, "UPDATE owner_words SET attempted_at=? WHERE id=?", time.Now().UnixMilli(), m.id); err != nil {
 		return cannotRead
 	}
-	call, cancel := context.WithTimeout(ctx, 12*time.Second)
+	call, cancel := context.WithTimeout(ctx, s.submissionTimeout())
 	defer cancel()
 	body := padMessageWith(headerMarker(spoken, speaker), name, about, aboutName, m.text, messageRef(device, m.id), s.drawingTags(m.id, about))
 	if aside {
@@ -204,28 +223,31 @@ func (s *Server) deliver(ctx context.Context, client *conversation.Client, m own
 	result, err := client.Send(call, m.thread, m.request, body)
 	if aside {
 		s.submission.Lock()
-		// Settled, withdrawn or replaced meanwhile, and this try has nothing
-		// to add.
-		if now, readErr := s.words.read(m.id); err != nil && (readErr != nil || now.what.T3 != "" || now.replaced || now.withdrawn) {
-			return ""
-		}
 	}
 	refused, why := t3Refused(err)
 	s.t3.observe(err == nil || refused, sendErrClass(err), time.Now())
+	if aside {
+		if current, why := s.resumeDelivery(m.id, result.MessageID); !current {
+			return why
+		}
+	}
 	switch {
 	case err == nil:
-		if _, err = s.record(m, result.MessageID); err == nil {
+		what, err := s.record(m.id, landing{T3: result.MessageID})
+		if err == nil && what.T3 == result.MessageID {
 			err = s.words.passedOver(m.id)
+			if err == nil {
+				log.Printf("device %s submission %s landed on a later try", device, digest(m.id))
+			}
 		}
 		if err != nil {
 			s.storageProblem()
 			return cannotRead
 		}
-		log.Printf("device %s submission %s landed on a later try", device, digest(m.id))
 	case refused:
 		// A refusal of a second try says nothing of the first.
 		if t3, _ := s.prove(ctx, client, m); t3 != "" {
-			if _, err := s.record(m, t3); err != nil {
+			if _, err := s.record(m.id, landing{T3: t3}); err != nil {
 				s.storageProblem()
 			}
 			break
@@ -241,6 +263,49 @@ func (s *Server) deliver(ctx context.Context, client *conversation.Client, m own
 	return ""
 }
 
+// A result recorded after the lock is released must be checked against a fresh
+// read. A late receipt is evidence about T3 even when the submission is final.
+func (s *Server) resumeDelivery(id, t3 string) (current bool, why string) {
+	m, err := s.words.read(id)
+	if err != nil {
+		delete(s.redeliver, id)
+		s.storageProblem()
+		return false, cannotRead
+	}
+	if t3 != "" && t3 == m.what.T3 && !m.withdrawn && !m.replaced ||
+		s.keyed(m) && (t3 != "" || m.what.Refused == "" || m.what.Refused == unconfirmedMessage) {
+		return true, ""
+	}
+	delete(s.redeliver, id)
+	if t3 != "" {
+		if _, err := s.record(id, landing{T3: t3}); err != nil {
+			log.Printf("submission %s: could not save T3 receipt %s", digest(id), t3)
+			s.storageProblem()
+			return false, cannotRead
+		}
+	}
+	return false, ""
+}
+
+// A Send again can reuse a receipt from any of the attempts it replaces.
+func (w *ownerWords) priorReceipt(id string) (landing, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for r := range w.db.Rows(`WITH RECURSIVE prior(id) AS (
+ SELECT ? UNION SELECT m.resends FROM owner_words AS m JOIN prior AS p ON m.id=p.id WHERE m.resends!=''
+ )
+ SELECT m.t3_message_id, m.late_t3_message_id, m.landed_at
+ FROM owner_words AS m JOIN prior AS p ON m.id=p.id
+ WHERE m.t3_message_id!='' OR m.late_t3_message_id!=''
+ ORDER BY m.pk DESC LIMIT 1`, id) {
+		if err := r.Err(); err != nil {
+			return landing{}, err
+		}
+		return landing{T3: cmp.Or(r.Text(0), r.Text(1)), At: r.Int64(2)}, nil
+	}
+	return landing{}, nil
+}
+
 // stillWaiting paces the next try of a message T3 has not answered for, and
 // puts an earlier "couldn't confirm" back on its way.
 func (s *Server) stillWaiting(device string, m ownerWord, class, why string) string {
@@ -250,7 +315,7 @@ func (s *Server) stillWaiting(device string, m ownerWord, class, why string) str
 		log.Printf("device %s submission %s not taken yet: try %d since %s, %s", device, digest(m.id), next.tries, next.since.Format(time.TimeOnly), class)
 	}
 	if err := s.words.change(m.id, `UPDATE owner_words SET refused='',trying_since=CASE WHEN trying_since=0 THEN ? ELSE trying_since END
- ,waiting_why=coalesce(nullif(?,''),waiting_why) WHERE id=? AND t3_message_id=''`, next.since.UnixMilli(), why, m.id); err != nil {
+ ,waiting_why=coalesce(nullif(?,''),waiting_why) WHERE id=? AND t3_message_id='' AND replaced=0 AND withdrawn=0`, next.since.UnixMilli(), why, m.id); err != nil {
 		return cannotRead
 	}
 	return stillTrying
@@ -264,7 +329,7 @@ func (s *Server) check(ctx context.Context, client *conversation.Client, id stri
 	if err != nil {
 		return "The Mac doesn't have this message."
 	}
-	if m.what.T3 != "" || m.replaced || m.what.Refused != "" && m.what.Refused != unconfirmedMessage && m.what.Refused != unconfirmedPicture {
+	if m.what.T3 != "" || m.replaced || m.withdrawn || m.what.Refused != "" && m.what.Refused != unconfirmedMessage && m.what.Refused != unconfirmedPicture {
 		return ""
 	}
 	// The tap is the owner asking for it now, however old it is.
@@ -274,7 +339,7 @@ func (s *Server) check(ctx context.Context, client *conversation.Client, id stri
 	t3, err := s.prove(ctx, client, m)
 	switch {
 	case t3 != "":
-		if _, err := s.record(m, t3); err != nil {
+		if _, err := s.record(m.id, landing{T3: t3}); err != nil {
 			s.storageProblem()
 			return cannotRead
 		}

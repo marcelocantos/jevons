@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/marcelocantos/jevons/internal/voice"
 )
@@ -18,12 +17,11 @@ import (
 // boundary"). What the service can do is a capability row it keeps
 // current; what the owner chose is a setting row the pad writes, which the
 // service takes into voice_settings; the spoken form of a reply is a
-// speech_wish the pad writes and a speech_outcome the service writes; and
-// the pad's account of its own fetch of a spoken reply is a speech_fetch row
-// that settles the grant's charge. None of it is asked for and answered:
-// each side writes its own facts and reads the other's. The audio stays on
-// its own paths: the direct link to the provider, and the relay request
-// (POST /v1/speech, /v1/speech/sample) until sqlpipe carries a clip.
+// speech_wish the pad writes and a speech_outcome the service writes. None of
+// it is asked for and answered: each side writes its own facts and reads the
+// other's. The audio stays on its own paths: a dictation's direct link to the
+// provider, and a spoken reply's relay request (POST /v1/speech,
+// /v1/speech/sample) until sqlpipe carries a clip.
 
 // voiceSettingRows names the pad's setting rows that are the owner's voice
 // choices, by the key voice_settings keeps each under. The pad keeps them
@@ -424,157 +422,4 @@ func (l *session) wishedWords(thread, message string) (text, refused string) {
 		l.logUnspoken(message, why)
 	}
 	return "", "No spoken paragraph."
-}
-
-// speechFetchKept is how long a pad's account of its own fetch is read: a
-// direct speech grant is settled by it within spokenFor, and a report that
-// arrives later finds nothing to settle.
-const speechFetchKept = 30 * time.Minute
-
-// maxSpeechFetches bounds the accounts a session reads and remembers as
-// settled at once. A pad that writes more (it writes one a fetch) has the
-// rest read as room is made, and a line says so.
-const maxSpeechFetches = 512
-
-// maxFetchIDBytes is the longest id a pad may give its account of a fetch.
-const maxFetchIDBytes = 128
-
-// maxNamedFetches bounds the pending grants whose accounts one read looks for
-// by name (takeSpeechFetches): a device holds a handful at most, each for
-// spokenFor.
-const maxNamedFetches = 64
-
-// takeSpeechFetches settles the charge of each direct speech grant this pad
-// says it fetched (made or failed), whatever became of the utterance. A row
-// is the pad's account of one fetch. It names the grant, and nothing else is
-// read: the voice may have changed and the paragraph been edited since.
-//
-// An account that names its grant is found by that name, and its time is
-// never read: the service asks the pad's rows for each grant of this device
-// whose charge is still pending (grantBook.pendingNamed, a bounded set), and
-// settles the grant by the row that names it. The pad's ids are its own, each
-// used once, so a row names one grant and an old row names a grant of an old
-// run, which is not pending. A time would only be a second test that a wrong
-// clock fails: a pad half an hour slow wrote every account outside the window
-// of time that was read, and one ten minutes fast wrote it too far ahead to be
-// taken before the charge was kept, and either lost every refund.
-//
-// A row naming no grant is from a host built before the name, whose grant has
-// none either: it settles the device's unnamed grant if the words it says it
-// fetched (the sample, or a reply of the thread) are as long as that grant's.
-// It has only its time to go by. It is taken once (l.fetchesTaken), which is
-// in memory, so after a restart the service reads the unnamed rows of the last
-// speechFetchKept again, and such a row settles the unnamed grant only if it
-// was written no earlier than the grant (grantBook.reportUnnamed). One dated
-// ahead of the service's clock is not taken (aheadOfClock), so a pad cannot
-// keep one that stands in the window for ever, and the rows read and
-// remembered are bounded (maxSpeechFetches). The caller holds l.mu.
-func (l *session) takeSpeechFetches(now time.Time) error {
-	if l.device == nil || !l.hasDeviceColumns("speech_fetch", "id", "grant_id", "thread_id", "message", "sample", "voice", "outcome", "code", "at") {
-		return nil
-	}
-	var s *Server
-	device := "lab"
-	switch {
-	case l.user != nil:
-		s, device = l.user.service, l.user.dev.ID
-	case l.live != nil && l.hearing == nil:
-		s = l.live
-	default:
-		return nil
-	}
-	// One query for the whole set, not one per grant: the table is a day of
-	// this pad's accounts (the pad prunes older ones) with no index on
-	// grant_id, so each lookup would read it all again. The first row of a
-	// grant, in the order the pad wrote them, is its account.
-	if pending := s.grants.pendingNamed(device, maxNamedFetches); len(pending) > 0 {
-		marks := strings.TrimSuffix(strings.Repeat("?,", len(pending)), ",")
-		args := make([]any, len(pending))
-		for i, grant := range pending {
-			args[i] = grant
-		}
-		settled := make(map[string]bool, len(pending))
-		for r := range l.device.db.Rows("SELECT grant_id, outcome, code FROM speech_fetch WHERE grant_id IN ("+marks+") ORDER BY rowid", args...) {
-			if err := r.Err(); err != nil {
-				return err
-			}
-			grant := r.Text(0)
-			if settled[grant] {
-				continue
-			}
-			settled[grant] = true
-			s.grants.reportSpeech(device, grant, r.Text(1) != "failed", int(r.Int64(2)))
-		}
-	}
-	since := now.Add(-speechFetchKept).UnixMilli()
-	for id, at := range l.fetchesTaken {
-		if at < since {
-			delete(l.fetchesTaken, id)
-		}
-	}
-	var fetches []speechFetch
-	read := 0
-	// The oldest first: a flood of later rows does not push a true one out.
-	// An id too long to be one is not read at all, so a flood of them cannot
-	// take the room of the rows that are: one query says there are some.
-	for r := range l.device.db.Rows("SELECT id FROM speech_fetch WHERE grant_id = '' AND at >= ? AND length(CAST(id AS BLOB)) > ? ORDER BY at LIMIT 1", since, maxFetchIDBytes) {
-		if err := r.Err(); err != nil {
-			return err
-		}
-		l.logOnce("speech_fetch\x00long", "device %s: a speech fetch account with an id longer than %d bytes, not taken (%s)", l.deviceID(), maxFetchIDBytes, logText(r.Text(0)))
-	}
-	for r := range l.device.db.Rows("SELECT id, thread_id, message, sample, voice, outcome, code, at FROM speech_fetch WHERE grant_id = '' AND at >= ? AND length(CAST(id AS BLOB)) <= ? ORDER BY at LIMIT ?", since, maxFetchIDBytes, maxSpeechFetches+1) {
-		if err := r.Err(); err != nil {
-			return err
-		}
-		read++
-		f := speechFetch{id: r.Text(0), thread: r.Text(1), message: r.Text(2), sample: r.Int64(3) != 0, voice: r.Text(4), made: r.Text(5) != "failed", code: int(r.Int64(6)), at: r.Int64(7)}
-		if _, taken := l.fetchesTaken[f.id]; taken || read > maxSpeechFetches {
-			continue
-		}
-		if l.aheadOfClock("speech fetch", f.id, f.at, now) {
-			continue
-		}
-		fetches = append(fetches, f)
-	}
-	if read > maxSpeechFetches {
-		l.logOnce("speech_fetch\x00over", "device %s: more than %d speech fetch accounts that name no grant in %s; the rest are read as these age out", l.deviceID(), maxSpeechFetches, speechFetchKept)
-	}
-	if l.fetchesTaken == nil {
-		l.fetchesTaken = map[string]int64{}
-	}
-	for _, f := range fetches {
-		if len(l.fetchesTaken) >= maxSpeechFetches {
-			break
-		}
-		l.fetchesTaken[f.id] = f.at
-		l.settleUnnamedFetch(s, device, f)
-	}
-	return nil
-}
-
-// A speechFetch is one speech_fetch row that names no grant: a pad's account
-// of one direct fetch.
-type speechFetch struct {
-	id, thread, message, voice string
-	sample, made               bool
-	code                       int
-	at                         int64
-}
-
-// settleUnnamedFetch settles the grant in the device's unnamed slot by an
-// account that names none. One written before that grant (a row from before a
-// restart of the service, read again) is logged and left.
-func (l *session) settleUnnamedFetch(s *Server, device string, f speechFetch) {
-	// A nameless account says which words it fetched, as a request would;
-	// it is not a request, so a reply with no spoken form is not logged.
-	var words string
-	if f.sample {
-		words = voice.SampleText
-	} else {
-		words, _ = l.spokenWordsWhy(f.thread, f.message, s.config.Thread)
-	}
-	if s.grants.reportUnnamed(device, utf8.RuneCountInString(words), f.made, f.code, f.at) == reportStale {
-		l.logOnce("speech_fetch\x00stale\x00"+logText(f.id), "device %s speech fetch %s: written before the grant it would settle, not taken", device, logText(f.id))
-	}
 }

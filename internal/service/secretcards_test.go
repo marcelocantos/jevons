@@ -411,23 +411,58 @@ func (a *countingAsker) AnswerSecret(context.Context, string, string, map[string
 }
 
 // An answer still being checked when another settles the card does not then
-// reach T3. The value is long to check, so the decline lands inside it.
+// reach T3. Block inside validation so the decline wins that exact race.
 func TestSecretCardSettledWhileAnotherAnswerIsChecked(t *testing.T) {
 	b := newSecretBook()
 	b.adopt(secretCard{Thread: "scratch", Card: conversation.SecretCard{
 		TurnItemID: "card-1", Status: "pending", Fields: []conversation.SecretField{{Name: "value"}}}})
+	checking, release := make(chan struct{}), make(chan struct{})
+	ctx, cancel := context.WithTimeout(t.Context(), patience)
+	defer cancel()
+	b.validate = func(fields []conversation.SecretField, values map[string]string) bool {
+		close(checking)
+		select {
+		case <-release:
+			return validSecretValues(fields, values)
+		case <-ctx.Done():
+			return false
+		}
+	}
 	t3 := &countingAsker{}
-	slow := map[string]string{"value": strings.Repeat(" ", 64<<20) + "x"}
-	done := make(chan struct{})
+	checked := make(chan int, 1)
 	go func() {
-		defer close(done)
-		b.answer(context.Background(), t3, "scratch", "card-1", slow)
+		_, code, _ := b.answer(ctx, t3, "scratch", "card-1", map[string]string{"value": "x"})
+		checked <- code
 	}()
-	time.Sleep(5 * time.Millisecond)
-	b.answer(context.Background(), t3, "scratch", "card-1", nil)
-	<-done
+	select {
+	case <-checking:
+	case <-ctx.Done():
+		t.Fatal("the first answer did not reach validation")
+	}
+	declined := make(chan int, 1)
+	go func() {
+		_, code, _ := b.answer(ctx, t3, "scratch", "card-1", nil)
+		declined <- code
+	}()
+	select {
+	case code := <-declined:
+		if code != 200 {
+			t.Fatalf("decline during validation returned %d", code)
+		}
+	case <-ctx.Done():
+		t.Fatal("the decline could not settle the card during validation")
+	}
+	close(release)
+	select {
+	case code := <-checked:
+		if code != 410 {
+			t.Errorf("answer after settlement returned %d, want 410", code)
+		}
+	case <-ctx.Done():
+		t.Fatal("the checked answer never returned")
+	}
 	if n := t3.answers.Load(); n != 1 {
-		t.Fatalf("%d answers reached T3", n)
+		t.Errorf("%d answers reached T3, want only the decline", n)
 	}
 }
 

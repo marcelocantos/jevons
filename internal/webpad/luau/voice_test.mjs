@@ -12,7 +12,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { SPEECH_NOTICE, shownWords } from './speech_notice.mjs'
-import { COMMANDS_ON_SCREEN, modules, pad, page, source } from './voice_pad.mjs'
+import { COMMANDS_ON_SCREEN, deviceVoiceCaps, modules, pad, page, source } from './voice_pad.mjs'
 
 // The Mac's Unix time, which a status's back_at is read against: the pad's wall clock, not its uptime
 // (the host's now(), which the tests move by clock.t, and which a back_at is never compared with).
@@ -212,28 +212,26 @@ const listenTones = (calls) => calls.tone.filter(([t]) => t.hz === 880).length
 }
 
 {
-  const { vm, calls, answer, fire, sheet, hear, rows } = await pad(['speech', 'speak', 'audio_play', 'background_audio'], { jevonsVoiceSource: 'device' })
+  const { vm, calls, answer, fire, sheet, rows, capability } = await pad(
+    deviceVoiceCaps('android'), { jevonsVoiceRecognition: 'hosted' })
   vm.call('open')
   answer(0, true, page(false, 1, []), 200)
   sheet()
+  capability('recognition', { available: true, name: 'Soniox' })
   vm.call('act', 'voice.talk.long_press')
+  assert.equal(calls.listen.at(-1)[0].mend, true)
   vm.call('lifecycle', 'inactive')
   vm.call('lifecycle', 'background')
   vm.call('speech', { started: true })
-  vm.call('speech', { text: 'words that never become final', final: false })
-  // The recogniser fails under them: they are kept, unconfirmed, and the
-  // turn cannot send itself. Locked, nobody can send them either, and
-  // hands-free goes on all the same.
-  vm.call('speech', { error: 'network' })
-  fire(0.3)
-  vm.call('speech', { started: true })
+  vm.call('speech', { text: 'words that never become final', final: false, engine: 'direct' })
   for (let tick = 0; tick < 12; tick++) fire(0.25)
-  vm.call('speech', { text: '', final: true })
+  vm.call('speech', { error: 'hosted: the last words did not arrive', failure: 'unconfirmed' })
   assert.equal(calls.request.filter(r => r[1] === 'owner_message').length, 0, 'a broken dictation was sent')
   for (const wait of [0.7, 1, 1]) if (!vm.call('listening')) fire(wait)
   assert.equal(vm.call('hands_free_selected'), true, 'hands-free waited for a hand')
   assert.equal(vm.call('state').draft, '', 'the broken words are out of the way of the next')
   assert.equal(rows("SELECT text FROM parked_draft WHERE gone = 0")[0].text, 'words that never become final', 'and are kept')
+  vm.close()
 }
 
 // 🎯T1522. A call ends while the link to the Mac is down: the suspended
@@ -920,7 +918,7 @@ assert.doesNotMatch(sheet(), /"voiceDots"/)
 vm.call('act', 'chat.draft', '')
 
 // A host that never answers the stop still ends the turn, but its last words are not known:
-// nothing is sent and the words stay in the draft, with nothing said (review finding 5).
+// nothing is sent, the owner is told plainly, and the words are kept as a parked draft.
 {
   vm.call('act', 'voice.talk')
   hear('are you there')
@@ -929,9 +927,9 @@ vm.call('act', 'chat.draft', '')
   for (let i = 0; i < 6; i++) fire(0.25)
   assert.equal(calls.request.length, before, 'an unanswered stop sends nothing')
   assert.equal(vm.call('listening'), false)
-  assert.equal(vm.call('state').draft, 'are you there')
-  assert.doesNotMatch(sheet(), /did not arrive/)
-  vm.call('act', 'chat.draft', '')
+  assert.equal(vm.call('state').draft, '')
+  assert.match(sheet(), /Transcription did not finish, so this was not sent\. What was heard is saved as a parked draft/)
+  assert.ok(rows("SELECT text FROM parked_draft WHERE gone = 0").some(r => r.text === 'are you there'))
 }
 
 // A recogniser failure no retry cures is said in words and keeps what was heard.
@@ -1248,10 +1246,11 @@ for (const edge of ['level', 'final', 'relay', 'failed', 'empty']) {
     ticks(12)
     if (edge === 'failed') {
       h.vm.call('speech', { error: 'hosted: The recording could not be transcribed.' })
-      // The host has done all it can: it is not sent, and nothing is said of it.
-      assert.doesNotMatch(h.sheet(), /missing/)
+      // The host has done all it can: it is not sent, the owner is told plainly and the words are parked.
+      assert.match(h.sheet(), /Transcription did not finish, so this was not sent\. What was heard is saved as a parked draft/)
       assert.equal(h.calls.request.filter(r => r[1] === 'owner_message').length, 0)
-      assert.equal(h.vm.call('state').draft, 'Please keep talking to me')
+      assert.equal(h.vm.call('state').draft, '')
+      assert.ok(h.rows('SELECT text FROM parked_draft WHERE gone = 0').some(r => r.text === 'Please keep talking to me'))
       continue
     }
     if (edge === 'relay') ticks(25)
@@ -5046,7 +5045,6 @@ for (const through of [true, false]) {
       ['hosted: the last words did not arrive', /Voice off: lost the link to the Mac\. Back in a minute\./],
       ['hosted: What you said last could not be transcribed, so it is not in the draft. Say it again.', /Voice off: nothing came back for the last dictation\. Back in a minute\./],
       ['hosted: Soniox stopped the dictation (400)', /Voice off: Soniox stopped the dictation \(400\)\. Back in a minute\./],
-      ['hosted: the voice connection fell behind, so the dictation stopped', /Voice off: the voice link fell behind\. Back in a minute\./],
     ])
     for (const [error, says] of SAYS) {
       const h = await open([true, { available: true, name: 'Soniox' }, 200])
@@ -5547,15 +5545,15 @@ for (const through of [true, false]) {
   vm.call('act', 'chat.draft', '')
 
   // 5. The recogniser fails instead of giving the final (a hosted socket lost while ending): the
-  // words heard so far are kept, unsent.
+  // owner is told, and the words heard so far are kept as a parked draft, unsent.
   vm.call('act', 'voice.talk')
   vm.call('speech', { text: 'deploy to the Fold', final: false })
   vm.call('act', 'voice.talk')
   vm.call('speech', { error: 'hosted: the last words did not arrive' })
   assert.equal(sends().length, nsent, '5: a lost final sent partial words')
-  assert.equal(vm.call('state').draft, 'deploy to the Fold')
-  assert.doesNotMatch(h.sheet(), /did not arrive/)
-  vm.call('act', 'chat.draft', '')
+  assert.equal(vm.call('state').draft, '')
+  assert.match(h.sheet(), /Transcription did not finish, so this was not sent/)
+  assert.ok(h.rows('SELECT text FROM parked_draft WHERE gone = 0').some(r => r.text === 'deploy to the Fold'))
 }
 
 // Review finding 1: an edit between hands-free turns is never sent with the next speech. Typing
@@ -5844,7 +5842,7 @@ for (const finalDoubts of [['t3'], undefined]) {
   }
 
   // The link drops after a partial. The turn ends with those words still
-  // unconfirmed: the draft stays and nothing is sent.
+  // unconfirmed: the draft stays, nothing is sent, and the owner is told why.
   h.vm.call('act', 'voice.talk')
   h.vm.call('speech', { text: 'On the focus topic', final: false, engine: 'hosted' })
   const before = sends().length
@@ -5855,9 +5853,10 @@ for (const finalDoubts of [['t3'], undefined]) {
   assert.equal(h.vm.call('state').draft, 'On the focus topic')
   assert.equal(h.vm.call('listening'), false)
   assert.equal(node('chat.send').label, 'Send')
-  assert.doesNotMatch(h.sheet(), /missing|lost its connection|listening was interrupted|Recovered after the app restarted|last words did not arrive/)
+  assert.match(h.sheet(), /Transcription did not finish, so this was not sent\. Check the draft before sending/)
+  assert.doesNotMatch(h.sheet(), /lost its connection|listening was interrupted|Recovered after the app restarted|last words did not arrive/)
 
-  // A bundle swap and a cold start both bring the words back, and say nothing.
+  // A bundle swap and a cold start both bring the words back, and say nothing of the restart.
   const row = h.rows("SELECT text, voice FROM thread_draft WHERE thread_id = 'thread-jevons'")[0]
   assert.equal(row.text, 'On the focus topic')
   assert.equal(row.voice, 1, 'they are still a dictation’s, for the next listen to park')
@@ -5875,27 +5874,31 @@ for (const finalDoubts of [['t3'], undefined]) {
   // Typed words are not a broken dictation's: a dictation into them that the app is killed under
   // leaves them all in the box when the owner next speaks, and parks nothing.
   {
-    const start = async (device) => {
-      const p = await pad(caps, prefs, device ? { device } : {})
+    const start = async (platform, device) => {
+      const p = await pad(deviceVoiceCaps(platform), prefs, device ? { device } : {})
       p.vm.call('open')
       p.answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
       p.sheet()
       p.capability('recognition', { available: true, name: 'Soniox' })
       return p
     }
-    for (const [typed, kept] of [['Typed first.', true], ['', false]]) {
-      const killed = await start()
-      if (typed) killed.vm.call('act', 'chat.draft', typed)
-      killed.vm.call('act', 'voice.talk')
-      killed.vm.call('speech', { text: 'then said', final: false, engine: 'hosted' })
-      const words = String(killed.vm.call('state').draft)
-      assert.match(words, /then said/)
-      const back = await start(killed.device)
-      assert.equal(back.vm.call('state').draft, words)
-      back.vm.call('act', 'voice.talk')
-      assert.equal(back.vm.call('state').draft.trim(), kept ? words : '', kept ? 'the typed words were moved' : 'a broken dictation is parked')
-      assert.equal(back.rows('SELECT text FROM parked_draft WHERE gone = 0').length, kept ? 0 : 1)
-      back.vm.close()
+    for (const platform of ['android', 'ios']) {
+      assert.ok(deviceVoiceCaps(platform).includes('speech_resume'))
+      for (const [typed, kept] of [['Typed first.', true], ['', false]]) {
+        const killed = await start(platform)
+        if (typed) killed.vm.call('act', 'chat.draft', typed)
+        killed.vm.call('act', 'voice.talk')
+        killed.vm.call('speech', { text: 'then said', final: false, engine: 'hosted' })
+        const words = String(killed.vm.call('state').draft)
+        assert.match(words, /then said/)
+        const back = await start(platform, killed.device)
+        assert.equal(back.vm.call('state').draft, words)
+        back.vm.call('act', 'voice.talk')
+        assert.equal(back.vm.call('state').draft.trim(), kept ? words : '', kept ? 'the typed words were moved' : 'a broken dictation is parked')
+        assert.equal(back.rows('SELECT text FROM parked_draft WHERE gone = 0').length, kept ? 0 : 1)
+        killed.vm.close()
+        back.vm.close()
+      }
     }
   }
 
@@ -5924,7 +5927,7 @@ for (const finalDoubts of [['t3'], undefined]) {
   finish('', true)
   assert.equal(sends().length, mid, 'ending the turn after that final sent it')
   assert.equal(h.vm.call('state').draft, 'On the focus Please review Monday')
-  assert.doesNotMatch(h.sheet(), /missing|lost its connection/)
+  assert.match(h.sheet(), /Transcription did not finish, so this was not sent/)
   h.vm.call('act', 'chat.draft', '')
 
   // The same pause, with no drop, still sends the confirmed words once.
@@ -5973,12 +5976,12 @@ for (const finalDoubts of [['t3'], undefined]) {
     at += 2
     return id
   }
-  const relayed = () => calls.request.filter((r) => r[1] === '/v1/speech').length
 
   // An alert that falls due while a reply is spoken neither cuts it off nor plays over it; it
   // sounds as soon as the reply ends. One that is sounding holds the next reply back, and the
   // owner opening the microphone stops it.
   reply('A long reply.')
+  vm.invoke(calls.request.at(-1)[3], true, { data: 'YWJj', mime: 'audio/mpeg' }, 200)
   const plays = calls.play_audio.length, cuts = calls.stop_audio.length
   vm.call('alert')
   fire(0)
@@ -6025,13 +6028,11 @@ for (const finalDoubts of [['t3'], undefined]) {
   assert.equal(vm.call('listening'), true)
 }
 
-// The direct voice link (owner, 2026-12-14): on a host that offers it, a hosted reply is fetched
-// and played by the host itself and a hosted dictation streams from the host to the provider.
-// Luau names what is wanted (the reply by thread and item, the dictation by its own id) and never
-// sees, asks for or passes a credential. When the direct link cannot be made the relay through
-// the Mac stands in, and the owner is told once why.
+// A host that streams dictation to its provider itself (speech_direct) still has every spoken reply
+// made by the Mac: the speech provider has no short-lived credential to lend a device, so the pad asks
+// the Mac for the clip by the reply's name and is never handed anything to fetch one with.
 {
-  const { vm, calls, answer, fire, sheet, hear, tapSend, capability, fetches } = await pad(['speech', 'speak', 'audio_play', 'speech_direct', 'speech_grant_id'])
+  const { vm, calls, answer, fire, sheet, hear, tapSend, capability } = await pad(['speech', 'speak', 'audio_play', 'speech_direct'])
   vm.call('open')
   answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
   sheet()
@@ -6055,74 +6056,42 @@ for (const finalDoubts of [['t3'], undefined]) {
     return id
   }
   const relayed = () => calls.request.filter((r) => r[1] === '/v1/speech').length
+  const clip = () => vm.invoke(calls.request.at(-1)[3], true, { data: 'YWJj', mime: 'audio/mpeg' }, 200)
 
-  // Each fetch the host makes has a name of its own, which the Mac keeps for the grant it gives: the
-  // report and the relayed retry carry it, so the Mac settles that grant and no other.
-  const grantOf = () => calls.play_audio.at(-1)[0].speech.grant
   let id = reply('All is well.')
-  const first = id, firstGrant = grantOf()
-  assert.equal(typeof firstGrant, 'string')
-  assert.deepEqual(calls.play_audio.at(-1)[0], { speech: { thread: 'thread-jevons', message: id, grant: firstGrant } }, 'the host is asked for the reply by name')
-  assert.equal(relayed(), 0, 'the relay is not asked')
+  assert.deepEqual(calls.request.at(-1).slice(0, 3), ['POST', '/v1/speech', { thread: 'thread-jevons', message: id }], 'the Mac is asked for the reply by name')
   assert.match(sheet(), /Speaking/)
+  clip()
+  assert.deepEqual(calls.play_audio.at(-1)[0], { data: 'YWJj', mime: 'audio/mpeg', filename: 'reply.mp3' }, 'and the host only plays it')
   vm.invoke(calls.play_audio.at(-1)[1], { finished: true })
   assert.doesNotMatch(sheet(), /Speaking/)
 
-  // The host could not make the link: the relay speaks the reply, and the owner is told why.
-  id = reply('Still well.')
-  const second = id, secondGrant = grantOf()
-  assert.notEqual(secondGrant, firstGrant, 'each fetch has a name of its own')
-  vm.invoke(calls.play_audio.at(-1)[1], { error: 'direct: the Mac could not be reached for the voice link' })
-  assert.equal(relayed(), 1)
-  assert.deepEqual(calls.request.at(-1).slice(0, 3), ['POST', '/v1/speech', { thread: 'thread-jevons', message: id, grant: secondGrant }], 'the relay names the grant it retries')
-  vm.invoke(calls.request.at(-1)[3], true, { data: 'YWJj', mime: 'audio/mpeg' }, 200)
-  vm.invoke(calls.play_audio.at(-1)[1], { finished: true })
-  // Said on voice's own line once the speaker is quiet, where a toast would be hidden.
-  assert.doesNotMatch(sheet(), /Direct voice link failed|Using the Mac/, 'the route is metadata, never shown')
-
-  // A reply the Mac declines to have read is not read at all, by the relay or the device.
-  const spoke = calls.speak.length
+  // A reply the Mac declines to have read is not read at all.
+  const played = () => calls.play_audio.filter((c) => c[0].filename === 'reply.mp3').length
+  const spoke = calls.speak.length, plays = played()
   reply('Reply declined')
-  vm.invoke(calls.play_audio.at(-1)[1], { error: 'declined: No spoken paragraph.' })
-  assert.equal(relayed(), 1)
-  assert.equal(calls.speak.length, spoke)
+  vm.invoke(calls.request.at(-1)[3], false, 'No spoken paragraph.', 422)
+  assert.deepEqual([calls.speak.length, played()], [spoke, plays])
   assert.doesNotMatch(sheet(), /Speaking/)
 
-  // Nothing Luau handed the host names a credential.
-  assert.doesNotMatch(JSON.stringify(calls.play_audio.filter((c) => c[0].speech).map((c) => c[0])), /key|header|authorization|token/i)
-
-  // The Mac is told how each fetch of the host's own came out, so the charge it made when it gave the
-  // credential is kept or given back by what Google did: a clip made, played or not; a failure with
-  // Google's status; none for one the Mac declined, which was never charged.
-  const direct = fetches
-  assert.deepEqual(direct().map((d) => d.outcome), ['made', 'failed'], 'the first reply was made, the second failed')
-  assert.deepEqual(direct()[0], { thread: 'thread-jevons', message: first, grant: firstGrant, outcome: 'made' })
-  assert.deepEqual(direct()[1], { thread: 'thread-jevons', message: second, grant: secondGrant, outcome: 'failed' }, 'a failure with no status says none')
-  id = reply('Over the minute.')
-  const overGrant = grantOf()
-  vm.invoke(calls.play_audio.at(-1)[1], { error: 'direct: Google declined the reply (429)' })
-  assert.deepEqual(direct().at(-1), { thread: 'thread-jevons', message: id, grant: overGrant, outcome: 'failed', code: 429 })
-  vm.invoke(calls.request.at(-1)[3], true, { data: 'YWJj', mime: 'audio/mpeg' }, 200) // the relay stands in
-  vm.invoke(calls.play_audio.at(-1)[1], { finished: true })
-
-  // An utterance the owner superseded while the host fetched it still has its fetch reported, as it
-  // failed, and no relay follows: nothing else would tell the Mac.
-  id = reply('Superseded.')
-  const fetching = calls.play_audio.at(-1)[1], supersededGrant = grantOf()
-  const sent = relayed()
+  // The owner moved on while the Mac made the clip: it is not played, nor asked for again.
+  reply('Superseded.')
+  const late = calls.request.at(-1)[3], sent = relayed()
   vm.call('act', 'voice.talk')
-  vm.invoke(fetching, { error: 'direct: Google declined the reply (429)' })
-  assert.deepEqual(direct().at(-1), { thread: 'thread-jevons', message: id, grant: supersededGrant, outcome: 'failed', code: 429 })
-  assert.equal(relayed(), sent, 'a superseded utterance is not relayed')
+  vm.invoke(late, true, { data: 'YWJj', mime: 'audio/mpeg' }, 200)
+  assert.deepEqual([played(), relayed()], [plays, sent])
+
+  // Nothing Luau handed the host or the Mac names a credential.
+  assert.doesNotMatch(JSON.stringify([calls.play_audio.map((c) => c[0]), calls.request.map((r) => r.slice(0, 3))]), /"(grant|header|authorization|api_?key|token)"/i)
 }
 // Every reply the agent finishes is said, in order, whole (2026-12-23). The Overseer answered with a
 // story of one 974-character paragraph and then, in the same run, reported a worker's result: only
 // the report was said, because only a run's last message was owed, and the story would have been
-// cut to 500 characters. Now the story is said first, part by part (each part one fetch, named
+// cut to 500 characters. Now the story is said first, part by part (each part one clip, named
 // "<id>#part=N"), and the report waits for it: a newer reply never cuts one off. A part the system
 // stops is taken up again at that part, not from the start.
 {
-  const { vm, calls, answer, fire, sheet, hear, tapSend, clock, capability } = await pad(['speech', 'speak', 'audio_play', 'speech_direct', 'speech_grant_id'])
+  const { vm, calls, answer, fire, sheet, hear, tapSend, clock, capability } = await pad(['speech', 'speak', 'audio_play', 'speech_direct'])
   const story = JSON.parse(readFileSync(new URL('../../voice/testdata/spoken_parts.json', import.meta.url), 'utf8'))[1]
   assert.equal(story.parts.length, 3)
   vm.call('open')
@@ -6142,7 +6111,13 @@ for (const finalDoubts of [['t3'], undefined]) {
   const tale = { id: 'i3', position: 3, from: 'agent', text: story.text, run: 'r1' }
   // The story lands while the run goes on: it is said at once, not when the run ends.
   answer(calls.request.length - 1, true, page(true, 3, [owner, tale]), 200)
-  const asked = () => calls.play_audio.filter((c) => c[0].speech).map((c) => c[0].speech.message)
+  const clips = () => calls.request.filter((r) => r[1] === '/v1/speech')
+  const asked = () => clips().map((r) => r[2].message)
+  // The Mac's clip for the part asked for last, and how its playing ended.
+  const play = (end) => {
+    vm.invoke(clips().at(-1)[3], true, { data: 'YWJj', mime: 'audio/mpeg' }, 200)
+    vm.invoke(calls.play_audio.at(-1)[1], end)
+  }
   assert.deepEqual(asked(), ['i3#part=1'], 'the first part is asked for as soon as the story lands')
   // The report lands in the same run while the story is said: it waits.
   fire(0)
@@ -6150,26 +6125,25 @@ for (const finalDoubts of [['t3'], undefined]) {
   answer(calls.request.findLastIndex((r) => r[0] === 'GET' && r[1] === '/v1/thread'), true, page(false, 4, [owner, tale, report]), 200)
   assert.deepEqual(asked(), ['i3#part=1'], 'a newer reply does not cut off the one being said')
   assert.match(sheet(), /Speaking/)
-  vm.invoke(calls.play_audio.at(-1)[1], { finished: true })
+  play({ finished: true })
   assert.deepEqual(asked(), ['i3#part=1', 'i3#part=2'], 'the next part follows the first')
   // The system stops the second part (a call): it is taken up again at that part, after the wait.
-  vm.invoke(calls.play_audio.at(-1)[1], { finished: true, stopped: true })
+  play({ finished: true, stopped: true })
   clock.t += 6
   fire(1)
   answer(calls.request.findLastIndex((r) => r[0] === 'GET' && r[1] === '/v1/thread'), true, page(false, 4, [owner, tale, report]), 200)
   assert.deepEqual(asked(), ['i3#part=1', 'i3#part=2', 'i3#part=2'], 'resumed at the part it stopped in')
-  vm.invoke(calls.play_audio.at(-1)[1], { finished: true })
-  vm.invoke(calls.play_audio.at(-1)[1], { finished: true })
+  play({ finished: true })
+  play({ finished: true })
   assert.deepEqual(asked(), ['i3#part=1', 'i3#part=2', 'i3#part=2', 'i3#part=3', 'i4'], 'then the report, whole')
-  vm.invoke(calls.play_audio.at(-1)[1], { finished: true })
+  play({ finished: true })
   assert.doesNotMatch(sheet(), /Speaking/)
   vm.close()
 }
-// A voice's sample is never fetched from Google by the pad: the Mac keeps each sample once made, so
-// a voice tried again plays at once and trying voices back and forth asks Google once for each. A
-// pad whose host can fetch direct still asks the Mac, with no grant to name.
+// A voice's sample comes from the Mac, which keeps each once made, so a voice tried again plays at
+// once and trying voices back and forth asks Google once for each.
 {
-  const { vm, calls, answer, sheet, capability, fetches } = await pad(['speech', 'speak', 'audio_play', 'speech_direct', 'speech_grant_id'])
+  const { vm, calls, answer, sheet, capability } = await pad(['speech', 'speak', 'audio_play', 'speech_direct'])
   vm.call('open')
   answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
   sheet()
@@ -6192,31 +6166,6 @@ for (const finalDoubts of [['t3'], undefined]) {
     assert.deepEqual(calls.play_audio.at(-1)[0], { data: 'YWJj', mime: 'audio/mpeg', filename: 'reply.mp3' })
     vm.invoke(calls.play_audio.at(-1)[1], { finished: true })
   }
-  assert.deepEqual(fetches(), [], 'no account of a pad fetch: the pad made none')
-}
-// A clip the host fetched and then stopped was made all the same: Google was paid for it.
-{
-  const { vm, calls, answer, fire, sheet, hear, tapSend, capability, fetches } = await pad(['speech', 'speak', 'audio_play', 'speech_direct', 'speech_grant_id'])
-  vm.call('open')
-  answer(0, true, page(false, 1, [{ id: 'i1', position: 1, from: 'agent', text: 'Earlier.' }]), 200)
-  sheet()
-  capability('speech', { available: true, name: 'Google Charon' })
-  vm.call('act', 'voice.settings')
-  vm.call('act', 'voice.source.hosted')
-  vm.call('act', 'voice.settings')
-  vm.call('rebind', 'thread-jevons')
-  vm.call('act', 'voice.talk')
-  hear('turn 2')
-  tapSend()
-  answer(calls.request.length - 1, true, { message_id: 'm2', delivery: 'started' }, 200)
-  fire(0)
-  answer(calls.request.length - 1, true, page(false, 3, [
-    { id: 'i2', position: 2, from: 'owner', text: 'turn 2', message_id: 'm2' },
-    { id: 'i3', position: 3, from: 'agent', text: 'Stopped midway.' }]), 200)
-  const stoppedGrant = calls.play_audio.at(-1)[0].speech.grant
-  vm.invoke(calls.play_audio.at(-1)[1], { stopped: true })
-  assert.deepEqual(fetches(),
-    [{ thread: 'thread-jevons', message: 'i3', grant: stoppedGrant, outcome: 'made' }])
 }
 {
   const REC = 'jevonsVoiceRecognition', FALLBACK = 'jevonsVoiceFallback'

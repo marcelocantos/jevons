@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import AVFoundation
+import Photos
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -18,9 +19,6 @@ final class DeviceServices {
     let power = PowerWatcher()
     fileprivate var shake: NSObjectProtocol?
     fileprivate var started = false
-    /// Counts plays and stops, so a spoken reply still being fetched when
-    /// another play or a stop comes is dropped.
-    fileprivate var fetchEpoch = 0
 }
 
 /// How SceneModel meets the device half of PadHostServices
@@ -161,6 +159,36 @@ extension SceneModel {
         return await FileExporter.save(m.data, named: Media.filename(m.filename, mime: m.mime), from: presenter)
     }
 
+    func saveImage(_ media: [String: Any]) async -> [String: Any] {
+        let data: Data
+        do { data = try Media.decode(media).data } catch let e as MediaError { return e.answer } catch { return ["error": error.localizedDescription] }
+        // Adding is all that is asked for: what is in the library stays the owner's.
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else { return Media.denied }
+        do {
+            // Photos runs this on a queue of its own, so it belongs to no actor.
+            try await PHPhotoLibrary.shared().performChanges { @Sendable in
+                PHAssetCreationRequest.forAsset().addResource(with: .photo, data: data, options: nil)
+            }
+            return ["saved": true]
+        } catch {
+            return ["error": error.localizedDescription]
+        }
+    }
+
+    func fetchImage(_ path: String) async -> [String: Any] {
+        guard let data = try? await client.image(path) else {
+            return ["error": "the image could not be fetched"]
+        }
+        do {
+            return ["image": try Media.original(data)]
+        } catch let e as MediaError {
+            return e.answer
+        } catch {
+            return ["error": error.localizedDescription]
+        }
+    }
+
     func openFile(types: [String], multiple: Bool) async -> [String: Any] {
         guard let presenter = Presenter.top else { return Self.noWindow }
         return await FileOpener.open(types: Media.contentTypes(forMIMEPatterns: types), multiple: multiple, from: presenter)
@@ -175,29 +203,10 @@ extension SceneModel {
     }
 
     func playAudio(_ source: [String: Any]) async -> [String: Any] {
-        devices.fetchEpoch &+= 1
-        guard let what = source["speech"] as? [String: Any] else { return await devices.audio.play(source) }
-        // host.play_audio({speech = {thread, message} | {sample = true, voice}}):
-        // the reply's first paragraph, fetched by this host from the speech
-        // provider with a credential the service issues for it (DirectVoice).
-        // Luau never sees the credential or the request.
-        let mine = devices.fetchEpoch
-        devices.audio.stop()
-        var clip: [String: Any]
-        do {
-            clip = try await DirectVoice.speech(client, what)
-        } catch let p as VoiceProblem {
-            return ["error": (p.declined ? "declined: " : "direct: ") + p.words]
-        } catch {
-            return ["error": "direct: the reply could not be fetched"]
-        }
-        guard mine == devices.fetchEpoch else { return ["stopped": true] }
-        clip["playback"] = source["playback"]
-        return await devices.audio.play(clip)
+        await devices.audio.play(source)
     }
 
     func stopAudio() {
-        devices.fetchEpoch &+= 1
         devices.audio.stop()
     }
 

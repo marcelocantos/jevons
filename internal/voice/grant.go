@@ -7,8 +7,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -17,25 +19,26 @@ import (
 // first. The device's native host holds it in memory for one session and
 // never shows it to the pad's Luau, writes it to a replica or logs it.
 //
-// The credential is the narrowest the provider offers. Soniox issues a
-// temporary key locked to real-time transcription, good for one stream,
-// usable to open it for GrantOpenWindow and capped at the session's
-// length. Google Cloud Text-to-Speech has no short-lived form of an API
-// key (a short-lived OAuth token needs a service account, which Jevons
-// does not hold), so a speech grant carries the service's own key.
+// The credential is always a short-lived one made for the one session, never
+// a key of the service's own (Lends): Soniox issues a temporary key locked to
+// real-time transcription, good for one stream, usable to open it for
+// GrantOpenWindow and capped at the session's length. Google Cloud
+// Text-to-Speech has nothing of the kind for the API key Jevons holds
+// (docs.cloud.google.com, read 2026-12-25: a short-lived OAuth token needs a
+// service account and carries the whole cloud-platform scope, Credential
+// Access Boundaries cover Cloud Storage alone, and Gemini's ephemeral tokens
+// the Live API alone), so there is no speech grant: the Mac asks Google
+// itself and sends the pad the clip (service, relaySpeech).
 type Grant struct {
-	// ID names a grant in its host's reports on it (a recognition grant) or
-	// in the pad's (a speech grant: the pad's own name for the fetch, kept
-	// by the Mac as the charge's name); it is not a credential.
+	// ID names a grant in its host's reports on it; it is not a credential.
 	ID       string            `json:"id,omitempty"`
 	Provider string            `json:"provider"`
 	URL      string            `json:"url"`
 	Header   map[string]string `json:"header"`
-	// Body is the first text message of a stream (recognition) or the
-	// request body (speech): JSON, sent as it is.
+	// Body is the first text message of the stream: JSON, sent as it is.
 	Body string `json:"body"`
-	// Expires is when the credential can no longer open a stream; zero
-	// when the provider sets no limit.
+	// Expires is when the credential can no longer open a stream. A grant
+	// without it is not sent (Lends) and not taken by a host.
 	Expires time.Time `json:"expires,omitzero"`
 	// MaxSeconds bounds one recognition stream; the provider ends it there.
 	MaxSeconds int `json:"max_seconds,omitempty"`
@@ -46,21 +49,54 @@ type Grant struct {
 	// Warm says the key was made ahead of the tap and kept on the Mac:
 	// metadata for the host's timing log.
 	Warm bool `json:"warm,omitempty"`
-	// Mime and Field describe a speech answer: the JSON field that holds
-	// the audio, as base64, and its type.
-	Mime  string `json:"mime,omitempty"`
-	Field string `json:"field,omitempty"`
+}
+
+// String is a grant in a log or an error: never its credential, whatever the verb.
+func (g Grant) String() string { return "grant " + g.ID + " from " + g.Provider }
+
+// GoString is the same for %#v.
+func (g Grant) GoString() string { return g.String() }
+
+// MaxGrantLife is the longest a grant's credential may stay usable to open a
+// stream: longer than any the service asks for (warm.go), short enough that a
+// copy of one is soon worth nothing.
+const MaxGrantLife = 10 * time.Minute
+
+// Lends is whether the grant may leave the Mac at now: its credential
+// expires, within MaxGrantLife, and none of own, the service's long-lived
+// keys, is anywhere in it.
+func (g *Grant) Lends(now time.Time, own ...string) bool {
+	if g.Expires.IsZero() || g.Expires.After(now.Add(MaxGrantLife)) {
+		return false
+	}
+	carries := func(s string) bool {
+		for _, key := range own {
+			if key != "" && strings.Contains(s, key) {
+				return true
+			}
+		}
+		return false
+	}
+	for name, value := range g.Header {
+		if carries(name) || carries(value) {
+			return false
+		}
+	}
+	return !carries(g.URL) && !carries(g.Body)
 }
 
 const (
 	sonioxAPI = "https://api.soniox.com"
 	// GrantOpenWindow is how long a temporary Soniox key can open its one
-	// stream: the device asks for it as dictation starts and connects at
-	// once, so a key that leaks later is already useless.
+	// stream. After this window the key can only resume that existing
+	// stream, with its reconnect token, until the stream itself expires.
 	GrantOpenWindow = 30 * time.Second
 	// sonioxMaxGrant bounds the answer to a key request.
 	sonioxMaxGrant = 16 << 10
 )
+
+// errNoEnd is a key Soniox issued without saying when it lapses. The key is not used.
+var errNoEnd = errors.New("Soniox gave a temporary key without saying when it ends, so it was not used")
 
 // GrantArgs shapes a Soniox grant.
 type GrantArgs struct {
@@ -118,6 +154,10 @@ func (s Soniox) Grant(ctx context.Context, key string, args *GrantArgs) (Grant, 
 	if json.Unmarshal(raw, &out) != nil || out.Key == "" || !keychainLike(out.Key) {
 		return Grant{}, unusable("Soniox")
 	}
+	if out.Expires.IsZero() {
+		// No end is made up for it: a key that may never lapse does not leave the Mac.
+		return Grant{}, errNoEnd
+	}
 	start, err := json.Marshal(sonioxStartFor(args.Brief))
 	if err != nil {
 		return Grant{}, err
@@ -125,9 +165,6 @@ func (s Soniox) Grant(ctx context.Context, key string, args *GrantArgs) (Grant, 
 	url := s.url
 	if url == "" {
 		url = sonioxURL
-	}
-	if out.Expires.IsZero() {
-		out.Expires = time.Now().Add(GrantOpenWindow)
 	}
 	return Grant{
 		Provider: "soniox", URL: url,
@@ -149,25 +186,4 @@ func keychainLike(s string) bool {
 		}
 	}
 	return true
-}
-
-// Grant is a Google speech request for the device to make itself: the
-// same request Synthesize makes, with the service's key in its header.
-func (g Google) Grant(req *Request) (Grant, error) {
-	if !keychainLike(req.Key) {
-		return Grant{}, unusable("Google")
-	}
-	base := g.baseURL
-	if base == "" {
-		base = googleURL
-	}
-	body, err := g.body(req)
-	if err != nil {
-		return Grant{}, err
-	}
-	return Grant{
-		Provider: "google", URL: base + "/v1/text:synthesize",
-		Header: map[string]string{"X-Goog-Api-Key": req.Key, "Content-Type": "application/json"},
-		Body:   string(body), Mime: g.Mime(), Field: "audioContent",
-	}, nil
 }

@@ -3,13 +3,13 @@
 """Journey: the iOS host's direct voice link, in the signed Catalyst lab, with the real providers.
 
 The lab backend uses the real Soniox and Google keys from this Mac's login keychain
-(`jevons lab --live-voice`). The lab app (MacLab.swift, LAB_VOICE=direct) pairs, fetches a voice
-sample from Google itself, dictates once and stops, then dictates again and leaves the foreground
+(`jevons lab --live-voice`). The lab app (MacLab.swift, LAB_VOICE=direct) pairs, asks the Mac for a
+voice sample, dictates once and stops, then dictates again and leaves the foreground
 mid-dictation. The lab build never opens the Mac's microphone (one silent frame stands in) and
 never plays a clip (it is decoded only); this script checks the system log says the same.
 
 Afterwards:
-- the host's own timing lines show the dictations and the sample went direct, each dictation on
+- the host's own timing lines show the dictations went direct, each on
   the key the service kept warm on the Mac before the tap (no key came to the device ahead);
 - the service charged what the host reported: no grant's hold is still standing, and the seconds
   charged are the audio sent, not the 300 s each grant could have run;
@@ -19,8 +19,8 @@ Afterwards:
 Then two legs with the lab's own provider refusing the dictation (`--refuse-voice socket`, which
 refuses the socket, and `start`, which refuses the stream's start once read; LAB_VOICE=refused).
 The lab keeps no key warm, so the tap's grant holds its 300 s at once. Each leg checks
-that the host said why, that the relay stood in, and that the hold was given back: nothing held,
-and only the relay's own second charged.
+that the host said why and returned the hold. A rejected start may relay,
+while an authorization refusal stops with its reason visible on the pad.
 
 Costs a fraction of a cent of provider use. Run: `make -C ios voice-lab`.
 """
@@ -76,8 +76,8 @@ def leaks(blobs, found):
     return out
 
 
-# What the host says when the lab's provider refuses, by --refuse-voice mode.
-REFUSALS = {"socket": "Soniox refused the dictation (403)", "start": "Soniox refused the dictation's start (400)"}
+# Why the host's log says the relay stood in when the lab's provider refuses the stream's start.
+START_REFUSED = "Soniox did not finish the dictation"
 
 
 def leg(app, shots, found, mode):
@@ -104,7 +104,7 @@ def leg(app, shots, found, mode):
                 ready = re.fullmatch(r"READY 127\.0\.0\.1:(\d+)", daemon.stdout.readline().strip())
                 if not ready:
                     raise RuntimeError("Missing loopback lab address")
-                voice = "direct" if mode == "direct" else "refused"
+                voice = {"direct": "direct", "socket": "access_refused", "start": "refused"}[mode]
                 lines, app_log = lab.launch(app, ready[1], code, shots, env=(f"LAB_VOICE={voice}",))
             finally:
                 daemon.terminate()
@@ -138,14 +138,21 @@ def leg(app, shots, found, mode):
             assert ["1" if h == "warm" else "0" for h in handed] == ahead, \
                 f"the keys handed over do not match the taps: service {handed}, host ahead={ahead}"
             assert ahead[0] == "1", f"the first tap did not get the warm key: {dictation}"
-            assert any(kind == "speech" for kind, f in timing), "the voice sample did not come direct"
+            # The settings sample is made and kept by the Mac (/v1/speech/sample), not fetched
+            # by the pad with a grant of its own.
+            assert "LAB voice sample fetched and decoded, not played" in lines, "the voice sample did not arrive"
             assert "relayed through the Mac" not in text, "the relay stood in"
         else:
             # A grant made for the dictation, refused by the provider, and the relay standing in.
             assert [f.get("ahead") for f in dictation] == ["0"], f"expected one grant made at the tap: {dictation}"
-            assert REFUSALS[mode] in text and "relayed through the Mac" in text, \
-                f"the relay did not stand in for: {REFUSALS[mode]}"
-            if mode == "start":
+            if mode == "socket":
+                # MacLab.swift reports this only once the pad's status shows the refusal's words; the
+                # host writes no log line of its own for it.
+                assert "LAB credential refusal visible" in lines, "the pad did not show the refusal"
+                assert "relayed through the Mac" not in text, "a refused credential reached the relay"
+            else:
+                assert f"direct dictation link not made ({START_REFUSED}); relayed through the Mac" in text, \
+                    "the relay did not stand in after a rejected start"
                 # The start the host sent the lab's provider was the service's brief, as made.
                 sent = json.loads((home / "lab-provider.json").read_text())
                 assert sent["Starts"] == 1 and sent["Brief"] == 1, f"the host's start was not the service's brief: {sent}"
@@ -154,8 +161,10 @@ def leg(app, shots, found, mode):
         standing = [g.get("Session", "") for g in (usage.get("Grants") or {}).values() if g.get("Held")]
         assert not standing, f"dictations whose end was never reported: {standing}"
         charged = usage.get("Samples", 0) / SAMPLE_RATE
-        # Refused: the 300 s the grant held came back, and the relay charged its own second.
-        assert 0 < charged <= MOST_CHARGED, f"charged {charged:.0f} s for dictations of a silent frame"
+        if mode == "socket":
+            assert charged == 0, f"charged {charged:.0f} s for a refused credential"
+        else:
+            assert 0 < charged <= MOST_CHARGED, f"charged {charged:.0f} s for dictations of a silent frame"
 
         blobs = {"app output": "\n".join(lines).encode(), "app log": app_log, "system log": mic + audio}
         for path in folder.rglob("*"):
@@ -170,10 +179,11 @@ def leg(app, shots, found, mode):
         found_leaks = leaks(blobs, found)
         assert not found_leaks, "a provider key was found: " + "; ".join(found_leaks)
         if mode == "direct":
-            print(f"direct: 2 dictations on keys kept warm on the Mac, sample direct; {charged:.0f} s charged, "
+            print(f"direct: 2 dictations on keys kept warm on the Mac, sample from the Mac; {charged:.0f} s charged, "
                   f"every hold settled; {len(blobs)} files and logs searched, no key found")
         else:
-            print(f"refused {mode}: the grant's hold given back, the relay stood in; {charged:.0f} s charged, "
+            route = "refusal visible on the pad" if mode == "socket" else "the relay stood in"
+            print(f"refused {mode}: the grant's hold given back, {route}; {charged:.0f} s charged, "
                   f"every hold settled; {len(blobs)} files and logs searched, no key found")
 
 

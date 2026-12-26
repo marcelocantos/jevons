@@ -23,7 +23,9 @@ stretch of speech, what the recogniser wrote, whether it was taken for the
 phrase and how close it came, the microphone and how loud it was; and each
 change of the sound's route: how the car's microphone was opened or refused,
 and where Jevons's voice went (the call link, or back from it). A pad
-records only the next time it is in car mode, once (wakedrive.luau).
+records in car mode until one time has recognised words in it, which is the
+drive; a time with none leaves its levels and microphone beside the next
+(wakedrive.luau).
 
 Reading a drive that is over starts its deletion: the words go an hour after
 the first reading. --keep looks without that. They go after a week anyway.
@@ -82,9 +84,12 @@ func heardText(drives []service.HeardDrive, now time.Time) string {
 			continue
 		}
 		fmt.Fprintf(&b, "drive %s, began %s, ", d.Drive, ago(d.Began, now))
-		if d.Ended == 0 {
+		switch {
+		case d.Ended == 0:
 			fmt.Fprintf(&b, "not ended; last seen under way %s.\n", ago(d.Seen, now))
-		} else {
+		case strings.HasPrefix(d.Why, service.HeardNoWords):
+			fmt.Fprintf(&b, "ended %s: %s. The next time in car mode is recorded too.\n", ago(d.Ended, now), d.Why)
+		default:
 			fmt.Fprintf(&b, "ended %s: %s. Recording is off.\n", ago(d.Ended, now), d.Why)
 		}
 		if len(d.Stretches)+len(d.Routes) == 0 {

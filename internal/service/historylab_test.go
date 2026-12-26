@@ -68,15 +68,28 @@ func TestServiceHistorySurvivesAnUpgradeAndADowngrade(t *testing.T) {
 	var kept, applet string
 	for n, version := range []string{"old", "new", "old"} {
 		if n == 2 {
-			// The downgrade is the older executable on the databases as they are.
-			out, err := exec.Command("python3", "-B", "../../scripts/schema_rollback.py", "--home", home, "--tree", tree).CombinedOutput()
-			if err != nil || string(out) != "nothing the older build does not know\n" {
-				t.Fatalf("going back would change the databases: %v\n%s", err, out)
+			// The downgrade is the older executable on the databases as install_service.py leaves them.
+			out, err := exec.Command("python3", "-B", "../../scripts/schema_rollback.py", "--home", home, "--tree", tree, "--apply").CombinedOutput()
+			if err != nil {
+				t.Fatalf("the databases cannot be taken back: %v\n%s", err, out)
 			}
+			t.Logf("going back: %s", out)
 		}
 		phase := fmt.Sprintf("%d, %s", n+1, version)
 		url, kill := serveLab(t, filepath.Join(lab, version), home)
 		pad.url = url
+		ask, err := http.NewRequest("POST", url+"/v1/pipe/sync", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ask.Header.Set(tokenHeader, pad.token)
+		ask.Header.Set(replicaHeader, "probe")
+		probe, err := http.DefaultClient.Do(ask)
+		if err != nil {
+			t.Fatal(err)
+		}
+		probe.Body.Close()
+		pad.two = probe.StatusCode == http.StatusNotFound
 
 		// The device's request failed while the service was away, so it converges, as both hosts do.
 		pad.sync("device", dev)
@@ -108,7 +121,7 @@ func TestServiceHistorySurvivesAnUpgradeAndADowngrade(t *testing.T) {
 		write(id)
 		wrote = append(wrote, id)
 		pad.sync("device", dev)
-		reply, err := chat.exchange(pad.call("POST", "pipe/chat", nil, 200))
+		reply, err := chat.exchange(pad.pipe("chat", nil, 200))
 		if err != nil || !live() || chat.sink.CurrentSeq() <= before {
 			t.Fatalf("%s: a live pad's poll: %v, state %v, sequence %d after %d", phase, err, chat.sink.State(), chat.sink.CurrentSeq(), before)
 		}
@@ -203,7 +216,9 @@ func cutOff(t *testing.T, c *client, dev *link, acted func() bool) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		c.tables = strings.Join(dev.tables, ",")
 		reply := cut(t, c, "device", out)
+		c.tables = ""
 		if acted() {
 			return
 		}
@@ -215,12 +230,21 @@ func cutOff(t *testing.T, c *client, dev *link, acted func() bool) {
 // cut makes one request and gives back its reply, which the pad has not seen unless it is passed on.
 func cut(t *testing.T, c *client, kind string, body []byte) []byte {
 	t.Helper()
-	req, err := http.NewRequest("POST", c.url+"/v1/pipe/"+kind, bytes.NewReader(body))
+	path := "sync"
+	if c.two {
+		path = kind
+	} else {
+		body = channelBatch(t, kind, body)
+	}
+	req, err := http.NewRequest("POST", c.url+"/v1/pipe/"+path, bytes.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
 	req.Header.Set(tokenHeader, c.token)
 	req.Header.Set(replicaHeader, c.replica)
+	if c.tables != "" {
+		req.Header.Set(tablesHeader, c.tables)
+	}
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -230,5 +254,8 @@ func cut(t *testing.T, c *client, kind string, body []byte) []byte {
 	if err != nil || res.StatusCode != 200 {
 		t.Fatalf("%s: status %d, %v", kind, res.StatusCode, err)
 	}
-	return data
+	if c.two {
+		return data
+	}
+	return ofChannel(t, kind, data)
 }

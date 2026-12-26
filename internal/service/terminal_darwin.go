@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -38,28 +39,17 @@ import (
 // socket: it makes a workspace, in the topic's repo when the topic file names
 // one, focuses it, and types that one fixed line and Return into its
 // terminal. The line is the only thing sent. A cmux that is not running is
-// started first (cmuxReach). When cmux cannot be used (not installed, not up
-// in time, or its socket closed to this process) the same line
-// goes to Terminal through AppleScript's do script, always without a window
-// to run in, so the line gets a window of its own: a restored window may hold
-// an ssh session, an editor or a password prompt, which would be typed into.
-// The first time, macOS asks the owner on the Mac whether Jevons may control
-// Terminal. Refused, the pad is told where to allow it. No keystroke is
-// injected into a window the owner has, so no Accessibility permission is
-// involved. The pad is always told which of the two it was, and why not cmux.
-const terminalScript = `on run argv
-	set shellLine to item 1 of argv
-	tell application "Terminal"
-		do script shellLine
-		activate
-		return id of front window
-	end tell
-end run`
+// started first (cmuxReach). cmux is the only place a command goes: a cmux
+// that does not answer is asked once more, and then the tap is refused, saying
+// so, for the owner to tap again. Another app is never opened in its place
+// (owner, 2026-12-25). No keystroke is injected into a window the owner has,
+// so no Accessibility permission is involved.
 
 // cmuxCLI is cmux's own command line tool, which talks to its socket. The
 // service's environment may name another socket or password in CMUX_*
 // variables; only the password is passed on (cmux's password mode).
-const cmuxCLI = "/Applications/cmux.app/Contents/Resources/bin/cmux"
+// (A variable so tests can put a fake in its place.)
+var cmuxCLI = "/Applications/cmux.app/Contents/Resources/bin/cmux"
 
 // cmuxBundle brings the app to the front after its workspace is made.
 const cmuxBundle = "com.cmuxterm.app"
@@ -68,28 +58,25 @@ const cmuxBundle = "com.cmuxterm.app"
 // answers with, it leaves open whether it did what it was asked.
 var errCmuxSilent = errors.New("cmux didn't answer in time")
 
-// cmuxStep bounds each call to cmux: a hung socket must not hold the tap.
-const cmuxStep = 10 * time.Second
-
-// cmuxBusyWait is how long a cmux that is there but has not answered is
-// asked again before Terminal is used. A heavily loaded Mac (a gate running)
-// has made a healthy cmux miss one step (owner, 2026-12-24).
-const cmuxBusyWait = 25 * time.Second
-
-// cmuxBudget bounds cmux's whole part, so the Terminal fallback keeps room
-// inside terminalTimeout.
-const cmuxBudget = 45 * time.Second
-
-// cmuxLaunchWait is how long a cmux the service has just started has to
-// open its socket. Measured on this Mac: the socket appears within the second
-// that the app's process starts (the cmux process and its socket file carry
-// the same timestamp, to the second), so this is several times what it takes.
-// It must leave the Terminal fallback room inside terminalTimeout.
-const cmuxLaunchWait = 8 * time.Second
-
-// cmuxNewWait is how long a workspace cmux has just named is given to be one
-// it can answer about.
-const cmuxNewWait = 3 * time.Second
+// The deadlines are for a Mac under load, which is when they matter. cmux is
+// an app: with the screen locked or its windows hidden macOS runs it at
+// background priority, and at load 75-115 its own command line then took from
+// 20 ms to 9 s to be answered (measured 2026-12-25, docs/design/open-on-mac.md,
+// "A slow cmux"), at loads of 150 and more longer than the 10 s once given. A
+// call that waits costs nothing; one given up on costs the owner the tap. The
+// whole of a tap is bounded by terminalTimeout. (Variables for tests.)
+var (
+	// cmuxStep bounds one call to cmux. A call that changes nothing is made
+	// once more when it is not answered.
+	cmuxStep = 30 * time.Second
+	// cmuxLaunchWait is how long a cmux the service has just started has to
+	// open its socket: within a second on an idle Mac, much longer on a busy
+	// one.
+	cmuxLaunchWait = 30 * time.Second
+	// cmuxNewWait is how long a workspace cmux has just named is given to be
+	// one it can answer about, before it is dropped for a new one.
+	cmuxNewWait = 10 * time.Second
+)
 
 // cmuxLaunchPoll is how often the socket is tried while cmux starts.
 const cmuxLaunchPoll = 200 * time.Millisecond
@@ -98,7 +85,10 @@ const cmuxLaunchPoll = 200 * time.Millisecond
 // without bringing it to the front (the owner's screen is not touched until
 // the workspace exists). Tests replace both.
 var (
-	cmuxPing   = func(ctx context.Context) error { _, err := cmuxCall(ctx, "ping"); return err }
+	cmuxPing  = func(ctx context.Context) error { _, err := cmuxCall(ctx, "ping"); return err }
+	cmuxFront = func(ctx context.Context) {
+		_ = exec.CommandContext(ctx, "/usr/bin/open", "-b", cmuxBundle).Run()
+	}
 	cmuxLaunch = func(ctx context.Context) error {
 		ctx, cancel := context.WithTimeout(ctx, cmuxStep)
 		defer cancel()
@@ -334,11 +324,12 @@ func prepareTerminal(dir string, job terminalJob) (terminalFiles, error) {
 	return files, nil
 }
 
-// openOnMac runs the words in a new cmux workspace, or in a new Terminal
-// window when cmux cannot be used (and says why), when job.Run; else it types
+// openOnMac runs the words in a new cmux workspace when job.Run; else it types
 // them at the prompt without running them, and puts them on the clipboard.
 // The clipboard is for the owner who reads a typed-only command; a command
 // that runs has no need of it, and a clipboard is another place for its words.
+// When cmux cannot be used the tap is refused with why, and nothing else is
+// opened.
 func openOnMac(ctx context.Context, dir string, job terminalJob) (terminalOpened, error) {
 	files, err := prepareTerminal(dir, job)
 	if err != nil {
@@ -356,32 +347,25 @@ func openOnMac(ctx context.Context, dir string, job terminalJob) (terminalOpened
 		}
 	}
 
-	cmuxCtx, cancel := context.WithTimeout(ctx, cmuxBudget)
-	defer cancel()
-	window, why, unsure := openInCmux(cmuxCtx, files, job)
+	window, why, unsure := openInCmux(ctx, files, job)
 	if unsure {
 		// The line may be in the shell by now, and running. Closing the
-		// workspace would stop it part way and another window would try
-		// again, so neither happens: the owner is told where to look. It
-		// counts as opened: the command's start and end are watched for as
-		// for any other, and the same block is not run again while it may
-		// be going.
+		// workspace would stop it part way and sending it again would type
+		// into what runs, so neither happens: the owner is told where to
+		// look. It counts as opened: the command's start and end are watched
+		// for as for any other, and the same block is not run again while it
+		// may be going.
 		return terminalOpened{Via: "cmux", Window: window, Note: fmt.Sprintf("%s, so Jevons did not try again. Look in the workspace %q on the Mac.", terminalUnconfirmed, job.Name)}, nil
 	}
 	if why == "" {
 		return terminalOpened{Via: "cmux", Window: window}, nil
 	}
-	log.Printf("terminal: cmux not used: %s", why)
-	window, err = openInTerminal(ctx, files)
-	if err != nil {
-		_ = os.Remove(files.words)
-		_ = os.Remove(files.script)
-		if copied {
-			return terminalOpened{}, fmt.Errorf("%s %s The command is on the Mac's clipboard.", why, err)
-		}
-		return terminalOpened{}, fmt.Errorf("%s %s", why, err)
+	_ = os.Remove(files.words)
+	_ = os.Remove(files.script)
+	if copied {
+		why += " The command is on the Mac's clipboard."
 	}
-	return terminalOpened{Via: "Terminal", Note: "Not in cmux: " + why, Window: window}, nil
+	return terminalOpened{}, errors.New(why)
 }
 
 // cmuxCall runs cmux's command line and returns what it printed. Its failure
@@ -390,7 +374,11 @@ func cmuxCall(ctx context.Context, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, cmuxStep)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, cmuxCLI, args...)
-	cmd.Env = []string{"HOME=" + os.Getenv("HOME"), "PATH=/usr/bin:/bin", "CMUX_QUIET=1"}
+	// The command line gives up by itself after a time of its own, reported as
+	// an error: it is told to outlast this deadline, so that one rule holds.
+	cmd.Env = []string{"HOME=" + os.Getenv("HOME"), "PATH=/usr/bin:/bin", "CMUX_QUIET=1", "CMUXTERM_CLI_RESPONSE_TIMEOUT_SEC=" + strconv.Itoa(int(cmuxStep/time.Second)+5)}
+	// A call that is given up on must not wait on a child that holds its pipes.
+	cmd.WaitDelay = time.Second
 	if password := os.Getenv("CMUX_SOCKET_PASSWORD"); password != "" {
 		// For a cmux whose socket is in password mode; never logged.
 		cmd.Env = append(cmd.Env, "CMUX_SOCKET_PASSWORD="+password)
@@ -402,6 +390,9 @@ func cmuxCall(ctx context.Context, args ...string) (string, error) {
 			return "", errCmuxSilent
 		}
 		first, _, _ := strings.Cut(strings.TrimSpace(stderr.String()+out.String()), "\n")
+		if strings.Contains(first, "Command timed out") {
+			return "", errCmuxSilent
+		}
 		if len(first) > 160 {
 			first = first[:160]
 		}
@@ -410,19 +401,46 @@ func cmuxCall(ctx context.Context, args ...string) (string, error) {
 	return strings.TrimSpace(out.String()), nil
 }
 
-// cmuxRefusal is the owner's words for cmux's failure to be reached.
-func cmuxRefusal(msg string) string {
-	switch {
-	case strings.Contains(msg, "No live cmux socket"):
-		return "cmux isn't running."
-	case strings.Contains(strings.ToLower(msg), "access denied"), strings.Contains(strings.ToLower(msg), "not allowed"), strings.Contains(strings.ToLower(msg), "password"), strings.Contains(strings.ToLower(msg), "unauthorized"):
-		return "cmux isn't letting Jevons control it. Set its automation socket mode to allow other programs (cmux Settings › Automation)."
-	case msg == "":
-		return "cmux didn't answer."
-	case msg == errCmuxSilent.Error():
-		return "cmux didn't answer in time."
+// cmuxAsk is cmuxCall for a call that changes nothing: one that is not
+// answered is made once more.
+func cmuxAsk(ctx context.Context, args ...string) (string, error) {
+	out, err := cmuxCall(ctx, args...)
+	if errors.Is(err, errCmuxSilent) && ctx.Err() == nil {
+		log.Printf("terminal: cmux did not answer %s; asking once more", cmuxVerb(args))
+		return cmuxCall(ctx, args...)
 	}
-	return "cmux didn't answer: " + msg
+	return out, err
+}
+
+// cmuxVerb is the command among args, for the log.
+func cmuxVerb(args []string) string {
+	for i, a := range args {
+		if a == "--json" || a == "--id-format" || (i > 0 && args[i-1] == "--id-format") {
+			continue
+		}
+		if a == "workspace" && i+1 < len(args) {
+			return "workspace " + args[i+1]
+		}
+		return a
+	}
+	return "a call"
+}
+
+// cmuxRefusal is the owner's words, on the card, for cmux's failure.
+func cmuxRefusal(msg string) string {
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.Contains(lower, "access denied"), strings.Contains(lower, "not allowed"), strings.Contains(lower, "password"), strings.Contains(lower, "unauthorized"):
+		return "cmux isn't letting Jevons control it. Set its automation socket mode to allow other programs (cmux Settings › Automation)."
+	case msg == "", msg == errCmuxSilent.Error():
+		return "cmux didn't respond; tap to try again."
+	}
+	return "cmux didn't respond; tap to try again. (" + msg + ")"
+}
+
+// cmuxGone is cmux saying it knows nothing of the workspace or surface named.
+func cmuxGone(err error) bool {
+	return err != nil && (strings.Contains(err.Error(), "ref not found") || strings.Contains(err.Error(), "Workspace not found") || strings.Contains(err.Error(), "Surface not found"))
 }
 
 // openInCmux makes a new cmux workspace, focused, with the topic's repo as its
@@ -431,66 +449,129 @@ func cmuxRefusal(msg string) string {
 // run, when they are to be, by the shell (terminalHook). It returns the
 // workspace UUID or why cmux could not be used. unsure is true when the
 // line might have reached the shell before the send timed out.
+//
+// A workspace cmux named and then does not know is dropped for a new one,
+// once: nothing has been sent to it.
 func openInCmux(ctx context.Context, files terminalFiles, job terminalJob) (window, why string, unsure bool) {
 	if _, err := os.Stat(cmuxCLI); err != nil {
 		return "", "cmux isn't installed.", false
 	}
-	if why := cmuxReach(ctx, cmuxPing, cmuxLaunch, cmuxLaunchWait, cmuxBusyWait); why != "" {
+	if why := cmuxReach(ctx, cmuxPing, cmuxLaunch, cmuxLaunchWait, cmuxStep); why != "" {
+		log.Printf("terminal: cmux could not be reached: %s", why)
 		return "", why, false
 	}
-	// Store only the UUID returned by create. A description or short ref
-	// cannot establish ownership across a cmux restart.
-	args := []string{"--json", "--id-format", "uuids", "workspace", "create", "--name", job.Name, "--description", cmuxMark(job.Token), "--focus", "true"}
+	failed := func(step string, err error) (string, string, bool) {
+		log.Printf("terminal: cmux %s failed: %v", step, err)
+		return "", cmuxRefusal(err.Error()), false
+	}
+	for again := false; ; again = true {
+		workspace, made, err := cmuxCreate(ctx, job)
+		if err != nil {
+			return failed("workspace create", err)
+		}
+		if job.recordWorkspace != nil {
+			if err := job.recordWorkspace(workspace); err != nil {
+				log.Printf("terminal: could not record cmux workspace %s: %v", workspace, err)
+				return "", "Jevons could not save the new cmux workspace ID.", false
+			}
+		}
+		// drop gives up the workspace just made, which nothing was sent to.
+		drop := func(err error) {
+			log.Printf("terminal: cmux does not know the workspace %s it just made (%v); making a new one", workspace, err)
+			if _, err := cmuxCall(ctx, "close-workspace", "--workspace", workspace); err != nil && !cmuxGone(err) {
+				log.Printf("terminal: cmux workspace %s was not closed: %v", workspace, err)
+			}
+		}
+		listed, err := cmuxListed(ctx, func(ctx context.Context) (string, error) {
+			return cmuxAsk(ctx, "--json", "--id-format", "uuids", "list-pane-surfaces", "--workspace", workspace)
+		}, cmuxNewWait)
+		if cmuxGone(err) && !again {
+			drop(err)
+			continue
+		}
+		if err != nil {
+			return failed("list-pane-surfaces", err)
+		}
+		var panes struct {
+			Surfaces []struct {
+				ID   string `json:"id"`
+				Type string `json:"type"`
+			} `json:"surfaces"`
+		}
+		if err := json.Unmarshal([]byte(listed), &panes); err != nil || len(panes.Surfaces) != 1 || panes.Surfaces[0].Type != "terminal" || !cmuxUUID.MatchString(panes.Surfaces[0].ID) || (made != "" && panes.Surfaces[0].ID != made) {
+			return "", "The new cmux workspace has no terminal.", false
+		}
+		surface := panes.Surfaces[0].ID
+		// A send that is never started is not one cmux may have received.
+		if ctx.Err() != nil {
+			return failed("send", errCmuxSilent)
+		}
+		// The fixed line, then Return: send reads "\n" as Return. The line has
+		// no backslash, and "--" keeps it from being read as a flag. It is
+		// never sent twice: the first may be running, and would be typed into.
+		if _, err := cmuxCall(ctx, "send", "--workspace", workspace, "--surface", surface, "--", files.line+`\n`); err != nil {
+			if errors.Is(err, errCmuxSilent) {
+				log.Printf("terminal: cmux did not confirm the send to workspace %s", workspace)
+				return workspace, "", true
+			}
+			if cmuxGone(err) && !again {
+				drop(err)
+				continue
+			}
+			return failed("send", err)
+		}
+		cmuxFront(ctx)
+		return workspace, "", false
+	}
+}
+
+// cmuxCreate makes the request's workspace and returns its UUID and, when cmux
+// said it, its terminal's. A create cmux does not answer may still have made
+// it, so before asking again the workspace carrying this request's mark is
+// looked for, and taken when it is there.
+func cmuxCreate(ctx context.Context, job terminalJob) (workspace, surface string, err error) {
+	// Store only the UUID returned by create, or found by the mark no other
+	// request has. A name or short ref cannot establish ownership across a
+	// cmux restart.
+	mark := cmuxMark(job.Token)
+	args := []string{"--json", "--id-format", "uuids", "workspace", "create", "--name", job.Name, "--description", mark, "--focus", "true"}
 	if job.Dir != "" {
 		args = append(args, "--cwd", job.Dir)
 	}
-	made, err := cmuxCall(ctx, args...)
-	if err != nil {
-		return "", cmuxRefusal(err.Error()), false
-	}
-	var created struct {
-		Workspace string `json:"workspace_id"`
-		Surface   string `json:"surface_id"`
-	}
-	if err := json.Unmarshal([]byte(made), &created); err != nil || !cmuxUUID.MatchString(created.Workspace) {
-		return "", "cmux did not return a workspace UUID.", false
-	}
-	workspace := created.Workspace
-	if job.recordWorkspace != nil {
-		if err := job.recordWorkspace(workspace); err != nil {
-			log.Printf("terminal: could not record cmux workspace %s: %v", workspace, err)
-			return "", "Jevons could not save the new cmux workspace ID.", false
+	for try := 1; ; try++ {
+		made, err := cmuxCall(ctx, args...)
+		if err == nil {
+			var created struct {
+				Workspace string `json:"workspace_id"`
+				Surface   string `json:"surface_id"`
+			}
+			if err := json.Unmarshal([]byte(made), &created); err != nil || !cmuxUUID.MatchString(created.Workspace) {
+				return "", "", errors.New("cmux did not return a workspace UUID")
+			}
+			return created.Workspace, created.Surface, nil
+		}
+		if !errors.Is(err, errCmuxSilent) || ctx.Err() != nil {
+			return "", "", err
+		}
+		log.Print("terminal: cmux did not answer workspace create; looking for the workspace before asking again")
+		out, lookErr := cmuxAsk(ctx, "--json", "--id-format", "uuids", "tree", "--all")
+		if lookErr != nil {
+			return "", "", err
+		}
+		seen, lookErr := parseCmuxTree(out)
+		if lookErr != nil {
+			return "", "", err
+		}
+		for id, tab := range seen {
+			if tab.Mark == mark && cmuxUUID.MatchString(id) {
+				log.Printf("terminal: cmux had made workspace %s", id)
+				return id, "", nil
+			}
+		}
+		if try == 2 {
+			return "", "", err
 		}
 	}
-	listed, err := cmuxListed(ctx, func(ctx context.Context) (string, error) {
-		return cmuxCall(ctx, "--json", "--id-format", "uuids", "list-pane-surfaces", "--workspace", workspace)
-	}, cmuxNewWait)
-	if err != nil {
-		return "", cmuxRefusal(err.Error()), false
-	}
-	var panes struct {
-		Surfaces []struct {
-			ID   string `json:"id"`
-			Type string `json:"type"`
-		} `json:"surfaces"`
-	}
-	if err := json.Unmarshal([]byte(listed), &panes); err != nil || len(panes.Surfaces) != 1 || panes.Surfaces[0].Type != "terminal" || !cmuxUUID.MatchString(created.Surface) || panes.Surfaces[0].ID != created.Surface {
-		return "", "The new cmux workspace has no terminal.", false
-	}
-	// A send that is never started is not one cmux may have received.
-	if ctx.Err() != nil {
-		return "", cmuxRefusal(errCmuxSilent.Error()), false
-	}
-	// The fixed line, then Return: send reads "\n" as Return. The line has
-	// no backslash, and "--" keeps it from being read as a flag.
-	if _, err := cmuxCall(ctx, "send", "--workspace", workspace, "--surface", created.Surface, "--", files.line+`\n`); err != nil {
-		if errors.Is(err, errCmuxSilent) {
-			return workspace, "", true
-		}
-		return "", cmuxRefusal(err.Error()), false
-	}
-	_ = exec.CommandContext(ctx, "/usr/bin/open", "-b", cmuxBundle).Run()
-	return workspace, "", false
 }
 
 // cmuxListed asks for a new workspace's panes. cmux can name a workspace it
@@ -500,7 +581,7 @@ func cmuxListed(ctx context.Context, list func(context.Context) (string, error),
 	deadline := time.Now().Add(wait)
 	for {
 		listed, err := list(ctx)
-		if err == nil || !strings.Contains(err.Error(), "Workspace ref not found") || time.Now().After(deadline) {
+		if err == nil || !cmuxGone(err) || time.Now().After(deadline) {
 			return listed, err
 		}
 		select {
@@ -534,7 +615,7 @@ func cmuxReach(ctx context.Context, ping, launch func(context.Context) error, wa
 	if err == nil {
 		return ""
 	}
-	late := "cmux didn't answer in time."
+	late := cmuxRefusal(errCmuxSilent.Error())
 	switch {
 	case errors.Is(err, errCmuxSilent):
 		log.Print("terminal: cmux is slow to answer; asking again")
@@ -544,9 +625,10 @@ func cmuxReach(ctx context.Context, ping, launch func(context.Context) error, wa
 	default:
 		log.Print("terminal: cmux is not running; starting it")
 		if err := launch(ctx); err != nil {
-			return "cmux isn't running and could not be started."
+			log.Printf("terminal: cmux could not be started: %v", err)
+			return "cmux isn't running and could not be started; tap to try again."
 		}
-		late = "cmux was started but its socket did not open in time."
+		late = "cmux was started but didn't respond; tap to try again."
 	}
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
@@ -578,7 +660,7 @@ var cmuxTTY = regexp.MustCompile(`^ttys[0-9]{1,5}$`)
 func cmuxTabs() *terminalTabs {
 	return &terminalTabs{
 		look: func(ctx context.Context) (map[string]cmuxTab, error) {
-			out, err := cmuxCall(ctx, "--json", "--id-format", "uuids", "tree", "--all")
+			out, err := cmuxAsk(ctx, "--json", "--id-format", "uuids", "tree", "--all")
 			if err != nil {
 				return nil, err
 			}
@@ -604,36 +686,4 @@ func cmuxTabs() *terminalTabs {
 			return err
 		},
 	}
-}
-
-// openInTerminal opens a new Terminal window and types the fixed line into
-// it. It returns the window's id.
-func openInTerminal(ctx context.Context, files terminalFiles) (string, error) {
-	var out, stderr bytes.Buffer
-	osa := exec.CommandContext(ctx, "/usr/bin/osascript", "-e", terminalScript, files.line)
-	osa.Stdout, osa.Stderr = &out, &stderr
-	if err := osa.Run(); err != nil {
-		return "", errors.New(terminalRefusal(stderr.String(), ctx.Err()))
-	}
-	return strings.TrimSpace(out.String()), nil
-}
-
-// terminalRefusal is the owner's words for osascript's failure.
-func terminalRefusal(stderr string, ctxErr error) string {
-	switch {
-	case ctxErr != nil:
-		return "Terminal didn't answer in time."
-	case strings.Contains(stderr, "-1743"):
-		return "The Mac hasn't let Jevons control Terminal. Allow it in System Settings › Privacy & Security › Automation."
-	case strings.Contains(stderr, "-600"), strings.Contains(stderr, "-10810"):
-		return "Terminal couldn't be started."
-	}
-	first, _, _ := strings.Cut(strings.TrimSpace(stderr), "\n")
-	if len(first) > 160 {
-		first = first[:160]
-	}
-	if first == "" {
-		return "Terminal didn't open the window."
-	}
-	return "Terminal didn't open the window: " + first
 }

@@ -97,19 +97,21 @@ public final class ConversationServiceTest {
 
   @Test public void eitherFocusOrCallModeKeepsTheConversationPaused() {
     for (int mode : List.of(MODE_IN_CALL, MODE_IN_COMMUNICATION))
-      assertTrue(unavailable(false, mode, List.of(), false, -1, -1));
-    assertTrue(unavailable(true, MODE_NORMAL, List.of(), false, -1, -1));
-    assertFalse(unavailable(false, MODE_NORMAL, List.of(), false, -1, -1));
+      assertTrue(unavailable(false, false, mode, List.of(), false, -1, -1));
+    assertTrue(unavailable(true, false, MODE_NORMAL, List.of(), false, -1, -1));
+    assertFalse(unavailable(false, false, MODE_NORMAL, List.of(), false, -1, -1));
+    assertFalse(unavailable(false, true, MODE_IN_COMMUNICATION, List.of(), false, -1, -1));
+    assertTrue(unavailable(false, true, MODE_IN_CALL, List.of(), false, -1, -1));
   }
 
   @Test public void onlyOurOwnRecordersAndNonMicrophoneSourcesAreExempt() {
     var mine = recorder(DICTATION, VOICE_RECOGNITION);
     var ears = recorder(WAKE, MIC);
     var screen = recorder(OTHER, REMOTE_SUBMIX);
-    assertFalse(unavailable(false, MODE_NORMAL, List.of(mine, ears, screen), false, DICTATION, WAKE));
-    assertTrue(unavailable(false, MODE_NORMAL, List.of(mine, recorder(OTHER, MIC)), false, DICTATION, WAKE));
+    assertFalse(unavailable(false, false, MODE_NORMAL, List.of(mine, ears, screen), false, DICTATION, WAKE));
+    assertTrue(unavailable(false, false, MODE_NORMAL, List.of(mine, recorder(OTHER, MIC)), false, DICTATION, WAKE));
     when(mine.isClientSilenced()).thenReturn(true);
-    assertTrue(unavailable(false, MODE_NORMAL, List.of(mine), false, DICTATION, WAKE));
+    assertTrue(unavailable(false, false, MODE_NORMAL, List.of(mine), false, DICTATION, WAKE));
   }
 
   // The microphone kept open through hands-free, replies included (Mic), is this app's own
@@ -117,11 +119,11 @@ public final class ConversationServiceTest {
   // cut the reply it was listening through (2026-12-22, the Fold, a second into every reply).
   @Test public void theAppsOwnMicrophoneIsNotAnotherAppRecording() {
     var watch = recorder(OTHER, MIC);
-    assertTrue(unavailable(false, MODE_NORMAL, List.of(watch), false, DICTATION, WAKE));
+    assertTrue(unavailable(false, false, MODE_NORMAL, List.of(watch), false, DICTATION, WAKE));
     Mic.session = OTHER;
     try {
-      assertFalse(unavailable(false, MODE_NORMAL, List.of(watch), false, DICTATION, WAKE));
-      assertTrue(unavailable(false, MODE_NORMAL, List.of(watch, recorder(OTHER + 1, MIC)), false, DICTATION, WAKE));
+      assertFalse(unavailable(false, false, MODE_NORMAL, List.of(watch), false, DICTATION, WAKE));
+      assertTrue(unavailable(false, false, MODE_NORMAL, List.of(watch, recorder(OTHER + 1, MIC)), false, DICTATION, WAKE));
     } finally {
       Mic.session = -1;
     }
@@ -129,8 +131,8 @@ public final class ConversationServiceTest {
 
   @Test public void platformRecognitionMayAccountForOnlyOneRecorder() {
     var recognizer = recorder(DICTATION, VOICE_RECOGNITION);
-    assertFalse(unavailable(false, MODE_NORMAL, List.of(recognizer), true, -1, -1));
-    assertTrue(unavailable(false, MODE_NORMAL, List.of(recognizer, recorder(OTHER, VOICE_RECOGNITION)), true, -1, -1));
-    assertTrue(unavailable(false, MODE_NORMAL, List.of(recorder(OTHER, MIC)), true, -1, -1));
+    assertFalse(unavailable(false, false, MODE_NORMAL, List.of(recognizer), true, -1, -1));
+    assertTrue(unavailable(false, false, MODE_NORMAL, List.of(recognizer, recorder(OTHER, VOICE_RECOGNITION)), true, -1, -1));
+    assertTrue(unavailable(false, false, MODE_NORMAL, List.of(recorder(OTHER, MIC)), true, -1, -1));
   }
 }

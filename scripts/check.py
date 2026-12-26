@@ -107,7 +107,7 @@ def packages():
 # the same change, so the count only moves by a deliberate commit.
 STORAGE_BASELINE = ROOT / "scripts" / "storage-baseline.json"
 STORAGE_PATTERNS = {
-    ".luau": re.compile(r"host\.(?:set_pref|pref|set_journal|journal|files|keychain_get|keychain_set|keychain_delete)\s*[(,]"),
+    ".luau": re.compile(r"host\.(?:set_pref|pref|set_journal|journal|files)\s*[(,]"),
     ".java": re.compile(r"getSharedPreferences\(|\.edit\(\)\.put|new FileOutputStream\(|Files\.write\(|Files\.move\("),
     ".swift": re.compile(r"UserDefaults|\.write\(to:|FileManager\.default\.(?:createFile|moveItem|copyItem)\("),
 }
@@ -201,18 +201,6 @@ def storage():
     react = ROOT / "internal/padmod/bundle/reactions.luau"
     n = len(STORAGE_PATTERNS[".luau"].findall(react.read_text(encoding="utf-8")))
     require(n == 0, "reactions.luau stores a fact outside sqlpipe (%d uses); a reaction is a row, and rewriting the baseline does not allow it" % n)
-    # The keystore is for credentials, and no module has one of its own: the
-    # pad's token goes through host.set_pad_token. A module that writes it
-    # keeps app state on the device outside sqlpipe (car mode's choice did,
-    # 2026-12-23), so no module may, and rewriting the baseline does not
-    # allow it. A module may still read and delete what an earlier bundle
-    # kept there, to move it to its facts; those uses are in the baseline.
-    keystore_write = re.compile(r"host\.keychain_set\b")
-    wrote = sorted(str(path.relative_to(ROOT)) for path in (ROOT / "internal/padmod/bundle").rglob("*.luau")
-                   if keystore_write.search(path.read_text(encoding="utf-8")))
-    require(not wrote, "A module writes the keystore (host.keychain_set) in " + ", ".join(wrote)
-            + ": app state is a fact on sqlpipe or lives in memory (docs/sqlpipe-model.md, \"Two kinds of state\"), "
-            "and rewriting the baseline does not allow it")
     preference_writes()
     found = storage_uses()
     if len(sys.argv) > 2 and sys.argv[2] == "--write":
@@ -228,6 +216,322 @@ def storage():
     print("Device storage: held at", sum(found.values()), "uses in", len(found), "files")
 
 
+# No credential in the pad's Luau, on a sqlpipe row or in a log line (the owner, 2026-12-25): a
+# credential is a native host's, over HTTPS, and Luau hears only what came of using it
+# (docs/design/secret-cards.md, "Pairing"). What is looked for is a credential's NAME, in each place
+# one would cross: a table's column, a key of a device row, a key of an answer to Luau, a field Luau
+# reads or fills, a host function, a logged variable. A name that is no credential is listed below,
+# by the place it is in, with why; an entry nothing matches any more is a fault too, so the list says
+# only what is there. It reads names, not values, so it does not see: a credential under an innocent
+# name (logging a request's body, a map or an object that holds one), a name put together at run
+# time, a table or a field filled in one key at a time, or what a command prints to its terminal
+# (fmt.Print). The tests with synthetic secrets are for those (PairingTest, ios/tests/Pairing,
+# voicegrant_test.go), and a voice grant prints as its id alone (voice.Grant.String).
+CREDENTIAL = (r"(?:\w*_)?(?:tokens?|secrets?|password|passwd|passphrase|credentials?|api_?key|private_key|provider_key|"
+              r"service_key|pairing_code|authorization|bearer|cookie)|psk")
+CREDENTIAL_NAMES = {
+    # (A request's own header is where a credential goes.)
+    ".java": re.compile(r'(?<!header\()"(' + CREDENTIAL + r')"\s*,', re.I),
+    ".swift": re.compile(r'"(' + CREDENTIAL + r')"\]?\s*[:=](?!=)', re.I),
+    ".luau": re.compile(r'(?:\.|\[")(' + CREDENTIAL + r')\b(?!\s*\()|(?<![\w."])(' + CREDENTIAL + r')\s*=(?!=)', re.I),
+}
+# Names that are never a credential, wherever they are.
+NOT_CREDENTIALS = {
+    "reveal_token": "a count: which request to scroll a row into view this is",
+    "to_end_token": "a count: which request to scroll to the end this is",
+    "on_end_token": "a count: which arrival at the end this is",
+    "toast_token": "a count: which toast a timer hides",
+    "has_pad_token": "a boolean: whether this device is paired",
+    "tokens": "how many tokens were used, or a recogniser's pieces of words",
+}
+SCROLL = "a count or a table that names one run, timer or scroll, made in the bundle"
+CARD = "the card of an agent's secret prompt: which thread and item, never a value"
+SEALED = "sealed under the share's own write token, which stays native; the service opens it"
+CREDENTIALS_ALLOWED = {
+    # Rows: the column, as table.column.
+    ("internal/service/chat.sql", "topic.secret"): CARD,
+    ("internal/padmod/bundle/facts.luau", "location_signal.sealed_secret"): SEALED,
+    # Hosts.
+    ("android/app/src/main/java/com/canticode/jevons/HostLog.java", "*"): "the names whose values are blanked from every log line",
+    ("android/app/src/main/java/com/canticode/jevons/PadViews.java", "token"): "a count: which scroll request was answered",
+    ("android/app/src/main/java/com/canticode/jevons/PadSession.java", "wifi_credential"): "a host function that answers the network's name alone; the passphrase stays in LocalWifi",
+    ("android/app/src/main/java/com/canticode/jevons/LiveLocation.java", "sealed_secret"): SEALED,
+    ("android/app/src/main/java/com/canticode/jevons/SyncWake.java", "token"): "the push address this device is woken at, which wakes nothing without the service's own provider key",
+    ("android/app/src/main/java/com/canticode/jevons/SonioxStream.java", "reconnect_token"): "Soniox's own word for resuming a stream, given back on a socket to the same origin and path, and dropped with it",
+    ("ios/Jevons/SceneModel.swift", "token"): "the push address this device is woken at, which wakes nothing without the service's own provider key",
+    ("ios/Jevons/MacLab.swift", "secret"): "a lab view's secret_field: whether it is masked",
+    # The bundle.
+    ("internal/padmod/bundle/pairing.luau", "secret"): "the pairing code's secret_field: whether it is masked",
+    ("internal/padmod/bundle/secrets.luau", "secret"): "a secret_field: whether it is masked",
+    ("internal/padmod/bundle/topics.luau", "secret"): CARD,
+    ("internal/padmod/bundle/jevons.luau", "secret"): CARD,
+    ("internal/padmod/bundle/jevons.luau", "secrets"): "the module that draws secret cards",
+    ("internal/padmod/bundle/liveloc.luau", "sealed_secret"): SEALED,
+    ("internal/padmod/bundle/inverterwifi.luau", "credential"): "a step of the run, by name",
+} | {("internal/padmod/bundle/" + name + ".luau", "token"): SCROLL
+     for name in ("applets", "chat", "intoview", "inverterwifi", "machine", "reactions", "teach", "usage", "voice")}
+# What a module may never be given: a credential to keep, or a request of its own making.
+HOST_FUNCTION = re.compile(r'"(request|keychain_\w+|set_\w*token|get_\w*token|pad_token|daemon_token)"')
+# Read off anything, whatever the host was renamed to, passed as or cast to, by a dot or an index:
+# all but a module of the bundle's own, which may have a request function (exchange.luau).
+HOST_USE = re.compile(r"""(?:\bhost\.\w*token|(?P<on>\w+|\))\s*(?:[.:]\s*(?:request|keychain_\w+|(?:set|get)_\w*token)|\[\s*["'](?:request|keychain_\w+|(?:set|get)_\w*token)["']\s*\]))(?!\w)""")
+OWN_MODULE = re.compile(r"""\blocal\s+(\w+)\s*(?::[^=\n]+)?=\s*require\s*\(""")
+REQUIRED = re.compile(r"""\brequire\s*\(\s*["'][\w./]+["']\s*\)$""")
+# The names a module gives the host: `local h: any = host`.
+HOST_ALIAS = re.compile(r"\b(\w+)\s*(?::[^=\n]+)?=\s*\(?\s*host\b(?!\s*(?:[.\[(]|:(?!:)))")
+# The host is only ever called (`host.x`, `h.x`) or renamed (`local h: any = host`). Handed whole
+# to anything else, what it is asked for there is under a name this check does not know.
+ALIAS_DECLARED = re.compile(r"\blocal[ \t]+(\w+)[ \t]*(?::[^=\n]+)?=[ \t]*\(?[ \t]*host\b(?![ \t]*(?:[.\[(]|:(?!:)))")
+LUAU_LITERAL = re.compile(r"""\[\[.*?\]\]|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'""", re.S)
+
+
+def whole_host(text):
+    """Where the host, or a name given to it, is used as a value. A name stands for the host from its
+    declaration to the end of the block it is declared in, which the indentation shows."""
+    code = LUAU_LITERAL.sub(lambda m: '""' + "\n" * m.group(0).count("\n"), text)
+    spans = [("host", 0, len(code))]
+    for m in ALIAS_DECLARED.finditer(code):
+        line = code.rfind("\n", 0, m.start()) + 1
+        indent = re.match(r"\t*", code[line:]).group(0)
+        out = re.compile(r"^(?!%s)[\t ]*\S" % indent, re.M).search(code, m.end()) if indent else None
+        spans.append((m.group(1), m.end(), out.start() if out else len(code)))
+    found = set()
+    for name, start, end in spans:
+        for m in re.finditer(r"(?<![\w.:])%s\b" % name, code[:end]):
+            if m.start() < start:
+                continue
+            after = code[m.end():]
+            # Called or indexed, cast and then either, or the name being given to something.
+            if re.match(r"\s*(?:\.(?!\.)|\[|:(?!:)|::\s*any\s*\)\s*[.\[]|=(?!=))", after):
+                continue
+            before = code[code.rfind("\n", 0, m.start()) + 1:m.start()]
+            # Only asked whether it is there (`if h and h.x`, `not host`): nothing is handed on.
+            if re.search(r"\bnot[ \t]+$", before) or re.search(r"\b(?:if|elseif)[ \t]+$", before) and re.match(r"[ \t]*(?:(?:and|or|then)\b|[~=]=)", after):
+                continue
+            if name == "host" and re.search(r"\blocal[ \t]+\w+[ \t]*(?::[^=]+)?=[ \t]*\(?[ \t]*$", before) and re.match(r"(?:[ \t]*::[ \t]*any[ \t]*\)?)?[ \t]*(?:$|;|\n|local\b)", after):
+                continue
+            found.add(m.start())
+    return [(code.count("\n", 0, at) + 1) for at in sorted(found)]
+
+
+HOST_LISTS = {".java": re.compile(r"\b(?:HOSTS|NAMES)\s*=\s*\{(.*?)\};", re.S), ".swift": re.compile(r"\b(?:hostFunctions|static let names)\s*=\s*\[(.*?)\n    \]", re.S)}
+# A field whose text reaches Luau is no place to type a credential: that is a secret_field.
+SECURE_TEXT = re.compile(r"\bsecure\s*=\s*true")
+TEXT_FIELD = re.compile(r"""\btype\s*=\s*["']text_field["']""")
+FIELD_ID = re.compile(r"\bid\s*=\s*([^,;\n}]+)")
+FIELD_NAMES = re.compile(r"pairing|passw|passphrase|secret|token|credential|api_?key", re.I)
+LUAU_STRING = re.compile(r"""\blocal\s+(\w+)\s*(?::[^=\n]+)?=\s*["']([^"'\n]*)["']""")
+# A pairing link's code is taken off it by the host.
+PAIRING_LINK = re.compile(r'"jevons[\w%-]*://pair\?|[?&]code=')
+TABLE = re.compile(r"CREATE\s+(?:TEMP\w*\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[\\\"`\[]*(\w+)[\\\"`\]]*\s*\(", re.I)
+# A column added to a table, or given a new name.
+COLUMN = re.compile(r"ALTER\s+TABLE\s+[\\\"`\[]*([\w%]+)[\\\"`\]]*\s+(?:ADD\s+(?:COLUMN\s+)?|RENAME\s+(?:COLUMN\s+)?[\\\"`\[]*\w+[\\\"`\]]*\s+TO\s+)[\\\"`\[]*(\w+)", re.I)
+LOG_CALL = {
+    ".java": re.compile(r"\bHostLog\.(?:[iwed]|log|module)\s*\("), ".swift": re.compile(r"\bHostLog\.(?:[iwed]|line|module)\s*\("),
+    # (In Luau, by any name the module gives the host.)
+    ".luau": re.compile(r"\b(\w+)(?:\s*::\s*any\s*\))?\.(?:log|event)\s*\("),
+    ".go": re.compile(r"\b(?:log|logger|slog)\.(?:Print|Fatal|Panic|Output|Debug|Info|Warn|Error)\w*\s*\(|\b[lL]ogf\s*\("),
+}
+# A variable by a credential's name, or by one this service and its hosts give one: a code, a key,
+# a grant, a link that carries a code, the configured keys. A part of one (grant.warm) is not it,
+# and nor is what a function makes of one, those that hand one over apart.
+LOGGED = re.compile(r"\b(?:\w*(?:[tT]oken|[sS]ecret|[pP]assword|[pP]assphrase|[cC]redential|[aA]pi_?[kK]ey|(?:[pP]airing|[lL]ink|[hH]eld|[tT]yped)_?[cC]ode)"
+                    r"|\w*Grant|code|key|grant|link|linked|delivered|typed|psk|Soniox|Speech)\b(?!\s*\(|\??\.\w)"
+                    r"|\b(?:speechKey|linkCode|secretText|pairingCode|loadSecret|(?:pairing|p)\.code|secrets\.get)\b")
+# What is logged by one of those names and is none, by file and name, with why.
+LOGGED_ALLOWED = {
+    ("internal/padmod/bundle/ears.luau", "key"): "the state of listening, as one word to compare",
+    ("internal/service/server.go", "key"): "the bundle a device runs and its state",
+    ("internal/service/stepup.go", "key"): "the name of a device's public key",
+    ("android/app/src/main/java/com/canticode/jevons/DirectVoice.java", "code"): "an HTTP status",
+    ("ios/Jevons/Pad/PadRuntime.swift", "key"): "the name of a preference",
+}
+# Google's key has no short-lived form: it is used on the Mac, in the one file that speaks, and
+# that file makes no grant for a device.
+GOOGLE = "internal/voice/google.go"
+# Everything that runs with one: all the Go (the service, its commands, the T3 sign-in, Spyder's
+# token, live location) and the bundle, and both hosts.
+CREDENTIAL_ROOTS = ["internal", "android/app/src/main/java", "ios/Jevons", "ios/JevonsNotify"]
+# How each language quotes. (A Swift string is closed by its quotes and may hold code; a Luau
+# backtick string is left as code, for what it interpolates.)
+QUOTES = {".java": "\"'", ".go": "\"'`", ".luau": "\"'", ".swift": '"'}
+
+
+def without_comments(path, text):
+    """text with each comment blanked, its lines kept."""
+    mark = {".luau": "--", ".sql": "--"}.get(Path(path).suffix, "//")
+    lines = []
+    for line in text.splitlines():
+        at = line.find(mark)
+        while at > 0 and mark == "//" and line[at - 1] == ":":  # a URL
+            at = line.find(mark, at + 2)
+        lines.append(line if at < 0 else line[:at])
+    return "\n".join(lines)
+
+
+def logged_arguments(text, start, suffix):
+    """A call's arguments from just after its opening parenthesis: one inside quotes closes nothing."""
+    if suffix == ".swift":
+        return call_arguments(text, start)
+    depth, i, quote = 1, start, ""
+    while i < len(text) and depth:
+        c = text[i]
+        if quote:
+            if c == "\\" and quote != "`":
+                i += 1
+            elif c == quote:
+                quote = ""
+        elif c in QUOTES[suffix]:
+            quote = c
+        else:
+            depth += {"(": 1, ")": -1}.get(c, 0)
+        i += 1
+    return text[start:i]
+
+
+def table_round(text, at):
+    """The text of the innermost Luau table that position at is in, its inner tables blanked."""
+    opened, quote, found = [], "", None
+    for i, c in enumerate(text):
+        if quote:
+            quote = "" if c in (quote, "\n") else quote
+        elif c in "\"'":
+            quote = c
+        elif c == "{":
+            opened.append(i)
+        elif c == "}" and opened:
+            start = opened.pop()
+            if start < at < i:
+                found = (start, i)
+                break
+    if not found:
+        return ""
+    out, depth = [], 0
+    for c in text[found[0] + 1:found[1]]:
+        depth -= c == "}"
+        out.append(c if depth == 0 else " ")
+        depth += c == "{"
+    return "".join(out)
+
+
+def code_only(text, interpolates, quotes='"'):
+    """text without its string literals' words; what a Swift string interpolates is code, and stays."""
+    out, i, quoted = [], 0, ""
+    while i < len(text):
+        if quoted and interpolates and text.startswith("\\(", i):
+            inner = call_arguments(text, i + 2)
+            out.append(" " + code_only(inner[:-1], True) + " ")
+            i += 2 + len(inner)
+            continue
+        if quoted and quoted != "`" and text[i] == "\\":
+            i += 2
+            continue
+        if text[i] == quoted:
+            quoted = ""
+        elif not quoted and text[i] in quotes:
+            quoted = text[i]
+            out.append(" ")
+        elif not quoted:
+            out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def credential_faults(files):
+    """files: (path, text) pairs. The places a credential's name crosses where none may, and the entries nothing matches."""
+    faults, used = [], set()
+
+    def found(rel, text, at, name, what):
+        if name.lower() in NOT_CREDENTIALS and "." not in name:
+            return
+        for entry in ((rel, name), (rel, "*")):
+            if entry in CREDENTIALS_ALLOWED:
+                used.add(entry)
+                return
+        faults.append("%s:%d: %s (%s)" % (rel, text.count("\n", 0, at) + 1, what, name))
+
+    for rel, raw in files:
+        suffix, text = Path(rel).suffix, without_comments(rel, raw)
+        for m in TABLE.finditer(text):
+            for column in split_arguments(call_arguments(text, m.end())[:-1]):
+                name = re.match(r'["`]?(\w+)', column)
+                if name and re.fullmatch(CREDENTIAL, name.group(1), re.I) and name.group(1).lower() not in NOT_CREDENTIALS:
+                    found(rel, text, m.start(), m.group(1) + "." + name.group(1), "a row holds a credential")
+        for m in COLUMN.finditer(text):
+            if re.fullmatch(CREDENTIAL, m.group(2), re.I) and m.group(2).lower() not in NOT_CREDENTIALS:
+                found(rel, text, m.start(), m.group(1) + "." + m.group(2), "a row is given a credential")
+        if suffix in CREDENTIAL_NAMES:
+            for m in CREDENTIAL_NAMES[suffix].finditer(text):
+                name = next(g for g in m.groups() if g)
+                # (A column's own line is the table's, above.)
+                found(rel, text, m.start(), name, "a credential in a table Luau or a row could be given" if suffix != ".luau" else "Luau names a credential")
+        if suffix in HOST_LISTS:
+            for names in HOST_LISTS[suffix].finditer(text):
+                for m in HOST_FUNCTION.finditer(names.group(1)):
+                    faults.append("%s:%d: a host function hands Luau a credential or a request (%s)" % (rel, text.count("\n", 0, names.start(1) + m.start()) + 1, m.group(1)))
+        if suffix == ".luau":
+            hosts = {"host"} | {m.group(1) for m in HOST_ALIAS.finditer(text)}
+            own = {"M"} | {m.group(1) for m in OWN_MODULE.finditer(text)}
+            for m in HOST_USE.finditer(text):
+                if m.group("on") in own or m.group("on") == ")" and REQUIRED.search(text[:m.start() + 1]):
+                    continue
+                # (A row may have a field called request: that is not one unless it is called.)
+                if m.group("on") not in hosts | {None, ")"} and m.group(0).endswith("request") and not re.match(r"\s*\(", text[m.end():]):
+                    continue
+                faults.append("%s:%d: Luau asks the host for a credential or a request (%s)" % (rel, text.count("\n", 0, m.start()) + 1, m.group(0)))
+            for m in re.finditer(r"""\b(\w+)\s*(?:::\s*any\s*\)\s*)?\[(?!\s*["']\w+["']\s*\])""", text):
+                if m.group(1) in hosts:
+                    faults.append("%s:%d: a host function by a name made at run time, which this check cannot read" % (rel, text.count("\n", 0, m.start()) + 1))
+            faults += ["%s:%d: the host handed whole, where this check cannot read what is asked of it (call host.name)" % (rel, n) for n in whole_host(text)]
+            typed = [m for m in TEXT_FIELD.finditer(text)]
+            strings = dict(LUAU_STRING.findall(text)) if typed else {}
+            for m in typed:
+                for given in FIELD_ID.findall(table_round(text, m.start())):
+                    if FIELD_NAMES.search(re.sub(r"\b\w+\b", lambda w: w.group(0) + " " + strings.get(w.group(0), ""), given)):
+                        faults.append("%s:%d: a credential typed where Luau reads it (use a secret_field)" % (rel, text.count("\n", 0, m.start()) + 1))
+            for m in SECURE_TEXT.finditer(text):
+                faults.append("%s:%d: a credential typed where Luau reads it (use a secret_field)" % (rel, text.count("\n", 0, m.start()) + 1))
+            for m in PAIRING_LINK.finditer(text):
+                faults.append("%s:%d: Luau reads a pairing link's code (%s)" % (rel, text.count("\n", 0, m.start()) + 1, m.group(0)))
+        if suffix in LOG_CALL:
+            for m in LOG_CALL[suffix].finditer(text):
+                if suffix == ".luau" and m.group(1) not in hosts and m.group(1) != "any":
+                    continue
+                args = code_only(logged_arguments(text, m.end(), suffix), suffix == ".swift", QUOTES[suffix])
+                if suffix == ".luau":
+                    args = re.sub(r"\b\w+\s*=(?!=)", "", args)  # a table's key is a word, not a value
+                for v in LOGGED.finditer(args):
+                    if (rel, v.group(0)) in LOGGED_ALLOWED:
+                        used.add((rel, v.group(0)))
+                        continue
+                    faults.append("%s:%d: a credential in a log line (%s)" % (rel, text.count("\n", 0, m.start()) + 1, v.group(0)))
+        if suffix == ".go":
+            for m in re.finditer(r"X-Goog-Api-Key", text):
+                if rel != GOOGLE:
+                    faults.append("%s:%d: Google's key used outside %s" % (rel, text.count("\n", 0, m.start()) + 1, GOOGLE))
+            if rel == GOOGLE:
+                for m in re.finditer(r"\bGrant\b", text):
+                    faults.append("%s:%d: Google's key has no short-lived form, so none is granted to a device" % (rel, text.count("\n", 0, m.start()) + 1))
+    return faults, used
+
+
+def credential_files():
+    for top in CREDENTIAL_ROOTS:
+        for path in sorted((ROOT / top).rglob("*")):
+            if path.suffix in (".luau", ".sql", ".java", ".swift", ".go") and path.is_file() and not path.name.endswith("_test.go") and "testdata" not in path.parts:
+                yield str(path.relative_to(ROOT)), path.read_text(encoding="utf-8", errors="replace")
+
+
+def credentials():
+    files = list(credential_files())
+    faults, used = credential_faults(files)
+    faults += ["%s: %s is allowed and is no longer there; take it off CREDENTIALS_ALLOWED" % entry for entry in sorted((set(CREDENTIALS_ALLOWED) | set(LOGGED_ALLOWED)) - used)]
+    require(not faults, "Credentials stay native: never in Luau, on a sqlpipe row or in a log (docs/design/secret-cards.md, \"Pairing\"):\n  "
+            + "\n  ".join(faults) + "\nA name that is no credential is added to CREDENTIALS_ALLOWED (LOGGED_ALLOWED for a log line) in scripts/check.py with why.")
+    print("Credentials, by name: none in the pad's Luau, a table's columns or a log call's arguments;", len(files), "files read,", len(used),
+          "names allowed. Not seen: one under another name, or inside something logged whole")
+
+
 # Dictation audio lives in memory only, and is dropped once its words land
 # (the owner, 2026-12-15): it is never written to a file, a cache, a temp
 # file or a preference, on either host or in the bundle. The files that
@@ -239,8 +543,8 @@ def storage():
 VOICE_PATH = [
     "android/app/src/main/java/com/canticode/jevons/" + name for name in (
         "HostedSpeech.java", "DirectRecognition.java", "DirectVoice.java", "VoicePipes.java",
-        "VoiceLink.java", "ConversationService.java", "AudioHost.java", "GuardedRecognition.java", "AudioSession.java", "Speaker.java")
-] + ["ios/Jevons/Device/" + name for name in ("HostedRecognition.swift", "DirectVoice.swift")]
+        "VoiceLink.java", "SonioxStream.java", "MendedLink.java", "ConversationService.java", "AudioHost.java", "GuardedRecognition.java", "AudioSession.java", "Speaker.java")
+] + ["ios/Jevons/Device/" + name for name in ("HostedRecognition.swift", "DirectVoice.swift", "WaitingStream.swift")]
 VOICE_WRITES = {
     ".java": re.compile(r"FileOutputStream|RandomAccessFile|Files\.(?:write|newOutputStream|move|copy)\(|openFileOutput|"
                         r"createTempFile|setOutputFile|SharedPreferences"),
@@ -425,4 +729,4 @@ def logs():
 
 
 if __name__ == "__main__":
-    {"origin": check_origin, "source": source, "packages": packages, "storage": storage, "clocks": clocks, "test-clocks": test_clocks, "voice-audio": voice_audio, "logs": logs}[sys.argv[1]]()
+    {"origin": check_origin, "source": source, "packages": packages, "storage": storage, "clocks": clocks, "test-clocks": test_clocks, "voice-audio": voice_audio, "credentials": credentials, "logs": logs}[sys.argv[1]]()

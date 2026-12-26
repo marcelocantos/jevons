@@ -57,7 +57,7 @@ do
 		init(env)
 		host.after(5, function()
 			say("start", { can = env.capabilities.local_wifi == true })
-			host.wifi_join({ ssid = SSID, passphrase = "12345678", timeout = 90 }, function(res)
+			host.wifi_join({ ssid = SSID, timeout = 90 }, function(res)
 				say("join", res)
 				if not res.joined then return end
 				local targets = { res.gateway, "10.10.100.253", "10.10.100.254" }

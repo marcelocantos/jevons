@@ -124,6 +124,11 @@ android {
         // The pad's VM built for this Mac (make -C android host-vm), which AppletVmTest loads.
         unitTests.all {
             systemProperty 'java.library.path', rootProject.file('../build/android-host').absolutePath
+            if (project.hasProperty('voiceOutages')) {
+                systemProperty 'voiceOutages', 'true'
+                outputs.upToDateWhen { false }
+                testLogging { showStandardStreams = true; exceptionFormat = 'full' }
+            }
             // A new VM or new cases run the tests again.
             inputs.dir(rootProject.file('../build/android-host')).optional()
             inputs.file(rootProject.file('../internal/webpad/luau/applet_vm_cases.luau'))
@@ -145,6 +150,8 @@ dependencies {
     implementation 'androidx.window:window-java:1.3.0'
     // The speech-embedding model behind host.takes (VoiceModel; assets/voice/NOTICE.txt).
     implementation 'com.google.ai.edge.litert:litert:1.4.2'
+    // The words in a camera frame, read on the device (TextReader). The model is in the app.
+    implementation 'com.google.mlkit:text-recognition:16.0.1'
     testImplementation 'junit:junit:4.13.2'
     // The real org.json: android.jar's is a stub that returns nothing in a JVM test.
     testImplementation 'org.json:json:20240303'

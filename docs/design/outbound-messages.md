@@ -478,8 +478,15 @@ included.
 Each is also a topic: `context:outbound/<id>` ("Message to send"),
 `context:outbound/contact-<id>` ("New person to message", or "Safety number
 changed") and `context:outbound/approvers` ("Signal approvers"). A topic
-says only that something waits. The service keeps drafts and people in
-`outbound.json` in its private home; the sender keeps who is verified in its
+says only that something waits. The service keeps drafts, people, each
+owner decision and how each send ended as rows of `trust.db` in its private
+home. A decision's nonce is spent by the same transaction that records the
+send, before the sender is run, so a restart asks how that send ended and
+never makes it again. That commit is flushed to the disk itself (`fullfsync`),
+so it outlasts a power cut. When `trust.db` cannot be read or written, no
+answer says that there is nothing: the pads keep the cards they have, a
+command on the Mac fails with that reason, and the owner has a notice
+("Check approvals storage", `notice:jevons/trust`) until it works. The sender keeps who is verified in its
 own `contacts.json`, and that copy is the one that decides.
 
 Credentials are never in Luau, and never in the service: the Signal
@@ -550,7 +557,16 @@ rows: sent, or failed with why
    then the sender can no longer begin that send, so `sent` corrects the
    card to sent, `not_found` and a refusal say nothing was sent, and only a
    send the sender itself began and cannot account for stays "Check Signal
-   before sending it again". A restart mid-send is settled the same way.
+   before sending it again". A restart mid-send is settled the same way,
+   and so is a send whose answer could not be written down.
+   **While the sender cannot be asked, nothing is known**: the message stays
+   as being checked, says that it may have gone, and is not sent again; it is
+   asked again every five minutes, and when the owner taps Send. **An edit,
+   a request for changes or a revision does not end that.** The new words
+   carry "the words before this change may or may not have gone" on the card
+   and to the proposer, then "were sent after all" or "the Signal sender
+   cannot say", until one is sent (`checking` and `earlier` in
+   `outbound_delivery_fact`; the words are made when shown, never kept).
    **Nothing is ever sent again without a new fingerprint.**
 7. **A changed key** of a contact is on the message's card and prompt
    ("Who needs verifying first"). Of a person the owner verified who is not a

@@ -80,18 +80,21 @@ from how the server was started, never from arguments: a notice's source is
 Each tool describes itself in `tools/list`. Every answer is redacted in one
 place (internal/service/redact.go): places, map and live location links, phone
 numbers, email addresses, tokens and tailnet names are replaced by what they
-are. An applet's source is not.
+are. An applet's source is not, and neither is the picture `camera_look` hands
+over when asked (its words are).
 
 | Tool | What it does |
 |---|---|
 | `devices` | Paired pads: id, name, node, chat, last sync, bundle run. |
 | `pad_view {device}` | What a pad shows now, in words. |
+| `camera_look {device, image, after, wait_seconds}` | What a pad's camera sees while the owner has it watching a screen (docs/design/camera-watch.md): words by default (whether it watches, the change count, the text read on the latest picture); `image` adds the picture, a JPEG of about a megapixel; `after` with `wait_seconds` waits for the next change. Only the owner starts a watch. |
 | `pad_settings {device \| global}` | A pad's Settings, or the shared ones. |
 | `notice_raise {key, title, body, severity, action}`, `notice_clear {key}` | This repo's notices on the pads. |
 | `message_propose {to, spoken, number, address, text, file, note, wait_seconds}` | A Signal message for the owner to approve with a fingerprint. States: `pending`, `approved`, `delivered`, `failed` (not final), `refused` (final, withdrawn). `to` may be `self`, `me` or `Note to Self` (any number or address is dropped): it goes under a first line saying an agent wrote it, and its last state is `sent` (no delivery receipt is expected there). |
 | `message_status {id, wait_seconds}`, `message_revise`, `message_withdraw {id}`, `message_list` | The same requests. |
 | `nicknames`, `nickname_set {nickname, name \| remove}` | What the owner calls people. `message_propose` takes such a name as `to`. They are learned from the messages the owner approves; set one only on the owner's word: every change raises a notice to them that says who made it. The prompt says when approving a message would change who a name means. A name that could be several people proposes nothing and lists them: ask which, then propose to the full name with `spoken` as the name they used. Also `jevons outbound nickname`. |
 | `approval {action, subject, summary, detail, ttl_seconds, wait_seconds}` | A fingerprint approval, asked, waited on and spent in one call: `approved`, `refused`, `lapsed`, `unavailable`, or `pending` with an id to call again with. `approval_withdraw {id}`. |
+| `commentary_routes {op, app_id, flavour, thread_id}` | Overseer only. List known commentary sources and bindings, bind a source to a T3 thread, or unbind it. Use the base app id and `dev` or `release`. |
 | `publish {component, hardware_id}` | `service` (with the bundle), `android` or `ios`, as a cv job of `scripts/publish.py`, only while `jevons/live` is checked out clean. It builds a fresh checkout of that commit, with a fixed environment, and installs nothing if `jevons/live` moves on first. `publish_status {job, wait_seconds}`. |
 | `state {view, device, limit}` | `messages`, `topics`, `devices` or `bundles` from a pad's replica. No view shows where anyone is. |
 | `log {since_minutes, match, device, faults_only, limit}` | The service's log. `match` looks at the lines as shown. |
@@ -170,6 +173,7 @@ has what each app takes and the evidence).
 
 These rules apply to every change the owner can see or hold. They are here so no brief has to repeat them.
 
+- Give every new screen, sheet, list entry and safe action a deep-link address when you build it, and document it in docs/design/deep-links.md. Opening a link brings its destination into view. Sending, approvals, commands, credentials and microphone access stay behind their own controls.
 - Luau defines the pad UI and its behaviour. The Android and iOS hosts add only the low-level primitives Luau needs.
 - sqlpipe is the only channel between pad and daemon. Design it as shared state keyed by stable identity, never as a queue, outbox, ack or retry. Nothing persists on a device outside sqlpipe.
 - sqlpipe is the store and the bus for everything else too (the owner, 2026-12-25: "I want to steadily move towards all interactions using sqlpipe as a universal data store and event bus"). A new fact that more than one part of Jevons could use goes in a sqlpipe database as rows, not in a private file or in memory. A part that reacts to it subscribes to a query over those rows and is told when they change; nobody calls it because the fact changed. The same rows are what a pad is given. Presence is the worked example (`factStore` in internal/service/presence.go, docs/design/presence.md), and a card waiting for something is the second (docs/design/holds.md: a request row, one standing question a kind, hold rows as the answer): move existing state the same way when you touch it.

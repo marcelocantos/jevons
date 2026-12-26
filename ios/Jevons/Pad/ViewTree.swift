@@ -298,12 +298,20 @@ struct NodeView: View, Equatable {
         case "grid":
             LazyVGrid(columns: Self.columns(n), spacing: n.cg("spacing")) { children(n.children) }
         case "form":
-            Form { children(n.children) }
+            if n.m["reveal_token"] != nil {
+                RevealScroll(node: n, onAction: onAction)
+            } else {
+                Form { children(n.children) }
+            }
         case "list":
             List { children(n.children) }
         case "section":
             Section {
-                children(n.children)
+                // `card_tint`: the rows washed with a translucent colour (a
+                // part of a page a link named).
+                children(n.children).listRowBackground(PadValue.color(n.m["card_tint"]).map { tint in
+                    ZStack { Color(.secondarySystemGroupedBackground); tint }
+                })
             } header: {
                 if let h = n.string("header") { Text(h) }
             } footer: {
@@ -510,11 +518,13 @@ struct NodeView: View, Equatable {
         let text = SecretFields.shared.binding(id) { filled in onAction(id, filled) }
         Group {
             if n.isFalse("secret") {
-                TextField("", text: text)
+                TextField(n.string("placeholder") ?? "", text: text)
             } else {
-                SecureField("", text: text)
+                SecureField(n.string("placeholder") ?? "", text: text)
             }
         }
+        // Return, for a field with one thing to do next (submit = true).
+        .onSubmit { if n.bool("submit") { onAction(id + ".submit", nil) } }
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled(true)
         .textContentType(.oneTimeCode)
@@ -546,6 +556,8 @@ struct NodeView: View, Equatable {
         let field = Group {
             if n.bool("secure") {
                 SecureField(n.string("placeholder") ?? "", text: text)
+            } else if #available(iOS 18, macCatalyst 18, *), n.bool("events") {
+                SelectionField(node: n, text: text, onAction: onAction)
             } else if n.bool("multiline"), let most = n.num("lines").map({ max(1, Int($0)) }) {
                 // Grows with what is typed, up to `lines`, then scrolls.
                 TextField(n.string("placeholder") ?? "", text: text, axis: .vertical)
@@ -595,9 +607,10 @@ struct NodeView: View, Equatable {
         // offered for an image on the clipboard and reports "<id>.content"
         // (ContentReceiver). Registered again whenever the answer changes: the
         // chat's draft is on screen before the chat knows it may take images.
-        .task(id: Self.acceptsImages(n)) {
+        // (Again when `content_tag` changes too: a paste is for what the field is for now.)
+        .task(id: "\(Self.acceptsImages(n)) \(n.string("content_tag") ?? "")") {
             if Self.acceptsImages(n) {
-                ContentReceiver.shared.register(n.actionID, maxPixels: n.cg("content_max_pixels") ?? 0, report: onAction.send)
+                ContentReceiver.shared.register(n.actionID, maxPixels: n.cg("content_max_pixels") ?? 0, tag: n.string("content_tag"), report: onAction.send)
             } else {
                 ContentReceiver.shared.unregister(n.actionID)
             }
@@ -643,7 +656,12 @@ struct NodeView: View, Equatable {
             }
         }
         let raw = n.string("text") ?? ""
-        guard n.bool("markdown"), let styled = markdown(raw) else { return Text(raw) }
+        guard n.bool("markdown"), var styled = markdown(raw) else { return Text(raw) }
+        // In light words, on a dark surface, a link has their colour (the
+        // `tint` below) and is marked by its underline.
+        if PadValue.lightWords(n.m["color"] ?? n.m["foreground"]) != nil {
+            for run in styled.runs where run.link != nil { styled[run.range].underlineStyle = .single }
+        }
         return Text(styled)
     }
 
@@ -746,6 +764,69 @@ struct NodeView: View, Equatable {
     }
 }
 
+/// Bridges an ordinary editor's range as UTF-8 offsets. Only native editing
+/// reports a range. Applying the model's range does not send it back.
+@available(iOS 18, macCatalyst 18, *)
+private struct SelectionField: View {
+    let node: NodeContent
+    let text: Binding<String>
+    let onAction: NodeAction
+    @State private var selection: TextSelection?
+
+    private struct Placement: Equatable {
+        let text: String
+        let bytes: Range<Int>
+    }
+
+    private var placement: Placement? {
+        guard let spec = node.m["selection"] as? [String: Any], spec["unit"] as? String == "utf8",
+              let a = PadValue.num(spec["start"]).flatMap({ Int(exactly: $0) }),
+              let b = PadValue.num(spec["end"]).flatMap({ Int(exactly: $0) }),
+              let value = node.string("value"), value == text.wrappedValue else { return nil }
+        return Placement(text: value, bytes: min(a, b)..<max(a, b))
+    }
+
+    private func index(in value: String, at byte: Int) -> String.Index {
+        let bytes = value.utf8
+        var point = bytes.index(bytes.startIndex, offsetBy: min(max(0, byte), bytes.count))
+        while point != bytes.startIndex {
+            if let index = String.Index(point, within: value) { return index }
+            point = bytes.index(before: point)
+        }
+        return value.startIndex
+    }
+
+    var body: some View {
+        let binding = Binding(get: { selection }, set: { next in
+            guard selection != next else { return }
+            selection = next
+            guard !FieldCommands.shared.keepsKeyboard, case let .selection(range)? = next?.indices else { return }
+            let bytes = text.wrappedValue.utf8
+            guard let start = range.lowerBound.samePosition(in: bytes),
+                  let end = range.upperBound.samePosition(in: bytes),
+                  start >= bytes.startIndex, end <= bytes.endIndex else { return }
+            onAction(node.actionID + ".selection", [
+                "start": bytes.distance(from: bytes.startIndex, to: start),
+                "end": bytes.distance(from: bytes.startIndex, to: end),
+                "unit": "utf8",
+            ] as [String: Any])
+        })
+        let field = TextField(node.string("placeholder") ?? "", text: text, selection: binding,
+                              axis: node.bool("multiline") ? .vertical : .horizontal)
+            .onChange(of: placement, initial: true) { _, next in
+                guard let next else { return }
+                let start = index(in: next.text, at: next.bytes.lowerBound)
+                let end = index(in: next.text, at: next.bytes.upperBound)
+                selection = TextSelection(range: start..<end)
+            }
+        if node.bool("multiline"), let lines = node.num("lines") {
+            field.lineLimit(1...max(1, Int(lines)))
+        } else {
+            field
+        }
+    }
+}
+
 /// The modifiers every node takes, in a fixed order: font and colours,
 /// padding, frame, background/border/clip, shadow, transforms, state,
 /// gestures, accessibility, presentations.
@@ -763,6 +844,15 @@ private struct NodeModifiers: ViewModifier {
     /// onto it and what is typed next cannot reach it. Only a touch on it does.
     private var heldOff: Bool { node.type == "text_field" && fields.keepsKeyboard }
 
+    /// What the node sets; else, for Markdown in light words (the owner's
+    /// blue bubble), their colour: a link is drawn in the tint, and the
+    /// system's blue would not show.
+    private static func tint(_ n: NodeContent) -> Color? {
+        if let set = PadValue.uiColor(n.m["tint"]) { return set }
+        guard n.bool("markdown") else { return nil }
+        return PadValue.lightWords(n.m["color"] ?? n.m["foreground"])
+    }
+
     func body(content: Content) -> some View {
         let n = node
         let shape = RoundedRectangle(cornerRadius: n.cg("corner") ?? 0, style: .continuous)
@@ -770,7 +860,7 @@ private struct NodeModifiers: ViewModifier {
             // Only what the node sets: an unset font or colour inherits.
             .ifSome(Self.font(n)) { $0.font($1) }
             .ifSome(PadValue.uiColor(n.m["color"] ?? n.m["foreground"])) { $0.foregroundStyle($1) }
-            .ifSome(PadValue.uiColor(n.m["tint"])) { $0.tint($1) }
+            .ifSome(Self.tint(n)) { $0.tint($1) }
             .padding(NodeContent.insets(n.m["padding"]) ?? EdgeInsets())
             .frame(width: n.cg("width"), height: n.cg("height"))
             .frame(minWidth: n.cg("min_width"), maxWidth: n.length("max_width"),
@@ -1225,9 +1315,12 @@ private struct Tappable: ViewModifier {
     let node: NodeContent
     let onAction: NodeAction
     func body(content: Content) -> some View {
-        let tapped = node.bool("on_tap")
+        let control = node.bool("on_tap")
             ? AnyView(content.contentShape(Rectangle()).onTapGesture { onAction(node.actionID, nil) })
             : AnyView(content)
+        let tapped = node.bool("on_press")
+            ? AnyView(control.background(PressRegion { onAction(node.actionID + ".press", $0) }))
+            : control
         if node.bool("on_long_press") {
             tapped.highPriorityGesture(LongPressGesture(minimumDuration: node.num("long_press_duration") ?? 0.5).onEnded { _ in
                 onAction(node.actionID + ".long_press", nil)
@@ -1235,6 +1328,22 @@ private struct Tappable: ViewModifier {
         } else {
             tapped
         }
+    }
+}
+
+private struct PressRegion: UIViewRepresentable {
+    let onPress: (Bool) -> Void
+
+    func makeUIView(context: Context) -> PressRegionView {
+        let view = PressRegionView()
+        view.isUserInteractionEnabled = false
+        view.onPress = onPress
+        return view
+    }
+
+    func updateUIView(_ view: PressRegionView, context: Context) {
+        view.onPress = onPress
+        HostSurface.watchPresses(in: view)
     }
 }
 
@@ -1387,7 +1496,7 @@ private struct AnimatedRow: View {
     }
 }
 
-/// A vertical `scroll` that may be asked to bring one of its rows into view:
+/// A vertical `scroll` or `form` that may be asked to bring one of its rows into view:
 /// `reveal` is the row's id and `reveal_token` a number that changes with each
 /// ask (the topic strip, when the snoozed topics are listed below its last
 /// visible row). The view animates until the row is at its top, or as far as
@@ -1420,15 +1529,24 @@ private struct RevealScroll: View {
         }
     }
 
-    var body: some View {
+    @ViewBuilder private var content: some View {
         let n = node
-        ScrollViewReader { proxy in
+        if n.type == "form" {
+            Form { ForEach(n.children) { NodeView(node: $0, onAction: onAction) } }
+        } else {
             ScrollView(.vertical, showsIndicators: !n.bool("hide_indicators")) {
                 VStack(alignment: NodeView.hAlign(n.string("align")), spacing: n.cg("spacing")) {
                     ForEach(n.children) { NodeView(node: $0, onAction: onAction) }
                 }
             }
             .scrollClipDisabled(n.m["clip"] as? Bool == false)
+        }
+    }
+
+    var body: some View {
+        let n = node
+        ScrollViewReader { proxy in
+            content
             .onAppear {
                 Self.live.insert(uid)
                 // A token met first is taken as shown.
@@ -1473,14 +1591,7 @@ private struct BottomAnchoredScroll: View {
     /// A row's id as a scroll target (never the end marker's).
     private static func row(_ id: String) -> String { "scroll.row." + id }
 
-    @State private var follow = FollowBottom()
-    @State private var reader = ReaderAnchor()
-    /// `on_end`: what the module was last told (nil: nothing yet, so the first reading is
-    /// always said), and the last `to_end_token` acted on.
-    @State private var said: Said?
-    @State private var toEndShown: Double?
-    /// `on_place`: the last measurement and what the module was last told, kept off the view's
-    /// state: they change at every frame of a scroll, and must not redraw it.
+    /// Geometry and reports change during layout and must not invalidate the layout that supplied them.
     @State private var places = Places()
     /// The `place` token each scroll last carried out, by id: a rebuilt view does not scroll again.
     private static var placed: [String: Double] = [:]
@@ -1490,7 +1601,13 @@ private struct BottomAnchoredScroll: View {
     private struct Said: Equatable { var atEnd: Bool, following: Bool }
     private struct Place: Equatable { var atEnd = false, row = "", offset = 0 }
     private final class Places {
+        var follow = FollowBottom()
+        var reader = ReaderAnchor()
+        var endSaid: Said?
+        var toEndShown: Double?
         var metrics: Metrics?
+        /// The viewport's edges on the screen at the last measurement.
+        var edges: (top: CGFloat, bottom: CGFloat)?
         var now: Place?
         var said: Place?
         var due: DispatchWorkItem?
@@ -1501,9 +1618,9 @@ private struct BottomAnchoredScroll: View {
     private func notePlace(now: Bool = false) {
         guard node.bool("on_place") else { return }
         let place: Place?
-        if follow.following {
+        if places.follow.following {
             place = Place(atEnd: true)
-        } else if let r = reader.reading {
+        } else if let r = places.reader.reading {
             place = Place(row: r.id, offset: Int(r.offset.rounded()))
         } else {
             place = nil
@@ -1513,10 +1630,12 @@ private struct BottomAnchoredScroll: View {
         places.due = nil
         guard let place, place != places.said else { return }
         let action = node.actionID + ".place"
-        let send = { [places, onAction] in
+        let send = { [places, onAction, conversation = node.string("scroll_context")] in
             guard let p = places.now, p != places.said else { return }
             places.said = p
-            onAction(action, p.atEnd ? ["at_end": true] : ["row": p.row, "offset": Double(p.offset)])
+            var value: [String: Any] = p.atEnd ? ["at_end": true] : ["row": p.row, "offset": Double(p.offset)]
+            value["conversation"] = conversation
+            onAction(action, value)
         }
         if now || place.atEnd {
             send()
@@ -1538,6 +1657,12 @@ private struct BottomAnchoredScroll: View {
     /// or a place the module asked for.
     private func settle(_ m: Metrics, _ proxy: ScrollViewProxy) {
         let n = node
+        guard m.conversation == n.string("scroll_context") else { return }
+        if places.metrics?.conversation != m.conversation {
+            places.reader.useConversation(m.conversation)
+            places.said = nil
+            places.edges = nil
+        }
         places.metrics = m
         let rows = m.rows.sorted { $0.top < $1.top }
         // An ask for a place is carried out once the rows are laid out, instead of the end.
@@ -1546,26 +1671,43 @@ private struct BottomAnchoredScroll: View {
             Self.placed[n.id] = ask.token
             placedNow = true
             if rows.contains(where: { $0.id == ask.row }) {
-                follow.leave()
-                reader.place(id: ask.row, offset: ask.offset)
+                places.follow.leave()
+                places.reader.place(id: ask.row, offset: ask.offset)
             }
         }
         let newest = n.string("end_row").flatMap { id in rows.first { $0.id == id } }
         let gap = n.cg("spacing") ?? 0
         // (How far the content is scrolled: its height less where its end is in the view.)
         let scrollY = m.contentHeight - m.contentEnd
-        let target = follow.update(contentHeight: m.contentHeight, scrollY: scrollY, viewport: m.viewport,
+        let target = places.follow.update(contentHeight: m.contentHeight, scrollY: scrollY, viewport: m.viewport,
             newest: newest.map { .init(id: $0.id, top: $0.top, pulls: n.bool("end_row_pulls")) }, gap: gap)
-        let move = reader.update(rows: rows, contentHeight: m.contentHeight,
-            scrollY: scrollY, viewport: m.viewport, atEnd: follow.following)
+        // What is above the transcript grew or went: the row being read stays put on the screen.
+        if let edges = places.edges {
+            places.reader.pushed(ReaderAnchor.topPushed(from: edges.top, edges.bottom, to: m.viewportTop, m.viewportTop + m.viewport))
+        }
+        places.edges = (m.viewportTop, m.viewportTop + m.viewport)
+        // Starting on iOS 18 the host can keep SwiftUI from adjusting the
+        // offset too. On 17 only restore the row that was actually held.
+        let replaceRemovedRow: Bool
+        if #available(iOS 18, macCatalyst 18, *) { replaceRemovedRow = true } else { replaceRemovedRow = false }
+        let move = places.reader.update(rows: rows, contentHeight: m.contentHeight,
+            scrollY: scrollY, viewport: m.viewport, atEnd: places.follow.following, replaceRemovedRow: replaceRemovedRow)
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
         if let target {
-            if let newest, target < m.contentHeight - m.viewport - 0.5 {
-                proxy.scrollTo(Self.row(newest.id), anchor: Self.anchor(newest, viewport: m.viewport, gap: gap))
-            } else {
-                proxy.scrollTo(Self.end, anchor: .bottom)
+            withTransaction(transaction) {
+                if let newest, target < m.contentHeight - m.viewport - 0.5 {
+                    let aim = ReaderAnchor.Move.to(target, through: newest, rows: rows,
+                        contentHeight: m.contentHeight, viewport: m.viewport)
+                    proxy.scrollTo(aim.id.map(Self.row) ?? Self.end, anchor: UnitPoint(x: 0.5, y: aim.anchor))
+                } else {
+                    proxy.scrollTo(Self.end, anchor: .bottom)
+                }
             }
         } else if let move {
-            proxy.scrollTo(Self.row(move.id), anchor: UnitPoint(x: 0.5, y: move.anchor))
+            withTransaction(transaction) {
+                proxy.scrollTo(move.id.map(Self.row) ?? Self.end, anchor: UnitPoint(x: 0.5, y: move.anchor))
+            }
         }
         report()
         notePlace(now: placedNow)
@@ -1573,18 +1715,10 @@ private struct BottomAnchoredScroll: View {
 
     /// `on_end`: the module is told when either changes.
     private func report() {
-        let now = Said(atEnd: follow.bottomShown, following: follow.following)
-        guard node.bool("on_end"), said != now else { return }
-        said = now
+        let now = Said(atEnd: places.follow.bottomShown, following: places.follow.following)
+        guard node.bool("on_end"), places.endSaid != now else { return }
+        places.endSaid = now
         onAction(node.actionID + ".end", ["at_end": now.atEnd, "following": now.following])
-    }
-
-    /// The scroll anchor that puts a row's top `gap` below the viewport's: a fraction of the
-    /// row's height and of the viewport's, as scrollTo takes it (the row's own top when the
-    /// two are as tall as each other).
-    private static func anchor(_ row: ReaderAnchor.Row, viewport: CGFloat, gap: CGFloat) -> UnitPoint {
-        let span = viewport - row.height
-        return UnitPoint(x: 0.5, y: abs(span) < 1 ? 0 : gap / span)
     }
 
     /// The content's height and the bottom of the content in the scroll
@@ -1593,6 +1727,9 @@ private struct BottomAnchoredScroll: View {
         var contentHeight: CGFloat = 0
         var contentEnd: CGFloat = 0
         var viewport: CGFloat = 0
+        var conversation: String?
+        /// The viewport's top edge on the screen.
+        var viewportTop: CGFloat = 0
         /// Each row's place in the content (not on the screen: it changes
         /// only when the layout does, not as the reader scrolls).
         var rows: [ReaderAnchor.Row] = []
@@ -1601,8 +1738,12 @@ private struct BottomAnchoredScroll: View {
         static var defaultValue = Metrics()
         static func reduce(value: inout Metrics, nextValue: () -> Metrics) {
             let next = nextValue()
-            if next.contentHeight != 0 { value.contentHeight = next.contentHeight; value.contentEnd = next.contentEnd }
-            if next.viewport != 0 { value.viewport = next.viewport }
+            if next.contentHeight != 0 {
+                value.contentHeight = next.contentHeight
+                value.contentEnd = next.contentEnd
+                value.conversation = next.conversation
+            }
+            if next.viewport != 0 { value.viewport = next.viewport; value.viewportTop = next.viewportTop }
             value.rows.append(contentsOf: next.rows)
         }
     }
@@ -1621,19 +1762,28 @@ private struct BottomAnchoredScroll: View {
                                     rows: [.init(id: child.id, top: frame.minY, height: frame.height)]))
                             })
                     }
-                    Color.clear.frame(height: 1).id(Self.end)
+                    Color.clear.frame(height: ReaderAnchor.endMarkerHeight).id(Self.end)
                 }
                 .coordinateSpace(name: Self.content)
                 .background(GeometryReader { g in
                     Color.clear.preference(key: MetricsKey.self, value: Metrics(
-                        contentHeight: g.size.height, contentEnd: g.frame(in: .named(Self.space)).maxY))
+                        contentHeight: g.size.height, contentEnd: g.frame(in: .named(Self.space)).maxY,
+                        conversation: n.string("scroll_context")))
                 })
             }
             .coordinateSpace(name: Self.space)
             .background(GeometryReader { g in
-                Color.clear.preference(key: MetricsKey.self, value: Metrics(viewport: g.size.height))
+                Color.clear.preference(key: MetricsKey.self, value: Metrics(
+                    viewport: g.size.height, viewportTop: g.frame(in: .global).minY))
             })
             .defaultScrollAnchor(.bottom)
+            .transaction {
+                // Only the content bottom follows the system's inset changes.
+                // A reader's row or the top of a tall reply has its own anchor.
+                if #available(iOS 18, macCatalyst 18, *), !places.follow.adjustsToContentBottom {
+                    $0.scrollContentOffsetAdjustmentBehavior = .disabled
+                }
+            }
             .environment(\.panX, CGFloat(n.num("pan_x") ?? 0))
             .environment(\.panEase, n.bool("pan_ease"))
             .modifier(PanReporter(node: n, onAction: onAction))
@@ -1648,23 +1798,26 @@ private struct BottomAnchoredScroll: View {
             }
             // A new `on_end_token` is a module that has not been told (a bundle that took over).
             .onChange(of: n.num("on_end_token")) { _, _ in
-                said = nil
+                places.endSaid = nil
                 report()
                 places.said = nil
                 notePlace(now: true)
             }
             // `to_end_token`: each change is an ask to ease to the end. A token met first is
             // taken as shown, so a rebuilt screen does not scroll again.
-            .onAppear { toEndShown = n.num("to_end_token") }
+            .onAppear { places.toEndShown = n.num("to_end_token") }
             .onChange(of: n.num("to_end_token")) { _, token in
-                guard let token, toEndShown != token else { return }
-                toEndShown = token
-                follow.easeToBottom()
+                guard let token, places.toEndShown != token else { return }
+                places.toEndShown = token
+                places.follow.easeToBottom()
                 withAnimation(.easeInOut(duration: 0.3)) {
                     proxy.scrollTo(Self.end, anchor: .bottom)
                 }
             }
         }
+        #if targetEnvironment(simulator) && JEVONS_SIM_LAB
+        .modifier(SimLabAssistantInset(isTranscript: n.id == "chatTranscript"))
+        #endif
     }
 }
 

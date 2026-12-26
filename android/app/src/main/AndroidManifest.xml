@@ -6,8 +6,11 @@
     <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Device capabilities. Each is asked for on first use, never at
-         launch. No CAMERA: the system camera app takes photos for us, and declaring CAMERA
-         would make ACTION_IMAGE_CAPTURE require it. -->
+         launch. CAMERA is for the camera shown in the app (the `camera` node, CameraNode). With
+         it declared, ACTION_IMAGE_CAPTURE needs it granted too: MediaRequests.takePhoto asks. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- The newest screenshot, offered for attaching to a chat message. -->
@@ -17,6 +20,8 @@
          build (🎯T157, host.permission): haptic patterns, network state, being told
          of a screenshot, audio routing. -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <!-- The fingerprint prompt of a step-up approval (StepUp, docs/design/step-up.md). -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <!-- The fingerprint's confirm screen hides other apps' overlays (StepUpConfirm). -->
@@ -57,6 +62,9 @@
     <!-- Package visibility (API 30+): the activities and services capabilities resolve. -->
     <queries>
         <intent>
+            <action android:name="android.telecom.action.CHANGE_PHONE_ACCOUNTS" />
+        </intent>
+        <intent>
             <action android:name="android.media.action.IMAGE_CAPTURE" />
         </intent>
         <intent>
@@ -86,6 +94,24 @@
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>
+        <!-- The owner's games, listed and started from the pad (games.luau holds the list; play_test.mjs
+             holds this in step with it). -->
+        <package android:name="com.squz.kiterally.dev" />
+        <package android:name="com.squz.kiterally" />
+        <package android:name="com.squz.gamec.dev" />
+        <package android:name="com.squz.gamec" />
+        <package android:name="com.squz.gameb.dev" />
+        <package android:name="com.squz.gameb" />
+        <package android:name="com.squz.kitebuggy.dev" />
+        <package android:name="com.squz.kitebuggy" />
+        <package android:name="com.squz.gamea.dev" />
+        <package android:name="com.squz.gamea" />
+        <package android:name="com.quillfern.kitetrainers" />
+        <package android:name="com.quillfern.GameH" />
+        <package android:name="com.quillfern.GameH2" />
+        <package android:name="gamed.quillfernmobile.com" />
+        <package android:name="com.example.gamef" />
+        <package android:name="com.quillfernmobile.gameg" />
     </queries>
     <application android:name=".JevonsApp" android:label="Jevons" android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher" android:allowBackup="false"
@@ -156,6 +182,14 @@
         <provider android:name=".SharedFiles" android:authorities="${applicationId}.files"
             android:exported="false" android:grantUriPermissions="true" />
         <!-- host.phrases: the always-open microphone. -->
+        <activity android:name=".PadCallActivity" android:exported="false" android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+        <service android:name=".PadCallService" android:exported="true"
+            android:permission="android.permission.BIND_TELECOM_CONNECTION_SERVICE">
+            <intent-filter>
+                <action android:name="android.telecom.ConnectionService" />
+            </intent-filter>
+        </service>
         <service android:name=".ConversationService" android:exported="false"
             android:foregroundServiceType="microphone|mediaPlayback" />
         <service android:name=".WakeService" android:exported="false"

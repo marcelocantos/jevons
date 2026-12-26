@@ -59,7 +59,7 @@ func specialistStatus(topic record, overseer string, handedBack map[string]bool,
 func (f *topicFeed) loadSpecialistHandbacks(legacy map[string]bool) error {
 	db := f.server.ownerDB
 	if len(legacy) > 0 && f.server.words.present() {
-		if err := db.Tx(func(tx *sqlpipe.Tx) error {
+		if err := inTx(db, func(tx *sqlpipe.Tx) error {
 			for binding, revoked := range legacy {
 				if revoked {
 					if err := tx.Exec("INSERT INTO specialist_handback(binding) VALUES (?) ON CONFLICT(binding) DO NOTHING", binding); err != nil {

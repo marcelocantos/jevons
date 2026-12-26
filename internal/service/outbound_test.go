@@ -219,7 +219,9 @@ func outboundSession(t *testing.T, s *Server, id string) *session {
 		device: clientLink(t, deviceDDL+"\n"+outboundAnswerDDL, false),
 	}
 	l.feed = &topicFeed{server: s}
+	s.mu.Lock()
 	s.sessions[id] = l
+	s.mu.Unlock()
 	if err := l.loadTopics(); err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +259,10 @@ func (p *outboundPad) open() {
 	p.s.wireOutbound(book)
 	book.name = func(string) string { return "Fold" }
 	if !p.blank {
-		book.state.Approvers.Known, book.state.Approvers.Installed, book.asked = true, []OutboundListed{{Name: "Fold", Key: stepUpKeyName(p.finger.public)}}, p.now
+		book.lock()
+		a := &book.metaLocked().Approvers
+		a.Known, a.Installed, book.asked = true, []OutboundListed{{Name: "Fold", Key: stepUpKeyName(p.finger.public)}}, p.now
+		book.unlock()
 	}
 	p.s.outbound = book
 	p.t.Cleanup(book.work.Wait)
@@ -988,16 +993,16 @@ func TestSeveralSentMessagesAreAskedAboutInOneQuestion(t *testing.T) {
 	}
 	// While a question is out, nothing more is asked: the sender is busy
 	// with one listen, never with several.
-	p.s.outbound.mu.Lock()
+	p.s.outbound.lock()
 	p.s.outbound.delivery.asking = true
-	p.s.outbound.mu.Unlock()
+	p.s.outbound.unlock()
 	sweep(time.Minute)
 	if p.signal.count("delivery") != 5 {
 		t.Fatalf("asked while a question was out")
 	}
-	p.s.outbound.mu.Lock()
+	p.s.outbound.lock()
 	p.s.outbound.delivery.asking = false
-	p.s.outbound.mu.Unlock()
+	p.s.outbound.unlock()
 
 	// The second arrives: its card goes, the others stay and are asked on.
 	p.signal.deliveryOf = map[string]string{nonces[1]: "delivered"}
@@ -1221,18 +1226,27 @@ func TestAnUnsureSendIsSettledByTheSendersRecordOrWaitsForTheOwner(t *testing.T)
 		t.Fatalf("%q", got)
 	}
 	// It could not be asked at all: the same, and it is asked three times.
+	// Until it can be, nothing more of the message is sent, and it says so.
 	p.signal.answer["outcome"] = `garbage`
 	asked := p.signal.count("outcome")
 	p.send(id)
-	if got := row(); got != "unsure:"+outboundUnsure || p.signal.count("outcome") != asked+3 {
+	if got := row(); !strings.HasPrefix(got, "unsure:"+outboundUnsure+" The Signal sender could not be asked whether it went.") || p.signal.count("outcome") != asked+3 {
 		t.Fatalf("%q after %d asks", got, p.signal.count("outcome")-asked)
 	}
-	// It never began: nothing was sent, and the owner may approve again.
+	// It never began: nothing was sent, and the owner may approve again. The
+	// Send that could not be made is what had it asked. The send before that
+	// one, which nobody could say the end of, may still have gone.
+	const never, before = "failed:Nothing was sent: the Signal sender never began it. Try again.", " An earlier send of this may or may not have gone"
 	p.signal.answer = map[string]string{"message": `"unknown"`}
 	p.signal.outcome = ""
+	made := p.signal.count("message")
 	p.send(id)
-	if got := row(); got != "failed:Nothing was sent: the Signal sender never began it. Try again." {
-		t.Fatalf("%q", got)
+	if got := row(); !strings.HasPrefix(got, never+before) || p.signal.count("message") != made {
+		t.Fatalf("%q after %d sends", got, p.signal.count("message")-made)
+	}
+	p.send(id)
+	if got := row(); !strings.HasPrefix(got, never+before) || p.signal.count("message") != made+1 {
+		t.Fatalf("%q after %d sends", got, p.signal.count("message")-made)
 	}
 	// The record says it was refused: said as that refusal.
 	p.signal.outcome = "limit"
@@ -1253,7 +1267,7 @@ func TestAnUnsureSendIsSettledByTheSendersRecordOrWaitsForTheOwner(t *testing.T)
 	}
 	p.signal.answer, p.signal.fail = nil, map[string]error{"message": os.ErrNotExist}
 	p.send(id)
-	if got := p.row("SELECT problem FROM outbound_message WHERE id = '" + id + "'"); got != "Nothing was sent: the Signal sender is not set up on the Mac." {
+	if got := p.row("SELECT problem FROM outbound_message WHERE id = '" + id + "'"); !strings.HasPrefix(got, "Nothing was sent: the Signal sender is not set up on the Mac.") {
 		t.Fatalf("%q", got)
 	}
 
@@ -1261,10 +1275,10 @@ func TestAnUnsureSendIsSettledByTheSendersRecordOrWaitsForTheOwner(t *testing.T)
 	// may have gone, sends nothing, and asks the sender how it ended.
 	p.signal.fail, p.signal.answer, p.signal.outcome = nil, map[string]string{"message": `garbage`, "outcome": `garbage`}, ""
 	p.send(id)
-	p.s.outbound.mu.Lock()
-	p.s.outbound.state.Drafts[id].Status = "sending"
+	p.s.outbound.lock()
+	p.s.outbound.draft(id).Status = "sending"
 	_ = p.s.outbound.commitLocked()
-	p.s.outbound.mu.Unlock()
+	p.s.outbound.unlock()
 	sends := p.signal.count("message")
 	p.open()
 	p.settle()
@@ -1599,12 +1613,15 @@ func TestAProposalIsHeldToWhatCanBeShownWholeAndSent(t *testing.T) {
 	if reply := p.s.outbound.command(OutboundCommand{Op: "send", ID: id}); reply.Problem == "" {
 		t.Fatal("there is a command that sends")
 	}
-	// A draft file that cannot be read is an error, not an empty book.
-	if err := os.WriteFile(p.path, []byte("{"), 0o600); err != nil {
+	// Drafts that cannot be read are an error, not an empty book.
+	if err := os.WriteFile(p.path+".damaged", []byte("{\"Contacts\": {"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openOutboundBook(p.path); err == nil {
-		t.Fatal("a damaged outbound.json opened as empty")
+	if _, err := openOutboundBook(p.path + ".damaged"); err == nil {
+		t.Fatal("a damaged book opened as empty")
+	}
+	if _, err := openOutboundBookInStore(p.s.outbound.store, p.path+".damaged"); err == nil {
+		t.Fatal("a damaged outbound.json was taken as empty")
 	}
 }
 
@@ -1643,12 +1660,12 @@ func TestOnlyADeviceThatApprovesIsGivenAMessageOrAPerson(t *testing.T) {
 	}
 	// A device whose key is taken away loses the rows it had.
 	p.verify()
-	p.s.stepup.mu.Lock()
-	delete(p.s.stepup.state.Keys, "fold")
-	p.s.stepup.mu.Unlock()
-	p.s.outbound.mu.Lock()
+	p.s.stepup.lock()
+	p.s.stepup.device("fold").stepUpKey = stepUpKey{}
+	p.s.stepup.unlock()
+	p.s.outbound.lock()
 	_ = p.s.outbound.commitLocked()
-	p.s.outbound.mu.Unlock()
+	p.s.outbound.unlock()
 	p.settle()
 	if got := p.row("SELECT count(*) FROM outbound_message") + p.row("SELECT count(*) FROM outbound_contact"); got != "00" {
 		t.Fatalf("rows on a device whose key was removed: %q", got)
@@ -1682,7 +1699,7 @@ func TestWhoApprovesAtTheSenderIsShownAndADeviceIsAddedOnlyWithTheMacAsWell(t *t
 	if got := topic(); got != "Signal approvers/Which devices' fingerprints approve Signal messages needs your attention." {
 		t.Fatalf("its topic: %q", got)
 	}
-	before := outboundApproversWords(p.s.outbound.wantedLocked(), nil)
+	before := outboundApproversWords(p.s.outbound.wanted(), nil)
 	text := StepUpChallenge{Action: stepUpSignalApprovers, Subject: before.Subject, Summary: before.Summary,
 		Detail: stepUpDetailDigest(before.Detail), Nonce: "first", Expires: p.now.Add(time.Minute).UnixMilli()}.Text()
 
@@ -1709,13 +1726,13 @@ func TestWhoApprovesAtTheSenderIsShownAndADeviceIsAddedOnlyWithTheMacAsWell(t *t
 	// A second device is enrolled in Jevons: it is missing at the sender,
 	// and this device, which approves there, can sign the new list.
 	pippa := newStepUpFinger(t)
-	p.s.stepup.mu.Lock()
-	p.s.stepup.state.Keys["pippa"] = stepUpKey{PublicKey: pippa.public, EnrolledAt: 1, Platform: "android"}
-	p.s.stepup.mu.Unlock()
+	p.s.stepup.lock()
+	p.s.stepup.device("pippa").stepUpKey = stepUpKey{PublicKey: pippa.public, EnrolledAt: 1, Platform: "android"}
+	p.s.stepup.unlock()
 	nudge := func() {
-		p.s.outbound.mu.Lock()
+		p.s.outbound.lock()
 		_ = p.s.outbound.commitLocked()
-		p.s.outbound.mu.Unlock()
+		p.s.outbound.unlock()
 		p.settle()
 	}
 	nudge()
@@ -1724,7 +1741,7 @@ func TestWhoApprovesAtTheSenderIsShownAndADeviceIsAddedOnlyWithTheMacAsWell(t *t
 	if strings.Compare(other.Key, fold.Key) < 0 {
 		both = []OutboundListed{other, fold}
 	}
-	if got := card(); got != list(fold)+";"+list(both...)+";"+list()+";"+list(other)+";1;"+outboundApproversWords(p.s.outbound.wantedLocked(), nil).Subject {
+	if got := card(); got != list(fold)+";"+list(both...)+";"+list()+";"+list(other)+";1;"+outboundApproversWords(p.s.outbound.wanted(), nil).Subject {
 		t.Fatalf("with a device to add: %q", got)
 	}
 	// The new device's key is marked on the lines drawn before the
@@ -1762,7 +1779,7 @@ func TestWhoApprovesAtTheSenderIsShownAndADeviceIsAddedOnlyWithTheMacAsWell(t *t
 	if err := json.Unmarshal(signed().Signed, &set); err != nil {
 		t.Fatalf("what waits for the Mac: %v", err)
 	}
-	if set["challenge"] != good || !stepUpVerify(p.finger.public, good, set["signature"].(string)) || set["detail"] != stepUpDetailText(lines) || !equalJSON(set["keys"], p.s.outbound.wantedLocked()) {
+	if set["challenge"] != good || !stepUpVerify(p.finger.public, good, set["signature"].(string)) || set["detail"] != stepUpDetailText(lines) || !equalJSON(set["keys"], p.s.outbound.wanted()) {
 		t.Fatalf("what the Mac is handed: %+v", set)
 	}
 	if got := p.row("SELECT pending FROM outbound_approvers"); !strings.Contains(got, "Signed on Fold. The Mac has it") {
@@ -1802,9 +1819,9 @@ func TestWhoApprovesAtTheSenderIsShownAndADeviceIsAddedOnlyWithTheMacAsWell(t *t
 
 	// The owner removes a device in Jevons. Its key still approves at the
 	// sender until the list there is changed, and the card says so.
-	p.s.stepup.mu.Lock()
-	delete(p.s.stepup.state.Keys, "pippa")
-	p.s.stepup.mu.Unlock()
+	p.s.stepup.lock()
+	p.s.stepup.device("pippa").stepUpKey = stepUpKey{}
+	p.s.stepup.unlock()
 	nudge()
 	if got := p.row("SELECT extra || ';' || missing FROM outbound_approvers"); got != list(other)+";[]" || topic() == "" {
 		t.Fatalf("a removed device that still approves at the sender: %q", got)

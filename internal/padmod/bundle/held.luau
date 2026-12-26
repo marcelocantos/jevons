@@ -7,7 +7,7 @@
 -- To tell whether a card is asleep it reads no kind of condition: a card is
 -- asleep while it has a hold whose deadline is none (0) or still ahead. The
 -- one kind it knows is needs_presence, for how a card comes back (M.arrivals,
--- M.quiet).
+-- M.quiet). M.present is what brings the cards for where they are forward.
 
 local M = {}
 
@@ -60,6 +60,23 @@ function M.arrivals(): { [string]: number }
 		end
 	end
 	return out
+end
+
+-- The contexts the owner is in now, by name ("mac", "car"), from the
+-- resolved presence rows. Unknown is not present.
+function M.present(wall: number): ({ [string]: number }, number?)
+	local out: { [string]: number } = {}
+	if not host.chat_query then return out end
+	local ok, rows = pcall(host.chat_query, "SELECT context, expires FROM presence WHERE state = 'present' AND expires > ?", { wall })
+	if not ok or type(rows) ~= "table" then return out end
+	local earliest: number? = nil
+	for _, row in rows do
+		if type(row) == "table" and type(row.context) == "string" and type(row.expires) == "number" then
+			out[row.context] = row.expires
+			earliest = math.min(earliest or row.expires, row.expires)
+		end
+	end
+	return out, earliest
 end
 
 -- Whether the owner is away from context only as far as a quiet spell says:

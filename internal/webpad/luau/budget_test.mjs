@@ -25,8 +25,10 @@ const MEASURED = {
   init: [60, 1_169],
   on_status: [7_075, 941_321], // the conversation is read, and what Open on Mac says of each command
   on_action: [1_358, 59_177], // a keystroke; measured again (2026-12-25, 1,352 to 1,358): every event is asked whether it is a topic's Drawing button (drawings.action, one match of the id), none of it per message, and the earlier additions below had used all but three steps of the margin over 1,291; +4 steps (2026-12-25, 1,348 to 1,352 measured): every event is asked whether it is the open_url card's Open or Don't open (openlink.action, two compares of the id), none of it per message; +27 steps (2026-12-24, 1,311 to 1,338 measured): every event notes which field has the cursor and asks viewstate.sync, which returns at once here (no device database; onscreen_test.mjs measures it with one)
-  view: [142_542, 713_447], // +32 steps (2026-12-25, 142,510 to 142,542 measured; the 48 between 142,462 and 142,510 were earlier changes inside the margin): each owner bubble is looked at for a "[[" (one plain string.find, 32 bubbles), since a link to a place the owner put in a message is drawn as a link (linkmenu.luau, Insert into message); +75 steps (2026-12-25, 142,387 to 142,462 measured): the open topic list's slot over the bar and the chat (always in the tree, as the card's is), none of it per message; +70 steps (2026-12-24, 142,317 to 142,387 measured): a reply's row is looked at for the cards it names (replycard.go); +70 steps (2026-12-24, 142,247 to 142,317 measured): quote blocks: each owner bubble is looked at for a ">" (one string.find, 32 bubbles), and a reply's leading quotes and first paragraph are a list; +64,720 bytes (2026-12-24, 648,727 to 713,447 measured) in the first view only (the second is 592,130 and each after falls): it appears once jevons.luau requires the outbound module beside the settings one, and is not per message; +111 steps (2026-12-24, 142,114 to 142,225 measured): each owner bubble's delivery label from the rows, the newest turn's "In thread", and the heading's sync line (🎯T1540); the newest message's row told to the host (end_row: 8 steps), the scroll-to-bottom button's slot (always in the tree: 85 steps), the heading, what is active read for its icon, a fence closed only by as many backticks, and the car button drawn for the first time (about 6,100 bytes once; icons.keep hands it back after); +15 steps (2026-12-23, 142,121 to 142,136 measured): the service's times are heard by source, replacing what each held
-  callback: [10_926, 258_404], // +87 (10,839 to 10,926, 2026-12-24; 10,790 before this change): the latest 100 messages are looked at for the cards replies name (replycard.go); a change told, or a timer; +68 steps (2026-12-24, 3b3861608): openlink.sync reads the open requests on every change told; +80 steps (10,759 to 10,839): each change reads the outbound message cards' four tables (outbound.refresh), none of it per message
+  view: [142_626, 713_447], // +61 steps (2026-12-26, 142,565 to 142,626 measured; the 23 between 142,542 and 142,565 were earlier changes inside the margin): the place kept at the transcript's end for the next message's divider, always in the tree so that opening a card moves nothing; the same 61 at 200 messages as at 400; +32 steps (2026-12-25, 142,510 to 142,542 measured; the 48 between 142,462 and 142,510 were earlier changes inside the margin): each owner bubble is looked at for a "[[" (one plain string.find, 32 bubbles), since a link to a place the owner put in a message is drawn as a link (linkmenu.luau, Insert into message); +75 steps (2026-12-25, 142,387 to 142,462 measured): the open topic list's slot over the bar and the chat (always in the tree, as the card's is), none of it per message; +70 steps (2026-12-24, 142,317 to 142,387 measured): a reply's row is looked at for the cards it names (replycard.go); +70 steps (2026-12-24, 142,247 to 142,317 measured): quote blocks: each owner bubble is looked at for a ">" (one string.find, 32 bubbles), and a reply's leading quotes and first paragraph are a list; +64,720 bytes (2026-12-24, 648,727 to 713,447 measured) in the first view only (the second is 592,130 and each after falls): it appears once jevons.luau requires the outbound module beside the settings one, and is not per message; +111 steps (2026-12-24, 142,114 to 142,225 measured): each owner bubble's delivery label from the rows, the newest turn's "In thread", and the heading's sync line (🎯T1540); the newest message's row told to the host (end_row: 8 steps), the scroll-to-bottom button's slot (always in the tree: 85 steps), the heading, what is active read for its icon, a fence closed only by as many backticks, and the car button drawn for the first time (about 6,100 bytes once; icons.keep hands it back after); +15 steps (2026-12-23, 142,121 to 142,136 measured): the service's times are heard by source, replacing what each held
+  callback: [10_993, 257_672], // Reads and indexes command rows with the terminal read, and reads and schedules the current presence leases with the topic read.
+  present_callback: [3_840, 594_651], // Fresh topic source with 25 topics, 100 terminal blocks and one outstanding part, on the 400-message conversation.
+  present_view: [11_289, 209_268], // The same populated replica, with the final topic's chip brought to the front.
 }
 // Room above that measurement. 64 steps is below one step per message, so a
 // loop that adds a step for every message fails. 4,096 bytes is below the
@@ -45,6 +47,7 @@ const IDLE_DECODE_BYTES = 1024
 // let a step per message through (762).
 const MESSAGES = 400
 const STREAMED = 30
+const TOPICS = 25
 // table.find over this many elements, six times, must finish under the
 // 250 ms limit and still cost more steps than a view is allowed.
 const SCAN = 100_000
@@ -126,12 +129,13 @@ for (let i = 0; i < MESSAGES; i++) {
 }
 const page = (extra) => ({ configured: true, edits: true, thread_id: 'budget', title: 'Jevons', messages: extra ? [...messages, extra] : messages, next: MESSAGES - 1 + (extra ? 1 : 0), running: !!extra })
 const replica = conversationReplica(page())
+let populated = false
 
 let timer = 0
 let clock = 1_000
 const timers = []
 const HostNames = ['request', 'after', 'cancel', 'invalidate', 'event', 'pref', 'set_pref', 'now', 'log', 'connection',
-  'retry', 'screen', 'measure_text', 'set_pad_token', 'open', 'can_open', 'journal', 'set_journal', 'permission',
+  'retry', 'screen', 'measure_text', 'pair', 'unpair', 'open', 'can_open', 'journal', 'set_journal', 'permission',
   'capture_keys', 'field', 'watch', 'chat_info', 'request_id', 'chat_query', 'pad_state']
 const host = (name, args) => {
   switch (name) {
@@ -142,7 +146,7 @@ const host = (name, args) => {
     case 'request_id': return 'r' + ++timer
     case 'pad_state': return true
     case 'chat_info': return { state: 'live' }
-    case 'chat_query': return replica.owns(args[0]) ? replica.query(args[0], args[1]) : []
+    case 'chat_query': return populated || replica.owns(args[0]) ? replica.query(args[0], args[1]) : []
     case 'after': timers.push({ id: ++timer, delay: args[0], fn: args[1] }); return timer
     case 'cancel': { const i = timers.findIndex((t) => t.id === args[0]); if (i >= 0) timers.splice(i, 1); return null }
     default: return null
@@ -227,6 +231,42 @@ for (const ch of 'typing a draft') {
 }
 c = vm.call('counts')
 assert.equal(c.replies, 0, 'a keystroke builds no reply again')
+
+// A second measurement uses the same conversation with the full topic
+// reader active, a fresh Mac lease, and commands spread across the board.
+// Only the last card has work left. It must visibly move ahead of the
+// completed cards for this measurement to count.
+const service = (name) => readFileSync(new URL('../../service/' + name, import.meta.url), 'utf8')
+const schema = service('chat.sql')
+for (const table of ['topic_identity', 'topic', 'topic_source', 'topic_selected', 'topic_choice', 'terminal_block', 'terminal_command']) {
+  replica.db.exec(schema.match(new RegExp(`CREATE TABLE ${table} \\([\\s\\S]*?\\);\\n`))[0])
+}
+replica.db.exec(service('presence.sql'))
+const desk = JSON.parse(service('testdata/presence-arrival.json')).find(({ name }) => name === 'at the desk')
+const sample = desk.tables.topic.find(({ id }) => id === 'try-cmd')
+const insert = (table, row) => {
+  const cols = Object.keys(row)
+  replica.db.prepare(`INSERT INTO ${table} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`).run(...Object.values(row))
+}
+insert('topic_source', desk.tables.topic_source[0])
+insert('topic_selected', { pk: 1, topic_id: '', at: 0, device_id: '', cleared_by: '', how: '' })
+insert('presence', { context: 'mac', state: 'present', since: 1_700_000_000_000, source: 'mac_input', confidence: 0.9, expires: 1_700_000_180_000 })
+for (let i = 1; i <= TOPICS; ++i) {
+  const id = 'command-' + i
+  insert('topic_identity', { id })
+  insert('topic', { ...sample, id, ord: i, title: 'Command ' + i, badge: 'Command ' + i })
+  for (let n = 1; n <= 4; ++n) {
+    const hash = id + '-' + n
+    const done = i < TOPICS || n < 4 ? 1 : 0
+    insert('terminal_block', { topic_id: id, part: '', n, text: 'echo hi', hash, run: 1, done })
+    insert('terminal_command', { topic_id: id, part: '', n, hash, done })
+  }
+}
+populated = true
+counted('present_callback', () => vm.call('on_chat', { state: 'live' }))
+const presentView = JSON.stringify(counted('present_view', () => vm.call('view')))
+assert.match(presentView, /topics\.pick\.command-25"/)
+assert.ok(presentView.indexOf('topics.pick.command-25"') < presentView.indexOf('topics.pick.command-1"'))
 
 const lines = []
 for (const [name, [steps, bytes]] of Object.entries(BUDGETS)) {

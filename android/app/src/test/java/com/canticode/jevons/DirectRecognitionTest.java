@@ -13,7 +13,7 @@ public class DirectRecognitionTest {
     DirectVoice.Ahead ahead = new DirectVoice.Ahead(null);
     assertFalse(ahead.useRelay());
     DirectVoice.Grant g = new DirectVoice.Grant(map("provider", "soniox", "url",
-        "wss://stt-rt.soniox.com/transcribe-websocket", "relay_for_seconds", 60));
+        "wss://stt-rt.soniox.com/transcribe-websocket", "relay_for_seconds", 60, "expires", "2026-12-25T00:05:00Z"));
     ahead.routeNext(g.relayForSeconds);
     assertTrue(ahead.useRelay());
     KeptRelay relay = new KeptRelay();
@@ -340,16 +340,26 @@ public class DirectRecognitionTest {
   /** A grant never prints its credential: not in a log line, an exception or a crash report. */
   @Test public void aGrantNeverPrintsItsCredential() throws Exception {
     DirectVoice.Grant g = new DirectVoice.Grant(map("provider", "soniox", "url", "wss://stt-rt.soniox.com/transcribe-websocket",
-        "header", map("Authorization", "Bearer snx_temp_SECRET"), "body", "{}", "max_seconds", 300));
+        "header", map("Authorization", "Bearer snx_temp_SECRET"), "body", "{}", "max_seconds", 300, "expires", "2026-12-25T00:05:00Z"));
     assertFalse(g.toString().contains("SECRET"));
     assertFalse(String.valueOf(g).contains("snx_temp"));
-    assertThrows(DirectVoice.Problem.class, () -> new DirectVoice.Grant(map("provider", "soniox", "url", "http://example.com/", "header", map())));
+    assertThrows(DirectVoice.Problem.class, () -> new DirectVoice.Grant(map("provider", "soniox", "url", "http://example.com/", "header", map(), "expires", "2026-12-25T00:05:00Z")));
   }
 
-  /** Only the two providers, over TLS on their usual port: the service cannot aim the microphone elsewhere. */
-  @Test public void grantsNameOnlyTheProviders() throws Exception {
+  /** A key with no end was not made for this session: it is refused, and the relay is used. */
+  @Test public void aGrantWithNoEndIsRefused() throws Exception {
+    Map<String, Object> grant = map("provider", "soniox", "url", "wss://stt-rt.soniox.com/x", "header", map("Authorization", "Bearer a"));
+    DirectVoice.Problem p = assertThrows(DirectVoice.Problem.class, () -> new DirectVoice.Grant(grant));
+    assertEquals("the Mac gave an unusable voice link", p.getMessage());
+    grant.put("expires", "2026-12-25T00:05:00Z");
+    new DirectVoice.Grant(grant);
+  }
+
+  /** Only the recognition provider, over TLS on their usual port: the service cannot aim the microphone elsewhere. */
+  @Test public void grantsNameOnlyTheProvider() throws Exception {
     assertTrue(DirectVoice.secure("wss://stt-rt.soniox.com/transcribe-websocket", false));
-    assertTrue(DirectVoice.secure("https://texttospeech.googleapis.com/v1/text:synthesize", false));
+    // Spoken replies come through the Mac: Google's key has no short-lived form.
+    assertFalse(DirectVoice.secure("https://texttospeech.googleapis.com/v1/text:synthesize", false));
     // An empty port is the default one: still Soniox itself.
     assertTrue(DirectVoice.secure("wss://stt-rt.soniox.com:/x", false));
     for (String bad : new String[] {"wss://example.com/transcribe-websocket", "https://stt-rt.soniox.com/x",
@@ -370,8 +380,8 @@ public class DirectRecognitionTest {
     assertTrue(DirectVoice.secure("ws://127.0.0.1:9/x", true));
     assertFalse(DirectVoice.secure("ws://127.0.0.2:9/x", true));
     // An address the service sends malformed is a Problem the host falls back from, not a crash.
-    assertThrows(DirectVoice.Problem.class, () -> new DirectVoice.Grant(map("provider", "soniox", "url", "wss://stt-rt.soniox.com/x y", "header", map())));
-    DirectVoice.Grant split = new DirectVoice.Grant(map("provider", "soniox", "url", "wss://stt-rt.soniox.com/x", "header", map("Authorization", "Bearer a\nb")));
+    assertThrows(DirectVoice.Problem.class, () -> new DirectVoice.Grant(map("provider", "soniox", "url", "wss://stt-rt.soniox.com/x y", "header", map(), "expires", "2026-12-25T00:05:00Z")));
+    DirectVoice.Grant split = new DirectVoice.Grant(map("provider", "soniox", "url", "wss://stt-rt.soniox.com/x", "header", map("Authorization", "Bearer a\nb"), "expires", "2026-12-25T00:05:00Z"));
     DirectVoice.Problem p = assertThrows(DirectVoice.Problem.class, split::request);
     assertFalse(p.getMessage().contains("Bearer"));
   }
@@ -393,5 +403,53 @@ public class DirectRecognitionTest {
     assertEquals(2.5, num(o.event().get("seconds"), 0), 1e-9);
     o = HostedSpeech.handle(map("type", "text", "final", "Hi", "partial", ""), heard);
     assertEquals("hosted", o.event().get("engine"));
+  }
+
+  /** A lost resume window is no refusal of the credential, whatever code it comes with. */
+  @Test
+  public void aFailedResumeIsNeverAPermanentRefusal() {
+    assertFalse(DirectRecognition.Soniox.permanentRefusal(401, "reconnect_failed"));
+    assertTrue(DirectRecognition.Soniox.permanentRefusal(401, "unauthenticated"));
+  }
+
+  /** A temporary key refused is the keeper's to replace; without a keeper it ends as it did. */
+  @Test public void aRefusedTemporaryKeyIsToldAsSuchOnlyToAKeeper() throws Exception {
+    for (boolean kept : new boolean[] {true, false}) {
+      Thread0 main = new Thread0();
+      List<String> got = new ArrayList<>();
+      DirectRecognition d = over(main, new ArrayList<>(), got::add);
+      d.kept = kept;
+      d.opened(d.socket, "start");
+      d.message(json(map("error_code", 401, "error_type", "unauthenticated")));
+      Map<String, Object> end = obj(decode(got.get(got.size() - 1)));
+      assertEquals(kept ? "credential" : "unavailable", end.get("failure"));
+      assertEquals("Soniox refused the dictation credential (401)", end.get("message"));
+    }
+  }
+
+  /** A kept listen is told of a stopped stream's silence, and of its refusal, as ends. */
+  @Test public void aKeptListenIsToldOfAStoppedStreamsEnd() throws Exception {
+    Thread0 main = new Thread0();
+    List<String> got = new ArrayList<>();
+    DirectRecognition d = over(main, new ArrayList<>(), got::add);
+    d.kept = true;
+    d.opened(d.socket, "start");
+    d.stop();
+    d.stalled(d.socket);
+    Map<String, Object> end = obj(decode(got.get(got.size() - 1)));
+    assertEquals("end", end.get("type"));
+    assertEquals("Soniox stopped answering", end.get("message"));
+    assertNull(end.get("failure"));
+
+    got.clear();
+    DirectRecognition refused = over(main, new ArrayList<>(), got::add);
+    refused.kept = true;
+    refused.socket = new SonioxStream((request, listener) -> null, new okhttp3.Request.Builder()
+        .url("https://stt-rt.soniox.com/transcribe-websocket").build(), new okhttp3.WebSocketListener() {},
+        (task, ms) -> {}, on -> {});
+    refused.message(json(map("error_code", 500, "error_type", "internal")));
+    end = obj(decode(got.get(got.size() - 1)));
+    assertEquals("error", end.get("reason"));
+    assertNull(end.get("failure"));
   }
 }

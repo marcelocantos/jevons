@@ -29,6 +29,11 @@ func (t *link) column(test *testing.T, q string) []string {
 // from a reset, so the master answers with a diff when it has no log.
 func directSync(t *testing.T, master, replica *link) {
 	t.Helper()
+	if replica.up != nil { // a device's own channel, which it opens by naming its tables
+		if err := replica.claim(master.tables); err != nil {
+			t.Fatal(err)
+		}
+	}
 	req, err := replica.exchange(nil)
 	for range 16 {
 		if err != nil {

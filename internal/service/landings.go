@@ -4,6 +4,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log"
@@ -64,6 +65,7 @@ func (a *landings) read(path string) error {
 }
 
 const changedMessage = "That message changed."
+const closedSubmission = "This submission was withdrawn or replaced."
 
 // send forwards one of the owner's messages, once whatever it is paired as.
 // It answers as execute does, with when the message landed.
@@ -99,17 +101,13 @@ func (l *session) send(a action, now, since int64) (status int, result any, at i
 		return 200, record{"message_id": m.what.T3}, m.what.At, nil
 	}
 	if m.replaced || m.withdrawn {
-		return 422, "This submission was withdrawn or replaced.", 0, nil
+		return 422, closedSubmission, 0, nil
 	}
 	if m.attempted > 0 && m.topic == "" && (m.what.Refused == "" || m.what.Refused == unconfirmedMessage || m.what.Refused == unconfirmedPicture) {
 		t3, err := l.prove(m)
 		switch {
 		case t3 != "":
-			at, err := s.record(m, t3)
-			if err != nil {
-				return 500, nil, 0, err
-			}
-			return 200, record{"message_id": t3}, at, nil
+			return s.recordSend(id, landing{T3: t3})
 		case s.keyed(m) && m.what.Refused == "" && err != nil:
 			// It can't be looked for yet: it waits.
 			return statusNotYet, nil, 0, nil
@@ -139,18 +137,22 @@ func (l *session) send(a action, now, since int64) (status int, result any, at i
 			return 500, nil, 0, err
 		}
 		if prior.what.T3 != "" {
-			return 200, record{"message_id": prior.what.T3}, prior.what.At, s.words.settle(id, prior.what)
+			return s.recordSend(id, prior.what)
+		}
+		if prior.lateT3 != "" {
+			return s.recordSend(id, landing{T3: prior.lateT3})
 		}
 		// A refused grant never sent the message. Proving it through the
 		// revoked grant would prevent an explicit resend after a rebind.
 		if prior.attempted > 0 && (prior.binding == "" || prior.what.Refused != specialistUnavailable) {
 			t3, err := l.prove(prior)
 			if t3 != "" {
-				at, err := s.record(prior, t3)
+				what, err := s.record(prior.id, landing{T3: t3})
 				if err != nil {
 					return 500, nil, 0, err
 				}
-				return 200, record{"message_id": t3}, at, s.words.settle(id, landing{T3: t3, At: at})
+				what.T3 = cmp.Or(what.T3, t3)
+				return s.recordSend(id, what)
 			}
 			if err != nil {
 				return 422, unconfirmedMessage, 0, s.words.settle(id, landing{Refused: unconfirmedMessage})
@@ -197,20 +199,33 @@ func (l *session) send(a action, now, since int64) (status int, result any, at i
 	switch {
 	case err != nil || status == statusNotYet || status >= 500:
 	case status/100 == 2:
-		if at, err = s.record(m, fmt.Sprint(result.(record)["message_id"])); err == nil {
+		t3 := fmt.Sprint(result.(record)["message_id"])
+		status, result, at, err = s.recordSend(id, landing{T3: t3})
+		if err == nil && status == 200 && result.(record)["message_id"] == t3 {
 			err = s.words.passedOver(id)
 		}
 	default:
 		// A refusal of a second try says nothing of the first.
 		if m.attempted > 0 && m.topic == "" {
 			if t3, _ := l.prove(m); t3 != "" {
-				at, err = s.record(m, t3)
-				return 200, record{"message_id": t3}, at, err
+				return s.recordSend(id, landing{T3: t3})
 			}
 		}
 		err = s.words.settle(id, landing{Refused: refusal(status, result)})
 	}
 	return status, result, at, err
+}
+
+// recordSend projects the landing chosen on the shared row after T3 replies.
+func (s *Server) recordSend(id string, accepted landing) (int, any, int64, error) {
+	what, err := s.record(id, accepted)
+	if err != nil {
+		return 500, nil, 0, err
+	}
+	if what.T3 == "" {
+		return 422, cmp.Or(what.Refused, closedSubmission), 0, nil
+	}
+	return 200, record{"message_id": what.T3}, what.At, nil
 }
 
 // refusal is why a message was refused, in words.

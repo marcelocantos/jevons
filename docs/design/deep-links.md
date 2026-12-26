@@ -6,7 +6,7 @@ quote, with a thread emoji prefix that I could just click to open the card
 ... Also make sure that everything is also available to agents directly
 where applicable. Not just being forced to give me a link to click."
 
-One address names one place in the app, or one of two switches. An agent
+One address names a place in the app or a safe action. An agent
 writes it in a reply as a link the owner taps, or hands it to the `pad_open`
 tool and the pad goes there with no tap.
 
@@ -41,12 +41,12 @@ form is read by its words: `[[Battery expert]]` is said "Battery expert".
 |---|---|---|---|
 | `topic/<id>` or `topic/<chip words>`; a bare name is one too | 🧵 a topic with an expert's thread, 🗂 any other | The topic's card, as a tap on its chip. A topic that is put away opens the snoozed list scrolled to its row, which is tinted for four seconds, and says Wake is there. | The chip's words |
 | `topics` | 🗂 | The topic list opened out, from its first row | Topic list |
-| `snoozed` | 🗂 | The snoozed list, scrolled to | Snoozed topics |
+| `snoozed` | 🗂 | The snoozed list, scrolled to; the button that heads it and the topics under it are tinted | Snoozed topics |
 | `usage`, `usage/limits`, `usage/trend` | 📊 | The usage charts, on that tab (the screen's two: Limits, Trend), from the top | Usage, Usage limits, Usage trend |
-| `usage/limits/<provider>` | 📊 | The Limits tab scrolled to that provider, its name tinted for four seconds. The provider is its name on the screen in lower case with hyphens (`claude`, `codex`, `claude-canticode`); only one the limits show now is a link. | Usage limits › Claude |
+| `usage/limits/<provider>` | 📊 | The Limits tab scrolled to that provider, its section tinted for four seconds. The provider is its name on the screen in lower case with hyphens (`claude`, `codex`, `claude-canticode`); only one the limits show now is a link. | Usage limits › Claude |
 | `usage/trend/dollars\|tokens\|code` | 📊 | The Trend tab in that mode (its three buttons; the trend has no other mode) | Usage trend › Tokens |
 | `mac` | 📊 | The Mac's status panel (Loadmon's graphs), from the top | Mac status |
-| `mac/now`, `mac/top-cpu`, `mac/top-disk-writes`, `mac/incidents` | 📊 | The panel scrolled to that heading (Now; Top CPU, last 10 min; Top disk writes, last 10 min; Open incidents), the heading tinted for four seconds | Mac status › Top CPU |
+| `mac/now`, `mac/top-cpu`, `mac/top-disk-writes`, `mac/incidents` | 📊 | The panel scrolled to that heading (Now; Top CPU, last 10 min; Top disk writes, last 10 min; Open incidents), the section tinted for four seconds | Mac status › Top CPU |
 | `settings` | ⚙️ | Settings | Settings |
 | `settings/<page>`: `voice`, `hands-free`, `words`, `layout`, `connections`, `about` | ⚙️ | That page | Settings › Voice |
 | `settings/<page>/<part>` | ⚙️ | That page, at that part, marked for four seconds | Settings › Voice › Reply voice |
@@ -54,17 +54,28 @@ form is read by its words: `[[Battery expert]]` is said "Battery expert".
 | `car`, `car/on`, `car/off` | 🚗 | Car mode | Car mode: turn on |
 | `car/preview` | 🚗 | The car mode screen, to look at: "Next state" steps through what it can show, "Close preview" puts it away. Car mode, the microphone and the phone's sleep are left as they are, and nothing is written. While car mode is on its own screen is up, so this is words. | Car screen preview |
 | `car/here` | 🚗 | The car screen as it stands in a car, to look at without driving: the state at rest and "things to check here" with the cards that are for the car now (`needs_presence: "car"`); a tap on it lists them. Car mode stays off, nothing is written and no card is woken. While car mode is on its own screen is up, so this is words. | In-the-car preview |
+| `car/low` | 🚗 | A sample of the low-battery card, to try its words and Dismiss without waiting for a car to run down. Each tap raises it again. | Try the low-charge card |
+| `dictation-test`, `dictation-test/on`, `dictation-test/off` | 🧪 | A test: the next dictation gives up when it ends, as one does whose transcription never finishes, so its notice, its parked draft and hands-free listening again can be seen without losing the network. It ends one dictation of words that would have been sent, or lapses after ten minutes or a restart, and the notice says it was the test. The give-up comes at once, where a real one follows up to 20 seconds without progress. | Dictation test: turn on |
 | `speaker`, `speaker/on`, `speaker/off` | 🔊 | Whether replies are spoken | Speaker: turn off |
+| `watch` | 📷 | The camera watch sheet (camera-watch.md). The camera is not started: the sheet has Start watching. | Camera watch |
+| `watch/on` | 📷 | Opens the camera watch disclosure. The owner starts the camera from that sheet. `pad_open` refuses this address. | Camera watch: start… |
+| `watch/off` | 📷 | Stops the watch. | Camera watch: turn off |
+| `play` | 🎮 | The Play sheet, from the top. | Play |
+| `play/<id>` | 🎮 | Play scrolled to an installed game, with the row highlighted for four seconds. Use the game ids below. | Play › Kite Rally |
+| `play/<id>/details` | 🎮 | The installed game's details sheet, as a tap on its row in Play opens it. | Kite Rally details |
+| `play/<id>/dev`, `play/<id>/store`, `play/<id>/release`, `play/<id>/old` | 🎮 | Starts that exact kind of installed Android build. | Open Kite Rally (Dev), Open Kite Rally (Store) |
+| `play/<id>/open` | 🎮 | The single Open button on iPhone or iPad, where the OS does not identify which build is installed. | Open GameC |
+| `game/<id>`: `kite-rally`, `gamec`, `gameb`, `kite-buggy`, `game-a`, `game-e`, `game-h`, `game-d`, `game-f`, `game-g` (the earlier `gameh`, `gameh2`, `old-game-d`, `old-game-f` still work) | 🎮 | Starts the game on this device, its dev build first (play.md). Held, its sheet: icon, versions, a button a build, Insert link (which writes the name too). Only an installed game is a link; write `[[game/kite-rally\|Kite Rally]]` so it reads as words elsewhere. | The game's name |
 | `drawing/<topic id or chip words>`, `drawing/<topic>/<n>` | ✏️ | The topic's drawing (the nth of several) in the Otherapp app on this device (topic-drawings.md). Only a topic that has one is a link. | Drawing: <the chip's words> |
 
 Parts of the Voice page: `recognition`, `silence`, `pause`, `cue`, `mute`,
 `reply-voice`, `source`, and `voices` (the list of voices, a page of its
-own). The page scrolls to the part and tints its heading. A part of any
+own). The page scrolls to the part and tints its section. A part of any
 other page is the heading of one of its sections in lower case with hyphens
 (`settings/hands-free/car-mode`, `settings/connections/devices`,
-`settings/about/this-build`); its heading is marked with 👉. Those pages are
-drawn by the hosts as forms, which cannot be scrolled from the bundle, so a
-part below the fold of one is marked but not scrolled to.
+`settings/about/this-build`); its heading is marked with 👉 and its rows are tinted. Those pages are
+drawn as forms without reveal requests, so a part below the fold of one
+is marked where it sits.
 
 A place that is not on this pad now has no link: the Mac's status before the
 Mac has said anything, a Settings page this device does not have (Hands-free
@@ -86,14 +97,39 @@ marked for four seconds.
   was the fault.
 - `intoview.luau` is the one way to ask. A scroll that was in the last view
   drawn is asked at once. One that was not is drawn first with the token it
-  had and asked 0.35 seconds later, which the hosts see as a change. The topic
-  list, the Voice page, the usage charts and the Mac's status all ask through
-  it; a new scroll a link can open calls `intoview.reveal` where it is built
-  and `intoview.ask` when a row is named.
-- The hosts scroll to a row of the scroll itself, so a row a link can name is
-  one of the scroll's own children (each provider's charts, each heading).
+  had and asked 0.35 seconds after that drawing (not after the ask: a busy pad
+  may draw late), which the hosts see as a change. The topic list, the Voice
+  page, the usage charts and the Mac's status all ask through it; a new scroll
+  a link can open calls `intoview.reveal` where it is built and `intoview.ask`
+  when a row is named.
+- On Android a change of structure outside a list builds views again (the
+  screen, the chat's sheet, or the part of it that changed). Each list is put
+  back where it stood (`PadViews.stood` and `standAgain`):
+  an agent's `mac/incidents` scrolled to the heading and jumped back to the
+  top 2.5 seconds later, when the words saying an agent had opened it left.
+- Native forms also accept a reveal request. Play uses it to scroll to a
+  game row within its installed-games section and keep the grouped list.
 - A page with no part named opens from its top: the charts and the Mac's
   status are asked for their first row, with nothing marked.
+
+## The temporary highlight
+
+The owner, 2026-12-25: "The brief highlight should highlight the entire
+section. The heading is good as is. The body highlight should get half the
+tint that the heading gets." and "This should apply wherever the temporary
+highlight is used, not just the latest example."
+
+`highlight.luau` is the one way to make a temporary mark, for four seconds:
+
+- a heading (or a single row, such as a topic's) is tinted `#2563EB26`, on
+  the dark topic strip `#FFFFFF33`;
+- what a heading heads, down to the next heading or the end of its group, is
+  tinted at half that strength, and both go together;
+- a form's section, whose heading is a string the host draws, keeps its 👉
+  and has its rows tinted at half (`card_tint`, a key both hosts read).
+
+`internal/webpad/luau/highlight_test.mjs` fails on a highlight tint, a mark
+or a timed tint written anywhere else in the bundle.
 
 ## A link held
 
@@ -146,9 +182,12 @@ surprise:
 ## What a link cannot do
 
 There is no kind of address for a send, an answer, an approval, a command
-(Run on Mac), a credential, a pairing or the microphone. Those stay behind
-their own buttons and the fingerprint. An address is a place and a part of
-it, or one of the two switches, and the pad acts only on kinds registered in
+(Run on Mac), a credential, a pairing or the microphone. The camera starts
+when the owner taps Start watching on the disclosure sheet. An agent's
+`pad_open` can open that sheet or stop a watch (camera-watch.md). Those stay behind
+their own buttons and the fingerprint. An address can open a place or a part of
+it, invoke an installed game, throw one of the two switches, or run the dictation test (which holds a message
+back and sends nothing), and the pad acts only on kinds registered in
 `targets.luau`. An address that names nothing, a web address, or anything
 malformed is plain words when drawn and "That isn't on this pad now." when
 tapped.
@@ -172,11 +211,18 @@ the same addresses.
   (the request waits for it to end). It answers `opened` (with anything it
   said of it, such as a put-away topic's list) or `refused` with why: nothing
   there by that name, or pairing or a sheet the owner is doing something in
-  holds the screen (an applet, a game, the inverter setup, the voice check).
-  Settings gives way; those do not. No pad took it in two minutes: `lapsed`.
+  holds the screen (an applet, Play, the camera watch, the inverter setup, the voice check).
+  Settings gives way. Play also accepts Play and game addresses while it is open. No pad took it in two minutes: `lapsed`.
 - A switch needs its way: `car/on` or `car/off`. Bare `car` is refused.
-- A drawing is refused: it opens another app, which is the owner's tap to
-  make. Write the link.
+- Opening a drawing requires the owner's tap. Both `game/<id>` and the
+  explicit build addresses under `play/<id>/...` can launch an installed
+  game via `pad_open`. A build address names one kind. If it is unavailable,
+  it reads as plain text in a reply and the tool refuses it. An outside
+  app cannot invoke these launch addresses.
+- A game launch writes the game, build and pad in the conversation before
+  asking the system to open it. The note is updated with the result, and
+  the tool answers `opened` with the chosen build if the system accepted
+  it, or `refused` with the reason if it failed.
 - What the owner sees: a place that opens says "Opened by an agent on the
   Mac" in a toast. A switch is said in the conversation, on every device:
   "Car mode on Fold: turned on by an agent on the Mac."
@@ -228,8 +274,84 @@ asked you to do it, or cannot tap.
 | Mute Jevons, the voice and recognition choices, left-handed layout | Settings the owner chooses; a link goes to where they are chosen (`settings/voice/reply-voice`). |
 | Answers, snooze, Wake, Run on Mac, approvals, secret cards, outbound messages | Acts, not places. They stay behind their buttons and the fingerprint. |
 | Pairing, re-pairing, revoking a device | Changes who can reach the Mac. `devices` shows the list; the act is the owner's. |
-| The applet sheet, a game, the inverter setup, the voice check | Each starts something (a run, a stream, a setup). Applets have `applet_show`. |
+| Applet sheet | An applet can run code. Existing applets have `applet_show`. |
+| Play's Games on the Mac rows | Starting a stream asks the Mac to start the remote player. Play's installed-game addresses use only the installed-game buttons. |
+| Inverter setup sheet | Opens a device setup flow. |
+| Voice check sheet | Opens a microphone workflow. |
+| Pairing sheet | Pairing changes who can reach the Mac. |
+| Crop sheet, image menu, and held-link menu | Contextual controls for the current attachment or link. A stable address would need an identity for the current item. |
+| Conversation root and active-turn overlay | The conversation is the default destination; the overlay only exists while a turn is active. Topic cards use `topic/<id>`. |
+| Private overlays for approvals, secrets and location | The owner's current request or gesture controls these surfaces. |
 | Location sharing, practice, places | Private (near-home.md); nothing an agent names. |
 | A message in the transcript | No stable address a reply can know: the pad's rows are by position. |
 | A web page | `open_url` asks the owner; `jevons open` is theirs. |
-| Scrolling to a part of a form page | Needs a `reveal` on the hosts' form, in both apps. |
+| Scrolling to a section of a non-Voice Settings page | These forms mark the section and do not yet send a reveal request. |
+
+## Jevons calls on the Fold
+
+| Address | What opens |
+| --- | --- |
+| `settings/calls` | Call settings and the test-call button |
+| `settings/calls/permissions` | Call access and Android settings |
+| `settings/calls/ringtone` | Ringtone choice |
+| `settings/calls/test-call` | Test-call section |
+| `settings/calls/current-call` | Hang up or change the audio route while a call is active |
+| `call/current` | Shows the current answered call with its reason, voice state, and call controls |
+| `call/reopen` | Reopens the call screen, as tapping the phone icon in the caption bar does |
+| `call/hang-up` | Opens the call screen for the owner to tap Hang up. Holding the phone icon in the caption bar also ends the call |
+| `call/resume` | After a call, shows the **Resume hands-free** button while it is offered. The link never opens the microphone: only the owner's tap on the button does |
+| `call/test` | Rings this Fold when the owner taps the link in Jevons |
+| `call/test-alert` | Rings this Fold with a test alert: said twice, then it hangs up |
+| `call/test-ask` | Rings this Fold to ask “Test: tea or coffee?”; a missed or unclear one becomes a card |
+| `call/tone` | Opens Android's ringtone picker on the owner's tap |
+| `call/fullscreen` | Opens Android's full-screen notification access on the owner's tap |
+| `call/channel` | Opens sound and alert settings for the incoming call channel |
+| `call/missed` | Opens the call status channel, which carries the missed-call and ongoing-call notifications |
+| `call/dnd` | Opens the incoming call channel to allow Jevons calls through Do Not Disturb |
+| `call/account` | Registers and checks the Jevons phone account, opening Android call settings if it remains unverified and settings are available |
+| `call/notifications` | Opens Android's Jevons notification permissions |
+
+A try card can use `[[call/test|Ring this Fold]]`. From another app, open
+`jevons://settings/calls/test-call` and tap **Ring this Fold**. To check the
+lock screen, press the Fold's power button after tapping the test link. The call rings
+three seconds after the tap. **Answer** opens Jevons and speaks the reason.
+**Decline** ends the ring. An unanswered call leaves a missed-call
+notification after about 30 seconds.
+
+A call has one of three kinds (`call_owner`'s `mode`). An **alert** says its
+words twice and hangs up, and never opens the microphone; answering it is the
+acknowledgement. An **ask** puts one question with expected answers: it reads
+back what it heard before taking it, a tap on an answer needs no read-back, and
+a missed or unclear one becomes a card with those answers as buttons (its
+address is `topic/context:call/<call id>`). **Talk** is the open conversation.
+An ask's listen ends after a pause, and after 20 seconds however much it
+hears; more than 200 characters is no answer. While it asks, the chat
+microphone and the wake phrase open no conversation. An answer approves
+nothing: every message about a call's card says it is advice (an edit of one
+included), a test ask's
+card sends none, and a word filter turns away many questions about pushes,
+releases, spending, credentials, deletions or messages (a nudge, not a
+control). A card goes when it is answered or put away, or after a week. An
+ask cannot be scheduled. A call the Overseer ends before the owner acts is
+**cancelled**, not acknowledged, and leaves no card; ending a missed or
+unclear ask withdraws its card too. A call's status gives back its reason, so
+that a reply arriving later can be matched to its question. Only `urgency=critical` rings
+during Do Not Disturb; any other is left as a missed-call notice.
+
+Ending a call never opens the microphone. When hands-free was on before the
+call, **Resume hands-free** is offered for an hour afterwards. During a call
+the call's row decides: Mute, **Jevons, mic off**, **End** on the microphone
+notification and a long press all write it muted; a touch on the chat
+microphone unmutes it; a row that is missing, unreadable or left by an
+earlier bundle reads as muted.
+
+Android 14 and newer can require the owner's **Allow full-screen calls**
+grant. Enable **Jevons calls** in Android notifications and choose whether
+that channel can interrupt Do Not Disturb. Choose a ringtone in **Settings
+→ Calls** to use it for Jevons. The default comes from the Jevons call
+channel, initially Android's notification sound.
+
+The Overseer's `call_owner` tool takes a reason, a topic id and an optional
+RFC3339 time with its UTC offset. It returns the call id and state. Pass
+the id back to see a scheduled call's outcome. One Fold rings and call
+times are limited to five in 24 hours, at least five minutes apart.

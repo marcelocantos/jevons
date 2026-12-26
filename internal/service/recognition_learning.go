@@ -130,12 +130,18 @@ type learnedTerm struct {
 type recognitionLearning struct {
 	mu    sync.Mutex
 	db    *sqlpipe.Database
+	watch *sqlpipe.QueryWatch
+	subID sqlpipe.SubscriptionID
 	terms atomic.Pointer[[]string]
 	// list is the learned words as the pads are shown them, and version
 	// goes up when it changes (session.writeLearnedTerms).
-	list    []learnedTerm
-	version int
+	list        []learnedTerm
+	version     int
+	dataVersion int64
+	onChange    func()
 }
+
+const learnedTermsQuery = `SELECT pk, term, uses, learned_at, last_at FROM learned_term ORDER BY uses DESC, last_at DESC, folded ASC`
 
 func openRecognitionLearning(path string) (*recognitionLearning, error) {
 	db, err := openServiceDB(path, learnedDDL)
@@ -151,7 +157,7 @@ func openRecognitionLearning(path string) (*recognitionLearning, error) {
 		}
 	}
 	r := &recognitionLearning{db: db, version: 1}
-	if err := db.Tx(func(tx *sqlpipe.Tx) error {
+	if err := inTx(db, func(tx *sqlpipe.Tx) error {
 		if err := tx.Exec(`INSERT INTO learned_evidence(device_id, message_id, heard, written, folded, corrected_at)
 SELECT device_id, message_id, heard, written, folded, corrected_at FROM learned_correction WHERE true
 ON CONFLICT(device_id, message_id, folded) DO NOTHING`); err != nil {
@@ -166,12 +172,111 @@ ON CONFLICT(device_id, message_id, folded) DO NOTHING`); err != nil {
 		r.close()
 		return nil, err
 	}
+	watch, err := sqlpipe.NewQueryWatch(db)
+	if err != nil {
+		r.close()
+		return nil, err
+	}
+	first, err := watch.Subscribe(learnedTermsQuery)
+	if err != nil {
+		_ = watch.Close()
+		r.close()
+		return nil, err
+	}
+	r.watch = watch
+	r.subID = first.ID
+	r.dataVersion = dataVersion(r.db)
 	return r, nil
+}
+
+func (r *recognitionLearning) setOnChange(fn func()) {
+	r.mu.Lock()
+	r.onChange = fn
+	r.mu.Unlock()
+}
+
+func (r *recognitionLearning) applyTermRowsLocked(rows []record) bool {
+	list := make([]learnedTerm, 0, len(rows))
+	terms := make([]string, 0, len(rows))
+	for _, row := range rows {
+		term := rowText(row, "term")
+		if len(list) >= maxLearnedTerms || !voice.Boring(term) {
+			continue
+		}
+		list = append(list, learnedTerm{
+			pk:        rowInt(row, "pk"),
+			term:      term,
+			uses:      rowInt(row, "uses"),
+			learnedAt: rowInt(row, "learned_at"),
+			lastAt:    rowInt(row, "last_at"),
+		})
+		terms = append(terms, term)
+	}
+	same := len(list) == len(r.list)
+	if same {
+		for i := range list {
+			if list[i] != r.list[i] {
+				same = false
+				break
+			}
+		}
+	}
+	if same && r.terms.Load() != nil {
+		return false
+	}
+	r.list = list
+	r.version++
+	r.terms.Store(&terms)
+	return true
+}
+
+// refresh drains sqlpipe QueryWatch notifications (and detects cross-connection
+// writes via PRAGMA data_version) so an independent write to learned_term
+// reaches recognition and connected pads immediately.
+func (r *recognitionLearning) refresh() {
+	if r == nil {
+		return
+	}
+	var notify func()
+	r.mu.Lock()
+	if r.db != nil && r.watch != nil {
+		changed := false
+		results, err := r.watch.Notify()
+		if err != nil {
+			log.Printf("learned terms watch: %v", err)
+		}
+		notified := false
+		for _, res := range results {
+			if res.ID == r.subID {
+				notified = true
+				changed = r.applyTermRowsLocked(rowsOf(res)) || changed
+			}
+		}
+		if dv := dataVersion(r.db); dv != 0 && dv != r.dataVersion {
+			r.dataVersion = dv
+			if !notified {
+				if res, qerr := r.db.Query(learnedTermsQuery); qerr == nil {
+					changed = r.applyTermRowsLocked(rowsOf(res)) || changed
+				}
+			}
+		}
+		if changed {
+			notify = r.onChange
+		}
+	}
+	r.mu.Unlock()
+	if notify != nil {
+		notify()
+	}
 }
 
 func (r *recognitionLearning) close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.watch != nil {
+		_ = r.watch.Close()
+		r.watch = nil
+	}
 	if r.db != nil {
 		if err := r.db.Close(); err != nil {
 			log.Printf("close the recognition database: %v", err)
@@ -182,6 +287,7 @@ func (r *recognitionLearning) close() {
 
 // snapshot is the learned words and the version they are.
 func (r *recognitionLearning) snapshot() ([]learnedTerm, int) {
+	r.refresh()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]learnedTerm(nil), r.list...), r.version
@@ -247,7 +353,7 @@ ORDER BY uses DESC, corrected_at DESC, folded`, minLearnedUses) {
 	changed := false
 	list := make([]learnedTerm, 0, len(keep))
 	terms := make([]string, 0, len(keep))
-	if err := r.db.Tx(func(tx *sqlpipe.Tx) error {
+	if err := inTx(r.db, func(tx *sqlpipe.Tx) error {
 		for _, k := range keep {
 			t, ok := have[k.folded]
 			delete(have, k.folded)
@@ -288,6 +394,10 @@ ORDER BY uses DESC, corrected_at DESC, folded`, minLearnedUses) {
 		r.version++
 	}
 	r.terms.Store(&terms)
+	if r.watch != nil { // not-guard: told already, so the watch has nothing to add
+		_, _ = r.watch.Notify()
+		r.dataVersion = dataVersion(r.db)
+	}
 	return nil
 }
 
@@ -798,7 +908,7 @@ func (r *recognitionLearning) record(device string, corrections []correction) er
 	if r.db == nil {
 		return nil
 	}
-	if err := r.db.Tx(func(tx *sqlpipe.Tx) error {
+	if err := inTx(r.db, func(tx *sqlpipe.Tx) error {
 		for _, c := range corrections {
 			folded := strings.ToLower(c.written)
 			if err := tx.Exec(`INSERT INTO learned_evidence(device_id, message_id, heard, written, folded, corrected_at)
@@ -838,7 +948,7 @@ func (r *recognitionLearning) remove(pk, learnedAt int64) error {
 		return nil
 	}
 	now := time.Now().UnixMilli()
-	if err := r.db.Tx(func(tx *sqlpipe.Tx) error {
+	if err := inTx(r.db, func(tx *sqlpipe.Tx) error {
 		if err := tx.Exec(`DELETE FROM learned_evidence WHERE folded = ?`, folded); err != nil {
 			return err
 		}

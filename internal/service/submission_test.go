@@ -4,6 +4,7 @@
 package service
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,22 @@ import (
 func (p topicPad) say(id, text, replaces string) {
 	p.dev.write(p.t, "INSERT INTO owner_message(id,thread_id,text,written_at,resends) VALUES(?,'scratch',?,?,NULLIF(?,''))", id, text, time.Now().UnixMilli(), replaces)
 	p.both()
+}
+
+// waitForChatRow follows asynchronous projections through the replica.
+// A missing row may be the initial state, so do not use scalar here.
+func (p topicPad) waitForChatRow(sql, want string, args ...any) {
+	p.t.Helper()
+	waitUntil(p.t, fmt.Sprintf("%s: %s (%v) yields %q", p.replica, sql, args, want), func() bool {
+		p.sync("chat", p.chat)
+		for row := range p.chat.db.Rows(sql, args...) {
+			if err := row.Err(); err != nil {
+				p.t.Fatal(err)
+			}
+			return row.Text(0) == want
+		}
+		return false
+	})
 }
 
 // given up is a message past the age it goes out by itself, as an exchange
@@ -210,10 +227,11 @@ func TestChangingCueLeavesPauseAlone(t *testing.T) {
 	f := isolatedT3(t)
 	a, b := pairPad(t, &f, "Fold"), pairPad(t, &f, "iPad")
 	// A choice is the pad's setting row, named by its preference.
+	at := time.Now().UnixMilli()
 	change := func(p topicPad, name, value string) {
-		p.dev.write(t, "INSERT INTO setting(name,value,at) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value, at=excluded.at", name, value, time.Now().UnixMilli())
+		p.dev.write(t, "INSERT INTO setting(name,value,at) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value, at=excluded.at", name, value, at)
 		p.both()
-		time.Sleep(2 * time.Millisecond)
+		at++
 	}
 	change(a, "jevonsVoicePause", "6")
 	change(b, "jevonsVoicePause", "4")
@@ -270,7 +288,7 @@ func TestBlankIPadTakesLaterChoices(t *testing.T) {
 	fold.check("SELECT count(*) FROM remembered WHERE source='setting'", "0")
 }
 
-func TestOwnerUpgradeKeepsAReadableSnapshot(t *testing.T) {
+func TestOwnerUpgradeKeepsTheWords(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "owner.db")
 	ddl, err := os.ReadFile("testdata/owner-before-submissions.sql")
@@ -288,7 +306,7 @@ func TestOwnerUpgradeKeepsAReadableSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		db, err := openOwnerDB(path)
+		db, err := openOwnerDB(path, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -303,14 +321,6 @@ func TestOwnerUpgradeKeepsAReadableSnapshot(t *testing.T) {
 		if err := db.Close(); err != nil {
 			t.Fatal(err)
 		}
-	}
-	copy, err := openServiceDB(filepath.Join(filepath.Dir(path), "owner.before-submissions"), string(ddl))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer copy.Close()
-	if got := (&link{db: copy}).scalar(t, "SELECT text FROM owner_words"); got != "kept" {
-		t.Fatal(got)
 	}
 }
 
@@ -378,6 +388,189 @@ func TestSendAgainInALongConversation(t *testing.T) {
 	// The transcript itself reads back a few pages.
 	if f.thread.olderReads > 5 {
 		t.Fatalf("%d older pages read", f.thread.olderReads)
+	}
+}
+
+func TestPassedSubmissionKeepsConcurrentOutcome(t *testing.T) {
+	t.Parallel()
+	for _, operation := range []string{"park send", "park history", "empty history"} {
+		for _, outcome := range []string{"withdrawn", "replaced", "successor sent", "recorded"} {
+			if outcome == "successor sent" && operation != "park send" {
+				continue
+			}
+			t.Run(operation+"/"+outcome, func(t *testing.T) {
+				t.Parallel()
+				f := isolatedT3(t)
+				p := pairPad(t, &f, "Fold")
+				s := f.server
+				s.submissionCallLimit.Store(int64(patience))
+				var b topicPad
+				if outcome == "successor sent" {
+					b = pairPad(t, &f, "iPad")
+				}
+				const id = "passed"
+				t3 := "message:mcp:client%3Alab:thread-send:" + padRequestID(p.id, id)
+				// Only the tick driven below should be able to try the
+				// original, even if the server's real ticker keeps running.
+				accepted := time.Now().Add(deliverWithin)
+				m := ownerWord{id: id, thread: "scratch", text: "First words.", writtenAt: accepted.UnixMilli()}
+				if err := s.words.keep(Device{ID: p.id, Name: "Fold"}, []ownerWord{m}); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.words.change(id, "UPDATE owner_words SET passed=1,accepted_at=? WHERE id=?", m.writtenAt, id); err != nil {
+					t.Fatal(err)
+				}
+				mode := operation
+				if operation != "park send" {
+					mode = "park lost history"
+					if err := s.words.change(id, "UPDATE owner_words SET attempted_at=? WHERE id=?", m.writtenAt, id); err != nil {
+						t.Fatal(err)
+					}
+				}
+				release := parkedExchange(t, f, mode, func() {
+					s.deliverPending(t.Context(), accepted.Add(liveFirst))
+				})
+				var want landing
+				var err error
+				wantSends := int32(0)
+				if operation == "park send" {
+					wantSends++
+				}
+				var successorT3 string
+				switch outcome {
+				case "withdrawn":
+					want.Refused = "Withdrawn"
+					err = s.words.withdraw(id)
+				case "replaced", "successor sent":
+					want.Refused = unconfirmedMessage
+					if err = s.words.settle(id, want); err == nil {
+						if outcome == "successor sent" {
+							finishWhileParked(t, release, func() { b.say("replacement", m.text, id) })
+							successorT3 = "message:mcp:client%3Alab:thread-send:" + padRequestID(b.id, "replacement")
+							b.waitForChatRow("SELECT t3_message_id FROM owner_words WHERE id='replacement'", successorT3)
+							wantSends++
+						} else {
+							replacement := ownerWord{id: "replacement", thread: m.thread, text: m.text, resends: id, writtenAt: time.Now().UnixMilli()}
+							err = s.words.keep(Device{ID: p.id}, []ownerWord{replacement})
+						}
+					}
+				case "recorded":
+					want = landing{T3: "already-recorded", At: m.writtenAt}
+					err = s.words.settle(id, want)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if operation == "park history" {
+					f.thread.Lock()
+					f.thread.items = append(f.thread.items, record{"position": 1, "type": "user_message", "createdBy": "agent", "messageId": t3, "itemId": "item:" + t3, "text": m.text, "updatedAt": time.Now().UTC()})
+					f.thread.Unlock()
+				}
+				release()
+				got, err := s.words.read(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.what != want || got.withdrawn != (outcome == "withdrawn") || got.replaced != (outcome != "recorded") {
+					t.Errorf("after %s, got %+v (withdrawn=%v, replaced=%v), want %+v with %s state",
+						operation, got.what, got.withdrawn, got.replaced, want, outcome)
+				}
+				late := t3
+				if operation == "empty history" {
+					late = ""
+				}
+				if got.lateT3 != late {
+					t.Errorf("late receipt = %q, want %q", got.lateT3, late)
+				}
+				p.check("SELECT t3_message_id FROM owner_words WHERE id='passed'", want.T3)
+				if late != "" {
+					f.mode.Store("up")
+					assertSubmissionInTranscript(p, late, "owner", m.text)
+					if outcome == "replaced" {
+						s.deliverPending(t.Context(), time.Now().Add(liveFirst))
+						p.check("SELECT t3_message_id FROM owner_words WHERE id='replacement'", t3)
+					}
+					if successorT3 != "" {
+						assertSubmissionInTranscript(p, successorT3, "owner", m.text)
+					}
+					serveAgain(t, &f, &p)
+					fresh := pairPad(t, &f, "Fresh pad")
+					assertSubmissionInTranscript(fresh, late, "owner", m.text)
+					if successorT3 != "" {
+						assertSubmissionInTranscript(fresh, successorT3, "owner", m.text)
+					}
+				}
+				if sends := f.attempts.Load(); sends != wantSends {
+					t.Errorf("after %s, T3 got %d sends, want %d", operation, sends, wantSends)
+				}
+			})
+		}
+	}
+}
+
+func assertSubmissionInTranscript(p topicPad, id, sender, body string) {
+	p.t.Helper()
+	p.waitForChatRow("SELECT sender FROM message WHERE message_id=? AND text=?", sender, id, body)
+}
+
+func TestDroppedEditStillShowsWhatT3Accepted(t *testing.T) {
+	t.Parallel()
+	for _, via := range []string{"send", "check", "watcher"} {
+		t.Run(via, func(t *testing.T) {
+			t.Parallel()
+			f := isolatedT3(t)
+			p := pairPad(t, &f, "Fold")
+			s := f.server
+			s.submissionCallLimit.Store(int64(patience))
+			const original, changed = "By the river.", "By the bridge."
+			p.say("before", original, "")
+			of := p.chat.scalar(t, "SELECT t3_message_id FROM landing WHERE owner_message='before'")
+			editT3 := "message:mcp:client%3Alab:thread-send:" + padRequestID(p.id, "edit")
+			p.dev.write(t, "INSERT INTO owner_message(id,thread_id,text,written_at,revises,was) VALUES('edit','scratch',?,?,?,?)", changed, time.Now().UnixMilli(), of, original)
+			withdraw := func() {
+				p.dev.write(t, "UPDATE owner_message SET withdrawn=1 WHERE id='edit'")
+				p.sync("device", p.dev)
+			}
+			switch via {
+			case "send":
+				release := parkedExchange(t, f, "park send", p.both)
+				// The pad's send still holds its device exchange. Apply
+				// the withdrawal directly at the ingestion boundary.
+				s.mu.Lock()
+				l := s.sessions[p.id]
+				s.mu.Unlock()
+				if err := l.keepOwnerWords([]ownerWord{{id: "edit", withdrawn: true}}); err != nil {
+					t.Fatal(err)
+				}
+				release()
+			case "check":
+				checker := pairPad(t, &f, "iPad")
+				f.mode.Store("lost")
+				p.both()
+				release := parkedExchange(t, f, "park lost history", func() {
+					checker.dev.write(t, "INSERT INTO message_check(owner_message,asked_at) VALUES('edit',1)")
+					checker.sync("device", checker.dev)
+					checker.waitForChatRow("SELECT reason FROM message_checked WHERE owner_message='edit' AND asked_at=1", "")
+				})
+				withdraw()
+				release()
+				kept, err := s.words.read("edit")
+				if err != nil || kept.lateT3 != editT3 {
+					t.Fatalf("Check status recorded late receipt %q, want %q (read error %v)", kept.lateT3, editT3, err)
+				}
+				f.mode.Store("up")
+			case "watcher":
+				f.mode.Store("lost")
+				p.both()
+				withdraw()
+				f.mode.Store("up")
+			}
+			assertSubmissionInTranscript(p, editT3, "edit", changed)
+			p.waitForChatRow("SELECT replaced=1 AND t3_message_id='' AND refused='Withdrawn' FROM owner_words WHERE id='edit'", "1")
+			if got := p.chat.scalar(t, "SELECT revises FROM message WHERE sender='edit'"); got != of {
+				t.Fatalf("edit revises %q, want %q", got, of)
+			}
+		})
 	}
 }
 

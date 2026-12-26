@@ -138,7 +138,6 @@ UNTAPPED = 4
 REBUILT = "configuration changed: the window is rebuilt"
 # How long a tapped chip's topic is given to draw before the chip is tapped again.
 OPEN_SETTLE = 12
-# Four lines at most, or the pad folds the detail behind More (topics.luau, DETAIL_SHORT_LINES).
 DETAIL = "```sh\n" + COMMAND + "\n```"
 
 # Appended to the pad's own module: on the volume key it answers every waiting approval itself,

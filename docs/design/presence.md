@@ -155,9 +155,9 @@ enough, and the card sleeps only when every phone that speaks says away.
 **What it costs.** Nothing is polled and no wake lock is taken. The row
 follows the two broadcasts car mode already listens for (a Bluetooth device
 connected, disconnected) and one read of the connections when the app
-starts. It is written only when the state or the signal changes, so a
-steady state costs no write and no sync. The one timer is the 30 s after a
-car goes.
+starts. While connected, the phone renews a three-minute presence lease
+once a minute. Renewal preserves when the stay started. The disconnect
+grace period is 30 seconds.
 
 **Where it is wrong.**
 
@@ -173,9 +173,8 @@ car goes.
   phone has no network (the fact arrives when it has; the car screen's own
   cue needs none, below). A phone that cannot read Bluetooth at all says
   unknown, not away.
-- Stale: a phone that goes quiet leaves its last fact standing, by design
-  (out of coverage in the car is still in the car). An app killed in the
-  car leaves `present` until it next starts, which shows the cards.
+- A phone that falls silent stops contributing its positive claim when
+  the lease expires. Another phone's away claim can then take effect.
 
 The Tesla feed (`car_fact`, the gear) is not read for this yet: it could
 confirm the fact or say `away` for that car, and cannot by itself say the
@@ -224,6 +223,28 @@ kind `needs_presence`, answered by the same engine (holds.md):
 - a context nothing reports (a mistyped one, a Mac that cannot be read) is
   `unknown`, which keeps no card back. Failing towards showing the card is
   the visible failure.
+
+## Cards for where the owner is, at the front
+
+The owner: "Can we auto-advance cards that are relevant to when I'm at the
+Mac?" While a context's row has a current `present` lease, the pad stands these at the front
+of its strip (topics.luau, `here_cards`):
+
+- every card whose `needs_presence` is that context;
+- at the Mac, also a card with no tag whose detail, or a question's detail,
+  holds a shell block (`sh`, `bash`, `zsh`, `shell`, marked `run`,
+  `type-only` or not at all). Each block is tracked by topic, question,
+  position, and digest. A confirmed successful run or Done settles that
+  block across pads. Answered questions leave the count.
+
+The open card stays first, so a card the owner picked by hand is not passed.
+Then come the cards just back, then these (those that need the owner first),
+then the rest as before. The order is read from the presence and topic rows
+on each build, so picking another card does not end it, and it ends when the
+context stops saying `present` or its lease expires, even on a disconnected
+pad. A pressed chip keeps its place until the touch ends. The ranking applies
+to the strip. Automatic opening and the snooze picker use the ordinary topic
+order, and an arrival respects a hand selection while its panel is hidden.
 
 ## In the car: things to check here
 

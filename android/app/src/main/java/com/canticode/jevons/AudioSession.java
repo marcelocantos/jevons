@@ -135,7 +135,7 @@ final class AudioSession {
     if (route != null)
       f.put("route", describe(new AudioDeviceInfo[] {route}).get(0));
     // Where the system would send what Jevons says now (Speaker, AudioHost: the same usage).
-    int usage = session.backgroundAudio() ? AudioAttributes.USAGE_VOICE_COMMUNICATION : AudioAttributes.USAGE_MEDIA;
+    int usage = (session.backgroundAudio() || PadCallService.onCall()) ? AudioAttributes.USAGE_VOICE_COMMUNICATION : AudioAttributes.USAGE_MEDIA;
     List<Object> speech = new ArrayList<>();
     for (AudioDeviceInfo d : audio.getAudioDevicesForAttributes(new AudioAttributes.Builder()
              .setUsage(usage).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()))
@@ -296,7 +296,7 @@ final class AudioSession {
     Map<String, Object> spec = obj(wanted);
     double hz = n(spec, "hz", 880), volume = Math.max(0, Math.min(1, n(spec, "volume", 0.5)));
     int ms = (int) Math.max(1, Math.min(MAX_TONE_MS, n(spec, "ms", 120)));
-    int usage = session.backgroundAudio() ? AudioAttributes.USAGE_VOICE_COMMUNICATION
+    int usage = (session.backgroundAudio() || PadCallService.onCall()) ? AudioAttributes.USAGE_VOICE_COMMUNICATION
                                           : AudioAttributes.USAGE_ASSISTANCE_SONIFICATION;
     // {lead = seconds}: an inaudible lead-in (LeadIn's dither) in the same track before the tone,
     // for an output that wakes slowly.

@@ -1,0 +1,1778 @@
+# Target	Kind	File	Declaration	Source site	Occurrence
+T1589	bridge	internal/padmod/bundle/pairing.luau	-	host . connection	1
+T1589	file	internal/padmod/bundle/pairing.luau	-	host . pref (DEVICE_PREF)	1
+T1589	file	internal/padmod/bundle/pairing.luau	-	host . set_pref (DEVICE_PREF)	1
+T1589	messaging	internal/service/http.go	(*session).allow	http.Header.Get(tokenHeader)	1
+T1589	messaging	internal/service/tailnet.go	caller	http.Header.Get("X-Forwarded-For")	1
+T1589	messaging	internal/service/tailnet.go	nativeRequest	http.Header.Get("Content-Type")	1
+T1589	messaging	internal/service/tailnet.go	nativeRequest	http.Header.Get("Origin")	1
+T1589	messaging	internal/service/tailnet.go	nativeRequest	http.Header.Get("Sec-Fetch-Site")	1
+T1589	messaging	internal/service/tailnet.go	nativeRequest	http.Header.Get(clientHeader)	1
+T1589	state-field	android/app/src/main/java/com/canticode/jevons/SecretAnswer.java	-	Map < String , String >	1
+T1589	state-field	internal/padmod/bundle/pairing.luau	-	S . pairing	1
+T1589	state-field	internal/padmod/bundle/pairing.luau	-	S . pairing	2
+T1589	state-field	internal/padmod/bundle/pairing.luau	-	S . pairing	3
+T1589	state-field	internal/padmod/bundle/pairing.luau	-	S . pairing	4
+T1589	state-field	internal/padmod/bundle/pairing.luau	-	S . pairing	5
+T1589	state-field	internal/padmod/bundle/pairing.luau	-	local M	1
+T1589	state-field	internal/padmod/bundle/secrets.luau	-	local M	1
+T1589	state-field	internal/padmod/bundle/secrets.luau	-	local busy	1
+T1589	state-field	internal/padmod/bundle/secrets.luau	-	local cards	1
+T1589	state-field	internal/padmod/bundle/secrets.luau	-	local confirming	1
+T1589	state-field	internal/padmod/bundle/secrets.luau	-	local filled	1
+T1589	state-field	internal/padmod/bundle/secrets.luau	-	local problem	1
+T1589	state-field	internal/padmod/bundle/secrets.luau	-	local visible	1
+T1589	state-field	internal/service/registry.go	-	devices struct {  Expect map[string]window `json:",omitempty"` }	1
+T1589	state-field	internal/service/registry.go	-	devices struct {  Paired map[string]Device }	1
+T1589	state-field	internal/service/registry.go	-	devices struct {  Wrong map[string]int `json:",omitempty"` }	1
+T1589	state-field	internal/service/secretcards.go	-	secretBook struct {  answering map[string]bool }	1
+T1589	state-field	internal/service/secretcards.go	-	secretBook struct {  cards map[string]*secretCard }	1
+T1589	state-field	internal/service/tailnet.go	whois	whois struct {  Tags []string }	1
+T1589	state-field	ios/Jevons/Device/WaitingStream.swift	-	var start : [ String :	1
+T1589	state-field	ios/Jevons/Pad/Pairing.swift	-	var told : [ String :	1
+T1589	state-field	ios/Jevons/Pad/SecretFields.swift	-	var filled : [ String :	1
+T1589	state-field	ios/Jevons/Pad/SecretFields.swift	-	var text : [ String :	1
+T1590	bridge	internal/padmod/bundle/chat.luau	-	exchange . request	1
+T1590	bridge	internal/padmod/bundle/chat.luau	-	host . latest_screenshot	1
+T1590	bridge	internal/padmod/bundle/chat.luau	-	host . latest_screenshot	2
+T1590	bridge	internal/padmod/bundle/exchange.luau	-	host . pad_state	1
+T1590	bridge	internal/padmod/bundle/exchange.luau	-	host . pad_state	2
+T1590	bridge	internal/padmod/bundle/exchange.luau	-	host . pad_state	3
+T1590	bridge	internal/padmod/bundle/imagemenu.luau	-	host . save_image	1
+T1590	bridge	internal/padmod/bundle/watch.luau	-	host . camera_frame	1
+T1590	command	internal/service/t3attachments.go	readAttachments	exec.CommandContext(ctx, "/usr/bin/sqlite3", "-init", "/dev/null", "-readonly", "-json", "-cmd", ".timeout 2000", db, "SELECT message_id, json_extract(payload_json, '$.attachments') AS attachments, " +  "json_extract(payload_json, '$.context.records') AS records FROM orchestration_v2_projection_messages " +  "WHERE message_id IN (" + sqlList(ids) + ") AND thread_id IN (" + sqlList(threads) + ") " +  "AND json_array_length(payload_json, '$.attachments') > 0")	1
+T1590	dispatch	internal/service/actions.go	(*session).perform	POST /v1/thread/attachment	1
+T1590	dispatch	internal/service/actions.go	(*session).perform	POST /v1/thread/attachment/crop	1
+T1590	dispatch	internal/service/actions.go	(*session).perform	POST /v1/thread/attachment/discard	1
+T1590	dispatch	internal/service/actions.go	(*session).speech	/v1/speech/sample	1
+T1590	dispatch	internal/service/actions.go	requestable	POST /v1/speech/sample	1
+T1590	dispatch	internal/service/actions.go	requestable	POST /v1/thread/attachment	1
+T1590	dispatch	internal/service/actions.go	requestable	POST /v1/thread/attachment/crop	1
+T1590	dispatch	internal/service/actions.go	requestable	POST /v1/thread/attachment/discard	1
+T1590	effect	internal/padmod/bundle/exchange.luau	-	host . after	1
+T1590	effect	internal/padmod/bundle/exchange.luau	-	host . after	2
+T1590	effect	internal/padmod/bundle/exchange.luau	-	host . cancel	1
+T1590	effect	internal/padmod/bundle/imagemenu.luau	-	host . after	1
+T1590	effect	internal/padmod/bundle/imagemenu.luau	-	host . after	2
+T1590	effect	internal/padmod/bundle/replyimages.luau	-	host . after	1
+T1590	effect	internal/padmod/bundle/watch.luau	-	host . after	1
+T1590	effect	internal/padmod/bundle/watch.luau	-	host . after	2
+T1590	effect	internal/padmod/bundle/watch.luau	-	host . cancel	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/HostFiles.java	-	) . listFiles (	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/HostFiles.java	-	Files . readAllBytes	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/HostFiles.java	-	RandomAccessFile	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/HostFiles.java	-	RandomAccessFile ( f	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/HostFiles.java	-	file . Files	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/HostFiles.java	-	resolver . openInputStream ( uri	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/HostFiles.java	-	resolver . query ( uri	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/MediaRequests.java	-	) . openOutputStream ( uri	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/MediaRequests.java	-	FileInputStream ( file	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/MediaRequests.java	-	FileInputStream ( file	2
+T1590	file	android/app/src/main/java/com/canticode/jevons/MediaRequests.java	-	resolver . delete ( row	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/MediaRequests.java	-	resolver . insert ( MediaStore . Images . Media . getContentUri ( MediaStore . VOLUME_EXTERNAL_PRIMARY )	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/MediaRequests.java	-	resolver . openInputStream ( uri	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/MediaRequests.java	-	resolver . openOutputStream ( row	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/MediaRequests.java	-	resolver . query ( uri	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/MediaRequests.java	-	resolver . update ( row	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/Screenshots.java	-	getContentResolver ( ) . query ( images ( )	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/Screenshots.java	-	getContentResolver ( ) . query ( uri	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/SharedFiles.java	-	) . listFiles (	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/SharedFiles.java	-	FileOutputStream	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/SharedFiles.java	-	FileOutputStream ( file	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/SharedFiles.java	-	ParcelFileDescriptor . open	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/SharedFiles.java	-	dir . delete (	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/SharedFiles.java	-	dir . delete (	2
+T1590	file	android/app/src/main/java/com/canticode/jevons/SharedFiles.java	-	dir . listFiles (	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/SharedFiles.java	-	dir . mkdirs (	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/SharedFiles.java	-	f . delete (	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/SharedFiles.java	-	file . createNewFile (	1
+T1590	file	android/app/src/main/java/com/canticode/jevons/SharedFiles.java	-	file . delete (	1
+T1590	file	internal/service/attachments.go	(*session).dropImage	os.Remove(filepath.Join(dir, handle))	1
+T1590	file	internal/service/attachments.go	(*session).pictureFolder	os.MkdirAll(l.pictureDir)	1
+T1590	file	internal/service/attachments.go	(*session).pictureFolder	os.MkdirTemp("")	1
+T1590	file	internal/service/attachments.go	(*session).serveAttachment	os.ReadFile(filepath.Join(dir, handle))	1
+T1590	file	internal/service/attachments.go	readPicture	os.ReadFile(filepath.Join(dir, hash))	1
+T1590	file	internal/service/attachments.go	writePicture	os.CreateTemp(dir)	1
+T1590	file	internal/service/attachments.go	writePicture	os.File.Close()	1
+T1590	file	internal/service/attachments.go	writePicture	os.File.Sync()	1
+T1590	file	internal/service/attachments.go	writePicture	os.File.Write(raw)	1
+T1590	file	internal/service/attachments.go	writePicture	os.Remove(name)	1
+T1590	file	internal/service/attachments.go	writePicture	os.Rename(name, filepath.Join(dir, handle))	1
+T1590	file	internal/service/camerawatch.go	(*session).LabCameraLook	os.Chmod(path)	1
+T1590	file	internal/service/http.go	(*session).Close	os.RemoveAll(l.pictureDir)	1
+T1590	file	internal/service/picturecrop.go	(*pictureBook).measure	os.File.Close()	1
+T1590	file	internal/service/picturecrop.go	(*pictureBook).measure	os.Open(filepath.Join(dir, hash))	1
+T1590	file	internal/service/picturesend.go	(*Server).adoptPictures	os.Link(filepath.Join(old, hash), filepath.Join(dir, hash))	1
+T1590	file	internal/service/picturesend.go	(*Server).adoptPictures	os.MkdirAll(dir)	1
+T1590	file	internal/service/picturesend.go	(*pictureBook).discardLocked	os.Remove(filepath.Join(dir, f.Hash))	1
+T1590	file	internal/service/picturesend.go	(*pictureBook).stage	os.Remove(filepath.Join(dir, f.Hash))	1
+T1590	file	internal/service/replyimages.go	renderReplyImage	os.File.Close()	1
+T1590	file	internal/service/replyimages.go	renderReplyImage	os.OpenRoot(base)	1
+T1590	file	internal/service/replyimages.go	renderReplyImage	os.Root.Close()	1
+T1590	file	internal/service/replyimages.go	renderReplyImage	os.Root.OpenFile(rel)	1
+T1590	file	ios/Jevons/Device/HostFiles.swift	-	Data ( contentsOf : url	1
+T1590	file	ios/Jevons/Device/HostFiles.swift	-	FileHandle ( forReadingFrom : url	1
+T1590	file	ios/Jevons/Device/HostFiles.swift	-	FileManager . default	1
+T1590	file	ios/Jevons/Device/HostFiles.swift	-	FileManager . default	2
+T1590	file	ios/Jevons/Device/HostFiles.swift	-	FileManager . default	3
+T1590	file	ios/Jevons/Device/HostFiles.swift	-	FileManager . default	4
+T1590	file	ios/Jevons/Device/HostFiles.swift	-	FileManager . default	5
+T1590	file	ios/Jevons/Device/HostFiles.swift	-	FileManager . default	6
+T1590	file	ios/Jevons/Device/HostFiles.swift	-	FileManager . default	7
+T1590	file	ios/Jevons/Device/HostFiles.swift	-	FileManager . default	8
+T1590	file	ios/Jevons/Device/HostFiles.swift	-	FileManager . default	9
+T1590	file	ios/Jevons/Device/HostFiles.swift	-	data . write ( to : url	1
+T1590	file	ios/Jevons/Device/Media.swift	-	FileManager . default	1
+T1590	file	ios/Jevons/Device/Media.swift	-	FileManager . default	2
+T1590	file	ios/Jevons/Device/Media.swift	-	FileManager . default	3
+T1590	file	ios/Jevons/Device/Media.swift	-	data . write ( to : url	1
+T1590	file	ios/Jevons/Device/MediaPickers.swift	-	Data ( contentsOf : url	1
+T1590	file	ios/Jevons/Device/MediaPickers.swift	-	FileManager . default	1
+T1590	messaging	internal/padmod/bundle/chat.luau	-	exchange . request ("POST")	1
+T1590	messaging	internal/service/camerawatch.go	(*session).LabCameraLook	net.ListenUnix("unix")	1
+T1590	messaging	internal/service/camerawatch.go	ControlCameraLook	localRequest	1
+T1590	messaging	internal/service/replyimages.go	fetchReplyImageWith	http.Client.Do(req)	1
+T1590	messaging	internal/service/replyimages.go	fetchReplyImageWith	http.NewRequestWithContext(ctx)	1
+T1590	messaging	internal/service/replyimages.go	newReplyImageClient	net.Dialer.DialContext	1
+T1590	route	internal/service/server.go	Open	GET /v1/thread/attachment s.attachment	1
+T1590	schema-table	internal/service/chat.sql	-	ack	1
+T1590	schema-table	internal/service/chat.sql	-	conversation	1
+T1590	schema-table	internal/service/chat.sql	-	voice_settings	1
+T1590	state-field	android/app/src/main/java/com/canticode/jevons/CameraNode.java	-	Map < String , Object >	1
+T1590	state-field	android/app/src/main/java/com/canticode/jevons/Media.java	-	Map < String , String >	1
+T1590	state-field	internal/padmod/bundle/chat.luau	-	local shared_in	1
+T1590	state-field	internal/padmod/bundle/chat.luau	-	local stamped	1
+T1590	state-field	internal/padmod/bundle/exchange.luau	-	local M	1
+T1590	state-field	internal/padmod/bundle/exchange.luau	-	local edits	1
+T1590	state-field	internal/padmod/bundle/exchange.luau	-	local pending	1
+T1590	state-field	internal/padmod/bundle/picture.luau	-	local M	1
+T1590	state-field	internal/padmod/bundle/picture.luau	-	local b64_byte	1
+T1590	state-field	internal/padmod/bundle/picture.luau	-	local crc_table	1
+T1590	state-field	internal/padmod/bundle/picture.luau	-	local made	1
+T1590	state-field	internal/padmod/bundle/replyimages.luau	-	local M	1
+T1590	state-field	internal/padmod/bundle/replyimages.luau	-	local awaited	1
+T1590	state-field	internal/padmod/bundle/replyimages.luau	-	local overdue	1
+T1590	state-field	internal/padmod/bundle/replyimages.luau	-	local rows	1
+T1590	state-field	internal/padmod/bundle/replyimages.luau	-	local taps	1
+T1590	state-field	internal/service/attachments.go	-	pictureTypes	1
+T1590	state-field	internal/service/http.go	-	session struct {  cardImages []string }	1
+T1590	state-field	internal/service/http.go	-	session struct {  cardImagesRefused []string }	1
+T1590	state-field	internal/service/http.go	-	session struct {  messageImages []string }	1
+T1590	state-field	internal/service/http.go	-	session struct {  replyOver []string }	1
+T1590	state-field	internal/service/http.go	-	session struct {  replyRefused []string }	1
+T1590	state-field	internal/service/http.go	-	session struct {  replySrcs []string }	1
+T1590	state-field	internal/service/http.go	-	session struct {  replyWritten map[string]string }	1
+T1590	state-field	internal/service/picturecrop.go	-	view struct {  data []byte }	1
+T1590	state-field	internal/service/picturecrop.go	-	viewCache struct {  order []string }	1
+T1590	state-field	internal/service/picturecrop.go	-	viewCache struct {  views map[string]view }	1
+T1590	state-field	internal/service/picturesend.go	-	pictureBook struct {  active map[string]int }	1
+T1590	state-field	internal/service/picturesend.go	-	pictureBook struct {  dropped map[string]bool }	1
+T1590	state-field	internal/service/picturesend.go	-	pictureBook struct {  rows map[string]pictureFact }	1
+T1590	state-field	internal/service/picturesend.go	-	pictureBook struct {  sent map[string]string }	1
+T1590	state-field	internal/service/picturesend.go	-	pictureIntent struct {  Crops []string `json:",omitempty"` }	1
+T1590	state-field	internal/service/picturesend.go	-	pictureIntent struct {  Hashes []string }	1
+T1590	state-field	internal/service/picturesend.go	-	pictureIntent struct {  Uploads []string }	1
+T1590	state-field	internal/service/replyimages.go	-	replyImageBlockedNets	1
+T1590	state-field	internal/service/replyimages.go	-	replyImageBook struct {  entries map[string]*replyImageEntry }	1
+T1590	state-field	internal/service/server.go	-	Server struct {  pictureSlots map[string]*pictureSlot }	1
+T1590	state-field	internal/service/server.go	-	receipt struct {  Pictures []string `json:",omitempty"` }	1
+T1590	state-field	internal/service/t3attachments.go	-	attachmentBook struct {  of map[string]attachmentSeen }	1
+T1590	state-field	internal/service/t3attachments.go	-	attachmentSeen struct {  list []conversation.Attachment }	1
+T1590	state-field	ios/Jevons/Device/ContentReceiver.swift	-	var fields : [ String :	1
+T1590	state-field	ios/Jevons/Device/HostFiles.swift	-	var space : [ String :	1
+T1590	state-field	ios/Jevons/Pad/ImageCache.swift	-	var images : [ String :	1
+T1590	state-field	ios/Jevons/Pad/ImageCache.swift	-	var retryAt : [ String :	1
+T1590	state-field	ios/Jevons/Pad/ImageCache.swift	-	var retryWait : [ String :	1
+T1591	bridge	internal/padmod/bundle/jevons.luau	-	host . apk_update	1
+T1591	bridge	internal/padmod/bundle/jevons.luau	-	host . apk_update	10
+T1591	bridge	internal/padmod/bundle/jevons.luau	-	host . apk_update	2
+T1591	bridge	internal/padmod/bundle/jevons.luau	-	host . apk_update	3
+T1591	bridge	internal/padmod/bundle/jevons.luau	-	host . apk_update	4
+T1591	bridge	internal/padmod/bundle/jevons.luau	-	host . apk_update	5
+T1591	bridge	internal/padmod/bundle/jevons.luau	-	host . apk_update	6
+T1591	bridge	internal/padmod/bundle/jevons.luau	-	host . apk_update	7
+T1591	bridge	internal/padmod/bundle/jevons.luau	-	host . apk_update	8
+T1591	bridge	internal/padmod/bundle/jevons.luau	-	host . apk_update	9
+T1591	bridge	internal/padmod/bundle/jevons.luau	-	host . cancel_notification	1
+T1591	bridge	internal/padmod/bundle/jevons.luau	-	host . notify	1
+T1591	bridge	internal/padmod/bundle/jevons.luau	-	host . notify	2
+T1591	bridge	internal/padmod/bundle/jevons.luau	-	host . pad_state	1
+T1591	file	android/app/src/main/java/com/canticode/jevons/ApkUpdate.java	-	) . listFiles ( ( d , name ) - > name . matches ( "update-[0-9a-f]{64}\\.apk" )	1
+T1591	file	android/app/src/main/java/com/canticode/jevons/ApkUpdate.java	-	FileInputStream ( file	1
+T1591	file	android/app/src/main/java/com/canticode/jevons/ApkUpdate.java	-	FileOutputStream ( file	1
+T1591	file	android/app/src/main/java/com/canticode/jevons/ApkUpdate.java	-	Files . deleteIfExists	1
+T1591	file	android/app/src/main/java/com/canticode/jevons/ApkUpdate.java	-	f . delete (	1
+T1591	file	android/app/src/main/java/com/canticode/jevons/ApkUpdate.java	-	file . Files	1
+T1591	file	android/app/src/main/java/com/canticode/jevons/BusyState.java	-	) . delete (	1
+T1591	file	android/app/src/main/java/com/canticode/jevons/BusyState.java	-	) . delete (	2
+T1591	file	android/app/src/main/java/com/canticode/jevons/BusyState.java	-	FileOutputStream	1
+T1591	file	android/app/src/main/java/com/canticode/jevons/BusyState.java	-	FileOutputStream ( tmp	1
+T1591	file	android/app/src/main/java/com/canticode/jevons/BusyState.java	-	io . FileOutputStream	1
+T1591	file	android/app/src/main/java/com/canticode/jevons/BusyState.java	-	tmp . delete (	1
+T1591	file	android/app/src/main/java/com/canticode/jevons/BusyState.java	-	tmp . delete (	2
+T1591	file	android/app/src/main/java/com/canticode/jevons/BusyState.java	-	tmp . renameTo ( new File ( dir , FILE )	1
+T1591	file	android/app/src/main/java/com/canticode/jevons/PadSession.java	-	) . listFiles (	1
+T1591	file	android/app/src/main/java/com/canticode/jevons/PadSession.java	-	File . createTempFile ( "bundle-"	1
+T1591	file	android/app/src/main/java/com/canticode/jevons/PadSession.java	-	file . Files . move	1
+T1591	file	android/app/src/main/java/com/canticode/jevons/PadSession.java	-	file . Files . newInputStream	1
+T1591	file	android/app/src/main/java/com/canticode/jevons/PadSession.java	-	file . Files . write	1
+T1591	file	android/app/src/main/java/com/canticode/jevons/PadSession.java	-	file . delete (	1
+T1591	file	android/app/src/main/java/com/canticode/jevons/PadSession.java	-	io . FileOutputStream ( file	1
+T1591	file	android/app/src/main/java/com/canticode/jevons/PadSession.java	-	next . delete (	1
+T1591	file	android/app/src/main/java/com/canticode/jevons/PadSession.java	-	old . delete (	1
+T1591	file	internal/cmd/jevons/packaged.go	packaged	os.Mkdir(root)	1
+T1591	file	internal/padmod/bundle.go	Load	fs.Glob(files)	1
+T1591	file	internal/service/apk.go	serveAPK	os.File.Close()	1
+T1591	file	internal/service/apk.go	serveAPK	os.OpenInRoot(dir)	1
+T1591	file	ios/Jevons/Device/BusyState.swift	-	) . write ( to : file	1
+T1591	file	ios/Jevons/Device/BusyState.swift	-	FileManager . default	1
+T1591	file	ios/Jevons/Device/BusyState.swift	-	FileManager . default	2
+T1591	file	ios/Jevons/Pad/BundleFollow.swift	-	FileHandle ( forReadingFrom : file	1
+T1591	file	ios/Jevons/Pad/BundleFollow.swift	-	FileManager . default	1
+T1591	file	ios/Jevons/Pad/BundleFollow.swift	-	FileManager . default	2
+T1591	file	ios/Jevons/Pad/BundleFollow.swift	-	FileManager . default	3
+T1591	file	ios/Jevons/Pad/BundleFollow.swift	-	FileManager . default	4
+T1591	file	ios/Jevons/Pad/BundleFollow.swift	-	FileManager . default	5
+T1591	file	ios/Jevons/Pad/BundleFollow.swift	-	data . write ( to : dir . appendingPathComponent ( hash )	1
+T1591	messaging	android/app/src/main/java/com/canticode/jevons/ApkUpdate.java	-	) . newCall ( request . build ( )	1
+T1591	messaging	android/app/src/main/java/com/canticode/jevons/ApkUpdate.java	-	http . newCall ( call . request ( ) . newBuilder ( ) . head ( ) . build ( )	1
+T1591	messaging	android/app/src/main/java/com/canticode/jevons/PadSession.java	-	http . newCall ( requestBuilder ( "/v1/pad/bundle" ) . build ( )	1
+T1591	messaging	internal/service/dictationtime.go	(*Server).deploymentDictation	http.Header.Get("X-Forwarded-For")	1
+T1591	route	internal/service/apk.go	(*session).LabAPK	GET /v1/pad/apk/{hash} inline	1
+T1591	route	internal/service/server.go	Open	GET /v1/deployment/dictation s.deploymentDictation	1
+T1591	route	internal/service/server.go	Open	GET /v1/pad/apk/{hash} inline	1
+T1591	route	internal/service/server.go	Open	GET /v1/pad/bundle inline	1
+T1591	state-field	android/app/src/main/java/com/canticode/jevons/BundleFollow.java	-	Map < String , Object >	1
+T1591	state-field	internal/service/bundlewatch.go	-	bundleWatch struct {  pads map[string]*bundleDecline }	1
+T1591	state-field	ios/Jevons/Pad/BundleFollow.swift	-	let modules : [ String :	1
+T1591	state-field	ios/Jevons/Pad/BundleFollow.swift	-	var modules : [ String :	1
+T1592	bridge	internal/padmod/bundle/ears.luau	-	host . confirm_phrase	1
+T1592	bridge	internal/padmod/bundle/ears.luau	-	host . phrases	1
+T1592	bridge	internal/padmod/bundle/ears.luau	-	host . phrases	2
+T1592	bridge	internal/padmod/bundle/ears.luau	-	host . rehear	1
+T1592	bridge	internal/padmod/bundle/practice.luau	-	host . chat_info	1
+T1592	bridge	internal/padmod/bundle/practice.luau	-	host . connection	1
+T1592	bridge	internal/padmod/bundle/practice.luau	-	host . fix_burst	1
+T1592	bridge	internal/padmod/bundle/practice.luau	-	host . fix_burst	2
+T1592	bridge	internal/padmod/bundle/practice.luau	-	host . region_watch	1
+T1592	bridge	internal/padmod/bundle/practice.luau	-	host . region_watch	2
+T1592	bridge	internal/padmod/bundle/practice.luau	-	host . region_watch	3
+T1592	bridge	internal/padmod/bundle/soundturn.luau	-	host . facts	1
+T1592	bridge	internal/padmod/bundle/soundturn.luau	-	host . stop_audio	1
+T1592	bridge	internal/padmod/bundle/soundturn.luau	-	host . stop_audio	2
+T1592	bridge	internal/padmod/bundle/soundturn.luau	-	host . stop_audio	3
+T1592	bridge	internal/padmod/bundle/soundturn.luau	-	host . stop_audio	4
+T1592	bridge	internal/padmod/bundle/teach.luau	-	host . takes	1
+T1592	bridge	internal/padmod/bundle/teach.luau	-	host . takes	2
+T1592	bridge	internal/padmod/bundle/teach.luau	-	host . takes	3
+T1592	bridge	internal/padmod/bundle/teach.luau	-	host . voices	1
+T1592	bridge	internal/padmod/bundle/teach.luau	-	host . voices	2
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . adjust_volume	1
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . audio_gain	1
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . audio_gain	2
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . audio_gain	3
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . audio_gain	4
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . background_audio	1
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . background_audio	2
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . background_audio	3
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . background_audio	4
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . background_audio	5
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . background_audio	6
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . background_audio	7
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . background_audio	8
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . listen	1
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . listen	2
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . listen	3
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . mic	1
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . mic	2
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . pad_state	1
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . prepare_listen	1
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . prepare_listen	2
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . screen	1
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . speak	1
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . stop_listening	1
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . stop_listening	2
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . stop_listening	3
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . stop_listening	4
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . stop_listening	5
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . stop_listening	6
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . stop_listening	7
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . stop_listening	8
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . stop_speaking	1
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . stop_speaking	2
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . stop_speaking	3
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . stop_speaking	4
+T1592	bridge	internal/padmod/bundle/voice.luau	-	host . voices	1
+T1592	bridge	internal/padmod/bundle/voice.luau	-	require exchange	1
+T1592	credential-field	internal/service/credential.go	-	credentialRequest struct {  Kind string `json:"kind"` }	1
+T1592	credential-field	internal/service/credential.go	-	credentialRequest struct {  Message string `json:"message"` }	1
+T1592	credential-field	internal/service/credential.go	-	credentialRequest struct {  Sample bool `json:"sample"` }	1
+T1592	credential-field	internal/service/credential.go	-	credentialRequest struct {  Session string `json:"session"` }	1
+T1592	credential-field	internal/service/credential.go	-	credentialRequest struct {  Thread string `json:"thread"` }	1
+T1592	credential-field	internal/service/credential.go	-	credentialRequest struct {  Voice string `json:"voice"` }	1
+T1592	credential-field	internal/service/credential.go	-	credentialRequest struct {  Wake bool `json:"wake,omitempty"` }	1
+T1592	credential-field	internal/service/credential.go	-	dictationReport struct {  Ended bool `json:"ended"` }	1
+T1592	credential-field	internal/service/credential.go	-	dictationReport struct {  Grant string `json:"grant"` }	1
+T1592	credential-field	internal/service/credential.go	-	dictationReport struct {  Seconds float64 `json:"seconds"` }	1
+T1592	credential-field	internal/service/credential.go	-	dictationReport struct {  Session string `json:"session"` }	1
+T1592	credential-field	internal/service/credential.go	-	heldGrant struct {  Day string `json:",omitempty"` }	1
+T1592	credential-field	internal/service/credential.go	-	heldGrant struct {  Device string }	1
+T1592	credential-field	internal/service/credential.go	-	heldGrant struct {  Held time.Time `json:",omitzero"` }	1
+T1592	credential-field	internal/service/credential.go	-	heldGrant struct {  Minted time.Time }	1
+T1592	credential-field	internal/service/credential.go	-	heldGrant struct {  Seconds int }	1
+T1592	credential-field	internal/service/credential.go	-	heldGrant struct {  Session string `json:",omitempty"` }	1
+T1592	credential-field	internal/service/credential.go	-	issuedKey struct {  At time.Time }	1
+T1592	credential-field	internal/service/credential.go	-	issuedKey struct {  Device string }	1
+T1592	credential-field	internal/service/credential.go	-	issuedKey struct {  Wake bool `json:",omitempty"` }	1
+T1592	credential-field	internal/service/credential.go	-	spokenAsk struct {  Sample bool }	1
+T1592	credential-field	internal/service/credential.go	-	spokenAsk struct {  Thread, Message string }	1
+T1592	credential-field	internal/service/credential.go	-	spokenAsk struct {  Voice string }	1
+T1592	credential-field	internal/voice/grant.go	-	Grant struct {  Expires time.Time `json:"expires,omitzero"` }	1
+T1592	credential-field	internal/voice/grant.go	-	Grant struct {  ID string `json:"id,omitempty"` }	1
+T1592	credential-field	internal/voice/grant.go	-	Grant struct {  MaxSeconds int `json:"max_seconds,omitempty"` }	1
+T1592	credential-field	internal/voice/grant.go	-	Grant struct {  Provider string `json:"provider"` }	1
+T1592	credential-field	internal/voice/grant.go	-	Grant struct {  RelayForSeconds int `json:"relay_for_seconds,omitempty"` }	1
+T1592	credential-field	internal/voice/grant.go	-	Grant struct {  Warm bool `json:"warm,omitempty"` }	1
+T1592	credential-value	internal/service/credential.go	(*Server).grant	available	1
+T1592	credential-value	internal/service/credential.go	(*Server).grant	available	2
+T1592	credential-value	internal/service/credential.go	(*Server).grant	failure	1
+T1592	credential-value	internal/service/credential.go	(*Server).grant	reason	1
+T1592	credential-value	internal/service/credential.go	(*session).spokenWordsWhy	from	1
+T1592	credential-value	internal/service/credential.go	(*session).spokenWordsWhy	from	2
+T1592	credential-value	internal/service/credential.go	(*session).spokenWordsWhy	id	1
+T1592	credential-value	internal/service/credential.go	(*session).spokenWordsWhy	id	2
+T1592	credential-value	internal/service/credential.go	(*session).spokenWordsWhy	live	1
+T1592	credential-value	internal/service/credential.go	(*session).spokenWordsWhy	live	2
+T1592	credential-value	internal/service/credential.go	(*session).spokenWordsWhy	text	1
+T1592	credential-value	internal/service/credential.go	(*session).spokenWordsWhy	text	2
+T1592	credential-value	internal/service/credential.go	(*session).spokenWordsWhy	truncated	1
+T1592	credential-value	internal/service/credential.go	(*session).spokenWordsWhy	truncated	2
+T1592	credential-value	internal/service/credential.go	-	context	1
+T1592	credential-value	internal/service/credential.go	-	likely	1
+T1592	credential-value	internal/service/credential.go	-	recognition	1
+T1592	credential-value	internal/service/credential.go	-	speech	1
+T1592	credential-value	internal/service/credential.go	-	wake	1
+T1592	credential-value	internal/service/credential.go	sendGrant	failure	1
+T1592	credential-value	internal/service/credential.go	sendGrant	problem	1
+T1592	credential-value	internal/service/credential.go	sendGrant	problem	2
+T1592	credential-value	internal/service/credential.go	sendGrant	quiet	1
+T1592	credential-value	internal/service/credential.go	sendProblem	problem	1
+T1592	credential-value	internal/service/credential.go	sendStart	start	1
+T1592	dispatch	internal/service/actions.go	requestable	POST /v1/speech	1
+T1592	effect	internal/padmod/bundle/ears.luau	-	host . open	1
+T1592	effect	internal/padmod/bundle/practice.luau	-	host . after	1
+T1592	effect	internal/padmod/bundle/practice.luau	-	host . cancel	1
+T1592	effect	internal/padmod/bundle/practice.luau	-	host . cancel	2
+T1592	effect	internal/padmod/bundle/soundturn.luau	-	host . after	1
+T1592	effect	internal/padmod/bundle/soundturn.luau	-	host . after	2
+T1592	effect	internal/padmod/bundle/soundturn.luau	-	host . cancel	1
+T1592	effect	internal/padmod/bundle/soundturn.luau	-	host . cancel	2
+T1592	effect	internal/padmod/bundle/teach.luau	-	host . after	1
+T1592	effect	internal/padmod/bundle/teach.luau	-	host . after	2
+T1592	effect	internal/padmod/bundle/voice.luau	-	host . after	1
+T1592	effect	internal/padmod/bundle/voice.luau	-	host . after	10
+T1592	effect	internal/padmod/bundle/voice.luau	-	host . after	11
+T1592	effect	internal/padmod/bundle/voice.luau	-	host . after	12
+T1592	effect	internal/padmod/bundle/voice.luau	-	host . after	2
+T1592	effect	internal/padmod/bundle/voice.luau	-	host . after	3
+T1592	effect	internal/padmod/bundle/voice.luau	-	host . after	4
+T1592	effect	internal/padmod/bundle/voice.luau	-	host . after	5
+T1592	effect	internal/padmod/bundle/voice.luau	-	host . after	6
+T1592	effect	internal/padmod/bundle/voice.luau	-	host . after	7
+T1592	effect	internal/padmod/bundle/voice.luau	-	host . after	8
+T1592	effect	internal/padmod/bundle/voice.luau	-	host . after	9
+T1592	effect	internal/padmod/bundle/voice.luau	-	host . play_audio	1
+T1592	effect	internal/padmod/bundle/voice.luau	-	host . play_audio	2
+T1592	effect	internal/padmod/bundle/voicecmd.luau	-	host . after	1
+T1592	file	android/app/src/main/java/com/canticode/jevons/SavedClips.java	-	dir . delete (	1
+T1592	file	android/app/src/main/java/com/canticode/jevons/SavedClips.java	-	dir . listFiles (	1
+T1592	file	android/app/src/main/java/com/canticode/jevons/SavedClips.java	-	f . delete (	1
+T1592	file	android/app/src/main/java/com/canticode/jevons/SavedClips.java	-	wav . delete (	1
+T1592	file	android/app/src/main/java/com/canticode/jevons/Speech.java	-	SharedPreferences	1
+T1592	file	android/app/src/main/java/com/canticode/jevons/Speech.java	-	SharedPreferences	2
+T1592	file	android/app/src/main/java/com/canticode/jevons/Speech.java	-	content . SharedPreferences	1
+T1592	file	android/app/src/main/java/com/canticode/jevons/Speech.java	-	context . getSharedPreferences ( MUTED_PREFS	1
+T1592	file	android/app/src/main/java/com/canticode/jevons/Speech.java	-	context . getSharedPreferences ( MUTED_PREFS	2
+T1592	file	internal/service/recognition.go	(*Server).recognition	os.ReadFile(path)	1
+T1592	file	internal/service/recognition_learning.go	openRecognitionLearning	os.Chmod(path)	1
+T1592	file	internal/service/voicebudget.go	(*Server).keepSample	os.CreateTemp(filepath.Dir(path))	1
+T1592	file	internal/service/voicebudget.go	(*Server).keepSample	os.File.Close()	1
+T1592	file	internal/service/voicebudget.go	(*Server).keepSample	os.File.Write(clip)	1
+T1592	file	internal/service/voicebudget.go	(*Server).keepSample	os.MkdirAll(filepath.Dir(path))	1
+T1592	file	internal/service/voicebudget.go	(*Server).keepSample	os.Remove(tmp.Name())	1
+T1592	file	internal/service/voicebudget.go	(*Server).keepSample	os.Rename(tmp.Name(), path)	1
+T1592	file	internal/service/voicebudget.go	(*Server).relaySpeech	os.ReadFile(cache)	1
+T1592	file	ios/Jevons/Device/SavedClips.swift	-	FileManager . default	1
+T1592	file	ios/Jevons/Device/SavedClips.swift	-	FileManager . default	2
+T1592	messaging	android/app/src/main/java/com/canticode/jevons/DirectVoice.java	-	http . newCall ( request	1
+T1592	messaging	internal/padmod/bundle/voice.luau	-	exchange . request ("POST")	1
+T1592	messaging	internal/padmod/bundle/voice.luau	-	exchange . request ("POST")	2
+T1592	messaging	internal/service/practice.go	Practice	localRequest	1
+T1592	messaging	ios/Jevons/Device/DirectVoice.swift	-	URLSession	1
+T1592	messaging	ios/Jevons/Device/DirectVoice.swift	-	URLSession	2
+T1592	messaging	ios/Jevons/Device/DirectVoice.swift	-	URLSession	3
+T1592	messaging	ios/Jevons/Device/DirectVoice.swift	-	URLSession	4
+T1592	messaging	ios/Jevons/Device/DirectVoice.swift	-	URLSession	5
+T1592	messaging	ios/Jevons/Device/DirectVoice.swift	-	URLSession ( configuration : . ephemeral	1
+T1592	pipe-kind	internal/service/http.go	(*session).pipe	mic	1
+T1592	pipe-kind	internal/service/http.go	(*session).pipe	words	1
+T1592	pipe-kind	internal/service/http.go	(*session).pipe	words	2
+T1592	route	internal/service/server.go	Open	POST /v1/voice/context s.dictationContext	1
+T1592	route	internal/service/server.go	Open	POST /v1/voice/credential s.credential	1
+T1592	route	internal/service/server.go	Open	POST /v1/voice/dictation s.dictation	1
+T1592	schema-table	ios/Jevons/Device/HostedRecognition.swift	-	mic	1
+T1592	state-field	android/app/src/main/java/com/canticode/jevons/DirectRecognition.java	-	Map < String , Object >	1
+T1592	state-field	android/app/src/main/java/com/canticode/jevons/DirectVoice.java	-	Map < String , String >	1
+T1592	state-field	android/app/src/main/java/com/canticode/jevons/Takes.java	-	Map < String , Kept >	1
+T1592	state-field	android/app/src/main/java/com/canticode/jevons/Takes.java	-	Map < String , Numbers >	1
+T1592	state-field	internal/cmd/jevons/macmic_darwin.go	-	macMicSkip	1
+T1592	state-field	internal/padmod/bundle/ears.luau	-	M . MIC_OFF_HEARD	1
+T1592	state-field	internal/padmod/bundle/ears.luau	-	local D	1
+T1592	state-field	internal/padmod/bundle/ears.luau	-	local M	1
+T1592	state-field	internal/padmod/bundle/ears.luau	-	local w	1
+T1592	state-field	internal/padmod/bundle/learned.luau	-	local M	1
+T1592	state-field	internal/padmod/bundle/phrase.luau	-	local M	1
+T1592	state-field	internal/padmod/bundle/practice.luau	-	local M	1
+T1592	state-field	internal/padmod/bundle/practice.luau	-	local circles	1
+T1592	state-field	internal/padmod/bundle/practice.luau	-	local page	1
+T1592	state-field	internal/padmod/bundle/practice.luau	-	local rows	1
+T1592	state-field	internal/padmod/bundle/practice.luau	-	local rules	1
+T1592	state-field	internal/padmod/bundle/providers.luau	-	local M	1
+T1592	state-field	internal/padmod/bundle/sounds.luau	-	M . list	1
+T1592	state-field	internal/padmod/bundle/sounds.luau	-	local M	1
+T1592	state-field	internal/padmod/bundle/sounds.luau	-	local by_id	1
+T1592	state-field	internal/padmod/bundle/sounds.luau	-	local kept	1
+T1592	state-field	internal/padmod/bundle/soundturn.luau	-	local M	1
+T1592	state-field	internal/padmod/bundle/soundturn.luau	-	local recording	1
+T1592	state-field	internal/padmod/bundle/soundturn.luau	-	local voice	1
+T1592	state-field	internal/padmod/bundle/soundturn.luau	-	local waiting	1
+T1592	state-field	internal/padmod/bundle/teach.luau	-	local M	1
+T1592	state-field	internal/padmod/bundle/teach.luau	-	local have	1
+T1592	state-field	internal/padmod/bundle/teach.luau	-	local kept	1
+T1592	state-field	internal/padmod/bundle/teach.luau	-	local rec	1
+T1592	state-field	internal/padmod/bundle/teach.luau	-	local recalled	1
+T1592	state-field	internal/padmod/bundle/teach.luau	-	local row	1
+T1592	state-field	internal/padmod/bundle/teach.luau	-	local run	1
+T1592	state-field	internal/padmod/bundle/voice.luau	-	M . barge_watch	1
+T1592	state-field	internal/padmod/bundle/voice.luau	-	P . parts	1
+T1592	state-field	internal/padmod/bundle/voice.luau	-	V . again	1
+T1592	state-field	internal/padmod/bundle/voice.luau	-	V . barged	1
+T1592	state-field	internal/padmod/bundle/voice.luau	-	V . current	1
+T1592	state-field	internal/padmod/bundle/voice.luau	-	V . cut	1
+T1592	state-field	internal/padmod/bundle/voice.luau	-	V . dictation	1
+T1592	state-field	internal/padmod/bundle/voice.luau	-	V . line	1
+T1592	state-field	internal/padmod/bundle/voice.luau	-	V . others	1
+T1592	state-field	internal/padmod/bundle/voice.luau	-	V . play	1
+T1592	state-field	internal/padmod/bundle/voice.luau	-	V . preroll	1
+T1592	state-field	internal/padmod/bundle/voice.luau	-	V . preroll	2
+T1592	state-field	internal/padmod/bundle/voice.luau	-	V . raw	1
+T1592	state-field	internal/padmod/bundle/voice.luau	-	V . voice_pick	1
+T1592	state-field	internal/padmod/bundle/voice.luau	-	V . voices	1
+T1592	state-field	internal/padmod/bundle/voice.luau	-	V . wishes	1
+T1592	state-field	internal/padmod/bundle/voice.luau	-	local CALL	1
+T1592	state-field	internal/padmod/bundle/voice.luau	-	local M	1
+T1592	state-field	internal/padmod/bundle/voice.luau	-	local P	1
+T1592	state-field	internal/padmod/bundle/voice.luau	-	local V	1
+T1592	state-field	internal/padmod/bundle/voicecmd.luau	-	local M	1
+T1592	state-field	internal/padmod/bundle/voicecmd.luau	-	local last	1
+T1592	state-field	internal/service/credential.go	-	grantBook struct {  buckets map[string]*bucket }	1
+T1592	state-field	internal/service/http.go	-	session struct {  briefRows []record }	1
+T1592	state-field	internal/service/http.go	-	session struct {  capsWritten map[string]string }	1
+T1592	state-field	internal/service/http.go	-	session struct {  listen *listen }	1
+T1592	state-field	internal/service/http.go	-	session struct {  retiredListens []string }	1
+T1592	state-field	internal/service/http.go	-	session struct {  speaking map[string]bool }	1
+T1592	state-field	internal/service/http.go	-	session struct {  voice record }	1
+T1592	state-field	internal/service/padvoice.go	(*session).relayPadVoice	(*session).relayPadVoice struct {  Detail json.RawMessage }	1
+T1592	state-field	internal/service/practice.go	Practice	Practice struct {  Practice json.RawMessage }	1
+T1592	state-field	internal/service/recognition.go	(*Server).recognition	(*Server).recognition struct {  Replacements []Replacement }	1
+T1592	state-field	internal/service/recognition.go	-	- struct {  Replacements []Replacement }	1
+T1592	state-field	internal/service/recognition.go	-	briefInputs struct {  terms []string }	1
+T1592	state-field	internal/service/recognition.go	-	defaultReplacements	1
+T1592	state-field	internal/service/recognition.go	-	recognitionLists struct {  replace []Replacement }	1
+T1592	state-field	internal/service/recognition.go	-	recognitionLists struct {  terms []string }	1
+T1592	state-field	internal/service/recognition.go	-	recognitionLists struct {  vocab map[string]bool }	1
+T1592	state-field	internal/service/recognition.go	-	recognitionStart struct {  names *[]string }	1
+T1592	state-field	internal/service/recognition.go	-	recognitionStart struct {  terms *[]string }	1
+T1592	state-field	internal/service/recognition.go	-	standingTerms	1
+T1592	state-field	internal/service/recognition.go	-	topicFields	1
+T1592	state-field	internal/service/recognition_learning.go	-	recognitionLearning struct {  list []learnedTerm }	1
+T1592	state-field	internal/service/recognition_learning.go	-	secretStems	1
+T1592	state-field	internal/service/server.go	-	Server struct {  speakers sync.Map }	1
+T1592	state-field	internal/service/server.go	-	Server struct {  told meterLog }	1
+T1592	state-field	internal/service/server.go	-	usage struct {  Crossed map[string]int `json:",omitempty"` }	1
+T1592	state-field	internal/service/server.go	-	usage struct {  Grants map[string]*heldGrant `json:",omitempty"` }	1
+T1592	state-field	internal/service/server.go	-	usage struct {  Keys map[string]issuedKey `json:",omitempty"` }	1
+T1592	state-field	internal/service/server.go	-	usage struct {  Raised map[string]int64 `json:",omitempty"` }	1
+T1592	state-field	internal/service/server.go	-	usage struct {  Reached map[string]int64 `json:",omitempty"` }	1
+T1592	state-field	internal/service/server.go	-	usage struct {  Waived map[string]waivedGrant `json:",omitempty"` }	1
+T1592	state-field	internal/service/voice.go	-	listen struct {  expire *time.Timer }	1
+T1592	state-field	internal/service/voice.go	-	listen struct {  last time.Time }	1
+T1592	state-field	internal/service/voice.go	-	listen struct {  replay [][]byte }	1
+T1592	state-field	internal/service/voice.go	-	listen struct {  terms []string }	1
+T1592	state-field	internal/service/voice.go	-	listen struct {  tokens []voice.Token }	1
+T1592	state-field	internal/service/voicebudget.go	-	voiceBudget	1
+T1592	state-field	internal/service/voicebudget.go	-	voiceBudgets struct {  rows []budgetRow }	1
+T1592	state-field	internal/service/voicefacts.go	-	voiceCaps struct {  recognition record }	1
+T1592	state-field	internal/service/voicefacts.go	-	voiceCaps struct {  speech record }	1
+T1592	state-field	internal/service/voicefacts.go	-	voiceCaps struct {  voices []record }	1
+T1592	state-field	internal/service/warm.go	-	warmBook struct {  failed map[string]time.Time }	1
+T1592	state-field	internal/service/warm.go	-	warmBook struct {  likely map[string]time.Time }	1
+T1592	state-field	internal/service/warm.go	-	warmBook struct {  minting map[string]bool }	1
+T1592	state-field	internal/voice/brief.go	-	replyStopwords	1
+T1592	state-field	internal/voice/brief.go	-	secretPatterns	1
+T1592	state-field	internal/voice/provider.go	-	Brief struct {  Facts []Fact }	1
+T1592	state-field	internal/voice/provider.go	-	Brief struct {  LearnedTerms []string }	1
+T1592	state-field	internal/voice/provider.go	-	Brief struct {  ReplyTerms []string }	1
+T1592	state-field	internal/voice/provider.go	-	Brief struct {  Terms []string }	1
+T1592	state-field	internal/voice/provider.go	-	Result struct {  FinalTokens, PartialTokens []Token }	1
+T1592	state-field	ios/Jevons/Device/HostedRecognition.swift	-	var event : [ String :	1
+T1593	bridge	internal/padmod/bundle/inverterwifi.luau	-	host . wifi_credential	1
+T1593	bridge	internal/padmod/bundle/inverterwifi.luau	-	host . wifi_find	1
+T1593	bridge	internal/padmod/bundle/inverterwifi.luau	-	host . wifi_join	1
+T1593	bridge	internal/padmod/bundle/inverterwifi.luau	-	host . wifi_leave	1
+T1593	bridge	internal/padmod/bundle/inverterwifi.luau	-	host . wifi_leave	2
+T1593	bridge	internal/padmod/bundle/inverterwifi.luau	-	host . wifi_leave	3
+T1593	bridge	internal/padmod/bundle/inverterwifi.luau	-	host . wifi_leave	4
+T1593	bridge	internal/padmod/bundle/inverterwifi.luau	-	host . wifi_leave	5
+T1593	bridge	internal/padmod/bundle/inverterwifi.luau	-	host . wifi_module	1
+T1593	bridge	internal/padmod/bundle/inverterwifi.luau	-	host . wifi_module	2
+T1593	bridge	internal/padmod/bundle/inverterwifi.luau	-	host . wifi_module	3
+T1593	bridge	internal/padmod/bundle/inverterwifi.luau	-	host . wifi_module	4
+T1593	bridge	internal/padmod/bundle/inverterwifi.luau	-	host . wifi_network	1
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . chat_info	1
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . contacts_match	1
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . facts	1
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . live_location	1
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . live_location	2
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . live_location	3
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . live_location	4
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . live_location	5
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . live_location	6
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . live_location	7
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . live_location	8
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . live_location_notice	1
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . live_location_notice	2
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . live_location_offer	1
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . live_location_position	1
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . live_location_readers	1
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . live_location_start	1
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . live_location_start	2
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . live_location_stop	1
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . live_location_stop	2
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . location_read	1
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . location_read_cancel	1
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . location_reader	1
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . permission	1
+T1593	bridge	internal/padmod/bundle/liveloc.luau	-	host . permission	2
+T1593	bridge	internal/padmod/bundle/nearhome.luau	-	host . fix_watch	1
+T1593	bridge	internal/padmod/bundle/nearhome.luau	-	host . fix_watch	2
+T1593	bridge	internal/padmod/bundle/nearhome.luau	-	host . fix_watch	3
+T1593	bridge	internal/padmod/bundle/nearhome.luau	-	host . fix_watch	4
+T1593	bridge	internal/padmod/bundle/nearhome.luau	-	host . fix_watch	5
+T1593	bridge	internal/padmod/bundle/nearhome.luau	-	host . random_bytes	1
+T1593	effect	internal/padmod/bundle/inverterwifi.luau	-	host . after	1
+T1593	effect	internal/padmod/bundle/inverterwifi.luau	-	host . after	2
+T1593	effect	internal/padmod/bundle/liveloc.luau	-	host . after	1
+T1593	effect	internal/padmod/bundle/liveloc.luau	-	host . after	2
+T1593	effect	internal/padmod/bundle/liveloc.luau	-	host . cancel	1
+T1593	effect	internal/padmod/bundle/liveloc.luau	-	host . cancel	2
+T1593	file	android/app/src/main/java/com/canticode/jevons/LiveLocation.java	-	file . Files . readAllBytes	1
+T1593	file	android/app/src/main/java/com/canticode/jevons/LiveLocation.java	-	getContentResolver ( ) . query ( ContactsContract . Contacts . CONTENT_URI	1
+T1593	file	android/app/src/main/java/com/canticode/jevons/LocalWifi.java	-	file . Files . readAllBytes	1
+T1593	file	internal/liveloc/track.go	LoadTrack	os.ReadFile(path)	1
+T1593	file	ios/Jevons/Pad/NativeMap.swift	-	String ( contentsOf : url	1
+T1593	messaging	android/app/src/main/java/com/canticode/jevons/LiveLocation.java	-	relayHttp . newCall ( request . method ( method , payload ) . build ( )	1
+T1593	messaging	android/app/src/main/java/com/canticode/jevons/LocalWifi.java	-	DatagramSocket	1
+T1593	messaging	android/app/src/main/java/com/canticode/jevons/LocalWifi.java	-	DatagramSocket	2
+T1593	messaging	android/app/src/main/java/com/canticode/jevons/LocalWifi.java	-	DatagramSocket	3
+T1593	messaging	android/app/src/main/java/com/canticode/jevons/LocalWifi.java	-	DatagramSocket	4
+T1593	messaging	android/app/src/main/java/com/canticode/jevons/LocalWifi.java	-	DatagramSocket	5
+T1593	messaging	android/app/src/main/java/com/canticode/jevons/LocalWifi.java	-	DatagramSocket	6
+T1593	messaging	android/app/src/main/java/com/canticode/jevons/LocalWifi.java	-	DatagramSocket	7
+T1593	messaging	android/app/src/main/java/com/canticode/jevons/LocalWifi.java	-	DatagramSocket	8
+T1593	messaging	android/app/src/main/java/com/canticode/jevons/LocalWifi.java	-	DatagramSocket	9
+T1593	messaging	android/app/src/main/java/com/canticode/jevons/LocalWifi.java	-	DatagramSocket ( null	1
+T1593	messaging	internal/liveloc/relay.go	(Relay).do	http.Client.Do(req)	1
+T1593	messaging	internal/liveloc/relay.go	(Relay).do	http.NewRequestWithContext(ctx)	1
+T1593	messaging	internal/service/location_request.go	ControlLocation	localRequest	1
+T1593	messaging	internal/service/wifi.go	wifiHost	http.Header.Get(clientHeader)	1
+T1593	messaging	ios/Jevons/Pad/LocationReader.swift	-	URLSession	1
+T1593	messaging	ios/Jevons/Pad/LocationReader.swift	-	URLSession ( configuration : config	1
+T1593	messaging	ios/Jevons/Pad/LocationReader.swift	-	session . bytes ( from : url	1
+T1593	messaging	relay/client/page.js	-	fetch ( GOOGLE + path	1
+T1593	messaging	relay/client/page.js	-	fetch ( `/b/${asked.id}`	1
+T1593	messaging	relay/worker.js	-	) . fetch ( request	1
+T1593	messaging	relay/worker.js	-	fetch ( request	1
+T1593	messaging	relay/worker.js	-	fetch ( request	2
+T1593	route	internal/service/server.go	Open	POST /v1/location/create s.locationCreate	1
+T1593	route	internal/service/server.go	Open	POST /v1/wifi/credential s.wifiCredential	1
+T1593	route	internal/service/server.go	Open	POST /v1/wifi/network s.wifiNetwork	1
+T1593	settings	internal/cmd/jevons/location.go	location	os.Getenv("JEVONS_HOME")	1
+T1593	state-field	android/app/src/main/java/com/canticode/jevons/LiveLocation.java	-	Map < String , String >	1
+T1593	state-field	android/app/src/main/java/com/canticode/jevons/LocalWifi.java	-	Map < String , String >	1
+T1593	state-field	android/app/src/main/java/com/canticode/jevons/RegionWatch.java	-	Map < String , Object >	1
+T1593	state-field	internal/padmod/bundle/chat.luau	-	local place	1
+T1593	state-field	internal/padmod/bundle/chat.luau	-	local place_ask	1
+T1593	state-field	internal/padmod/bundle/inverterwifi.luau	-	local home	1
+T1593	state-field	internal/padmod/bundle/inverterwifi.luau	-	local known	1
+T1593	state-field	internal/padmod/bundle/inverterwifi.luau	-	local run	1
+T1593	state-field	internal/padmod/bundle/inverterwifi.luau	-	local setup	1
+T1593	state-field	internal/padmod/bundle/liveloc.luau	-	local M	1
+T1593	state-field	internal/padmod/bundle/liveloc.luau	-	local access	1
+T1593	state-field	internal/padmod/bundle/liveloc.luau	-	local access_tried	1
+T1593	state-field	internal/padmod/bundle/liveloc.luau	-	local ask	1
+T1593	state-field	internal/padmod/bundle/liveloc.luau	-	local fixed	1
+T1593	state-field	internal/padmod/bundle/liveloc.luau	-	local last_grants	1
+T1593	state-field	internal/padmod/bundle/liveloc.luau	-	local wanted	1
+T1593	state-field	internal/padmod/bundle/nearhome.luau	-	local awaiting	1
+T1593	state-field	internal/padmod/bundle/nearhome.luau	-	local watch	1
+T1593	state-field	internal/padmod/bundle/nearing.luau	-	local M	1
+T1593	state-field	internal/service/location.go	-	sharedLocation struct {  grants map[string]map[string]string }	1
+T1593	state-field	internal/service/location.go	-	sharedLocation struct {  readers map[string]string }	1
+T1593	state-field	internal/service/location.go	-	sharedLocation struct {  shares map[string]locationFact }	1
+T1593	state-field	internal/service/location.go	-	sharedLocation struct {  stopping map[string]bool }	1
+T1593	state-field	internal/service/location_view.go	(*session).writeLocationAccess	(*session).writeLocationAccess struct {  rows map[string]string }	1
+T1593	state-field	internal/service/near_home.go	-	nearHome struct {  Notes map[string]nearHomeNote `json:"notes"` }	1
+T1593	state-field	internal/service/near_home.go	-	nearHome struct {  Sent []int64 `json:"sent,omitempty"` }	1
+T1593	state-field	internal/service/server.go	-	Config struct {  WifiDevices []string `json:"wifi_devices,omitempty"` }	1
+T1593	state-field	internal/service/wifi.go	-	homeWifi struct {  last map[string]time.Time }	1
+T1593	state-field	relay/client/page.js	-	shown = new Map ( )	1
+T1593	state-field	relay/relay.js	-	active = new Map ( )	1
+T1594	bridge	internal/padmod/bundle/chat.luau	-	host . field	1
+T1594	bridge	internal/padmod/bundle/chat.luau	-	host . field	2
+T1594	bridge	internal/padmod/bundle/chat.luau	-	host . field	3
+T1594	bridge	internal/padmod/bundle/chat.luau	-	host . field	4
+T1594	bridge	internal/padmod/bundle/chat.luau	-	host . measure_text	1
+T1594	bridge	internal/padmod/bundle/clock.luau	-	host . chat_info	1
+T1594	bridge	internal/padmod/bundle/compose.luau	-	exchange . awaits	1
+T1594	bridge	internal/padmod/bundle/intoview.luau	-	host . after	1
+T1594	bridge	internal/padmod/bundle/jevons.luau	-	host . field	1
+T1594	bridge	internal/padmod/bundle/linkmenu.luau	-	host . set_clipboard	1
+T1594	effect	internal/padmod/bundle/crop.luau	-	host . after	1
+T1594	effect	internal/padmod/bundle/highlight.luau	-	host . after	1
+T1594	effect	internal/padmod/bundle/inbound.luau	-	host . after	1
+T1594	effect	internal/padmod/bundle/intoview.luau	-	host . after	1
+T1594	effect	internal/padmod/bundle/intoview.luau	-	host . after	2
+T1594	effect	internal/padmod/bundle/linkmenu.luau	-	host . after	1
+T1594	effect	internal/padmod/bundle/linkmenu.luau	-	host . after	2
+T1594	effect	internal/padmod/bundle/onscreen.luau	-	host . after	1
+T1594	effect	internal/padmod/bundle/state.luau	-	host . after	1
+T1594	effect	internal/padmod/bundle/state.luau	-	host . cancel	1
+T1594	file	ios/Jevons/SceneModel.swift	-	FileManager . default	1
+T1594	messaging	internal/service/padview.go	ControlPadView	localRequest	1
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/DisplayList.java	-	Map < String , Integer >	1
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/MapNode.java	-	Map < String , Object >	1
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/PadViews.java	-	Map < ScrollView , Integer >	1
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/PadViews.java	-	Map < String , EditText >	1
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/PadViews.java	-	Map < String , Integer >	1
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/PadViews.java	-	Map < String , Integer >	2
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/PadViews.java	-	Map < String , Integer >	3
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/PadViews.java	-	Map < String , Integer >	4
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/PadViews.java	-	Map < String , Long >	1
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/PadViews.java	-	Map < String , Long >	2
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/PadViews.java	-	Map < String , Map <	1
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/PadViews.java	-	Map < String , Object >	1
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/PadViews.java	-	Map < String , Object >	2
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/PadViews.java	-	Map < String , Object >	3
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/PadViews.java	-	Map < String , Object >	4
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/PadViews.java	-	Map < String , Object >	5
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/PadViews.java	-	Map < String , Reading >	1
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/PadViews.java	-	Map < String , String >	1
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/PadViews.java	-	Map < String , String >	2
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/PadViews.java	-	Map < String , String >	3
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/PadViews.java	-	Map < String , String [	1
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/PadViews.java	-	Map < String , View >	1
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/PadViews.java	-	Map < String , int [	1
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/PadViews.java	-	Map < ViewGroup , Boolean >	1
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/PointerGesture.java	-	Map < Integer , Integer >	1
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/StateHolds.java	-	Map < S , Asks >	1
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/StateHolds.java	-	Map < String , Object >	1
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/StateHolds.java	-	Map < String , Object >	2
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/StateHolds.java	-	Map < String , Object >	3
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/TypedText.java	-	Map < String , String >	1
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/UiTiming.java	-	Map < String , Double >	1
+T1594	state-field	android/app/src/main/java/com/canticode/jevons/UiTiming.java	-	Map < String , Stage >	1
+T1594	state-field	internal/cmd/jevons/padview.go	-	viewBody struct {  C []viewEntry `json:"c"` }	1
+T1594	state-field	internal/cmd/jevons/padview.go	-	viewBody struct {  Settings []string `json:"settings"` }	1
+T1594	state-field	internal/cmd/jevons/padview.go	-	viewEntry struct {  Bar []viewEntry `json:"bar"` }	1
+T1594	state-field	internal/cmd/jevons/padview.go	-	viewEntry struct {  C []viewEntry `json:"c"` }	1
+T1594	state-field	internal/cmd/jevons/padview.go	-	viewEntry struct {  Newest []struct {   ID, From, T string  } `json:"newest"` }	1
+T1594	state-field	internal/padmod/bundle/applets.luau	-	local order	1
+T1594	state-field	internal/padmod/bundle/applets.luau	-	local rows	1
+T1594	state-field	internal/padmod/bundle/applets.luau	-	local written	1
+T1594	state-field	internal/padmod/bundle/buttons.luau	-	local M	1
+T1594	state-field	internal/padmod/bundle/calendar.luau	-	local M	1
+T1594	state-field	internal/padmod/bundle/calendar.luau	-	local starts	1
+T1594	state-field	internal/padmod/bundle/chat.luau	-	linkmenu . box	1
+T1594	state-field	internal/padmod/bundle/chat.luau	-	local diff_shown	1
+T1594	state-field	internal/padmod/bundle/chat.luau	-	local drawn	1
+T1594	state-field	internal/padmod/bundle/chat.luau	-	local fitted	1
+T1594	state-field	internal/padmod/bundle/chat.luau	-	local focus_pending	1
+T1594	state-field	internal/padmod/bundle/chat.luau	-	local slide	1
+T1594	state-field	internal/padmod/bundle/clock.luau	-	local M	1
+T1594	state-field	internal/padmod/bundle/clock.luau	-	local due	1
+T1594	state-field	internal/padmod/bundle/clock.luau	-	local heard_by	1
+T1594	state-field	internal/padmod/bundle/compose.luau	-	local M	1
+T1594	state-field	internal/padmod/bundle/compose.luau	-	local bytes	1
+T1594	state-field	internal/padmod/bundle/compose.luau	-	local checks	1
+T1594	state-field	internal/padmod/bundle/compose.luau	-	local held_rows	1
+T1594	state-field	internal/padmod/bundle/compose.luau	-	local retrying	1
+T1594	state-field	internal/padmod/bundle/compose.luau	-	local sent	1
+T1594	state-field	internal/padmod/bundle/compose.luau	-	local writing	1
+T1594	state-field	internal/padmod/bundle/contents.luau	-	local M	1
+T1594	state-field	internal/padmod/bundle/crop.luau	-	at . rect	1
+T1594	state-field	internal/padmod/bundle/crop.luau	-	at . rect	2
+T1594	state-field	internal/padmod/bundle/crop.luau	-	at . rect	3
+T1594	state-field	internal/padmod/bundle/crop.luau	-	at . rect	4
+T1594	state-field	internal/padmod/bundle/crop.luau	-	at . rect	5
+T1594	state-field	internal/padmod/bundle/crop.luau	-	at . rect	6
+T1594	state-field	internal/padmod/bundle/crop.luau	-	local M	1
+T1594	state-field	internal/padmod/bundle/crop.luau	-	local at	1
+T1594	state-field	internal/padmod/bundle/crop.luau	-	local checks	1
+T1594	state-field	internal/padmod/bundle/crop.luau	-	local hold	1
+T1594	state-field	internal/padmod/bundle/crop.luau	-	local near	1
+T1594	state-field	internal/padmod/bundle/crop.luau	-	local view	1
+T1594	state-field	internal/padmod/bundle/deeplink.luau	-	local M	1
+T1594	state-field	internal/padmod/bundle/deeplink.luau	-	local kinds	1
+T1594	state-field	internal/padmod/bundle/deeplink.luau	-	local memo	1
+T1594	state-field	internal/padmod/bundle/deeplink.luau	-	local titles	1
+T1594	state-field	internal/padmod/bundle/held.luau	-	local M	1
+T1594	state-field	internal/padmod/bundle/highlight.luau	-	local M	1
+T1594	state-field	internal/padmod/bundle/highlight.luau	-	local marks	1
+T1594	state-field	internal/padmod/bundle/inbound.luau	-	local M	1
+T1594	state-field	internal/padmod/bundle/inbound.luau	-	local held	1
+T1594	state-field	internal/padmod/bundle/intoview.luau	-	local M	1
+T1594	state-field	internal/padmod/bundle/intoview.luau	-	local places	1
+T1594	state-field	internal/padmod/bundle/jevons.luau	-	S . settings	1
+T1594	state-field	internal/padmod/bundle/jevons.luau	-	S . settings	2
+T1594	state-field	internal/padmod/bundle/jevons.luau	-	S . settings	3
+T1594	state-field	internal/padmod/bundle/jevons.luau	-	S . settings . child	1
+T1594	state-field	internal/padmod/bundle/jevons.luau	-	local controls	1
+T1594	state-field	internal/padmod/bundle/linkmenu.luau	-	M . sheets	1
+T1594	state-field	internal/padmod/bundle/linkmenu.luau	-	local M	1
+T1594	state-field	internal/padmod/bundle/linkmenu.luau	-	local bound	1
+T1594	state-field	internal/padmod/bundle/linkmenu.luau	-	local deeplink	1
+T1594	state-field	internal/padmod/bundle/linkmenu.luau	-	local places	1
+T1594	state-field	internal/padmod/bundle/markdown.luau	-	local M	1
+T1594	state-field	internal/padmod/bundle/markdown.luau	-	local cache	1
+T1594	state-field	internal/padmod/bundle/markdown.luau	-	local widths	1
+T1594	state-field	internal/padmod/bundle/onscreen.luau	-	local M	1
+T1594	state-field	internal/padmod/bundle/overlay.luau	-	local M	1
+T1594	state-field	internal/padmod/bundle/overlay.luau	-	local by_id	1
+T1594	state-field	internal/padmod/bundle/overlay.luau	-	local opened	1
+T1594	state-field	internal/padmod/bundle/overlay.luau	-	local registered	1
+T1594	state-field	internal/padmod/bundle/overlay.luau	-	local stuck	1
+T1594	state-field	internal/padmod/bundle/play.luau	-	local installed	1
+T1594	state-field	internal/padmod/bundle/shown.luau	-	local M	1
+T1594	state-field	internal/padmod/bundle/state.luau	-	S . toast	1
+T1594	state-field	internal/padmod/bundle/state.luau	-	local S	1
+T1594	state-field	internal/padmod/bundle/terminal.luau	-	local COMPLETED_ANSWERS	1
+T1594	state-field	internal/padmod/bundle/terminal.luau	-	local blocks	1
+T1594	state-field	internal/padmod/bundle/terminal.luau	-	local bound	1
+T1594	state-field	internal/padmod/bundle/terminal.luau	-	local latest	1
+T1594	state-field	internal/padmod/bundle/terminal.luau	-	local runs	1
+T1594	state-field	internal/padmod/bundle/theme.luau	-	M . chrome	1
+T1594	state-field	internal/padmod/bundle/theme.luau	-	local M	1
+T1594	state-field	internal/padmod/bundle/topics.luau	-	local strip_order	1
+T1594	state-field	internal/padmod/bundle/viewstate.luau	-	local M	1
+T1594	state-field	internal/padmod/bundle/viewstate.luau	-	local list	1
+T1594	state-field	internal/padmod/bundle/viewstate.luau	-	local waiting	1
+T1594	state-field	internal/padmod/bundle/viewstate.luau	-	local written	1
+T1594	state-field	internal/service/holds.go	-	given struct {  Holds []holdRow }	1
+T1594	state-field	internal/service/holds.go	-	given struct {  Lifted []liftedRow }	1
+T1594	state-field	internal/service/holds.go	-	given struct {  Problems map[string]string }	1
+T1594	state-field	internal/service/holds.go	-	wakeKind struct {  Facts []string }	1
+T1594	state-field	internal/service/holds.go	-	wakeKinds	1
+T1594	state-field	ios/Jevons/Pad/StateHolds.swift	-	var asks : [ ObjectIdentifier :	1
+T1594	state-field	ios/Jevons/Pad/StateHolds.swift	-	var owned : [ String :	1
+T1594	state-field	ios/Jevons/Pad/ViewTree.swift	-	let m : [ String :	1
+T1594	state-field	ios/Jevons/Pad/ViewTree.swift	-	var fields : [ String :	1
+T1594	state-field	ios/Jevons/Pad/ViewTree.swift	-	var frames : [ String :	1
+T1594	state-field	ios/Jevons/Pad/ViewTree.swift	-	var m : [ String :	1
+T1594	state-field	ios/Jevons/Pad/ViewTree.swift	-	var placed : [ String :	1
+T1594	state-field	ios/Jevons/Pad/ViewTree.swift	-	var shown : [ String :	1
+T1594	state-field	ios/Jevons/Pad/ViewTree.swift	-	var toolbars : [ String :	1
+T1594	state-field	ios/Jevons/Pad/ViewTree.swift	-	var trips : [ String :	1
+T1594	state-field	ios/Jevons/SceneModel.swift	-	let noWindow : [ String :	1
+T1594	state-field	ios/Jevons/SceneModel.swift	-	var connectionInfo : [ String :	1
+T1594	state-field	ios/Jevons/SceneModel.swift	-	var screenInfo : [ String :	1
+T1594	state-field	ios/Jevons/SceneModel.swift	-	var wakes : [ UUID :	1
+T1595	bridge	internal/padmod/bundle/car.luau	-	host . audio_session	1
+T1595	bridge	internal/padmod/bundle/car.luau	-	host . audio_session	2
+T1595	bridge	internal/padmod/bundle/car.luau	-	host . cars_kept	1
+T1595	bridge	internal/padmod/bundle/car.luau	-	host . keyed_hash	1
+T1595	bridge	internal/padmod/bundle/car.luau	-	host . power	1
+T1595	bridge	internal/padmod/bundle/carchime.luau	-	host . audio_session	1
+T1595	bridge	internal/padmod/bundle/carchime.luau	-	host . audio_session	2
+T1595	bridge	internal/padmod/bundle/carchime.luau	-	host . facts	1
+T1595	bridge	internal/padmod/bundle/system.luau	-	host . permission	1
+T1595	bridge	internal/padmod/bundle/system.luau	-	host . system_ui	1
+T1595	bridge	internal/padmod/bundle/system.luau	-	host . wake_lock	1
+T1595	bridge	internal/padmod/bundle/tesla.luau	-	facts	1
+T1595	bridge	internal/padmod/bundle/wakedrive.luau	-	host . facts	1
+T1595	dispatch	internal/service/teslacar.go	carPipeURL	/v1/pipe/car	1
+T1595	effect	internal/padmod/bundle/car.luau	-	host . after	1
+T1595	effect	internal/padmod/bundle/car.luau	-	host . after	2
+T1595	effect	internal/padmod/bundle/car.luau	-	host . after	3
+T1595	effect	internal/padmod/bundle/car.luau	-	host . after	4
+T1595	effect	internal/padmod/bundle/car.luau	-	host . after	5
+T1595	effect	internal/padmod/bundle/car.luau	-	host . after	6
+T1595	effect	internal/padmod/bundle/car.luau	-	host . after	7
+T1595	effect	internal/padmod/bundle/car.luau	-	host . cancel	1
+T1595	effect	internal/padmod/bundle/car.luau	-	host . cancel	2
+T1595	effect	internal/padmod/bundle/car.luau	-	host . cancel	3
+T1595	effect	internal/padmod/bundle/car.luau	-	host . cancel	4
+T1595	effect	internal/padmod/bundle/car.luau	-	host . cancel	5
+T1595	effect	internal/padmod/bundle/car.luau	-	host . cancel	6
+T1595	effect	internal/padmod/bundle/car.luau	-	host . cancel	7
+T1595	effect	internal/padmod/bundle/car.luau	-	host . open	1
+T1595	effect	internal/padmod/bundle/carchime.luau	-	host . after	1
+T1595	effect	internal/padmod/bundle/carchime.luau	-	host . after	2
+T1595	effect	internal/padmod/bundle/carchime.luau	-	host . after	3
+T1595	effect	internal/padmod/bundle/games.luau	-	host . open	1
+T1595	effect	internal/padmod/bundle/jevons.luau	-	host . open	1
+T1595	effect	internal/padmod/bundle/nowplaying.luau	-	host . media_session	1
+T1595	effect	internal/padmod/bundle/soundturn.luau	-	host . play_audio	1
+T1595	effect	internal/padmod/bundle/soundturn.luau	-	host . play_audio	2
+T1595	effect	internal/padmod/bundle/system.luau	-	host . open	1
+T1595	effect	internal/padmod/bundle/wakedrive.luau	-	host . after	1
+T1595	effect	internal/padmod/bundle/wakedrive.luau	-	host . after	2
+T1595	effect	internal/padmod/bundle/wakedrive.luau	-	host . after	3
+T1595	effect	internal/padmod/bundle/wakedrive.luau	-	host . after	4
+T1595	effect	internal/padmod/bundle/wakedrive.luau	-	host . cancel	1
+T1595	effect	internal/padmod/bundle/wakedrive.luau	-	host . cancel	2
+T1595	effect	internal/padmod/bundle/wakedrive.luau	-	host . cancel	3
+T1595	file	android/app/src/main/java/com/canticode/jevons/HostSurface.java	-	file . Files	1
+T1595	file	android/app/src/main/java/com/canticode/jevons/MainActivity.java	-	file . Files . readAllBytes	1
+T1595	file	android/app/src/main/java/com/canticode/jevons/WakeEars.java	-	Files . readAllBytes	1
+T1595	file	android/app/src/main/java/com/canticode/jevons/WakeEars.java	-	file . Files	1
+T1595	file	internal/service/carhistory.go	openCarHistory	os.Chmod(path)	1
+T1595	file	ios/Jevons/Device/ApsEnvironment.swift	-	Data ( contentsOf : $ 0	1
+T1595	file	ios/Jevons/Device/Notifications.swift	-	data . write ( to : url	1
+T1595	messaging	internal/service/heard.go	ControlHeard	localRequest	1
+T1595	messaging	internal/service/teslacar.go	(carPipe).exchange	http.Client.Do(req)	1
+T1595	messaging	internal/service/teslacar.go	(carPipe).exchange	http.NewRequestWithContext(ctx)	1
+T1595	messaging	internal/service/wake_provider.go	(hostPinned).RoundTrip	http.RoundTripper.RoundTrip(req)	1
+T1595	messaging	internal/service/wake_provider.go	apnsRequest	http.NewRequestWithContext(ctx)	1
+T1595	messaging	internal/service/wake_provider.go	fcmRequest	http.NewRequestWithContext(ctx)	1
+T1595	messaging	internal/service/wake_provider.go	fcmSender	http.Client.Do(req)	1
+T1595	messaging	internal/service/wake_provider.go	fcmSender	http.NewRequestWithContext(call)	1
+T1595	messaging	internal/service/wake_provider.go	postWake	http.Client.Do(req)	1
+T1595	messaging	ios/Jevons/Device/AlertWake.swift	-	URLSession	1
+T1595	messaging	ios/Jevons/Device/AlertWake.swift	-	URLSession ( configuration : . ephemeral	1
+T1595	messaging	ios/Jevons/Device/AlertWake.swift	-	session . data ( for : request	1
+T1595	route	internal/service/server.go	Open	GET /v1/pad/alert s.alert	1
+T1595	route	internal/service/server.go	Open	GET /v1/status s.authorized	1
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/AudioSession.java	-	Map < AudioTrack , Luau >	1
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/AudioSession.java	-	Map < Integer , String >	1
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/AudioSession.java	-	Map < Integer , String >	2
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/AudioSession.java	-	Map < Integer , String >	3
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/AudioSession.java	-	Map < Integer , String >	4
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/AudioSession.java	-	Map < String , Integer >	1
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/AudioSession.java	-	Map < String , Object >	1
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/AudioSession.java	-	Map < ToneGenerator , Luau >	1
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/Bluetooth.java	-	Map < Integer , BluetoothProfile >	1
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/Bluetooth.java	-	Map < Integer , CountDownLatch >	1
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/Bluetooth.java	-	Map < Integer , String >	1
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/Bluetooth.java	-	Map < Integer , String >	2
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/Bluetooth.java	-	Map < Integer , String >	3
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/Bluetooth.java	-	Map < Integer , String >	4
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/Bluetooth.java	-	Map < Integer , String >	5
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/Bluetooth.java	-	Map < Integer , String >	6
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/Bluetooth.java	-	Map < String , Object >	1
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/HostSurface.java	-	Map < String , BroadcastReceiver >	1
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/HostSurface.java	-	Map < String , Object >	1
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/HostSurface.java	-	Map < String , Object >	2
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/MendedLink.java	-	Map < String , Object >	1
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/Notifications.java	-	Map < String , Map <	1
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/Speaker.java	-	Map < String , Object >	1
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/Speaker.java	-	Map < String , Object >	2
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/SystemUi.java	-	Map < String , Object >	1
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/WaitingLink.java	-	Map < String , Object >	1
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/WakeService.java	-	Map < String , Object >	1
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/WakeService.java	-	Map < String , Object >	2
+T1595	state-field	android/app/src/main/java/com/canticode/jevons/WakeService.java	-	Map < String , Object >	3
+T1595	state-field	internal/chargeplan/learn.go	-	Habits struct {  days []day }	1
+T1595	state-field	internal/chargeplan/plan.go	-	Plan struct {  Cars []Outlook }	1
+T1595	state-field	internal/chargeplan/replay.go	-	History struct {  Readings []Reading }	1
+T1595	state-field	internal/chargeplan/values.go	-	Fields	1
+T1595	state-field	internal/cmd/jevons/devices.go	-	padDeviceList struct {  Devices []padDevice }	1
+T1595	state-field	internal/cmd/jevons/devices.go	-	padDeviceList struct {  Windows []service.Window }	1
+T1595	state-field	internal/padmod/bundle/active.luau	-	local M	1
+T1595	state-field	internal/padmod/bundle/active.luau	-	local items	1
+T1595	state-field	internal/padmod/bundle/active.luau	-	local sources	1
+T1595	state-field	internal/padmod/bundle/alerted.luau	-	local M	1
+T1595	state-field	internal/padmod/bundle/alerted.luau	-	local raised	1
+T1595	state-field	internal/padmod/bundle/car.luau	-	C . aside	1
+T1595	state-field	internal/padmod/bundle/car.luau	-	C . checks	1
+T1595	state-field	internal/padmod/bundle/car.luau	-	C . paired	1
+T1595	state-field	internal/padmod/bundle/car.luau	-	local C	1
+T1595	state-field	internal/padmod/bundle/car.luau	-	local M	1
+T1595	state-field	internal/padmod/bundle/car.luau	-	local buttons_made	1
+T1595	state-field	internal/padmod/bundle/carchime.luau	-	local M	1
+T1595	state-field	internal/padmod/bundle/jevons.luau	-	local declared	1
+T1595	state-field	internal/padmod/bundle/jevons.luau	-	local last_conditions	1
+T1595	state-field	internal/padmod/bundle/nowplaying.luau	-	local M	1
+T1595	state-field	internal/padmod/bundle/nowplaying.luau	-	local N	1
+T1595	state-field	internal/padmod/bundle/system.luau	-	local M	1
+T1595	state-field	internal/padmod/bundle/system.luau	-	local awake_holders	1
+T1595	state-field	internal/padmod/bundle/system.luau	-	local caps	1
+T1595	state-field	internal/padmod/bundle/system.luau	-	local handlers	1
+T1595	state-field	internal/padmod/bundle/system.luau	-	local routes	1
+T1595	state-field	internal/padmod/bundle/tesla.luau	-	local M	1
+T1595	state-field	internal/padmod/bundle/topics.luau	-	local last_status	1
+T1595	state-field	internal/padmod/bundle/wakedrive.luau	-	local M	1
+T1595	state-field	internal/service/carhistory.go	-	carHistory struct {  key carKey }	1
+T1595	state-field	internal/service/carhistory.go	-	carHistory struct {  signals map[int64]carSignal }	1
+T1595	state-field	internal/service/carhistory.go	-	carHistory struct {  vehicles map[int64]carSeen }	1
+T1595	state-field	internal/service/carlow.go	-	drivingGears	1
+T1595	state-field	internal/service/carlow.go	-	pluggedStates	1
+T1595	state-field	internal/service/carplan.go	-	carDecision struct {  cars []chargeplan.Now }	1
+T1595	state-field	internal/service/carplan.go	-	carDecision struct {  name map[string]string }	1
+T1595	state-field	internal/service/carplan.go	-	carDecision struct {  unsaid map[string]bool }	1
+T1595	state-field	internal/service/carplan.go	-	carPlanFields	1
+T1595	state-field	internal/service/carplan.go	-	carPlanState struct {  habits map[string]chargeplan.Habits }	1
+T1595	state-field	internal/service/carplan.go	-	carPlanState struct {  quiet map[string]bool }	1
+T1595	state-field	internal/service/carplan.go	-	carPlanState struct {  rows []carPlanRow }	1
+T1595	state-field	internal/service/carplan.go	-	carPlanState struct {  vehicles []carVehicle }	1
+T1595	state-field	internal/service/teslacar.go	-	carFacts struct {  Facts []carFact }	1
+T1595	state-field	internal/service/teslacar.go	-	carFacts struct {  Vehicles []carVehicle }	1
+T1595	state-field	internal/service/teslacar.go	-	carKinds	1
+T1595	state-field	internal/service/teslacar.go	-	carPadFields	1
+T1595	state-field	internal/service/teslacar.go	-	carSchema	1
+T1595	state-field	internal/service/teslacar.go	readCarFacts	readCarFacts struct {  F []carFact }	1
+T1595	state-field	internal/service/teslacar.go	readCarFacts	readCarFacts struct {  V []carVehicle }	1
+T1595	state-field	internal/service/wake.go	-	wakeBook struct {  attempts map[string][]time.Time }	1
+T1595	state-field	internal/service/wake.go	-	wakeBook struct {  devices map[string]*wakeSnapshot }	1
+T1595	state-field	internal/service/wake.go	-	wakeBook struct {  refKey []byte }	1
+T1595	state-field	internal/service/wake.go	-	wakeBook struct {  refusals map[string]*wakeRefusal }	1
+T1595	state-field	internal/service/wake.go	-	wakeBook struct {  senders map[string]wakeSender }	1
+T1595	state-field	internal/service/wake.go	-	wakeBook struct {  service []time.Time }	1
+T1595	state-field	internal/service/wake.go	-	wakeFile struct {  Attempts map[string][]time.Time `json:",omitempty"` }	1
+T1595	state-field	internal/service/wake.go	-	wakeFile struct {  Devices map[string]*wakeSnapshot }	1
+T1595	state-field	internal/service/wake.go	-	wakeFile struct {  RefKey []byte `json:",omitempty"` }	1
+T1595	state-field	internal/service/wake.go	-	wakeFile struct {  Service []time.Time `json:",omitempty"` }	1
+T1595	state-field	internal/service/wake.go	-	wakeSnapshot struct {  Alerts map[string]string `json:",omitempty"` }	1
+T1595	state-field	internal/service/wake.go	-	wakeSnapshot struct {  Missed map[string]int `json:",omitempty"` }	1
+T1595	state-field	internal/service/wake.go	-	wakeSnapshot struct {  pending map[string]string }	1
+T1595	state-field	internal/service/wake_provider.go	-	wakeHosts	1
+T1595	state-field	internal/service/wake_provider.go	unregistered	unregistered struct {  Details []struct {   Type      string `json:"@type"`   ErrorCode string  } }	1
+T1595	state-field	ios/Jevons/Device/Audio.swift	-	var speaking : [ String :	1
+T1595	state-field	ios/Jevons/Device/DeviceFacts.swift	-	var power : [ String :	1
+T1595	state-field	ios/Jevons/Device/DeviceHost.swift	-	var powerInfo : [ String :	1
+T1595	state-field	ios/Jevons/Device/HostSurface.swift	-	let curatedNames : [ String :	1
+T1595	state-field	ios/Jevons/Device/HostSurface.swift	-	let defaultUI : [ String :	1
+T1595	state-field	ios/Jevons/Device/HostSurface.swift	-	var accessibility : [ String :	1
+T1595	state-field	ios/Jevons/Device/HostSurface.swift	-	var audio : [ String :	1
+T1595	state-field	ios/Jevons/Device/HostSurface.swift	-	var audio : [ String :	2
+T1595	state-field	ios/Jevons/Device/HostSurface.swift	-	var gestureOf : [ ObjectIdentifier :	1
+T1595	state-field	ios/Jevons/Device/HostSurface.swift	-	var locale : [ String :	1
+T1595	state-field	ios/Jevons/Device/HostSurface.swift	-	var media : [ String :	1
+T1595	state-field	ios/Jevons/Device/HostSurface.swift	-	var memory : [ String :	1
+T1595	state-field	ios/Jevons/Device/HostSurface.swift	-	var motion : [ String :	1
+T1595	state-field	ios/Jevons/Device/HostSurface.swift	-	var observers : [ String :	1
+T1595	state-field	ios/Jevons/Device/HostSurface.swift	-	var origin : [ ObjectIdentifier :	1
+T1595	state-field	ios/Jevons/Device/HostSurface.swift	-	var presses : [ ObjectIdentifier :	1
+T1595	state-field	ios/Jevons/Device/HostSurface.swift	-	var ui : [ String :	1
+T1595	state-field	ios/Jevons/Device/HostSurface.swift	-	var ui : [ String :	2
+T1595	state-field	ios/Jevons/JevonsApp.swift	-	var secretNode : [ String :	1
+T1595	state-field	ios/Jevons/Pad/PadRuntime.swift	-	var lastStatus : [ String :	1
+T1596	bridge	internal/padmod/bundle/chat.luau	-	host . cancel_notification	1
+T1596	bridge	internal/padmod/bundle/chat.luau	-	host . chat_query	1
+T1596	bridge	internal/padmod/bundle/chat.luau	-	host . clipboard_peek	1
+T1596	bridge	internal/padmod/bundle/chat.luau	-	host . clipboard_peek	2
+T1596	bridge	internal/padmod/bundle/chat.luau	-	host . fetch_image	1
+T1596	bridge	internal/padmod/bundle/chat.luau	-	host . file_release	1
+T1596	bridge	internal/padmod/bundle/chat.luau	-	host . file_release	2
+T1596	bridge	internal/padmod/bundle/chat.luau	-	host . pick_photo	1
+T1596	bridge	internal/padmod/bundle/chat.luau	-	host . read_image	1
+T1596	bridge	internal/padmod/bundle/chat.luau	-	host . read_screenshot	1
+T1596	bridge	internal/padmod/bundle/chat.luau	-	host . screenshot_access	1
+T1596	bridge	internal/padmod/bundle/chat.luau	-	host . take_photo	1
+T1596	bridge	internal/padmod/bundle/doubts.luau	-	host . set_pref	1
+T1596	bridge	internal/padmod/bundle/reactions.luau	-	host . event	1
+T1596	bridge	internal/padmod/bundle/reactions.luau	-	host . field	1
+T1596	bridge	internal/padmod/bundle/topics.luau	-	host . field	1
+T1596	bridge	internal/padmod/bundle/topics.luau	-	host . pad_state	1
+T1596	bridge	internal/padmod/bundle/topics.luau	-	require exchange	1
+T1596	bridge	internal/padmod/bundle/turn.luau	-	host . chat_query	1
+T1596	bridge	internal/padmod/bundle/turn.luau	-	host . legacy_composer	1
+T1596	bridge	internal/padmod/bundle/turn.luau	-	host . legacy_composer	2
+T1596	bridge	internal/padmod/bundle/turn.luau	-	host . legacy_composer	3
+T1596	dispatch	internal/service/actions.go	(*session).perform	/v1/thread/edit	1
+T1596	dispatch	internal/service/actions.go	(*session).perform	/v1/thread/edit	2
+T1596	dispatch	internal/service/actions.go	(*session).perform	/v1/thread/send	1
+T1596	dispatch	internal/service/actions.go	(*session).perform	/v1/thread/send	2
+T1596	dispatch	internal/service/actions.go	(*session).perform	/v1/thread/send	3
+T1596	dispatch	internal/service/actions.go	(*session).perform	POST /v1/thread/edit	1
+T1596	dispatch	internal/service/actions.go	(*session).perform	POST /v1/thread/send	1
+T1596	dispatch	internal/service/topics.go	(*session).answerMetadata	/v1/thread/send	1
+T1596	effect	internal/padmod/bundle/chat.luau	-	host . after	1
+T1596	effect	internal/padmod/bundle/chat.luau	-	host . after	2
+T1596	effect	internal/padmod/bundle/chat.luau	-	host . after	3
+T1596	effect	internal/padmod/bundle/chat.luau	-	host . after	4
+T1596	effect	internal/padmod/bundle/chat.luau	-	host . after	5
+T1596	effect	internal/padmod/bundle/chat.luau	-	host . after	6
+T1596	effect	internal/padmod/bundle/chat.luau	-	host . cancel	1
+T1596	effect	internal/padmod/bundle/chat.luau	-	host . cancel	2
+T1596	effect	internal/padmod/bundle/chat.luau	-	host . cancel	3
+T1596	effect	internal/padmod/bundle/topics.luau	-	host . after	1
+T1596	effect	internal/padmod/bundle/topics.luau	-	host . after	2
+T1596	effect	internal/padmod/bundle/topics.luau	-	host . after	3
+T1596	effect	internal/padmod/bundle/topics.luau	-	host . cancel	1
+T1596	effect	internal/padmod/bundle/turn.luau	-	host . after	1
+T1596	effect	internal/padmod/bundle/turn.luau	-	host . cancel	1
+T1596	effect	internal/padmod/bundle/turn.luau	-	host . cancel	2
+T1596	effect	internal/padmod/bundle/turn.luau	-	host . cancel	3
+T1596	file	android/app/src/main/java/com/canticode/jevons/LegacyJournal.java	-	Files . readAllBytes	1
+T1596	file	android/app/src/main/java/com/canticode/jevons/LegacyJournal.java	-	Files . readAllBytes	2
+T1596	file	android/app/src/main/java/com/canticode/jevons/LegacyJournal.java	-	dir . delete (	1
+T1596	file	android/app/src/main/java/com/canticode/jevons/LegacyJournal.java	-	dir . listFiles (	1
+T1596	file	android/app/src/main/java/com/canticode/jevons/LegacyJournal.java	-	dir . listFiles ( ( d , name ) - > name . endsWith ( SUFFIX )	1
+T1596	file	android/app/src/main/java/com/canticode/jevons/LegacyJournal.java	-	f . delete (	1
+T1596	file	android/app/src/main/java/com/canticode/jevons/LegacyJournal.java	-	file . Files	1
+T1596	file	internal/padmod/bundle/chat.luau	-	host . pref (JOURNAL_PREF)	1
+T1596	file	internal/padmod/bundle/chat.luau	-	host . pref (JOURNAL_PREF)	2
+T1596	file	internal/padmod/bundle/chat.luau	-	host . set_pref (JOURNAL_PREF)	1
+T1596	file	internal/padmod/bundle/doubts.luau	-	host . pref (key)	1
+T1596	file	internal/padmod/bundle/doubts.luau	-	host . set_pref (key)	1
+T1596	file	internal/service/journal.go	(journal).adopt	os.CreateTemp(filepath.Dir(j.path))	1
+T1596	file	internal/service/journal.go	(journal).adopt	os.File.Close()	1
+T1596	file	internal/service/journal.go	(journal).adopt	os.File.Sync()	1
+T1596	file	internal/service/journal.go	(journal).adopt	os.File.Write(buf.Bytes())	1
+T1596	file	internal/service/journal.go	(journal).adopt	os.Remove(file.Name())	1
+T1596	file	internal/service/journal.go	(journal).adopt	os.Rename(file.Name(), j.path)	1
+T1596	file	internal/service/journal.go	(journal).appendLimited	os.File.Close()	1
+T1596	file	internal/service/journal.go	(journal).appendLimited	os.File.Sync()	1
+T1596	file	internal/service/journal.go	(journal).appendLimited	os.File.Truncate(fi.Size())	1
+T1596	file	internal/service/journal.go	(journal).appendLimited	os.File.Write(append(b, '\n'))	1
+T1596	file	internal/service/journal.go	(journal).appendLimited	os.OpenFile(j.path)	1
+T1596	file	internal/service/journal.go	(journal).load	os.Truncate(j.path)	1
+T1596	file	internal/service/migrate_answers.go	MigrateAnswers	os.CreateTemp(dir)	1
+T1596	file	internal/service/migrate_answers.go	MigrateAnswers	os.File.Close()	1
+T1596	file	internal/service/migrate_answers.go	MigrateAnswers	os.Link(f.Name(), target)	1
+T1596	file	internal/service/migrate_answers.go	MigrateAnswers	os.Remove(f.Name())	1
+T1596	state-field	android/app/src/main/java/com/canticode/jevons/ConversationService.java	-	Map < Integer , String >	1
+T1596	state-field	android/app/src/main/java/com/canticode/jevons/ConversationService.java	-	Map < String , Object >	1
+T1596	state-field	internal/padmod/bundle/acknowledge.luau	-	local M	1
+T1596	state-field	internal/padmod/bundle/acknowledge.luau	-	local toasts	1
+T1596	state-field	internal/padmod/bundle/chat.luau	-	S . chat	1
+T1596	state-field	internal/padmod/bundle/chat.luau	-	S . chat . locals	1
+T1596	state-field	internal/padmod/bundle/chat.luau	-	S . chat . old_state	1
+T1596	state-field	internal/padmod/bundle/chat.luau	-	S . chat . staged	1
+T1596	state-field	internal/padmod/bundle/chat.luau	-	local letting_go	1
+T1596	state-field	internal/padmod/bundle/chat.luau	-	local look_from	1
+T1596	state-field	internal/padmod/bundle/chat.luau	-	local reactions	1
+T1596	state-field	internal/padmod/bundle/chat.luau	-	local removing	1
+T1596	state-field	internal/padmod/bundle/chat.luau	-	local topicpush	1
+T1596	state-field	internal/padmod/bundle/chat_events.luau	-	local app	1
+T1596	state-field	internal/padmod/bundle/chat_events.luau	-	local reactions	1
+T1596	state-field	internal/padmod/bundle/doubts.luau	-	local M	1
+T1596	state-field	internal/padmod/bundle/doubts.luau	-	local by_name	1
+T1596	state-field	internal/padmod/bundle/doubts.luau	-	local order	1
+T1596	state-field	internal/padmod/bundle/jevons.luau	-	local reactions	1
+T1596	state-field	internal/padmod/bundle/park.luau	-	local M	1
+T1596	state-field	internal/padmod/bundle/park.luau	-	local cache	1
+T1596	state-field	internal/padmod/bundle/reactions.luau	-	local M	1
+T1596	state-field	internal/padmod/bundle/reactions.luau	-	local by_emoji	1
+T1596	state-field	internal/padmod/bundle/reactions.luau	-	local by_id	1
+T1596	state-field	internal/padmod/bundle/reactions.luau	-	local by_token	1
+T1596	state-field	internal/padmod/bundle/reactions.luau	-	local item	1
+T1596	state-field	internal/padmod/bundle/reactions.luau	-	local items	1
+T1596	state-field	internal/padmod/bundle/reactions.luau	-	local stamped	1
+T1596	state-field	internal/padmod/bundle/reactions.luau	-	local used	1
+T1596	state-field	internal/padmod/bundle/topicpush.luau	-	local M	1
+T1596	state-field	internal/padmod/bundle/topics.luau	-	local M	1
+T1596	state-field	internal/padmod/bundle/topics.luau	-	local memory	1
+T1596	state-field	internal/padmod/bundle/topics.luau	-	local own	1
+T1596	state-field	internal/padmod/bundle/topics.luau	-	local purpose_words	1
+T1596	state-field	internal/padmod/bundle/topics.luau	-	local shade_list	1
+T1596	state-field	internal/padmod/bundle/topics.luau	-	local shared	1
+T1596	state-field	internal/padmod/bundle/topics.luau	-	local snoozed_widths	1
+T1596	state-field	internal/padmod/bundle/topics.luau	-	local widths	1
+T1596	state-field	internal/padmod/bundle/topics.luau	-	memory . arrived	1
+T1596	state-field	internal/padmod/bundle/topics.luau	-	memory . asked	1
+T1596	state-field	internal/padmod/bundle/topics.luau	-	memory . attn	1
+T1596	state-field	internal/padmod/bundle/topics.luau	-	memory . finished	1
+T1596	state-field	internal/padmod/bundle/topics.luau	-	memory . mru	1
+T1596	state-field	internal/padmod/bundle/topics.luau	-	memory . notified	1
+T1596	state-field	internal/padmod/bundle/topics.luau	-	memory . quiet	1
+T1596	state-field	internal/padmod/bundle/topics.luau	-	memory . quiet	2
+T1596	state-field	internal/padmod/bundle/transcript.luau	-	local M	1
+T1596	state-field	internal/padmod/bundle/transcript.luau	-	local heads_had	1
+T1596	state-field	internal/padmod/bundle/transcript.luau	-	local words	1
+T1596	state-field	internal/padmod/bundle/turn.luau	-	Z . legacy	1
+T1596	state-field	internal/padmod/bundle/turn.luau	-	Z . outbox	1
+T1596	state-field	internal/padmod/bundle/turn.luau	-	local M	1
+T1596	state-field	internal/padmod/bundle/turn.luau	-	local Z	1
+T1596	state-field	internal/padmod/bundle/turn.luau	-	local env	1
+T1596	state-field	internal/padmod/bundle/turn.luau	-	local handlers	1
+T1596	state-field	internal/padmod/bundle/turn.luau	-	local queue	1
+T1596	state-field	internal/padmod/bundle/turn.luau	-	local said_of	1
+T1596	state-field	internal/padmod/bundle/turn.luau	-	local said_order	1
+T1596	state-field	internal/padmod/bundle/turn.luau	-	local timers	1
+T1596	state-field	internal/service/answers.go	-	answer struct {  Aliases []string `json:",omitempty"` }	1
+T1596	state-field	internal/service/answers.go	-	answerBook struct {  facts map[questionID]*answerSlot }	1
+T1596	state-field	internal/service/answers.go	-	answerBook struct {  messages map[string]questionID }	1
+T1596	state-field	internal/service/answers.go	-	answerBook struct {  tokens map[topicToken]questionID }	1
+T1596	state-field	internal/service/commandnotes.go	-	sharedCommandNotes struct {  notes map[string]commandNote }	1
+T1596	state-field	internal/service/contexttopics.go	-	contextSources	1
+T1596	state-field	internal/service/contexttopics.go	-	padTopicNames	1
+T1596	state-field	internal/service/editnote.go	-	editSpan struct {  equal []string }	1
+T1596	state-field	internal/service/editnote.go	-	editSpan struct {  old, new []string }	1
+T1596	state-field	internal/service/http.go	-	session struct {  asking map[string]bool }	1
+T1596	state-field	internal/service/http.go	-	session struct {  checking map[string]int64 }	1
+T1596	state-field	internal/service/http.go	-	session struct {  known map[string]string }	1
+T1596	state-field	internal/service/http.go	-	session struct {  messages []record }	1
+T1596	state-field	internal/service/http.go	-	session struct {  observedWishes map[string]int64 }	1
+T1596	state-field	internal/service/http.go	-	session struct {  questions map[string]questionSet }	1
+T1596	state-field	internal/service/http.go	-	session struct {  refusedSpecialistChoices map[string]bool }	1
+T1596	state-field	internal/service/http.go	-	session struct {  seen map[string]any }	1
+T1596	state-field	internal/service/http.go	-	session struct {  sendRetry map[string]sendRetry }	1
+T1596	state-field	internal/service/http.go	-	session struct {  sentTopics map[string]sentTopic }	1
+T1596	state-field	internal/service/http.go	-	session struct {  specialistWrites map[string]*threadWrite }	1
+T1596	state-field	internal/service/http.go	-	session struct {  topicFixes map[string]*string }	1
+T1596	state-field	internal/service/http.go	-	session struct {  topicNames map[string]string }	1
+T1596	state-field	internal/service/http.go	-	session struct {  topics []record }	1
+T1596	state-field	internal/service/http.go	-	session struct {  wroteTopics map[string]string }	1
+T1596	state-field	internal/service/http.go	-	threadWrite struct {  wrote map[string]string }	1
+T1596	state-field	internal/service/landings.go	-	landings struct {  known map[string]landing }	1
+T1596	state-field	internal/service/messages.go	(*session).writeThreadFacts	change struct {  m map[string]any }	1
+T1596	state-field	internal/service/messages.go	-	threadView struct {  Items []conversation.Item }	1
+T1596	state-field	internal/service/migrate_answers.go	-	legacyChoice struct {  Prior record }	1
+T1596	state-field	internal/service/parkeddrafts.go	-	sharedParkedDrafts struct {  drafts map[string]parkedDraft }	1
+T1596	state-field	internal/service/questions.go	-	questionSet struct {  questions map[string]questionID }	1
+T1596	state-field	internal/service/questions.go	-	questionSet struct {  words map[questionID]record }	1
+T1596	state-field	internal/service/reactions.go	-	sharedReactions struct {  emoji map[string]emojiFact }	1
+T1596	state-field	internal/service/reactions.go	-	sharedReactions struct {  reactions map[string]reactionFact }	1
+T1596	state-field	internal/service/remembered.go	(*rememberedFacts).splitVoice	old struct {  v record }	1
+T1596	state-field	internal/service/remembered.go	-	rememberedTable struct {  cols []string }	1
+T1596	state-field	internal/service/remembered.go	-	rememberedTables	1
+T1596	state-field	internal/service/server.go	-	Server struct {  byID map[string]receipt }	1
+T1596	state-field	internal/service/server.go	-	Server struct {  receipts map[string]receipt }	1
+T1596	state-field	internal/service/server.go	-	Server struct {  redeliver map[string]sendRetry }	1
+T1596	state-field	internal/service/server.go	-	Server struct {  specialistPages sync.Map }	1
+T1596	state-field	internal/service/server.go	-	Server struct {  specialistReceipts map[string]map[string]receipt }	1
+T1596	state-field	internal/service/topiclinks.go	-	problemLog struct {  round map[string]bool }	1
+T1596	state-field	internal/service/topiclinks.go	-	problemLog struct {  since map[string]time.Time }	1
+T1596	state-field	internal/service/topiclinks.go	CheckTopicFile	CheckTopicFile struct {  Focus json.RawMessage }	1
+T1596	state-field	internal/service/topiclinks.go	CheckTopicFile	CheckTopicFile struct {  Links record }	1
+T1596	state-field	internal/service/topiclinks.go	CheckTopicFile	CheckTopicFile struct {  Topics []record }	1
+T1596	state-field	internal/service/topicorder.go	-	topicOrder struct {  choices map[string]topicChoice }	1
+T1596	state-field	internal/service/topics.go	(*session).adoptTopicKeys	(*session).adoptTopicKeys struct {  Keys map[string]int64 }	1
+T1596	state-field	internal/service/topics.go	-	snooze struct {  Depends, WokeOn []dependency `json:",omitempty"` }	1
+T1596	state-field	internal/service/topics.go	-	snooze struct {  Gone []string `json:",omitempty"` }	1
+T1596	state-field	internal/service/topics.go	-	snoozeOptions	1
+T1596	state-field	internal/service/topics.go	-	topicFeed struct {  apps map[string]appAccount }	1
+T1596	state-field	internal/service/topics.go	-	topicFeed struct {  handedBack map[string]bool }	1
+T1596	state-field	internal/service/topics.go	-	topicFile struct {  Icons, Links record }	1
+T1596	state-field	internal/service/topics.go	-	topicFile struct {  MessageTopics map[string]*string `json:"message_topics"` }	1
+T1596	state-field	internal/service/topics.go	-	topicFile struct {  TopFocus json.RawMessage `json:"focus"` }	1
+T1596	state-field	internal/service/topics.go	-	topicFile struct {  Topics []record }	1
+T1596	state-field	internal/service/topics.go	-	topicFile struct {  questions map[string]questionSet }	1
+T1596	state-field	internal/service/topics.go	-	topicState struct {  Builds map[string]padBuild }	1
+T1596	state-field	internal/service/topics.go	-	topicState struct {  Context map[string]contextTopic }	1
+T1596	state-field	internal/service/topics.go	-	topicState struct {  Snoozes map[string]snooze }	1
+T1596	state-field	internal/service/topics.go	-	topicState struct {  Trials map[string]trial }	1
+T1596	state-field	internal/service/topics.go	openTopicFeed	openTopicFeed struct {  HandedBack map[string]bool }	1
+T1596	state-field	internal/service/try.go	-	buildCommit struct {  parents []string }	1
+T1596	state-field	internal/service/try.go	-	revisions	1
+T1597	bridge	internal/padmod/bundle/settings.luau	-	host . set_pref	1
+T1597	bridge	internal/padmod/bundle/turn.luau	-	facts . set_setting	1
+T1597	bridge	internal/padmod/bundle/turn.luau	-	facts . setting	1
+T1597	command	internal/cmd/tesla-auth/main.go	(*helper).configure	exec.CommandContext(ctx, h.proxyBinary, "-host", "127.0.0.1", "-port", proxyPort, "-cert", certFile, "-tls-key", keyFile, "-keyring-type", "keychain", "-key-name", h.keyName, "-session-cache", filepath.Join(dir, "cache.json"))	1
+T1597	command	internal/cmd/tesla-auth/main.go	(*helper).stageAndApply	exec.Command(fly, "secrets", "deploy", "-a", h.flyApp)	1
+T1597	command	internal/cmd/tesla-auth/main.go	(*helper).stageAndApply	exec.Command(h.secrets, "stage", "-app", h.flyApp, "-fly", fly)	1
+T1597	command	internal/cmd/tesla-auth/main.go	findFly	exec.LookPath(filepath.Join(dir, name))	1
+T1597	command	internal/cmd/tesla-auth/main.go	findFly	exec.LookPath(name)	1
+T1597	command	internal/service/carconfig.go	teslaReconciler	exec.CommandContext(ctx, bin, "-reconcile", "-issuepipe", dir)	1
+T1597	dispatch	internal/cmd/tesla-auth/main.go	(*helper).page	/	1
+T1597	file	android/app/src/main/java/com/canticode/jevons/ExitReporter.java	-	SharedPreferences	1
+T1597	file	android/app/src/main/java/com/canticode/jevons/ExitReporter.java	-	SharedPreferences	2
+T1597	file	android/app/src/main/java/com/canticode/jevons/ExitReporter.java	-	SharedPreferences	3
+T1597	file	android/app/src/main/java/com/canticode/jevons/ExitReporter.java	-	SharedPreferences	4
+T1597	file	android/app/src/main/java/com/canticode/jevons/ExitReporter.java	-	app . getSharedPreferences ( "jevons_preferences"	1
+T1597	file	android/app/src/main/java/com/canticode/jevons/ExitReporter.java	-	content . SharedPreferences	1
+T1597	file	android/app/src/main/java/com/canticode/jevons/PadSession.java	-	SharedPreferences	1
+T1597	file	android/app/src/main/java/com/canticode/jevons/PadSession.java	-	context . getSharedPreferences ( "jevons_preferences"	1
+T1597	file	internal/cmd/jevons/mcp.go	readLaunchAgent	os.File.Close()	1
+T1597	file	internal/cmd/jevons/mcp.go	readLaunchAgent	os.OpenFile(path)	1
+T1597	file	internal/cmd/tesla-auth/main.go	(*helper).configure	os.MkdirTemp("")	1
+T1597	file	internal/cmd/tesla-auth/main.go	(*helper).configure	os.ReadFile(filepath.Join(h.issuepipe, "deploy/fleet-telemetry-config.json"))	1
+T1597	file	internal/cmd/tesla-auth/main.go	(*helper).configure	os.ReadFile(filepath.Join(h.issuepipe, "deploy/tesla-telemetry-ca.pem"))	1
+T1597	file	internal/cmd/tesla-auth/main.go	(*helper).configure	os.RemoveAll(dir)	1
+T1597	file	internal/cmd/tesla-auth/main.go	(*helper).configure	os.WriteFile(certFile)	1
+T1597	file	internal/cmd/tesla-auth/main.go	(*helper).configure	os.WriteFile(keyFile)	1
+T1597	file	internal/cmd/tesla-auth/main.go	(*helper).record	os.WriteFile(h.progress)	1
+T1597	file	internal/cmd/tesla-auth/main.go	(*helper).resume	os.ReadFile(h.progress)	1
+T1597	file	internal/cmd/tesla-auth/reconcile.go	(*helper).wantedFields	os.ReadFile(filepath.Join(h.issuepipe, "deploy/fleet-telemetry-config.json"))	1
+T1597	file	internal/padmod/bundle/facts.luau	-	host . pref (pref)	1
+T1597	file	internal/padmod/bundle/facts.luau	-	host . pref (pref)	2
+T1597	file	internal/padmod/bundle/facts.luau	-	host . pref (pref)	3
+T1597	file	internal/padmod/bundle/facts.luau	-	host . pref (pref)	4
+T1597	file	internal/padmod/bundle/facts.luau	-	host . set_pref (pref)	1
+T1597	file	internal/padmod/bundle/settings.luau	-	host . pref (pref)	1
+T1597	file	internal/padmod/bundle/settings.luau	-	host . set_pref (pref)	1
+T1597	file	internal/padmod/bundle/voice.luau	-	host . pref (NETWORK_PREF)	1
+T1597	file	internal/padmod/bundle/voice.luau	-	host . pref (NETWORK_PREF)	2
+T1597	file	internal/padmod/bundle/voice.luau	-	host . pref (OLD_OUTPUT_MUTE)	1
+T1597	file	internal/padmod/bundle/voice.luau	-	host . set_pref (OLD_OUTPUT_MUTE)	1
+T1597	file	ios/Jevons/Device/ModuleLeftovers.swift	-	FileManager . default	1
+T1597	file	ios/Jevons/Device/ModuleLeftovers.swift	-	FileManager . default	2
+T1597	file	ios/Jevons/Pad/PadRuntime.swift	-	UserDefaults	1
+T1597	messaging	internal/cmd/tesla-auth/main.go	(*helper).api	http.Client.Do(req)	1
+T1597	messaging	internal/cmd/tesla-auth/main.go	(*helper).api	http.NewRequest(method)	1
+T1597	route	internal/cmd/tesla-auth/main.go	(*helper).handler	/ h.page	1
+T1597	route	internal/cmd/tesla-auth/main.go	(*helper).handler	/start h.start	1
+T1597	route	internal/cmd/tesla-auth/main.go	(*helper).handler	/tesla/callback h.callback	1
+T1597	settings	internal/cmd/jevons/main.go	local	os.Getenv("JEVONS_HOME")	1
+T1597	settings	internal/cmd/jevons/mcp.go	mcpMain	os.Setenv("JEVONS_HOME")	1
+T1597	settings	internal/cmd/jevons/packaged.go	packaged	os.Getenv("JEVONS_HOME")	1
+T1597	settings	internal/cmd/jevons/packaged.go	packaged	os.Setenv("JEVONS_HOME")	1
+T1597	settings	internal/cmd/tesla-auth/main.go	realMain	os.Getenv("HOME")	1
+T1597	settings	internal/cmd/tesla-auth/main.go	realMain	os.Getenv("HOME")	2
+T1597	settings	internal/cmd/tesla-auth/main.go	realMain	os.Getenv("HOME")	3
+T1597	settings	internal/cmd/tesla-auth/main.go	realMain	os.Getenv("HOME")	4
+T1597	settings	internal/padmod/bundle/ears.luau	-	facts . set_setting (WOKE)	1
+T1597	settings	internal/padmod/bundle/ears.luau	-	facts . setting (WOKE)	1
+T1597	settings	internal/padmod/bundle/settings.luau	-	facts . set_setting (e . name)	1
+T1597	settings	internal/padmod/bundle/voice.luau	-	facts . set_setting (def . pref)	1
+T1597	settings	internal/padmod/bundle/voice.luau	-	facts . set_setting (name)	1
+T1597	settings	internal/padmod/bundle/voice.luau	-	facts . setting (name)	1
+T1597	settings	internal/padmod/bundle/voice.luau	-	facts . setting_at (def . pref)	1
+T1597	settings	internal/service/play.go	spyderAddr	os.Getenv("SPYDER_ADDR")	1
+T1597	settings	internal/service/terminal_darwin.go	cmuxCall	os.Getenv("HOME")	1
+T1597	settings	internal/service/terminal_darwin.go	openOnMac	os.Environ()	1
+T1597	state-field	android/app/src/main/java/com/canticode/jevons/ExitReporter.java	-	Map < String , Object >	1
+T1597	state-field	internal/cmd/tesla-auth/main.go	-	allowedHosts	1
+T1597	state-field	internal/cmd/tesla-auth/main.go	-	flyDirs	1
+T1597	state-field	internal/cmd/tesla-auth/main.go	-	helper struct {  steps []string }	1
+T1597	state-field	internal/cmd/tesla-auth/main.go	-	helper struct {  vins []string }	1
+T1597	state-field	internal/cmd/tesla-auth/main.go	-	tail struct {  buf []byte }	1
+T1597	state-field	internal/padmod/bundle/applink.luau	-	local accounts	1
+T1597	state-field	internal/padmod/bundle/applink.luau	-	local launchable	1
+T1597	state-field	internal/padmod/bundle/facts.luau	-	local setting_heard	1
+T1597	state-field	internal/padmod/bundle/facts.luau	-	local settings	1
+T1597	state-field	internal/padmod/bundle/facts.luau	-	local unkept	1
+T1597	state-field	internal/service/applinks.go	-	appLinkKinds	1
+T1597	state-field	internal/service/applinks.go	-	appLinkNotes	1
+T1597	state-field	internal/service/applinks.go	-	notAnAppLink	1
+T1597	state-field	internal/service/cars.go	-	sharedCars struct {  choices map[string]carChoice }	1
+T1597	state-field	internal/service/padsettings.go	-	- struct {  cols []string }	1
+T1597	state-field	internal/service/padsettings.go	-	GlobalSetting struct {  Value json.RawMessage }	1
+T1597	state-field	internal/service/padsettings.go	-	GlobalSettings struct {  Settings []GlobalSetting }	1
+T1597	state-field	internal/service/padsettings.go	-	GlobalSettings struct {  Shared map[string]int `json:",omitempty"` }	1
+T1597	state-field	internal/service/padsettings.go	-	PadConfigTable struct {  Rows []json.RawMessage }	1
+T1597	state-field	internal/service/padsettings.go	-	PadSetting struct {  Default json.RawMessage `json:",omitempty"` }	1
+T1597	state-field	internal/service/padsettings.go	-	PadSetting struct {  Value json.RawMessage }	1
+T1597	state-field	internal/service/padsettings.go	-	PadSettings struct {  Facts map[string]json.RawMessage `json:",omitempty"` }	1
+T1597	state-field	internal/service/padsettings.go	-	PadSettings struct {  Other []PadConfigTable `json:",omitempty"` }	1
+T1597	state-field	internal/service/padsettings.go	-	PadSettings struct {  Settings []PadSetting }	1
+T1597	state-field	internal/service/padsettings.go	-	padConfigTables	1
+T1597	state-field	internal/service/server.go	-	Config struct {  AppAccounts map[string]string `json:"app_accounts,omitempty"` }	1
+T1597	state-field	internal/service/server.go	-	Config struct {  PlayDevices map[string]string `json:"play_devices,omitempty"` }	1
+T1597	state-field	internal/service/server.go	-	Config struct {  TerminalDevices []string `json:"terminal_devices,omitempty"` }	1
+T1597	state-field	internal/service/server.go	-	settings struct {  Voice record }	1
+T1597	state-field	ios/Jevons/Device/ModuleLeftovers.swift	-	let query : [ String :	1
+T1598	bridge	internal/padmod/bundle/stepup.luau	-	host . step_up_key	1
+T1598	bridge	internal/padmod/bundle/stepup.luau	-	host . step_up_show_key	1
+T1598	bridge	internal/padmod/bundle/stepup.luau	-	host . step_up_sign	1
+T1598	command	internal/service/outbound.go	runOutboundSignal	exec.CommandContext(ctx, outboundSignalPath, verb)	1
+T1598	file	internal/cmd/jevons/stepup.go	terminalLine	os.File.Close()	1
+T1598	file	internal/cmd/jevons/stepup.go	terminalLine	os.OpenFile("/dev/tty")	1
+T1598	file	internal/service/outbound.go	outboundReadFile	os.ReadFile(path)	1
+T1598	file	internal/service/ownerwords.go	openOwnerDB	os.Chmod(path)	1
+T1598	file	internal/service/stepup_wire.go	(*session).LabStepUp	os.Chmod(path)	1
+T1598	messaging	internal/service/outbound_wire.go	Outbound	localRequest	1
+T1598	messaging	internal/service/stepup_revoked.go	stepUpFetchStatus	http.Client.Do(req)	1
+T1598	messaging	internal/service/stepup_revoked.go	stepUpFetchStatus	http.NewRequestWithContext(ctx)	1
+T1598	messaging	internal/service/stepup_wire.go	(*session).LabStepUp	net.ListenUnix("unix")	1
+T1598	messaging	internal/service/stepup_wire.go	StepUp	localRequest	1
+T1598	state-field	internal/padmod/bundle/decide.luau	-	local M	1
+T1598	state-field	internal/padmod/bundle/outbound.luau	-	local M	1
+T1598	state-field	internal/padmod/bundle/outbound.luau	-	local answered	1
+T1598	state-field	internal/padmod/bundle/outbound.luau	-	local busy	1
+T1598	state-field	internal/padmod/bundle/outbound.luau	-	local contacts	1
+T1598	state-field	internal/padmod/bundle/outbound.luau	-	local deliveries	1
+T1598	state-field	internal/padmod/bundle/outbound.luau	-	local messages	1
+T1598	state-field	internal/padmod/bundle/outbound.luau	-	local problem	1
+T1598	state-field	internal/padmod/bundle/outbound.luau	-	local results	1
+T1598	state-field	internal/padmod/bundle/outbound.luau	-	local typing	1
+T1598	state-field	internal/padmod/bundle/owner.luau	-	local M	1
+T1598	state-field	internal/padmod/bundle/stepup.luau	-	local M	1
+T1598	state-field	internal/padmod/bundle/stepup.luau	-	local answered	1
+T1598	state-field	internal/padmod/bundle/stepup.luau	-	local busy	1
+T1598	state-field	internal/padmod/bundle/stepup.luau	-	local controls	1
+T1598	state-field	internal/padmod/bundle/stepup.luau	-	local device	1
+T1598	state-field	internal/padmod/bundle/stepup.luau	-	local problem	1
+T1598	state-field	internal/padmod/bundle/stepup.luau	-	local results	1
+T1598	state-field	internal/padmod/bundle/stepup.luau	-	local waiting	1
+T1598	state-field	internal/padmod/bundle/stepup.luau	-	local warnings	1
+T1598	state-field	internal/service/outbound.go	-	OutboundReply struct {  Drafts []OutboundDraftInfo `json:",omitempty"` }	1
+T1598	state-field	internal/service/outbound.go	-	OutboundReply struct {  Nicknames []OutboundNickname `json:",omitempty"` }	1
+T1598	state-field	internal/service/outbound.go	-	OutboundReply struct {  Signed []byte `json:",omitempty"` }	1
+T1598	state-field	internal/service/outbound.go	-	outboundApprovers struct {  Answered map[string]int64 `json:",omitempty"` }	1
+T1598	state-field	internal/service/outbound.go	-	outboundApprovers struct {  Installed []OutboundListed }	1
+T1598	state-field	internal/service/outbound.go	-	outboundApproversView struct {  extra, missing []OutboundListed }	1
+T1598	state-field	internal/service/outbound.go	-	outboundApproversView struct {  installed, wanted []OutboundListed }	1
+T1598	state-field	internal/service/outbound.go	-	outboundBook struct {  out, looking map[string]bool }	1
+T1598	state-field	internal/service/outbound.go	-	outboundBook struct {  settling map[string]*outboundSettling }	1
+T1598	state-field	internal/service/outbound.go	-	outboundContact struct {  Answered map[string]int64 `json:",omitempty"` }	1
+T1598	state-field	internal/service/outbound.go	-	outboundContact struct {  Avatar []byte `json:",omitempty"` }	1
+T1598	state-field	internal/service/outbound.go	-	outboundDraft struct {  Answered map[string]int64 `json:",omitempty"` }	1
+T1598	state-field	internal/service/outbound.go	-	outboundFile struct {  Data []byte }	1
+T1598	state-field	internal/service/outbound.go	-	outboundFileTypes	1
+T1598	state-field	internal/service/outbound.go	-	outboundLetters	1
+T1598	state-field	internal/service/outbound.go	-	outboundSaid struct {  Approvers *[]OutboundListed `json:"approvers"` }	1
+T1598	state-field	internal/service/outbound.go	-	outboundSaid struct {  Outcomes map[string]string `json:"outcomes"` }	1
+T1598	state-field	internal/service/outbound.go	-	outboundSigned struct {  request []byte }	1
+T1598	state-field	internal/service/outbound.go	-	outboundView struct {  contacts []outboundContact }	1
+T1598	state-field	internal/service/outbound.go	-	outboundView struct {  drafts []outboundDraft }	1
+T1598	state-field	internal/service/outbound.go	-	outboundView struct {  progress []outboundProgress }	1
+T1598	state-field	internal/service/outbound.go	-	outboundView struct {  refused []trustRefusal }	1
+T1598	state-field	internal/service/outbound.go	-	outboundWords struct {  Detail []StepUpLine }	1
+T1598	state-field	internal/service/ownerwords.go	(*session).copyOwnerWords	row struct {  args []any }	1
+T1598	state-field	internal/service/server.go	-	Config struct {  StepUpDevices []string `json:"step_up_devices,omitempty"` }	1
+T1598	state-field	internal/service/stepup.go	-	stepUpActions	1
+T1598	state-field	internal/service/stepup.go	-	stepUpBook struct {  made []time.Time }	1
+T1598	state-field	internal/service/stepup.go	-	stepUpLives	1
+T1598	state-field	internal/service/stepup.go	-	stepUpRecord struct {  Detail []StepUpLine `json:",omitempty"` }	1
+T1598	state-field	internal/service/stepup.go	-	stepUpView struct {  dismissals []stepUpDismissal }	1
+T1598	state-field	internal/service/stepup.go	-	stepUpView struct {  records []stepUpRecord }	1
+T1598	state-field	internal/service/stepup.go	-	stepUpView struct {  refused []trustRefusal }	1
+T1598	state-field	internal/service/stepup.go	-	stepUpView struct {  warnings []stepUpWarning }	1
+T1598	state-field	internal/service/stepup_attest.go	(stepUpAttestPolicy).verify	(stepUpAttestPolicy).verify struct {  Challenge []byte }	1
+T1598	state-field	internal/service/stepup_attest.go	(stepUpAttestPolicy).verify	(stepUpAttestPolicy).verify struct {  Digests [][]byte `asn1:"set"` }	1
+T1598	state-field	internal/service/stepup_attest.go	(stepUpAttestPolicy).verify	(stepUpAttestPolicy).verify struct {  Name []byte }	1
+T1598	state-field	internal/service/stepup_attest.go	(stepUpAttestPolicy).verify	(stepUpAttestPolicy).verify struct {  Packages []struct {   Name    []byte   Version int64  } `asn1:"set"` }	1
+T1598	state-field	internal/service/stepup_attest.go	(stepUpAttestPolicy).verify	(stepUpAttestPolicy).verify struct {  UniqueID []byte }	1
+T1598	state-field	internal/service/stepup_attest.go	(stepUpAttestPolicy).verify	(stepUpAttestPolicy).verify struct {  VerifiedBootHash []byte `asn1:"optional"` }	1
+T1598	state-field	internal/service/stepup_attest.go	(stepUpAttestPolicy).verify	(stepUpAttestPolicy).verify struct {  VerifiedBootKey []byte }	1
+T1598	state-field	internal/service/stepup_attest.go	-	stepUpAttestPolicy struct {  roots []string }	1
+T1598	state-field	internal/service/stepup_attest.go	-	stepUpAttestPolicy struct {  signers []string }	1
+T1598	state-field	internal/service/stepup_attest.go	-	stepUpAttested struct {  Serials []string }	1
+T1598	state-field	internal/service/stepup_attest.go	-	stepUpGoogleRoots	1
+T1598	state-field	internal/service/stepup_attest.go	-	stepUpKeyDescription	1
+T1598	state-field	internal/service/stepup_wire.go	-	StepUpCommand struct {  Detail []StepUpLine `json:",omitempty"` }	1
+T1598	state-field	internal/service/stepup_wire.go	-	StepUpReply struct {  Changes []string `json:",omitempty"` }	1
+T1598	state-field	internal/service/stepup_wire.go	-	StepUpReply struct {  Keys []StepUpKeyInfo `json:",omitempty"` }	1
+T1598	state-field	internal/service/stepup_wire.go	-	StepUpReply struct {  Pairings []StepUpPairingInfo `json:",omitempty"` }	1
+T1598	state-field	internal/service/stepup_wire.go	-	StepUpReply struct {  Unenrolled []StepUpUnenrolled `json:",omitempty"` }	1
+T1598	state-field	ios/Jevons/Pad/StepUpChallenge.swift	-	let maxAheadMs : [ String :	1
+T1599	bridge	internal/padmod/bundle/games.luau	-	host . app_icon	1
+T1599	bridge	internal/padmod/bundle/games.luau	-	host . can_open	1
+T1599	bridge	internal/padmod/bundle/games.luau	-	host . can_open	2
+T1599	bridge	internal/padmod/bundle/games.luau	-	host . packages	1
+T1599	bridge	internal/padmod/bundle/games.luau	-	host . packages	2
+T1599	bridge	internal/padmod/bundle/links.luau	-	host . open	1
+T1599	bridge	internal/padmod/bundle/openlink.luau	-	host	1
+T1599	command	internal/service/browse_darwin.go	browseOnMac	exec.CommandContext(ctx, "/usr/bin/open", "-u", url)	1
+T1599	command	internal/service/play.go	spyderLaunch	exec.CommandContext(ctx, bin, "launch-player", device, "--server", game, "--as", playOwner)	1
+T1599	command	internal/service/terminal_darwin.go	-	exec.CommandContext(ctx, "/usr/bin/open", "-b", cmuxBundle)	1
+T1599	command	internal/service/terminal_darwin.go	-	exec.CommandContext(ctx, "/usr/bin/open", "-g", "-b", cmuxBundle)	1
+T1599	command	internal/service/terminal_darwin.go	cmuxCall	exec.CommandContext(ctx, cmuxCLI, args)	1
+T1599	effect	internal/cmd/jevons/main.go	local	Revoke	1
+T1599	effect	internal/padmod/bundle/applink.luau	-	host . open	1
+T1599	effect	internal/padmod/bundle/applink.luau	-	host . open	2
+T1599	effect	internal/padmod/bundle/links.luau	-	host . open	1
+T1599	effect	internal/padmod/bundle/openlink.luau	-	host . after	1
+T1599	effect	internal/padmod/bundle/openlink.luau	-	host . open	1
+T1599	effect	internal/padmod/bundle/padopen.luau	-	host . after	1
+T1599	effect	internal/padmod/bundle/pairing.luau	-	host . unpair	1
+T1599	effect	internal/service/browse.go	(*terminalBook).finishBrowse	terminalBook.browse	1
+T1599	effect	internal/service/play.go	(*playBook).finishLaunch	playBook.launch	1
+T1599	effect	internal/service/revoke.go	RevokeDevice	Revoke	1
+T1599	effect	internal/service/revoke.go	RevokeDevice	Revoke	2
+T1599	effect	internal/service/revokerequests.go	(*session).revokeDevice	Revoke	1
+T1599	effect	internal/service/revokerequests.go	(*session).takeRevokeRequests	revokeDevice	1
+T1599	effect	internal/service/terminal.go	(*terminalBook).finishOpen	terminalBook.open	1
+T1599	file	internal/cmd/jevons/applet.go	parseApplet	os.ReadFile(file)	1
+T1599	file	internal/service/terminal.go	(*terminalLedger).enter	os.File.Close()	1
+T1599	file	internal/service/terminal.go	(*terminalLedger).enter	os.File.Sync()	1
+T1599	file	internal/service/terminal.go	(*terminalLedger).enter	os.OpenFile(g.path)	1
+T1599	file	internal/service/terminal.go	consumeTerminalEnd	os.Remove(filepath.Join(dir, terminalDoneName(token)))	1
+T1599	file	internal/service/terminal.go	consumeTerminalEnd	os.Remove(filepath.Join(dir, terminalStartName(token)))	1
+T1599	file	internal/service/terminal.go	openTerminalLedger	os.ReadFile(path)	1
+T1599	file	internal/service/terminal.go	peekTerminalEnd	os.ReadFile(filepath.Join(dir, terminalDoneName(token)))	1
+T1599	file	internal/service/terminal.go	readTerminalStart	os.ReadFile(filepath.Join(dir, terminalStartName(token)))	1
+T1599	file	internal/service/terminal.go	writeSynced	os.File.Close()	1
+T1599	file	internal/service/terminal.go	writeSynced	os.File.Sync()	1
+T1599	file	internal/service/terminal.go	writeSynced	os.File.Write(data)	1
+T1599	file	internal/service/terminal.go	writeSynced	os.OpenFile(tmp)	1
+T1599	file	internal/service/terminal.go	writeSynced	os.Remove(tmp)	1
+T1599	file	internal/service/terminal.go	writeSynced	os.Rename(tmp, path)	1
+T1599	file	internal/service/terminal_darwin.go	openOnMac	os.Remove(files.script)	1
+T1599	file	internal/service/terminal_darwin.go	openOnMac	os.Remove(files.words)	1
+T1599	file	internal/service/terminal_darwin.go	prepareTerminal	os.Chmod(dir)	1
+T1599	file	internal/service/terminal_darwin.go	prepareTerminal	os.CreateTemp(dir)	1
+T1599	file	internal/service/terminal_darwin.go	prepareTerminal	os.File.Close()	1
+T1599	file	internal/service/terminal_darwin.go	prepareTerminal	os.File.WriteString(job.Text)	1
+T1599	file	internal/service/terminal_darwin.go	prepareTerminal	os.MkdirAll(dir)	1
+T1599	file	internal/service/terminal_darwin.go	prepareTerminal	os.ReadDir(dir)	1
+T1599	file	internal/service/terminal_darwin.go	prepareTerminal	os.Remove(filepath.Join(dir, e.Name()))	1
+T1599	file	internal/service/terminal_darwin.go	prepareTerminal	os.Remove(files.script)	1
+T1599	file	internal/service/terminal_darwin.go	prepareTerminal	os.Remove(files.words)	1
+T1599	file	internal/service/terminal_darwin.go	prepareTerminal	os.WriteFile(files.script)	1
+T1599	messaging	internal/service/applets.go	Applet	localRequest	1
+T1599	messaging	internal/service/openurl.go	ControlOpen	localRequest	1
+T1599	messaging	internal/service/play.go	spyderCatalog	http.Client.Do(req)	1
+T1599	messaging	internal/service/play.go	spyderCatalog	http.NewRequestWithContext(ctx)	1
+T1599	state-field	applets/beeper.luau	-	local M	1
+T1599	state-field	applets/beeper.luau	-	local change	1
+T1599	state-field	internal/padmod/bundle/applets.luau	-	local closed	1
+T1599	state-field	internal/padmod/bundle/applets.luau	-	local instances	1
+T1599	state-field	internal/padmod/bundle/applets.luau	-	local stopped	1
+T1599	state-field	internal/padmod/bundle/devices.luau	-	local M	1
+T1599	state-field	internal/padmod/bundle/devices.luau	-	local answers	1
+T1599	state-field	internal/padmod/bundle/devices.luau	-	local list	1
+T1599	state-field	internal/padmod/bundle/games.luau	-	local M	1
+T1599	state-field	internal/padmod/bundle/links.luau	-	local vellum	1
+T1599	state-field	internal/padmod/bundle/openlink.luau	-	local M	1
+T1599	state-field	internal/padmod/bundle/openlink.luau	-	local asked	1
+T1599	state-field	internal/padmod/bundle/padopen.luau	-	local M	1
+T1599	state-field	internal/padmod/bundle/play.luau	-	local answers	1
+T1599	state-field	internal/padmod/bundle/play.luau	-	local games	1
+T1599	state-field	internal/padmod/bundle/terminal.luau	-	local answers	1
+T1599	state-field	internal/padmod/bundle/terminal.luau	-	local outstanding	1
+T1599	state-field	internal/padmod/bundle/terminal.luau	-	local refused	1
+T1599	state-field	internal/padmod/bundle/terminal.luau	-	local signing	1
+T1599	state-field	internal/service/appletruns.go	(*appletBook).soundFor	(*appletBook).soundFor struct {  Sound json.RawMessage }	1
+T1599	state-field	internal/service/appletruns.go	-	alertSounds	1
+T1599	state-field	internal/service/applets.go	-	AppletCommand struct {  Keys []string `json:"keys,omitempty"` }	1
+T1599	state-field	internal/service/applets.go	-	AppletCommand struct {  State map[string]json.RawMessage `json:"state,omitempty"` }	1
+T1599	state-field	internal/service/applets.go	-	AppletPad struct {  Status json.RawMessage `json:"status,omitempty"` }	1
+T1599	state-field	internal/service/holds.go	-	given struct {  Completed map[string]bool }	1
+T1599	state-field	internal/service/play.go	-	playBook struct {  answers map[string]map[string]playOutcome }	1
+T1599	state-field	internal/service/play.go	-	playBook struct {  games []playGame }	1
+T1599	state-field	internal/service/play.go	-	playBook struct {  inflight map[string]string }	1
+T1599	state-field	internal/service/server.go	-	Config struct {  RevokeDevices []string `json:"revoke_devices,omitempty"` }	1
+T1599	state-field	internal/service/server.go	-	Server struct {  revoked sync.Map }	1
+T1599	state-field	internal/service/terminal.go	-	terminalBlock struct {  Detail []StepUpLine }	1
+T1599	state-field	internal/service/terminal.go	-	terminalBook struct {  answers map[string]map[string]terminalOutcome }	1
+T1599	state-field	internal/service/terminal.go	-	terminalBook struct {  browseTimes []time.Time }	1
+T1599	state-field	internal/service/terminal.go	-	terminalBook struct {  browsed map[string]map[string]terminalOutcome }	1
+T1599	state-field	internal/service/terminal.go	-	terminalBook struct {  browsing map[string]bool }	1
+T1599	state-field	internal/service/terminal.go	-	terminalBook struct {  finished map[string]map[string]terminalEnd }	1
+T1599	state-field	internal/service/terminal.go	-	terminalBook struct {  inflight map[string]string }	1
+T1599	state-field	internal/service/terminal.go	-	terminalBook struct {  moded map[string]map[string]string }	1
+T1599	state-field	internal/service/terminal.go	-	terminalBook struct {  opened []time.Time }	1
+T1599	state-field	internal/service/terminal.go	-	terminalBook struct {  ranBlocks map[string]time.Time }	1
+T1599	state-field	internal/service/terminal.go	-	terminalBook struct {  tabWhy map[string]string }	1
+T1599	state-field	internal/service/terminal.go	-	terminalBook struct {  watching map[string]terminalWatching }	1
+T1599	state-field	internal/service/terminal.go	-	terminalLanguages	1
+T1599	state-field	internal/service/terminal.go	-	terminalLedger struct {  seen map[string]int64 }	1
+T1599	state-field	internal/service/terminal.go	-	terminalRunLanguages	1
+T1599	state-field	internal/service/terminal_darwin.go	-	terminalLiteral	1
+T1600	bridge	internal/padmod/bundle/drawings.luau	-	host . open	1
+T1600	bridge	internal/padmod/bundle/notices.luau	-	host . cancel_notification	1
+T1600	bridge	internal/padmod/bundle/notices.luau	-	host . cancel_notification	2
+T1600	bridge	internal/padmod/bundle/notices.luau	-	host . notifications	1
+T1600	bridge	internal/padmod/bundle/notices.luau	-	host . notify	1
+T1600	bridge	internal/padmod/bundle/topicnotice.luau	-	host . cancel_notification	1
+T1600	bridge	internal/padmod/bundle/topicnotice.luau	-	host . cancel_notification	2
+T1600	bridge	internal/padmod/bundle/topicnotice.luau	-	host . cancel_notification	3
+T1600	bridge	internal/padmod/bundle/topicnotice.luau	-	host . cancel_notification	4
+T1600	bridge	internal/padmod/bundle/topicnotice.luau	-	host . cancel_notification	5
+T1600	bridge	internal/padmod/bundle/topicnotice.luau	-	host . notification_categories	1
+T1600	bridge	internal/padmod/bundle/topicnotice.luau	-	host . notifications	1
+T1600	bridge	internal/padmod/bundle/topicnotice.luau	-	host . notify	1
+T1600	bridge	internal/padmod/bundle/topicnotice.luau	-	host . notify	2
+T1600	bridge	internal/padmod/bundle/topicnotice.luau	-	host . pad_state	1
+T1600	bridge	internal/padmod/bundle/topicnotice.luau	-	require exchange	1
+T1600	bridge	internal/padmod/bundle/waitnotice.luau	-	host . cancel_notification	1
+T1600	bridge	internal/padmod/bundle/waitnotice.luau	-	host . cancel_notification	2
+T1600	bridge	internal/padmod/bundle/waitnotice.luau	-	host . cancel_notification	3
+T1600	bridge	internal/padmod/bundle/waitnotice.luau	-	host . cancel_notification	4
+T1600	bridge	internal/padmod/bundle/waitnotice.luau	-	host . notify	1
+T1600	bridge	internal/padmod/bundle/waitnotice.luau	-	host . notify	2
+T1600	command	internal/cmd/jevons/mcp.go	liveServices	exec.Command(name, args)	1
+T1600	command	internal/service/repoicons.go	loadRepoIcon	exec.CommandContext(ctx, tool, "-w", side, "-h", side, "--keep-aspect-ratio", "-f", "png", path)	1
+T1600	command	internal/service/repoicons.go	t3Favicons	exec.CommandContext(ctx, "/usr/bin/sqlite3", "-readonly", "-json", "-cmd", ".timeout 2000", db, "SELECT workspace_root, COALESCE(favicon_path, '') AS favicon_path FROM projection_projects WHERE deleted_at IS NULL")	1
+T1600	command	internal/service/topicart.go	(*topicArtBook).runGenerator	exec.CommandContext(ctx, argv[0], argv[1:])	1
+T1600	dispatch	internal/service/topicdrawings.go	ownerDrew	/v1/tools/call	1
+T1600	effect	internal/padmod/bundle/drawings.luau	-	host . open	1
+T1600	effect	internal/padmod/bundle/usage.luau	-	host . after	1
+T1600	effect	internal/padmod/bundle/waitnotice.luau	-	host . after	1
+T1600	effect	internal/padmod/bundle/waitnotice.luau	-	host . cancel	1
+T1600	effect	internal/padmod/bundle/waitnotice.luau	-	host . cancel	2
+T1600	file	internal/cmd/jevons/mcp_parent_other.go	parentName	os.ReadFile(fmt.Sprintf("/proc/%d/comm", os.Getppid()))	1
+T1600	file	internal/cmd/jevons/mcp_tools.go	(*mcpServer).logLines	os.File.Close()	1
+T1600	file	internal/cmd/jevons/mcp_tools.go	(*mcpServer).logLines	os.File.Seek(from)	1
+T1600	file	internal/cmd/jevons/mcp_tools.go	(*mcpServer).logLines	os.Open(path)	1
+T1600	file	internal/service/logfile.go	securePrivateLog	os.Chmod(dir)	1
+T1600	file	internal/service/logfile.go	securePrivateLog	os.File.Chmod(0o600)	1
+T1600	file	internal/service/logfile_darwin.go	logFilePath	os.File.Fd()	1
+T1600	file	internal/service/logfile_other.go	logFilePath	os.Readlink(fmt.Sprintf("/proc/self/fd/%d", f.Fd()))	1
+T1600	file	internal/service/memory.go	writeHeapProfile	os.File.Close()	1
+T1600	file	internal/service/memory.go	writeHeapProfile	os.MkdirAll(dir)	1
+T1600	file	internal/service/memory.go	writeHeapProfile	os.OpenFile(path)	1
+T1600	file	internal/service/memory.go	writeHeapProfile	os.ReadDir(dir)	1
+T1600	file	internal/service/memory.go	writeHeapProfile	os.Remove(filepath.Join(dir, kept[0]))	1
+T1600	file	internal/service/memory.go	writeHeapProfile	os.Remove(path)	1
+T1600	file	internal/service/notice_peer_linux.go	noticePeerTTY	os.ReadFile(fmt.Sprintf("/proc/%d/stat", cred.Pid))	1
+T1600	file	internal/service/notice_socket.go	(*Server).StartNotices	os.Chmod(path)	1
+T1600	file	internal/service/notice_socket.go	(*Server).StartNotices	os.File.Close()	1
+T1600	file	internal/service/notice_socket.go	(*Server).StartNotices	os.File.Close()	2
+T1600	file	internal/service/notice_socket.go	(*Server).StartNotices	os.File.Fd()	1
+T1600	file	internal/service/notice_socket.go	(*Server).StartNotices	os.File.Fd()	2
+T1600	file	internal/service/notice_socket.go	(*Server).StartNotices	os.OpenFile(path + ".lock")	1
+T1600	file	internal/service/notice_socket.go	(*Server).StartNotices	os.Remove(path)	1
+T1600	file	internal/service/presence.go	openFactStore	os.Chmod(path)	1
+T1600	file	internal/service/repoicons.go	largestPicture	os.File.Close()	1
+T1600	file	internal/service/repoicons.go	largestPicture	os.Open(filepath.Join(dir, e.Name()))	1
+T1600	file	internal/service/repoicons.go	largestPicture	os.ReadDir(dir)	1
+T1600	file	internal/service/repoicons.go	loadRepoIcon	os.MkdirTemp("")	1
+T1600	file	internal/service/repoicons.go	loadRepoIcon	os.ReadFile(out)	1
+T1600	file	internal/service/repoicons.go	loadRepoIcon	os.ReadFile(path)	1
+T1600	file	internal/service/repoicons.go	loadRepoIcon	os.RemoveAll(tmp)	1
+T1600	file	internal/service/repoicons.go	repoIconFile	os.ReadFile(filepath.Join(dir, "t3.json"))	1
+T1600	file	internal/service/topicart.go	(*topicArtBook).generatorArgs	os.MkdirAll(b.dir)	1
+T1600	file	internal/service/topicart.go	(*topicArtBook).generatorArgs	os.ReadFile(script)	1
+T1600	file	internal/service/topicart.go	(*topicArtBook).generatorArgs	os.WriteFile(script)	1
+T1600	file	internal/service/topicart.go	(*topicArtBook).load	os.ReadFile(filepath.Join(b.dir, h+".jpg"))	1
+T1600	file	internal/service/topicart.go	(*topicArtBook).runGenerator	os.File.Close()	1
+T1600	file	internal/service/topicart.go	(*topicArtBook).runGenerator	os.File.Fd()	1
+T1600	file	internal/service/topicart.go	(*topicArtBook).runGenerator	os.MkdirAll(b.dir)	1
+T1600	file	internal/service/topicart.go	(*topicArtBook).runGenerator	os.OpenFile(filepath.Join(filepath.Dir(b.dir), "generator.lock"))	1
+T1600	file	internal/service/topicart.py	-	open ( os . path . join ( args . out , h + ".txt" )	1
+T1600	file	internal/service/topicdrawings.go	(*Server).otherappOrigin	os.ReadFile(filepath.Join(home, ".otherapp", "daemon.json"))	1
+T1600	file	internal/service/vellumlinks.go	(*vellumBook).read	os.ReadFile(path)	1
+T1600	file	internal/trend/trend.go	LocalDir	os.Readlink(alias)	1
+T1600	file	internal/trend/trend.go	New	os.ReadFile(args.Cache)	1
+T1600	file	internal/trend/trend.go	Repos	os.ReadDir(orgDir)	1
+T1600	file	internal/trend/trend.go	Repos	os.ReadDir(root)	1
+T1600	file	internal/trend/trend.go	writeFile	os.Chmod(f.Name())	1
+T1600	file	internal/trend/trend.go	writeFile	os.CreateTemp(filepath.Dir(path))	1
+T1600	file	internal/trend/trend.go	writeFile	os.File.Close()	1
+T1600	file	internal/trend/trend.go	writeFile	os.File.Close()	2
+T1600	file	internal/trend/trend.go	writeFile	os.File.Write(b)	1
+T1600	file	internal/trend/trend.go	writeFile	os.Remove(f.Name())	1
+T1600	file	internal/trend/trend.go	writeFile	os.Rename(f.Name(), path)	1
+T1600	file	ios/Jevons/Device/HostLog.swift	-	FileHandle . standardError	1
+T1600	messaging	internal/cmd/jevons/mcp_publish.go	(*mcpServer).publishStatus	mcpServices.run -status -json	1
+T1600	messaging	internal/padmod/bundle/topicnotice.luau	-	exchange . request ("POST")	1
+T1600	messaging	internal/service/localops.go	State	localRequest	1
+T1600	messaging	internal/service/machine.go	(machineSource).get	http.Client.Do(req)	1
+T1600	messaging	internal/service/machine.go	(machineSource).get	http.NewRequestWithContext(ctx)	1
+T1600	messaging	internal/service/memory.go	Memory	localRequest	1
+T1600	messaging	internal/service/notice_socket.go	(*Server).StartNotices	net.ListenUnix("unix")	1
+T1600	messaging	internal/service/notice_socket.go	NotifyWarned	localRequest	1
+T1600	messaging	internal/service/notice_socket.go	localRequest	net.DialTimeout("unix")	1
+T1600	messaging	internal/service/planusage.go	readPlanUsage	http.Client.Do(req)	1
+T1600	messaging	internal/service/planusage.go	readPlanUsage	http.NewRequestWithContext(ctx)	1
+T1600	messaging	internal/service/presence.go	Presence	localRequest	1
+T1600	messaging	internal/service/topicdrawings.go	ownerDrew	http.Client.Do(req)	1
+T1600	messaging	internal/service/topicdrawings.go	ownerDrew	http.NewRequestWithContext(ctx)	1
+T1600	messaging	internal/service/why.go	Why	localRequest	1
+T1600	settings	internal/cmd/jevons/mcp.go	callerHere	os.Getenv	1
+T1600	settings	internal/cmd/jevons/mcp.go	mcpMain	os.Getenv("T3CODE_THREAD_ID")	1
+T1600	settings	internal/cmd/jevons/mcp.go	mcpRepoDir	os.Getenv("HOME")	1
+T1600	settings	internal/service/topicart.go	(*topicArtBook).runGenerator	os.Getenv("HOME")	1
+T1600	settings	internal/service/vellumlinks.go	vellumConfigPath	os.Getenv("XDG_CONFIG_HOME")	1
+T1600	settings	internal/trend/trend.go	readCommits	os.Environ()	1
+T1600	state-field	android/app/src/main/java/com/canticode/jevons/HostLog.java	-	Map < String , Integer >	1
+T1600	state-field	internal/cmd/jevons/mcp.go	-	mcpPicture struct {  Image []byte }	1
+T1600	state-field	internal/cmd/jevons/mcp.go	-	mcpProtocols	1
+T1600	state-field	internal/cmd/jevons/mcp.go	-	mcpServer struct {  secrets map[string]string }	1
+T1600	state-field	internal/cmd/jevons/mcp_tools.go	-	mcpNoTool	1
+T1600	state-field	internal/cmd/jevons/mcp_tools.go	-	mcpParam struct {  Enum []string }	1
+T1600	state-field	internal/cmd/jevons/mcp_tools.go	-	mcpTool struct {  Params []mcpParam }	1
+T1600	state-field	internal/cmd/jevons/mcp_tools.go	-	mcpTool struct {  Required []string }	1
+T1600	state-field	internal/cmd/jevons/mcp_tools.go	-	mcpTool struct {  Uses []string }	1
+T1600	state-field	internal/padmod/bundle/chat.luau	-	local machine	1
+T1600	state-field	internal/padmod/bundle/chat.luau	-	local usage	1
+T1600	state-field	internal/padmod/bundle/drawings.luau	-	local M	1
+T1600	state-field	internal/padmod/bundle/drawings.luau	-	local bound	1
+T1600	state-field	internal/padmod/bundle/drawings.luau	-	local rows	1
+T1600	state-field	internal/padmod/bundle/icons.luau	-	local M	1
+T1600	state-field	internal/padmod/bundle/icons.luau	-	local artwork	1
+T1600	state-field	internal/padmod/bundle/icons.luau	-	local kept	1
+T1600	state-field	internal/padmod/bundle/machine.luau	-	local M	1
+T1600	state-field	internal/padmod/bundle/machine.luau	-	local U	1
+T1600	state-field	internal/padmod/bundle/machine.luau	-	local chart_cache	1
+T1600	state-field	internal/padmod/bundle/notices.luau	-	local M	1
+T1600	state-field	internal/padmod/bundle/notices.luau	-	local current	1
+T1600	state-field	internal/padmod/bundle/notices.luau	-	local rows	1
+T1600	state-field	internal/padmod/bundle/targets.luau	-	local M	1
+T1600	state-field	internal/padmod/bundle/topicart.luau	-	local M	1
+T1600	state-field	internal/padmod/bundle/topicart.luau	-	local rows	1
+T1600	state-field	internal/padmod/bundle/topicnotice.luau	-	local M	1
+T1600	state-field	internal/padmod/bundle/topicnotice.luau	-	local inflight	1
+T1600	state-field	internal/padmod/bundle/topicnotice.luau	-	local wanted	1
+T1600	state-field	internal/padmod/bundle/topics.luau	-	local notice	1
+T1600	state-field	internal/padmod/bundle/usage.luau	-	U . snap	1
+T1600	state-field	internal/padmod/bundle/usage.luau	-	local M	1
+T1600	state-field	internal/padmod/bundle/usage.luau	-	local U	1
+T1600	state-field	internal/padmod/bundle/usage.luau	-	local cache	1
+T1600	state-field	internal/padmod/bundle/usagetrend.luau	-	T . source	1
+T1600	state-field	internal/padmod/bundle/usagetrend.luau	-	local M	1
+T1600	state-field	internal/padmod/bundle/usagetrend.luau	-	local T	1
+T1600	state-field	internal/padmod/bundle/usagetrend.luau	-	local cache	1
+T1600	state-field	internal/padmod/bundle/waitnotice.luau	-	local M	1
+T1600	state-field	internal/padmod/bundle/waitnotice.luau	-	local entries	1
+T1600	state-field	internal/service/http.go	-	session struct {  aheadLogged map[string]int }	1
+T1600	state-field	internal/service/http.go	-	session struct {  artWritten map[string]string }	1
+T1600	state-field	internal/service/http.go	-	session struct {  drawingProblems map[string]bool }	1
+T1600	state-field	internal/service/http.go	-	session struct {  loggedOnce map[string]struct{} }	1
+T1600	state-field	internal/service/http.go	-	session struct {  padFaults map[string]*padFault }	1
+T1600	state-field	internal/service/localops.go	-	- struct {  columns []string }	1
+T1600	state-field	internal/service/localops.go	-	LocalOps	1
+T1600	state-field	internal/service/localops.go	-	LocalRequest struct {  Practice json.RawMessage `json:",omitempty"` }	1
+T1600	state-field	internal/service/localops.go	-	stateViews	1
+T1600	state-field	internal/service/logsafe.go	-	padSafeKeys	1
+T1600	state-field	internal/service/machine.go	(machineSource).lists	(machineSource).lists struct {  Incidents []struct {   ID       int64   `json:"id"`   Severity string  `json:"severity"`   Rule     string  `json:"rule"`   Opened   float64 `json:"opened"`   Workload string  `json:"workload"`   Evidence struct {    Finding string `json:"finding"`   } `json:"evidence"`  } `json:"incidents"` }	1
+T1600	state-field	internal/service/machine.go	-	machineFacts struct {  Incidents []machineIncident }	1
+T1600	state-field	internal/service/machine.go	-	machineFacts struct {  Metrics map[string]float64 }	1
+T1600	state-field	internal/service/machine.go	-	machineFacts struct {  Samples []machineSample }	1
+T1600	state-field	internal/service/machine.go	-	machineFacts struct {  Workloads []machineWorkload }	1
+T1600	state-field	internal/service/machine.go	-	machineLists struct {  history machineHistory }	1
+T1600	state-field	internal/service/machine.go	-	machineLists struct {  incidents []machineIncident }	1
+T1600	state-field	internal/service/machine.go	-	machineLists struct {  workloads []machineWorkload }	1
+T1600	state-field	internal/service/machine.go	-	machinePublisher struct {  metricAt map[string]time.Time }	1
+T1600	state-field	internal/service/machinehistory.go	-	machineTiers	1
+T1600	state-field	internal/service/notices.go	-	NoticeChange struct {  Run []string `json:",omitempty"` }	1
+T1600	state-field	internal/service/notices.go	-	NoticeChange struct {  Withheld []string `json:",omitempty"` }	1
+T1600	state-field	internal/service/notices.go	-	ownNoticeSources	1
+T1600	state-field	internal/service/padfaults.go	-	padFaultKinds	1
+T1600	state-field	internal/service/padmessage.go	-	machineKinds	1
+T1600	state-field	internal/service/presence.go	-	factStore struct {  kindOf map[sqlpipe.SubscriptionID]*kindState }	1
+T1600	state-field	internal/service/presence.go	-	factStore struct {  kinds []*kindState }	1
+T1600	state-field	internal/service/presence.go	-	factStore struct {  lifted []holdKey }	1
+T1600	state-field	internal/service/presence.go	-	factStore struct {  subs map[sqlpipe.SubscriptionID]func(*sqlpipe.Database, []record) error }	1
+T1600	state-field	internal/service/presence.go	-	padSources	1
+T1600	state-field	internal/service/presence.go	-	presenceAsserts	1
+T1600	state-field	internal/service/presence.go	-	presenceRows struct {  Contexts []presenceContext }	1
+T1600	state-field	internal/service/presence.go	-	presenceRows struct {  Facts []presenceFact }	1
+T1600	state-field	internal/service/repoicons.go	-	repoIconBook struct {  icons record }	1
+T1600	state-field	internal/service/repoicons.go	-	repoIconBook struct {  origins map[string]string }	1
+T1600	state-field	internal/service/repoicons.go	-	repoIconBook struct {  seen map[string]repoIconSource }	1
+T1600	state-field	internal/service/repoicons.go	-	repoIconCandidates	1
+T1600	state-field	internal/service/repoicons.go	-	repoIconSkipDirs	1
+T1600	state-field	internal/service/repoicons.go	-	repoIconSource struct {  value record }	1
+T1600	state-field	internal/service/server.go	-	Server struct {  drawingFaults sync.Map }	1
+T1600	state-field	internal/service/server.go	-	usage struct {  RaiseSeen map[string]int64 `json:",omitempty"` }	1
+T1600	state-field	internal/service/server.go	-	usage struct {  Signs map[string]runawaySign `json:",omitempty"` }	1
+T1600	state-field	internal/service/server.go	-	usage struct {  SpokeAt []int64 `json:",omitempty"` }	1
+T1600	state-field	internal/service/topicart.go	-	tailBuffer struct {  buf []byte }	1
+T1600	state-field	internal/service/topicart.go	-	topicArtBook struct {  failed map[string]topicArtFailure }	1
+T1600	state-field	internal/service/topicart.go	-	topicArtBook struct {  pics map[string]topicArtPic }	1
+T1600	state-field	internal/service/topicart.go	-	topicArtBook struct {  waiting map[string]string }	1
+T1600	state-field	internal/service/topicart.go	-	topicArtScript	1
+T1600	state-field	internal/service/vellumlinks.go	parseVellumReader	parseVellumReader struct {  Folders []string `yaml:"folders"` }	1
+T1600	state-field	internal/trend/prices.go	-	claudePrices	1
+T1600	state-field	internal/trend/trend.go	-	Args struct {  Repos []string }	1
+T1600	state-field	internal/trend/trend.go	-	Missing	1
+T1600	state-field	internal/trend/trend.go	-	Snapshot struct {  Hours map[Key]Usage }	1
+T1601	file	internal/service/commentary.go	(*commentator).keepUndelivered	os.WriteFile(path)	1
+T1601	file	internal/service/commentary.go	(*commentator).run	os.ReadFile(c.cursorPath)	1
+T1601	file	internal/service/commentary.go	(*commentator).saveCursor	os.WriteFile(c.cursorPath)	1
+T1601	messaging	internal/service/commentary.go	(*commentator).callLease	http.Client.Do(req)	1
+T1601	messaging	internal/service/commentary.go	(*commentator).callLease	http.NewRequestWithContext(ctx)	1
+T1601	messaging	internal/service/commentary.go	(*commentator).screenshot	http.Client.Do(req)	1
+T1601	messaging	internal/service/commentary.go	(*commentator).screenshot	http.Header.Get("Content-Type")	1
+T1601	messaging	internal/service/commentary.go	(*commentator).screenshot	http.NewRequestWithContext(ctx)	1
+T1601	messaging	internal/service/reviewcards.go	(*reviewReader).watch	http.Client.Do(req)	1
+T1601	messaging	internal/service/reviewcards.go	(*reviewReader).watch	http.NewRequestWithContext(ctx)	1
+T1601	state-field	internal/service/commentary.go	-	burst struct {  segs []burstSeg }	1
+T1601	state-field	internal/service/commentary.go	-	commentaryRun struct {  bursts []*burst }	1
+T1601	state-field	internal/service/commentary.go	-	commentaryRun struct {  contexts []commentaryContext }	1
+T1601	state-field	internal/service/commentary.go	-	commentaryRun struct {  done []utterance }	1
+T1601	state-field	internal/service/commentary.go	-	commentaryRun struct {  speakersSeen map[string]bool }	1
+T1601	state-field	internal/service/commentary.go	-	commentator struct {  devices []string }	1
+T1601	state-field	internal/service/commentary.go	-	commentator struct {  leftovers []*commentaryRun }	1
+T1601	state-field	internal/service/commentary.go	-	commentator struct {  runs map[string]*commentaryRun }	1
+T1601	state-field	internal/service/commentary.go	-	commentator struct {  threads map[string]string }	1
+T1602	bridge	internal/padmod/bundle/facts.luau	-	host . device_exec	1
+T1602	bridge	internal/padmod/bundle/facts.luau	-	host . device_query	1
+T1602	bridge	internal/padmod/bundle/facts.luau	-	host . device_query	2
+T1602	bridge	internal/padmod/bundle/facts.luau	-	host . device_schema	1
+T1602	bridge	internal/padmod/bundle/facts.luau	-	host . device_schema	2
+T1602	bridge	internal/padmod/bundle/facts.luau	-	host . device_unwatch	1
+T1602	bridge	internal/padmod/bundle/facts.luau	-	host . device_unwatch	2
+T1602	bridge	internal/padmod/bundle/facts.luau	-	host . device_watch	1
+T1602	bridge	internal/padmod/bundle/facts.luau	-	host . device_watch	2
+T1602	bridge	internal/padmod/bundle/jevons.luau	-	host . retry	1
+T1602	effect	internal/padmod/bundle/facts.luau	-	host . after	1
+T1602	file	android/app/src/main/java/com/canticode/jevons/ServiceTables.java	-	) . delete (	1
+T1602	file	android/app/src/main/java/com/canticode/jevons/ServiceTables.java	-	) . delete (	2
+T1602	file	ios/Jevons/Pad/DeviceSync.swift	-	FileManager . default	1
+T1602	file	ios/Jevons/Pad/PadReplica.swift	-	FileManager . default	1
+T1602	file	ios/Jevons/Pad/PadReplica.swift	-	FileManager . default	2
+T1602	messaging	android/app/src/main/java/com/canticode/jevons/PadSession.java	-	http . newCall ( request . method ( method , payload ) . build ( )	1
+T1602	messaging	android/app/src/main/java/com/canticode/jevons/PadSession.java	-	http . newCall ( requestBuilder ( path ) . get ( ) . build ( )	1
+T1602	messaging	android/app/src/main/java/com/canticode/jevons/PipeClient.java	-	) . newCall ( request	1
+T1602	messaging	internal/cmd/jevons/main.go	local	net.Listen("tcp")	1
+T1602	messaging	internal/cmd/jevons/main.go	serve	http.Server.Serve(ln)	1
+T1602	messaging	internal/service/http.go	(*session).pipe	http.Header.Get(replicaHeader)	1
+T1602	messaging	internal/service/http.go	(*session).serveChat	http.Header.Get(clientHeader)	1
+T1602	messaging	internal/service/http.go	(*session).sync	http.Header.Get(tablesHeader)	1
+T1602	messaging	internal/service/http.go	(*session).sync	http.Header.Get(waitHeader)	1
+T1602	messaging	internal/service/server.go	(*Server).authorized	http.Header.Get(clientHeader)	1
+T1602	messaging	ios/Jevons/DaemonClient.swift	-	URLSession	1
+T1602	messaging	ios/Jevons/DaemonClient.swift	-	URLSession	2
+T1602	messaging	ios/Jevons/DaemonClient.swift	-	URLSession ( configuration : . ephemeral	1
+T1602	messaging	ios/Jevons/DaemonClient.swift	-	session . bytes ( for : request	1
+T1602	messaging	ios/Jevons/DaemonClient.swift	-	session . data ( for : request	1
+T1602	schema-table	internal/service/sync.go	-	_device_table	1
+T1602	schema-table	internal/service/sync.go	-	mic	1
+T1602	schema-table	internal/service/sync.go	-	words	1
+T1602	schema-table	ios/Jevons/Pad/PadChannels.h	-	main	1
+T1602	state-field	android/app/src/main/cpp/vm.cpp	-	unordered_map < std : : string	1
+T1602	state-field	android/app/src/main/java/com/canticode/jevons/DeviceSync.java	-	Map < Long , Watch >	1
+T1602	state-field	android/app/src/main/java/com/canticode/jevons/PadSession.java	-	Map < Integer , PendingTimer >	1
+T1602	state-field	android/app/src/main/java/com/canticode/jevons/PadSession.java	-	Map < Long , Watching >	1
+T1602	state-field	android/app/src/main/java/com/canticode/jevons/PadSession.java	-	Map < String , Boolean >	1
+T1602	state-field	android/app/src/main/java/com/canticode/jevons/PadSession.java	-	Map < String , Integer >	1
+T1602	state-field	android/app/src/main/java/com/canticode/jevons/PadSession.java	-	Map < String , Long >	1
+T1602	state-field	android/app/src/main/java/com/canticode/jevons/PadSession.java	-	Map < String , Object >	1
+T1602	state-field	android/app/src/main/java/com/canticode/jevons/PadSession.java	-	Map < String , Object >	2
+T1602	state-field	android/app/src/main/java/com/canticode/jevons/PadSession.java	-	Map < String , Object >	3
+T1602	state-field	android/app/src/main/java/com/canticode/jevons/PadSession.java	-	Map < String , Object >	4
+T1602	state-field	internal/padmod/bundle/facts.luau	-	local keys	1
+T1602	state-field	internal/padmod/bundle/facts.luau	-	local known_tables	1
+T1602	state-field	internal/padmod/bundle/facts.luau	-	local on_restored	1
+T1602	state-field	internal/padmod/bundle/facts.luau	-	local settle_failed	1
+T1602	state-field	internal/padmod/bundle/facts.luau	-	local settle_said	1
+T1602	state-field	internal/padmod/bundle/facts.luau	-	local settled	1
+T1602	state-field	internal/padmod/bundle/facts.luau	-	local waiting	1
+T1602	state-field	internal/padmod/bundle/facts.luau	-	local watch_said	1
+T1602	state-field	internal/padmod/bundle/facts.luau	-	local watches	1
+T1602	state-field	internal/padmod/bundle/jevons.luau	-	local app	1
+T1602	state-field	internal/padmod/bundle/jevons.luau	-	local events	1
+T1602	state-field	internal/padmod/bundle/json.luau	-	local M	1
+T1602	state-field	internal/service/channels.go	-	renamedTables	1
+T1602	state-field	internal/service/http.go	-	session struct {  deviceColumns map[string]map[string]bool }	1
+T1602	state-field	internal/service/http.go	-	session struct {  observedSchema sqlpipe.SchemaVersion }	1
+T1602	state-field	internal/service/redact.go	-	redactNames	1
+T1602	state-field	internal/service/redact.go	-	redactOpaque	1
+T1602	state-field	internal/service/redact.go	-	redactions	1
+T1602	state-field	internal/service/server.go	-	Server struct {  sessions map[string]*session }	1
+T1602	state-field	internal/service/server.go	-	Server struct {  vouched sync.Map }	1
+T1602	state-field	internal/service/sync.go	-	link struct {  published []string }	1
+T1602	state-field	internal/service/sync.go	-	link struct {  tables []string }	1
+T1602	state-field	internal/webpad/app/vm.js	-	hosts = new Map ( )	1
+T1602	state-field	internal/webpad/luau/bridge.cpp	-	unordered_map < std : : string	1
+T1602	state-field	ios/Jevons/Pad/DeviceSync.swift	-	var watches : [ Int :	1
+T1602	state-field	ios/Jevons/Pad/PadRuntime.swift	-	var env : [ String :	1
+T1602	state-field	ios/Jevons/Pad/PadRuntime.swift	-	var standing : [ String :	1
+T1602	state-field	ios/Jevons/Pad/PadRuntime.swift	-	var timers : [ Int :	1
+T1602	state-field	ios/Jevons/Pad/PadRuntime.swift	-	var watching : [ Int :	1
+T1642	bridge	internal/padmod/bundle/owner_call.luau	-	host . owner_call	1
+T1642	bridge	internal/padmod/bundle/owner_call.luau	-	host . owner_call	2
+T1642	bridge	internal/padmod/bundle/owner_call.luau	-	host . owner_call	3
+T1642	bridge	internal/padmod/bundle/owner_call.luau	-	host . owner_call	4
+T1642	bridge	internal/padmod/bundle/owner_call.luau	-	host . owner_call	5
+T1642	bridge	internal/padmod/bundle/owner_call.luau	-	host . owner_call	6
+T1642	effect	internal/padmod/bundle/owner_call.luau	-	host . after	1
+T1642	effect	internal/padmod/bundle/owner_call.luau	-	host . after	2
+T1642	effect	internal/padmod/bundle/owner_call.luau	-	host . after	3
+T1642	effect	internal/padmod/bundle/owner_call.luau	-	host . after	4
+T1642	effect	internal/padmod/bundle/owner_call.luau	-	host . after	5
+T1642	effect	internal/padmod/bundle/owner_call.luau	-	host . after	6
+T1642	effect	internal/padmod/bundle/owner_call.luau	-	host . after	7
+T1642	messaging	internal/service/owner_call.go	ControlOwnerCall	localRequest	1
+T1642	state-field	internal/padmod/bundle/owner_call.luau	-	local TESTS	1
+T1642	state-field	internal/padmod/bundle/owner_call.luau	-	local asking	1
+T1642	state-field	internal/padmod/bundle/owner_call.luau	-	local pending	1
+T1642	state-field	internal/padmod/bundle/owner_call.luau	-	local posting	1
+T1642	state-field	internal/service/owner_call.go	-	OwnerCallCommand struct {  Answers []string `json:",omitempty"` }	1

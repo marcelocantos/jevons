@@ -42,6 +42,23 @@ public final class MediaTest {
       assertTrue(4032 / Media.sampleSize(4032, wanted) >= wanted);
   }
   @Test
+  public void noPictureIsDecodedPastTheBudget() throws Exception {
+    for (int[] claim : new int[][] {{8000, 8000}, {8000, 6000}, {7999, 7999}, {4001, 4001},
+             {40000, 100}, {100, 40000}, {16000, 16000}, {4032, 3024}, {1, 1}})
+      for (double wanted : new double[] {0, 512, 4096, 16384}) {
+        Media.Decode d = Media.decode(claim[0], claim[1], wanted);
+        long decoded = (long) (claim[0] / d.sample()) * (claim[1] / d.sample());
+        assertTrue(Arrays.toString(claim), decoded <= Media.MAX_DECODED_PIXELS);
+        assertTrue(Arrays.toString(claim),
+            (long) d.width() * d.height() <= Media.MAX_DECODED_PIXELS * 101 / 100);
+        // Never scaled up from what was decoded.
+        assertTrue(Math.max(claim[0], claim[1]) / d.sample() >= Math.max(d.width(), d.height()));
+      }
+    // A camera's picture is decoded as it was asked for.
+    assertEquals(new Media.Decode(1, 4032, 3024), Media.decode(4032, 3024, 0));
+    assertThrows(Media.TooLarge.class, () -> Media.decode(30000, 30000, 0));
+  }
+  @Test
   public void mimeTypesAreCleanedAndCollapsed() {
     assertArrayEquals(new String[] {"image/*", "application/pdf"},
         Media.mimeTypes(List.of(" Image/* ", "application/pdf", "image/*")));
@@ -131,5 +148,28 @@ public final class MediaTest {
     // A URI of unknown type is an image only when the content says it holds images.
     assertArrayEquals(new boolean[] {true}, Media.imageItems(List.of(""), true));
     assertArrayEquals(new boolean[] {false}, Media.imageItems(List.of(""), false));
+  }
+
+  /** Content put in a field goes back with the tag the field had when it arrived. */
+  @Test
+  public void contentCarriesTheTagTheFieldHadWhenItArrived() {
+    Map<String, Object> read = new HashMap<>();
+    read.put("images", List.of("one"));
+    Map<String, Object> told = Media.tagged(read, "thread-a");
+    assertEquals("thread-a", told.get("tag"));
+    assertEquals(List.of("one"), told.get("images"));
+    assertFalse("what was read is not changed under whoever holds it", read.containsKey("tag"));
+    // A refusal says where it belonged too; a field with no tag reports none.
+    assertEquals("thread-a", Media.tagged(Map.of("error", "too_large"), "thread-a").get("tag"));
+    assertFalse(Media.tagged(read, null).containsKey("tag"));
+  }
+
+  @Test
+  public void receivedImagesReportsEveryOmissionEvenWhenSomeSucceed() {
+    Map<String, Object> partial = MediaRequests.receivedImages(3, List.of("one"), new IllegalArgumentException("unreadable"));
+    assertEquals(List.of("one"), partial.get("images"));
+    assertEquals(2, partial.get("omitted"));
+    assertEquals("unreadable", partial.get("failure"));
+    assertEquals(2, MediaRequests.receivedImages(2, List.of(), new IllegalArgumentException("unreadable")).get("omitted"));
   }
 }

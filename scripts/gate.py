@@ -152,7 +152,12 @@ def make(*args):
 
 
 def check_source():
-    return [Step(name, UV + ["scripts/check.py", name]) for name in ("source", "storage", "clocks", "test-clocks", "voice-audio", "logs")]
+    checks = ("source", "storage", "clocks", "test-clocks", "voice-audio", "credentials", "logs")
+    return [
+        Step("sqlpipe", ["go", "-C", "scripts/sqlpipecheck", "run", "."], env={"GOWORK": "off"}),
+        Step("sqlpipe seeds", ["go", "-C", "scripts/sqlpipecheck", "test", "-count=1", "-v", "."], env={"GOWORK": "off"}),
+        *(Step(name, UV + ["scripts/check.py", name]) for name in checks),
+    ]
 
 
 ROLLBACK_EXHAUSTIVE = ["test_a_restore_killed_at_any_step", "test_so_does_one_over_a_live_database", "test_so_does_one_with_the_live_database_gone"]
@@ -166,7 +171,7 @@ def gate():
     directories, the Luau tests read the bundle, check-source reads tracked sources, and the relay and
     script tests run on their own (cvfile.baseline.json holds the floor, and says why)."""
     internal = ROOT / "internal"
-    scripts = ["install_service_test", "install_pad_test", "publish_test", "build_number_test", "check_logs_test", "check_storage_test", "android_early_tap_test", "confidential_check_test", "check_test_clocks_test", "gate_test", "lab_emulator_test", "fold_update_drill_test", "approval_one_step_test"]
+    scripts = ["install_service_test", "install_pad_test", "publish_test", "build_number_test", "check_logs_test", "check_storage_test", "check_credentials_test", "android_early_tap_test", "android_resume_journey_test", "confidential_check_test", "check_test_clocks_test", "gate_test", "lab_emulator_test", "fold_update_drill_test", "approval_one_step_test"]
     return [
         Step("test-go", make("test-go")),
         Step("test-ui", make("test-ui")),

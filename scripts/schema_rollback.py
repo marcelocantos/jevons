@@ -64,6 +64,8 @@ DATABASES = (
     ("recognition.db", "internal/service/recognition_learning.go", "learnedDDL"),
     ("owner.db", "internal/service/ownerwords.go", "ownerDDL"),
     ("presence.db", "internal/service/sync.go", "presenceDDL"),
+    ("car-history.db", "internal/service/carhistory.go", "carHistoryDDL"),
+    ("trust.db", "internal/service/sync.go", "trustDDL"),
 )
 # sqlite's own tables, and those sqlpipe and sqlift keep, which no migration looks at.
 SERVICE_LABEL = "com.canticode.jevons-standalone"
@@ -130,6 +132,18 @@ def ddl(read, path, name):
             raise unreadable
 
 
+# In a chat database, the names of the tables that are copies of the device's own. A build that keeps
+# the list drops them whenever it opens the file, so they are nothing of its for a rollback to take out.
+DEVICE_TABLES = "_device_table"
+
+
+def device_copies(db, known):
+    """The device's own tables in `db`, when the build that will open it (`known`) drops them itself."""
+    if DEVICE_TABLES not in known or DEVICE_TABLES not in shape(db):
+        return set()
+    return {name for (name,) in db.execute(f"SELECT name FROM {DEVICE_TABLES}")}
+
+
 def shape(db):
     """The application's tables and their columns."""
     names = [name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -166,7 +180,8 @@ def plan(home, read):
         for path in found:
             db = open_read_only(path)
             try:
-                live = shape(db)
+                copies = device_copies(db, known)
+                live = {name: columns for name, columns in shape(db).items() if name not in copies}
                 tables = {name: db.execute(f"SELECT count(*) FROM {quoted(name)}").fetchone()[0]
                           for name in live if name not in known}
                 columns = {name: [c for c in live[name] if c not in known[name]]

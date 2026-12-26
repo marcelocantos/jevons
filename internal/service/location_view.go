@@ -143,7 +143,7 @@ func (s *sharedLocation) projectShares(feed *topicFeed) error {
 		if f.Recipient == "" {
 			continue
 		}
-		c := contextTopic{Title: "Live location", Badge: "Location", Purpose: "work", Action: "location:" + id, Raised: f.StartedAt}
+		c := contextTopic{Title: "Live location", Badge: "Location", Purpose: "work", Action: "location:" + id, Raised: f.StartedAt, Kind: noticeState, Revision: "live"}
 		name := "context:location/" + id
 		if f.StoppedAt != 0 || f.Until <= time.Now().UnixMilli() {
 			// A topic is for what needs the owner's attention. A share that
@@ -166,7 +166,7 @@ func (s *sharedLocation) projectShares(feed *topicFeed) error {
 // it ended without trouble. Only a problem, or a stop still waiting for the
 // server to confirm (which clears itself), reaches the owner.
 func endedLocationTopic(f locationFact) (contextTopic, bool) {
-	c := contextTopic{Title: "Location sharing ended", Badge: "Share ended", Purpose: "result", Raised: f.Until}
+	c := contextTopic{Title: "Location sharing with " + f.Recipient + " ended", Badge: "Share ended", Purpose: "result", Raised: f.Until, Kind: noticeEvent}
 	if f.StoppedAt <= 0 || f.StoppedAt >= f.Until {
 		return c, false
 	}
@@ -176,7 +176,7 @@ func endedLocationTopic(f locationFact) (contextTopic, bool) {
 		c.Title, c.Badge = "Location not shared with "+f.Recipient, "Not shared"
 		c.Summary = f.Signal.Problem
 	case f.Minted && !f.OffHost && f.StoppedBy != stoppedUnsent && f.Until > time.Now().UnixMilli():
-		c.Title, c.Badge = "Stopping location sharing", "Stopping"
+		c.Title, c.Badge, c.Kind = "Stopping location sharing", "Stopping", noticeState
 		c.Summary = "Stop requested. Waiting for the location server to confirm."
 	case f.Signal != nil && f.Signal.Problem != "":
 		c.Summary = "Signal could not deliver the link. " + f.Signal.Problem
@@ -187,6 +187,9 @@ func endedLocationTopic(f locationFact) (contextTopic, bool) {
 	default:
 		return c, false
 	}
+	// Each end the card can say is its own: put away as stopping, it still
+	// says that the link was never delivered.
+	c.Revision = digest(c.Title + "\n" + c.Summary)
 	return c, true
 }
 

@@ -4,9 +4,9 @@
 package service
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -14,87 +14,6 @@ import (
 
 // What the review of step-up for pairing found (2026-12-23), each as a
 // test: the reviewer's three probes, and the faults read out of the code.
-
-// populate sets every field of the state to something that is not its zero
-// value, and reports the fields it did not know how to.
-func populateStepUpState(t *testing.T, s *stepUpState, n int64) {
-	t.Helper()
-	v := reflect.ValueOf(s).Elem()
-	for i := range v.NumField() {
-		f := v.Field(i)
-		switch f.Kind() {
-		case reflect.Map:
-			f.Set(reflect.MakeMap(f.Type()))
-			elem := reflect.New(f.Type().Elem()).Elem()
-			if elem.Kind() == reflect.Pointer {
-				elem.Set(reflect.New(elem.Type().Elem()))
-				elem.Elem().FieldByName("ID").SetString("c")
-				elem.Elem().FieldByName("Detail").Set(reflect.ValueOf([]StepUpLine{{Label: "a", Text: "b"}}))
-			} else if elem.Kind() == reflect.Int64 {
-				elem.SetInt(n)
-			} else if elem.Kind() == reflect.String {
-				elem.SetString("x")
-			} else {
-				elem.Field(0).SetString("x")
-			}
-			f.SetMapIndex(reflect.ValueOf("k"), elem)
-		case reflect.Slice:
-			elem := reflect.New(f.Type().Elem()).Elem()
-			elem.Field(0).SetString("x")
-			f.Set(reflect.Append(reflect.MakeSlice(f.Type(), 0, 1), elem))
-		case reflect.Int64:
-			f.SetInt(n)
-		case reflect.Bool:
-			f.SetBool(true)
-		default:
-			t.Fatalf("stepUpState.%s is a %s: say here how a test fills it, and copy it in stepUpState.clone", v.Type().Field(i).Name, f.Kind())
-		}
-	}
-}
-
-// The snapshot a failed save puts back is of the whole state: every field
-// there is, whatever is added later, and nothing shared with the state that
-// goes on being changed.
-func TestASnapshotPutsBackTheWholeState(t *testing.T) {
-	b := &stepUpBook{now: time.Now, problems: map[string]string{"d": "p"}, knocks: map[string]int64{"d": 1}, made: []time.Time{time.Unix(1, 0)}}
-	populateStepUpState(t, &b.state, 7)
-	var want stepUpState
-	populateStepUpState(t, &want, 7)
-	if !reflect.DeepEqual(b.state, want) {
-		t.Fatal("the same filling made two states")
-	}
-	restore := b.snapshotLocked()
-	// Every field changed, in place where it can be: a map written to, a
-	// slice's element and a challenge altered where they are.
-	v := reflect.ValueOf(&b.state).Elem()
-	for i := range v.NumField() {
-		switch f := v.Field(i); f.Kind() {
-		case reflect.Map:
-			if old := f.MapIndex(reflect.ValueOf("k")); old.Kind() == reflect.Pointer {
-				old.Elem().FieldByName("Status").SetString("approved")
-				old.Elem().FieldByName("Detail").Index(0).FieldByName("Text").SetString("changed")
-			}
-			f.SetMapIndex(reflect.ValueOf("more"), reflect.New(f.Type().Elem()).Elem())
-			if f.Type().Elem().Kind() != reflect.Pointer {
-				f.SetMapIndex(reflect.ValueOf("k"), reflect.Zero(f.Type().Elem()))
-			}
-		case reflect.Slice:
-			f.Index(0).Field(0).SetString("changed")
-		case reflect.Int64:
-			f.SetInt(0)
-		case reflect.Bool:
-			f.SetBool(false)
-		}
-	}
-	b.problems["d"], b.knocks["d"], b.made = "other", 2, nil
-	restore()
-	if !reflect.DeepEqual(b.state, want) {
-		t.Fatalf("put back:\n%+v\nwanted:\n%+v", b.state, want)
-	}
-	if b.problems["d"] != "p" || b.knocks["d"] != 1 || len(b.made) != 1 {
-		t.Fatalf("beside the state: %v %v %v", b.problems, b.knocks, b.made)
-	}
-}
 
 // Probe 1. The first look at the pairings cannot be saved (a full disk, at
 // the first start of a service that asks pairings for a fingerprint). Then
@@ -111,11 +30,12 @@ func TestAFirstReviewThatCannotBeKeptLeavesEveryPairingAsItWas(t *testing.T) {
 	}
 	// As a service that has never looked: the book openStepUp made, emptied.
 	book := s.stepup
-	good := book.path
 	fresh := func() {
-		book.mu.Lock()
-		book.state.Pairings, book.state.PairingGate, book.state.Warnings = map[string]stepUpPairing{}, 0, nil
-		book.mu.Unlock()
+		book.lock()
+		dropAll(&book.facts.pairing)
+		dropAll(&book.facts.warning)
+		book.metaLocked().PairingGate = 0
+		book.unlock()
 	}
 	fresh()
 	chat := func(id string) bool {
@@ -131,11 +51,11 @@ func TestAFirstReviewThatCannotBeKeptLeavesEveryPairingAsItWas(t *testing.T) {
 		t.Fatalf("device %s is not paired", id)
 		return false
 	}
-	book.path = filepath.Join(root, "missing", "step-up.json") // the save fails
+	book.store.refuse = errTestDisk // the save fails
 	s.reviewPairings()
-	book.mu.Lock()
-	gate, held, warned := book.state.PairingGate, len(book.state.Pairings), len(book.state.Warnings)
-	book.mu.Unlock()
+	book.lock()
+	gate, held, warned := book.metaLocked().PairingGate, len(book.facts.pairing.all()), len(book.facts.warning.all())
+	book.unlock()
 	if gate != 0 || held != 0 || warned != 0 {
 		t.Fatalf("after a look that was not kept: gate %d, %d pairings, %d warnings", gate, held, warned)
 	}
@@ -156,18 +76,23 @@ func TestAFirstReviewThatCannotBeKeptLeavesEveryPairingAsItWas(t *testing.T) {
 		t.Fatal("a device lost its chat to a look that could not be saved")
 	}
 	// The disk is back: the next look takes stock, as the first would have.
-	book.path = good
+	book.store.refuse = nil
 	s.reviewPairings()
-	book.mu.Lock()
-	p := book.state.Pairings
-	ok := book.state.PairingGate != 0 && p[fold.ID].How == "existing" && p[fold.ID].State == "trusted" && p[pippa.ID].How == "existing"
-	book.mu.Unlock()
+	book.lock()
+	p, _ := book.pairing(fold.ID)
+	q, _ := book.pairing(pippa.ID)
+	ok := book.metaLocked().PairingGate != 0 && p.How == "existing" && p.State == "trusted" && q.How == "existing"
+	book.unlock()
 	if !ok || !chat(fold.ID) || !chat(pippa.ID) {
-		t.Fatalf("once it could be saved: %+v", p)
+		t.Fatalf("once it could be saved: %+v %+v", p, q)
 	}
-	reopened, err := openStepUpBook(good, nil, s.stepUpName)
-	if err != nil || reopened.state.PairingGate == 0 || len(reopened.state.Pairings) != 2 {
-		t.Fatalf("the file holds %+v %v", reopened.state.Pairings, err)
+	reopened, err := openStepUpBook(filepath.Join(root, "trust.db"), nil, s.stepUpName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.close()
+	if n := reopened.store.count(t, "SELECT count(*) FROM step_up_pairing"); reopened.heldGate() == 0 || n != 2 {
+		t.Fatalf("the store holds %d pairings", n)
 	}
 }
 
@@ -224,7 +149,7 @@ func TestThePadsRefusalStandsAgainstTheMacAskingAgain(t *testing.T) {
 	if r, err := f.s.stepup.request("publish", "repo=x", "Publish x", nil, 0); err != nil || r.Status != "pending" {
 		t.Fatalf("a publish could not be asked for: %+v %v", r, err)
 	}
-	if list, _ := f.s.stepup.pairings(); !strings.Contains(list[0].Words+list[1].Words, "that stands until "+refused.Add(stepUpStands).Format("15:04")) {
+	if list, _, _ := f.s.stepup.pairings(); !strings.Contains(list[0].Words+list[1].Words, "that stands until "+refused.Add(stepUpStands).Format("15:04")) {
 		t.Fatalf("the Mac's list does not say until when: %+v", list)
 	}
 	// Once the refusal has stood its time, the Mac may ask again.
@@ -409,7 +334,7 @@ func TestKeepingChatWithNoFingerprintIsWarnedOfAndSoIsTheBookTakenAway(t *testin
 		t.Fatalf("%+v", kept)
 	}
 	w := kept[0]
-	for _, want := range []string{"Pippa (pairing " + pippa.ID + ") kept the chat it had", "No fingerprint approved it", "jevons revoke " + pippa.ID, "step-up.json"} {
+	for _, want := range []string{"Pippa (pairing " + pippa.ID + ") kept the chat it had", "No fingerprint approved it", "jevons revoke " + pippa.ID, "trust.db"} {
 		if !strings.Contains(w.words(), want) {
 			t.Fatalf("%q is not said: %s", want, w.words())
 		}
@@ -452,8 +377,12 @@ func TestKeepingChatWithNoFingerprintIsWarnedOfAndSoIsTheBookTakenAway(t *testin
 		t.Fatal("the new pairing has chat, or no card")
 	}
 	// The book is taken away and the service started again.
-	if err := os.Remove(filepath.Join(root, "step-up.json")); err != nil {
-		t.Fatal(err)
+	_ = f.s.trust.close()
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		_ = os.Remove(filepath.Join(root, "trust.db"+suffix))
+	}
+	if _, err := os.Stat(filepath.Join(root, "trust.db")); !os.IsNotExist(err) {
+		t.Fatalf("trust.db still exists: %v", err)
 	}
 	open()
 	again := warningsOf(f.s.stepup, stepUpWarnKept)
@@ -555,11 +484,9 @@ func TestTheLineAtThePromptNamesThePairingById(t *testing.T) {
 	}
 	// A forget, while another device approves.
 	second := newStepUpFinger(t)
-	f.s.stepup.mu.Lock()
-	f.s.stepup.state.Keys[one.ID] = stepUpKey{PublicKey: second.public, EnrolledAt: f.now.UnixMilli(), Proof: "approved"}
-	f.s.stepup.mu.Unlock()
+	f.s.stepup.putKey(one.ID, stepUpKey{PublicKey: second.public, EnrolledAt: f.now.UnixMilli(), Proof: "approved"})
 	reply := f.s.stepup.askForget(one.ID)
-	c, ok := f.s.stepup.status(reply.ID)
+	c, ok, _ := f.s.stepup.status(reply.ID)
 	if reply.Status != "pending" || !ok || !strings.HasPrefix(c.Summary, "Forget Pippa's fingerprint key ") || !strings.HasSuffix(c.Summary, " (pairing "+one.ID+")") {
 		t.Fatalf("%+v %+v", reply, c)
 	}
@@ -574,7 +501,7 @@ func TestTheLongestNameWithItsPairingIdStillFitsThePrompt(t *testing.T) {
 	f.s.reviewPairings()
 	c := f.card(long.ID)
 	if c == nil || !stepUpValue(c.Summary, 200) || !strings.Contains(c.Summary, "(pairing "+long.ID+")") {
-		t.Fatalf("%+v: %+v", c, f.s.stepup.state.Pairings[long.ID])
+		t.Fatalf("%+v: %+v", c, fmt.Sprint(f.s.stepup.heldPairing(long.ID)))
 	}
 	if _, err := ParseStepUp(c.Text); err != nil {
 		t.Fatal(err)
@@ -611,7 +538,7 @@ func TestACardPutUpAgainHasTheNameTheRegistryHasNow(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.s.reviewPairings()
-	if list, _ := f.s.stepup.pairings(); list[0].Name != "Marcelo's phone" && list[1].Name != "Marcelo's phone" {
+	if list, _, _ := f.s.stepup.pairings(); list[0].Name != "Marcelo's phone" && list[1].Name != "Marcelo's phone" {
 		t.Fatalf("the Mac's list still says %+v", list)
 	}
 	f.now = asked.Add(stepUpPairAgain)

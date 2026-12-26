@@ -63,7 +63,8 @@ export type Target = {
 	refuse: string?,
 	switch: string?,
 	way: string?,
-	act: ((by: string) -> (boolean, string?))?,
+	launch: string?,
+	act: ((by: string, result: ((boolean, string) -> ())?) -> (boolean, string?))?,
 }
 
 type Resolver = (rest: string, by: string) -> Target?
@@ -153,11 +154,26 @@ function M.url(address: string): string
 	return PREFIX .. encode(address)
 end
 
--- An address as its short form, to put in a message: `[[topic/spec-battery]]`.
--- Nil for one the short form cannot hold.
+local titles: { [string]: (rest: string) -> string? } = {}
+
+-- A kind whose ids are not the words a reader knows: title(rest) gives the
+-- name to write beside the address, installed here or not.
+function M.title(kind: string, title: (rest: string) -> string?)
+	titles[kind] = title
+end
+
+-- An address as its short form, to put in a message: `[[topic/spec-battery]]`,
+-- or `[[game/kite-rally|Kite Rally]]` for a kind with names. Nil for one
+-- the short form cannot hold.
 function M.written(address: string): string?
 	if address == "" or #address > MOST or string.find(address, "[%[%]|%c]") or string.find(address, "^%s") or string.find(address, "%s$") then
 		return nil
+	end
+	local kind, rest = string.match(address, "^([%a][%a%-]*)/(.*)$")
+	local title = if kind then titles[kind] else nil
+	local words = if title then title(rest :: string) else nil
+	if words and words ~= "" and not string.find(words, "[%[%]|%c]") then
+		return "[[" .. address .. "|" .. words .. "]]"
 	end
 	return "[[" .. address .. "]]"
 end
@@ -179,7 +195,12 @@ end
 
 -- The words that stand for an address that names nothing here.
 local function bare_words(address: string): string
-	return (string.gsub(address, "^topic/", ""))
+	local play = string.match(address, "^play/(.+)$")
+	if play then
+		local title = titles.play
+		return (if title then title(play) else nil) or play
+	end
+	return (string.gsub(string.gsub(address, "^topic/", ""), "^game/", ""))
 end
 
 -- A short form's inside, split: the address, and the words given for it.
@@ -288,7 +309,7 @@ function M.spoken(text: string): string
 end
 
 -- Opens an address: true and anything to say of it, or false and why not.
-function M.open(address: string, by: string): (boolean, string?)
+function M.open(address: string, by: string, result: ((boolean, string) -> ())?): (boolean, string?)
 	M.begin()
 	local t = M.resolve(address, by)
 	if not t then
@@ -300,7 +321,7 @@ function M.open(address: string, by: string): (boolean, string?)
 	if t.settled or not t.act then
 		return true, t.label .. "."
 	end
-	local ok, did, words = pcall(t.act, by)
+	local ok, did, words = pcall(t.act, by, result)
 	M.begin()
 	if not ok then
 		if host.log then

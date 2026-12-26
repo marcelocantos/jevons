@@ -30,6 +30,9 @@ type answer struct {
 	// Badge is the card's short name as it stood when the owner tapped. It
 	// is kept so a redelivery names the card even after the card is gone.
 	Badge string `json:",omitempty"`
+	// Question is what a call card asked, which its line quotes: the
+	// Overseer may no longer remember asking it.
+	Question string `json:",omitempty"`
 	// Speaker is whether the device's speaker was on when the owner tapped
 	// (nil: not known). Kept with the answer so a redelivery reads the same.
 	Speaker    *bool `json:",omitempty"`
@@ -45,7 +48,17 @@ type answer struct {
 // uses; the second names it by id so the agent can match it exactly. An
 // answer always has its topic: the question it answers is keyed by it.
 func (a answer) line() string {
-	return padMessage(withSpeaker(padMarker, a.Speaker), a.Name, a.Topic, a.Badge, a.Body, messageRef(a.Device, a.Message))
+	words := a.Body
+	if strings.HasPrefix(a.Topic, callTopicPrefix) {
+		// A bare "yes" from a call card would read, once the question is out
+		// of the agent's memory, as the owner approving something.
+		asked := "a Jevons question"
+		if a.Question != "" {
+			asked = "Jevons question «" + cardName(a.Question) + "»"
+		}
+		words = "Answer to " + asked + ": " + words
+	}
+	return padMessage(withSpeaker(padMarker, a.Speaker), a.Name, a.Topic, a.Badge, words, messageRef(a.Device, a.Message))
 }
 
 func answerRequest(device, message string) string { return padRequestID(device, message) }
@@ -87,6 +100,17 @@ type answerBook struct {
 
 func (s *Server) answersPath() string {
 	return filepath.Join(s.registry.Root, "answers-"+digest(s.config.Thread)+".jsonl")
+}
+
+// resolved is whether every question of a card has an answer. The caller
+// holds mu.
+func (b *answerBook) resolved(set questionSet) bool {
+	for _, q := range set.questions {
+		if slot := b.facts[q]; slot == nil || !slot.fact.Settled {
+			return false
+		}
+	}
+	return true
 }
 
 func (b *answerBook) put(a answer) *answerSlot {
@@ -197,12 +221,13 @@ func (l *session) choose(a action) (*answerSlot, bool, string) {
 				if t["id"] != topic {
 					continue
 				}
+				matches := 0
 				for _, block := range topicTerminalBlocks(t) {
-					if block.Run && block.Hash == commandHash && req.Text == "Done: `"+block.Text+"`" {
-						valid = true
-						break
+					if block.Run && (block.doneToken() == token || block.legacyDoneToken() == token || block.Hash == commandHash) && req.Text == "Done: `"+block.Text+"`" {
+						matches++
 					}
 				}
+				valid = matches == 1
 				break
 			}
 		}
@@ -216,13 +241,22 @@ func (l *session) choose(a action) (*answerSlot, bool, string) {
 	if known, ok := b.tokens[topicToken{topic, token}]; ok && !valid && (child == "" || child == known.Child) {
 		q = known
 	}
+	replayed := false
 	if original, ok := b.messages[answerRequest(l.deviceID(), req.Key)]; ok {
+		replayed = true
 		if original.Topic != topic || child != "" && original.Child != child || q.Topic != "" && q != original {
 			return nil, false, "That message changed."
 		}
 		q = original
 	}
-	if slot := b.facts[q]; slot != nil {
+	// A check's answer can be changed while its card asks: a new message
+	// with other words replaces the fact. A replay of an earlier message
+	// never does, or an old tap would come back over a newer one.
+	change := false
+	if slot := b.facts[q]; slot != nil && !replayed && valid && asking && isCheck(set.words[q]) {
+		change = slot.fact.Settled && questionText(slot.fact.Body) != questionText(req.Text) && !b.resolved(set)
+	}
+	if slot := b.facts[q]; slot != nil && !change {
 		prior := slot.fact
 		if !prior.Settled && (!valid || !asking) {
 			return nil, false, "The question changed. Check the current choices."
@@ -248,6 +282,9 @@ func (l *session) choose(a action) (*answerSlot, bool, string) {
 	fact.Device, fact.Name, fact.Message = l.deviceID(), l.user.dev.Name, req.Key
 	fact.Body, fact.Option = req.Text, option
 	fact.Badge = l.topicName(topic)
+	if strings.HasPrefix(topic, callTopicPrefix) {
+		fact.Question, _ = set.words[q]["ask"].(string)
+	}
 	fact.Speaker = req.Speaker
 	fact.RecordedAt = time.Now().UTC().Truncate(time.Millisecond)
 	// Reserve room for the result in the same record. The question name
@@ -278,6 +315,16 @@ func (s *Server) deliverAnswer(parent context.Context, client *conversation.Clie
 	if c.Settled || c.Refused != "" && (tap.Message == "" || replay) {
 		return c
 	}
+	// A test ask is the owner trying the thing: its card's tap lands here and
+	// is never sent to the Overseer.
+	if strings.HasPrefix(c.Topic, callTopicPrefix+"test:") {
+		c.ID, c.Settled, c.Refused = "local:"+c.requestID(), true, ""
+		slot.fresh = false
+		if !s.publishAnswer(slot, c) {
+			return slot.fact
+		}
+		return c
+	}
 	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
 	defer cancel()
 	if !slot.fresh {
@@ -302,7 +349,7 @@ func (s *Server) deliverAnswer(parent context.Context, client *conversation.Clie
 	if !slot.fresh {
 		// A new tap is a new submission. Never change the original request id,
 		// even when a rejection remains cached by T3.
-		tap.questionID, tap.Badge, tap.Option, tap.Aliases = c.questionID, c.Badge, c.Option, c.Aliases
+		tap.questionID, tap.Badge, tap.Question, tap.Option, tap.Aliases = c.questionID, c.Badge, c.Question, c.Option, c.Aliases
 		if err := s.replaceAnswer(c, tap); err != nil {
 			s.storageProblem()
 			c.Refused = "Could not save the correction. Check service storage."
@@ -414,6 +461,9 @@ func (s *Server) publishAnswer(slot *answerSlot, c answer) bool {
 	}
 	slot.fact = c
 	s.answers.mu.Unlock()
+	if c.Settled && strings.HasPrefix(c.Topic, callTopicPrefix) {
+		s.callsPending.Store(true) // its card can go (sweepCalls)
+	}
 	if c.Settled {
 		s.history.Lock()
 		s.byID[c.ID] = receipt{ID: c.ID, Body: c.Body}

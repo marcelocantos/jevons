@@ -21,6 +21,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -315,6 +316,9 @@ func (s *mcpServer) serve(in io.Reader, out io.Writer) error {
 		case "tools/list":
 			list := []any{}
 			for _, t := range s.tools() {
+				if t.Name == "call_owner" && !service.CanCallOwner(s.caller.Thread) {
+					continue
+				}
 				list = append(list, map[string]any{"name": t.Name, "description": t.Description, "inputSchema": t.schema()})
 			}
 			reply["result"] = map[string]any{"tools": list}
@@ -322,8 +326,12 @@ func (s *mcpServer) serve(in io.Reader, out io.Writer) error {
 			calls.Add(1)
 			go func(name string, args json.RawMessage) {
 				defer calls.Done()
-				said, failed := s.call(name, args)
-				reply["result"] = map[string]any{"content": []any{map[string]any{"type": "text", "text": said}}, "isError": failed}
+				said, picture, failed := s.answer(name, args)
+				content := []any{map[string]any{"type": "text", "text": said}}
+				if picture != nil {
+					content = append(content, map[string]any{"type": "image", "data": base64.StdEncoding.EncodeToString(picture.Image), "mimeType": picture.Mime})
+				}
+				reply["result"] = map[string]any{"content": content, "isError": failed}
 				write(reply)
 			}(m.Params.Name, m.Params.Arguments)
 			continue
@@ -346,6 +354,22 @@ const mcpInstructions = `Jevons is the owner's private pad service: their Fold a
 // added later is, with nothing for it to remember. An applet's source is
 // left as it is, for an agent reads it to write it back.
 func (s *mcpServer) call(name string, args json.RawMessage) (string, bool) {
+	said, _, failed := s.answer(name, args)
+	return said, failed
+}
+
+// mcpPicture is a tool's answer with a picture: words, redacted like any
+// other answer, and the picture beside them as an image block. A picture is
+// not text and no rule here reads it: a tool hands one over only where the
+// owner pointed a camera for an agent to see (camera_look).
+type mcpPicture struct {
+	Text  string
+	Image []byte
+	Mime  string
+}
+
+// answer is call, with the picture of a tool that gives one.
+func (s *mcpServer) answer(name string, args json.RawMessage) (string, *mcpPicture, bool) {
 	for _, t := range s.tools() {
 		if t.Name != name {
 			continue
@@ -355,18 +379,24 @@ func (s *mcpServer) call(name string, args json.RawMessage) (string, bool) {
 		}
 		got, err := t.Call(args)
 		if err != nil {
-			return service.Redact(err.Error()), true
+			return service.Redact(err.Error()), nil, true
 		}
 		if text, ok := got.(string); ok {
-			return service.Redact(text), false
+			return service.Redact(text), nil, false
+		}
+		if p, ok := got.(mcpPicture); ok {
+			if len(p.Image) == 0 {
+				return service.Redact(p.Text), nil, false
+			}
+			return service.Redact(p.Text), &p, false
 		}
 		raw, err := json.MarshalIndent(got, "", "  ")
 		if err != nil {
-			return err.Error(), true
+			return err.Error(), nil, true
 		}
-		return string(service.RedactJSON(raw, "source")), false
+		return string(service.RedactJSON(raw, "source")), nil, false
 	}
-	return "no such tool: " + name, true
+	return "no such tool: " + name, nil, true
 }
 
 // mcpArgs decodes a tool's arguments, refusing a name the tool does not take.
@@ -382,17 +412,20 @@ func mcpArgs(raw json.RawMessage, into any) error {
 // mcpServices is how the tools reach the service and the Mac: the service
 // package's own clients, or a test's.
 type mcpServices struct {
-	notify   func(string, service.NoticeChange) error
-	outbound signalAsk
-	stepUp   func(string, service.StepUpCommand) (service.StepUpReply, error)
-	open     func(string, service.OpenCommand) (service.OpenStatus, error)
-	padView  func(string, service.PadViewCommand) (service.PadView, error)
-	location func(string, service.LocationCommand) (service.LocationStatus, error)
-	applet   func(string, service.AppletCommand) (json.RawMessage, error)
-	state    func(string, service.StateCommand) (service.StateView, error)
-	memory   func(string, service.MemoryCommand) (service.MemoryReading, error)
-	presence func(string, service.PresenceCommand) (service.PresenceReading, error)
-	why      func(string, service.WhyCommand) (service.WhyReport, error)
+	notify           func(string, service.NoticeChange) error
+	outbound         signalAsk
+	stepUp           func(string, service.StepUpCommand) (service.StepUpReply, error)
+	commentaryRoutes func(string, service.CommentaryRouteCommand) ([]service.CommentaryRoute, error)
+	ownerCall        func(string, service.OwnerCallCommand) (service.OwnerCall, error)
+	open             func(string, service.OpenCommand) (service.OpenStatus, error)
+	padView          func(string, service.PadViewCommand) (service.PadView, error)
+	cameraLook       func(string, service.CameraLookCommand) (service.CameraLook, error)
+	location         func(string, service.LocationCommand) (service.LocationStatus, error)
+	applet           func(string, service.AppletCommand) (json.RawMessage, error)
+	state            func(string, service.StateCommand) (service.StateView, error)
+	memory           func(string, service.MemoryCommand) (service.MemoryReading, error)
+	presence         func(string, service.PresenceCommand) (service.PresenceReading, error)
+	why              func(string, service.WhyCommand) (service.WhyReport, error)
 	// run runs a program in a folder and gives its standard output.
 	run func(dir string, name string, args ...string) ([]byte, error)
 }
@@ -417,7 +450,7 @@ var mcpThreadID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9:%_-]{0,255}$`)
 func liveServices(env []string) mcpServices {
 	return mcpServices{
 		notify: service.Notify, outbound: service.Outbound, stepUp: service.StepUp, open: service.ControlOpen,
-		padView: service.ControlPadView, location: service.ControlLocation, applet: service.Applet,
+		commentaryRoutes: service.ControlCommentaryRoutes, ownerCall: service.ControlOwnerCall, padView: service.ControlPadView, cameraLook: service.ControlCameraLook, location: service.ControlLocation, applet: service.Applet,
 		state: service.State, memory: service.Memory, presence: service.Presence, why: service.Why,
 		run: func(dir, name string, args ...string) ([]byte, error) {
 			cmd := exec.Command(name, args...)

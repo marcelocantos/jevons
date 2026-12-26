@@ -114,6 +114,51 @@ The service logs the card id, the device and the outcome. One answer a card
 is sent to T3 at a time: a second, from the same pad or another, is turned
 away while the first is on its way.
 
+## Pairing
+
+The pairing code and the token it is traded for are held the same way
+(2026-12-25; until then the module read the code, posted it and was handed the
+token). `Pairing.java` and `Pairing.swift` keep them; the module says when to
+pair and hears what came of it.
+
+- `host.pair({via}, cb, stored)`. `via` is `field` (the code typed into the
+  `secret_field` named `pairing.code`, the only field this reads), `link`,
+  `delivered` or `tailnet` (no code). `cb` hears `{status = "paired", device =
+  {id, name}}` or `{status = "failed", http, reason}`; a reason that repeats
+  the code, or comes with a token, is dropped. `stored` hears `{stored}` when
+  the Keystore or Keychain has answered: the token is in use before that.
+- `host.unpair()` forgets the token.
+- `app.on_pairing({via, filled})`: a code came by a link or from a device tool.
+  The host takes it off the intent, URL or launch environment before the
+  module, `app.on_intent` or a log can see it. A link's code waits for the
+  owner's tap on Pair, and is dropped once the service has judged it. A
+  delivered one is tried once, and dropped if the stored token turns out to work.
+
+The code's field is not masked (`secret = false`): it is copied from the Mac's
+screen, works once and lasts five minutes. `submit = true` makes the keyboard's
+Done act as `pairing.code.submit`.
+
+A bundle from before this cannot pair on a new host, so a host that has to pair
+replaces it with the one in the app, and follows the served bundle once paired.
+A new bundle on an old host says to update the app; that host cannot pair until
+it is updated.
+
+What a launch brought is acted on once. Android gives the same intent again to
+the activity it rebuilds for a fold or a rotation, to one it restores after
+ending the process, and from Recents; none of those offers the code or link
+again (`MainActivity.acceptLaunch`, `LaunchOnceTest`). A link with no code asks
+nothing of a paired device.
+
+What modules kept in the Keystore or Keychain before 2026-12-25 is deleted at
+the start (`SecureStore.retireModules`, `ModuleLeftovers.swift`). The one entry
+with a reader yet is a car list from before 2026-12-23: no tool delivers it
+again, so Android hands it to car mode first, and deletes it then.
+
+No module has a keystore of its own, or a request of its own making: the
+`credentials` check (`scripts/check.py`) fails the gate if a credential's name
+reaches a host function, an answer to Luau, the bundle, a sqlpipe column or a
+log line.
+
 ## Screenshots taken by hand
 
 A field the agent marks `secret = false` shows what is typed, and iOS cannot

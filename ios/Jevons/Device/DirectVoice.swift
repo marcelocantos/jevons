@@ -4,8 +4,8 @@
 import Foundation
 import UIKit
 
-/// The direct voice link (owner, 2026-12-14): this device reaches the voice
-/// providers itself with a credential the service issues for one session.
+/// The direct voice link (owner, 2026-12-14): this device reaches the recognition
+/// provider itself with a credential the service issues for one session.
 ///
 /// The credential is this file's alone. It is fetched over the authenticated
 /// HTTPS channel (never sqlpipe), held in a `VoiceGrant` in memory for the one
@@ -14,9 +14,6 @@ import UIKit
 /// words: `VoiceGrant.description` names only the provider, and a
 /// `VoiceProblem` carries only words the owner can act on.
 enum DirectVoice {
-    /// The most a provider's spoken reply may be.
-    static let maxSpeechBytes = 4 << 20
-
     /// Whether a provider address may be used (ProviderAddress). The Mac
     /// and simulator labs also take loopback, where a fake provider runs.
     static func secure(_ url: String) -> Bool {
@@ -89,10 +86,18 @@ enum DirectVoice {
         }
     }
 
+    static func accessRefusal(_ status: Int) -> String? {
+        switch status {
+        case 401: return "this device is no longer paired"
+        case 403: return "chat is off for this device"
+        default: return nil
+        }
+    }
+
     /// One session's credential from the service, or the owner's words for why not.
     @MainActor
     static func grant(_ client: DaemonClient, _ ask: [String: Any]) async throws -> VoiceGrant {
-        guard client.padToken != nil else { throw VoiceProblem("this device is not paired") }
+        guard client.padToken != nil else { throw VoiceProblem("this device is not paired", unavailable: true) }
         let status: Int
         let body: Data
         do {
@@ -103,55 +108,17 @@ enum DirectVoice {
         let answer = ((try? JSONSerialization.jsonObject(with: body)) as? [String: Any]) ?? [:]
         guard (200..<300).contains(status) else {
             let why = (answer["problem"] as? String) ?? ""
+            if let access = accessRefusal(status) { throw VoiceProblem(access, unavailable: true) }
             switch status {
-            case 401: throw VoiceProblem("this device is no longer paired")
-            case 403: throw VoiceProblem("chat is off for this device")
             case 404: throw VoiceProblem("the Mac does not offer a direct voice link yet")
             case 400, 409, 422: throw VoiceProblem(why.isEmpty ? "declined (\(status))" : why, declined: true)
             default:
+                if answer["failure"] as? String == "unavailable" { throw VoiceProblem(why, unavailable: true) }
                 if answer["quiet"] as? Bool == true { throw VoiceProblem(why, quiet: true) }
                 throw VoiceProblem(why.isEmpty ? "the Mac refused the voice link (\(status))" : why)
             }
         }
         return try VoiceGrant(answer)
-    }
-
-    /// A spoken reply fetched from the speech provider, as a media table
-    /// {data (base64), mime} for AudioDesk.play. what is the request Luau
-    /// made: {thread, message, grant} or {sample = true, voice, grant}; grant is Luau's
-    /// name for this fetch, which the Mac settles the charge of the grant by (the pad
-    /// reports on it, and a relayed retry names it).
-    @MainActor
-    static func speech(_ client: DaemonClient, _ what: [String: Any]) async throws -> [String: Any] {
-        let asked = ContinuousClock.now
-        var ask: [String: Any] = ["kind": "speech"]
-        for key in ["thread", "message", "voice", "grant"] {
-            if let value = what[key] as? String, !value.isEmpty { ask[key] = value }
-        }
-        if PadValue.bool(what["sample"]) { ask["sample"] = true }
-        let grant = try await grant(client, ask)
-        let granted = ContinuousClock.now
-        let name = grant.provider.isEmpty ? "the speech service" : grant.provider
-        guard let url = URL(string: grant.url) else { throw VoiceProblem("the Mac gave an unusable voice link") }
-        var request = grant.request(url)
-        request.httpMethod = "POST"
-        request.httpBody = Data(grant.body.utf8)
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await DaemonClient.session.data(for: request)
-        } catch {
-            throw VoiceProblem("\(name) could not be reached")
-        }
-        guard let http = response as? HTTPURLResponse else { throw VoiceProblem("\(name) could not be reached") }
-        guard (200..<300).contains(http.statusCode) else { throw VoiceProblem("\(name) declined the reply (\(http.statusCode))") }
-        guard data.count <= maxSpeechBytes,
-              let reply = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let audio = reply[grant.field] as? String, !audio.isEmpty
-        else { throw VoiceProblem("\(name) returned no audio") }
-        HostLog.i("voice", "timing: speech direct credential_ms=\(ms(asked, granted)) provider_ms=\(ms(granted, .now))")
-        return ["data": audio, "mime": grant.mime.isEmpty ? "audio/mpeg" : grant.mime]
     }
 
     static func ms(_ from: ContinuousClock.Instant, _ to: ContinuousClock.Instant) -> Int {
@@ -181,10 +148,12 @@ struct VoiceProblem: Error, CustomStringConvertible {
     /// has its three live keys): nothing went wrong, so the owner is told
     /// nothing. The words are for the log.
     let quiet: Bool
-    init(_ words: String, declined: Bool = false, quiet: Bool = false) {
+    let unavailable: Bool
+    init(_ words: String, declined: Bool = false, quiet: Bool = false, unavailable: Bool = false) {
         self.words = words
         self.declined = declined
         self.quiet = quiet
+        self.unavailable = unavailable
     }
     var description: String { words }
 }
@@ -193,7 +162,7 @@ struct VoiceProblem: Error, CustomStringConvertible {
 struct VoiceGrant: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     /// The service's name for a recognition grant, for this host's reports on it. Not secret.
     let id: String
-    let provider, url, body, mime, field: String
+    let provider, url, body: String
     let header: [String: String]
     let maxSeconds: Int
     let relayForSeconds: Int
@@ -207,13 +176,15 @@ struct VoiceGrant: CustomStringConvertible, CustomDebugStringConvertible, Custom
         provider = (m["provider"] as? String) ?? ""
         url = (m["url"] as? String) ?? ""
         body = (m["body"] as? String) ?? ""
-        mime = (m["mime"] as? String) ?? ""
-        field = (m["field"] as? String) ?? ""
         maxSeconds = Int(PadValue.num(m["max_seconds"]) ?? 0)
         var h: [String: String] = [:]
         for (k, v) in (m["header"] as? [String: Any]) ?? [:] { h[k] = "\(v)" }
         header = h
-        guard !provider.isEmpty, DirectVoice.secure(url) else { throw VoiceProblem("the Mac gave an unusable voice link") }
+        // A credential with no end is a key that was not made for this session: it is not used,
+        // and the relay carries the dictation. When it ends is the provider's to enforce, never
+        // judged here by this device's clock.
+        let expires = m["expires"] as? String ?? ""
+        guard !provider.isEmpty, DirectVoice.secure(url), !expires.isEmpty else { throw VoiceProblem("the Mac gave an unusable voice link") }
     }
 
     func request(_ to: URL) -> URLRequest {
@@ -290,7 +261,7 @@ struct SonioxReader {
     var empty: Bool { finalText.isEmpty }
     private var finalTokens: [VoiceWords.Token] = []
     var maxSeconds = 0
-    /// The listen waited for a voice: it is told how much has been heard while there are no words.
+    /// A waiting or recovering listen needs progress during quiet stretches.
     var waited = false
 
     static func seconds(_ bytes: Int) -> Double { Double(bytes) / (2 * PCMChunker.sampleRate) }
@@ -301,17 +272,26 @@ struct SonioxReader {
         return Int(PadValue.num(r["error_code"]) ?? 0)
     }
 
+    private var finalWordEnd: Double?
+    private var finalAudio: Double?
+
+    static func unavailable(_ status: Int) -> Bool { status == 401 || status == 402 || status == 403 }
+
     mutating func read(_ text: String, stopping: Bool, bytesSent: Int) -> [[String: Any]] {
         guard let r = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] else {
             return [end("error", complete: false, message: "Soniox sent something unreadable", bytesSent: bytesSent)]
         }
         let code = Int(PadValue.num(r["error_code"]) ?? 0)
         if code != 0 {
-            return [end("error", complete: false, message: refusal(code, (r["error_type"] as? String) ?? ""), bytesSent: bytesSent)]
+            let type = r["error_type"] as? String ?? ""
+            var record = end("error", complete: false, message: refusal(code, type), bytesSent: bytesSent)
+            if Self.unavailable(code), type != "temp_api_key_session_expired" { record["failure"] = "unavailable" }
+            return [record]
         }
         var out: [[String: Any]] = []
         let tokens = (r["tokens"] as? [Any]) ?? []
         var partial = ""
+        if let ms = PadValue.num(r["final_audio_proc_ms"]) { finalAudio = max(finalAudio ?? 0, ms) }
         var partialTokens: [VoiceWords.Token] = []
         for case let t as [String: Any] in tokens {
             let piece = (t["text"] as? String) ?? ""
@@ -320,6 +300,8 @@ struct SonioxReader {
             if PadValue.bool(t["is_final"]) {
                 finalText += piece
                 finalTokens.append(token)
+                if let end = PadValue.num(t["end_ms"]) { finalWordEnd = end }
+                else if piece.contains(where: { $0.isLetter || $0.isNumber }) { finalWordEnd = nil }
             } else {
                 partial += piece
                 partialTokens.append(token)
@@ -327,10 +309,13 @@ struct SonioxReader {
         }
         if !tokens.isEmpty {
             var words: [String: Any] = ["type": "text", "final": finalText, "partial": partial]
+            words["heard_ms"] = r["total_audio_proc_ms"]
+            words["final_ms"] = finalAudio
+            words["final_word_end_ms"] = finalWordEnd
             let doubts = VoiceWords.doubts(finalTokens + partialTokens)
             if !doubts.isEmpty { words["doubts"] = doubts }
             out.append(words)
-        } else if waited, finalText.isEmpty, let heard = (r["total_audio_proc_ms"] as? NSNumber)?.doubleValue {
+        } else if waited, let heard = (r["total_audio_proc_ms"] as? NSNumber)?.doubleValue {
             // Listened to, and no words so far: a hands-free wait goes on after a noise (WaitingStream).
             out.append(["type": "heard", "seconds": heard / 1000])
         }
@@ -358,7 +343,7 @@ struct SonioxReader {
         if type == "temp_api_key_session_expired" {
             return "Dictation reached its \(max(1, maxSeconds / 60))-minute limit. Review the draft."
         }
-        if code == 401 || code == 403 { return "Soniox refused the dictation credential (\(code))" }
+        if Self.unavailable(code) { return "Soniox refused the dictation credential (\(code))" }
         if code == 429 { return "Soniox is busy (429). Try again shortly." }
         return "Soniox stopped the dictation (\(code))"
     }
@@ -462,8 +447,8 @@ extension SpeechPipe: VoiceStream {}
 /// for the owner to see. The audio sent is kept until the provider first
 /// answers, up to `maxReplay` frames, so a refusal of the stream's start
 /// (its context, its key) before any answer goes the relayed way too, that
-/// audio first. After the provider has answered, a failure ends the listen
-/// with that problem.
+/// audio first. Once it has answered, RecoveringStream owns replay after
+/// a failure, including a failure while the last words are outstanding.
 ///
 /// The start message tells the recogniser the owner's context; the service
 /// makes it at the tap, with the credential. The credential is the key the
@@ -472,8 +457,8 @@ extension SpeechPipe: VoiceStream {}
 /// says to use the relay, quietly: the owner is shown nothing.
 @MainActor
 final class DirectSpeechPipe: VoiceStream {
-    /// Audio held while the link opens: ten seconds of 100 ms frames.
-    static let maxWaiting = 100
+    /// A redial may bring the entire recording at once, including its stop tail.
+    static let maxWaiting = RecoveringStream.sealFrames + 10
     /// Audio kept for the relay for one retry: fifteen seconds.
     static let maxReplay = 150
     /// The longest the relay waits for the service to answer the grant's ending report.
@@ -538,7 +523,7 @@ final class DirectSpeechPipe: VoiceStream {
         case "start":
             start = value
             waited = PadValue.bool(value[WaitingStream.waited])
-            reader.waited = waited
+            reader.waited = waited || PadValue.bool(value["progress"])
             Task { await connect() }
         case "audio":
             // Once the listen has ended (it fell behind), nothing more is taken.
@@ -563,6 +548,7 @@ final class DirectSpeechPipe: VoiceStream {
         do {
             grant = try await DirectVoice.grant(client, ["kind": "recognition", "session": dictation])
         } catch let p as VoiceProblem {
+            if p.unavailable || p.declined { return lost(p.words, failure: "unavailable") }
             return toRelay(p.words, quiet: p.quiet)
         } catch {
             return toRelay("the voice link could not be made")
@@ -589,10 +575,10 @@ final class DirectSpeechPipe: VoiceStream {
                 self.opened(ws, startMessage: body)
             }
         }
-        events.ended = { [weak self, weak ws] why in
+        events.ended = { [weak self, weak ws] why, status in
             Task { @MainActor in
                 guard let self, let ws, ws === self.socket else { return }
-                self.ended(why)
+                self.ended(why, status: status)
             }
         }
         urlSession = task
@@ -668,7 +654,7 @@ final class DirectSpeechPipe: VoiceStream {
                 case .success:
                     self.listen(ws)
                 case .failure:
-                    self.ended("Soniox closed the dictation")
+                    self.ended("Soniox closed the dictation", status: (ws.response as? HTTPURLResponse)?.statusCode ?? 0)
                 }
             }
         }
@@ -677,9 +663,16 @@ final class DirectSpeechPipe: VoiceStream {
     /// The provider's socket ended. Before the provider has answered,
     /// nothing it heard is lost: the relay takes over with the audio so far.
     /// After, the listen ends with why.
-    private func ended(_ why: String) {
-        if open && sent == nil { lost(why + ". Check the draft and repeat missing words.") } else { toRelay(why) }
+    private func ended(_ why: String, status: Int = 0) {
+        // A temporary key the provider will not take is a new grant's to fix:
+        // the keeper makes one, once. A revoked key is refused by the Mac then.
+        if status == 401, recovering { return lost(reader.refusal(status, ""), failure: "credential") }
+        if SonioxReader.unavailable(status) { return lost(reader.refusal(status, ""), failure: "unavailable") }
+        if open && sent == nil { lost(why, dropped: true) } else { toRelay(why) }
     }
+
+    /// Whether the listen's keeper (RecoveringStream) owns the audio.
+    private var recovering: Bool { PadValue.bool(start?["recover"]) }
 
     private func sendAudio(_ value: [String: Any]) {
         guard let socket, let b64 = value["data"] as? String, let frame = Data(base64Encoded: b64) else { return }
@@ -745,7 +738,7 @@ final class DirectSpeechPipe: VoiceStream {
             // relay is told how much, so it does not take it for audio
             // arriving too quickly (voice.go).
             start["backlog"] = Self.backlogSeconds(waiting)
-            start["retried"] = bytes > 0
+            start["retried"] = bytes > 0 || PadValue.bool(start["retried"])
             r.send(start)
         }
         for frame in waiting { r.send(frame) }
@@ -755,9 +748,17 @@ final class DirectSpeechPipe: VoiceStream {
 
     private func message(_ text: String) {
         guard !closed, relay == nil, !relaying, !done else { return }
-        let records = reader.read(text, stopping: sentStop, bytesSent: bytes)
-        if sent != nil, records.contains(where: { $0["type"] as? String == "end" &&
-            ($0["reason"] as? String == "error" || (bytes > 0 && reader.empty)) }) {
+        var records = reader.read(text, stopping: sentStop, bytesSent: bytes)
+        let kept = recovering
+        if kept, SonioxReader.errorCode(text) == 401 {
+            records = records.map { record in
+                guard record["failure"] as? String == "unavailable" else { return record }
+                return record.merging(["failure": "credential"]) { _, new in new }
+            }
+        }
+        if sent != nil, records.contains(where: { $0["type"] as? String == "end"
+            && !["unavailable", "credential"].contains($0["failure"] as? String ?? "")
+            && ($0["reason"] as? String == "error" || (!kept && bytes > 0 && reader.empty)) }) {
             return toRelay("Soniox did not finish the dictation")
         }
         for var record in records {
@@ -787,11 +788,14 @@ final class DirectSpeechPipe: VoiceStream {
 
     /// The stream failed after it opened: the listen ends with the owner's
     /// words for why, and the seconds already sent, which still count.
-    private func lost(_ why: String) {
+    private func lost(_ why: String, failure: String? = nil, dropped: Bool = false) {
         guard !closed, !done, relay == nil, !relaying else { return }
         done = true
-        receive(reader.end("error", complete: false, message: why, bytesSent: bytes)
-            .merging(["engine": "direct", "session": dictation]) { _, new in new })
+        var record = reader.end("error", complete: false, message: why, bytesSent: bytes)
+        if let failure { record["failure"] = failure }
+        // A connection that went, not an end the provider gave.
+        if dropped { record["dropped"] = true }
+        receive(record.merging(["engine": "direct", "session": dictation]) { _, new in new })
     }
 
     func close(cancel: Bool) {
@@ -829,7 +833,7 @@ final class DirectSpeechPipe: VoiceStream {
 /// never follows a redirect: the credential rides in the request's header.
 private final class SocketEvents: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
     var opened: () -> Void = {}
-    var ended: (String) -> Void = { _ in }
+    var ended: (String, Int) -> Void = { _, _ in }
 
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
         opened()
@@ -837,15 +841,15 @@ private final class SocketEvents: NSObject, URLSessionWebSocketDelegate, @unchec
 
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
                     didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
-        ended("Soniox closed the dictation")
+        ended("Soniox closed the dictation", 0)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard error != nil else { return }
         if let http = task.response as? HTTPURLResponse, http.statusCode != 101 {
-            ended("Soniox refused the dictation (\(http.statusCode))")
+            ended("Soniox refused the dictation (\(http.statusCode))", http.statusCode)
         } else {
-            ended("Soniox could not be reached")
+            ended("Soniox could not be reached", 0)
         }
     }
 

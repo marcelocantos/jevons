@@ -277,7 +277,7 @@ func (p *factStore) register(kinds []wakeKind) error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if err := p.db.Tx(func(tx *sqlpipe.Tx) error {
+	if err := inTx(p.db, func(tx *sqlpipe.Tx) error {
 		for _, k := range kinds {
 			if err := tx.Exec(`INSERT INTO wake_kind (kind, owner, question) VALUES (?, ?, ?)
  ON CONFLICT(kind) DO UPDATE SET owner=excluded.owner, question=excluded.question
@@ -367,16 +367,18 @@ func (p *factStore) failKind(k *kindState, problem string) {
 	if k.problem == "" {
 		log.Printf("holds: the %s condition holds nothing, and its cards stay up: %s", k.Name, problem)
 	}
-	k.problem = problem
-	if err := p.db.Tx(func(tx *sqlpipe.Tx) error {
+	if err := inTx(p.db, func(tx *sqlpipe.Tx) error {
 		if err := tx.Exec("UPDATE wake_kind SET problem = ?, problem_since = CASE WHEN problem = '' THEN ? ELSE problem_since END WHERE kind = ?",
 			problem, p.now(), k.Name); err != nil {
 			return err
 		}
 		return tx.Exec("DELETE FROM hold WHERE kind = ?", k.Name)
 	}); err != nil {
+		// Written the next time it fails: the row still says what it said.
 		log.Printf("holds: the %s condition's problem could not be written: %v", k.Name, err)
+		return
 	}
+	k.problem = problem
 }
 
 // answered is the engine: rows is kind k's question as it now answers, and
@@ -396,7 +398,7 @@ func (p *factStore) answered(k *kindState, db *sqlpipe.Database, rows []record) 
 	now := p.now()
 	var lifted []liftedRow
 	var said []string
-	err := db.Tx(func(tx *sqlpipe.Tx) error {
+	err := inTx(db, func(tx *sqlpipe.Tx) error {
 		lifted, said = nil, nil
 		standing, err := query(tx, "SELECT topic, arg, asked FROM wake_when WHERE kind = ? AND ended = ''", k.Name)
 		if err != nil {
@@ -485,11 +487,11 @@ func (p *factStore) answered(k *kindState, db *sqlpipe.Database, rows []record) 
 	}
 	// It answered: a problem it had is over.
 	if k.problem != "" {
-		k.problem = ""
-		log.Printf("holds: the %s condition is answered again", k.Name)
 		if err := db.Exec("UPDATE wake_kind SET problem = '', problem_since = 0 WHERE kind = ?", k.Name); err != nil {
 			return err
 		}
+		k.problem = ""
+		log.Printf("holds: the %s condition is answered again", k.Name)
 	}
 	return nil
 }
@@ -513,7 +515,7 @@ func (p *factStore) words(k *kindState, arg, words string) string {
 // is as old as that act, and stays): after either the card is here for
 // another reason, or simply here. The caller holds the lock.
 func (p *factStore) prune(met []holdKey) error {
-	return p.db.Tx(func(tx *sqlpipe.Tx) error {
+	return inTx(p.db, func(tx *sqlpipe.Tx) error {
 		if err := tx.Exec(`DELETE FROM hold WHERE NOT EXISTS (SELECT 1 FROM wake_when w
  WHERE w.topic = hold.topic AND w.kind = hold.kind AND w.arg = hold.arg AND w.ended = '')`); err != nil {
 			return err
@@ -556,7 +558,7 @@ func (p *factStore) publishBoard(cards []cardFact, requests func(lifted []lifted
 	p.lifted = nil
 	defer func() { p.lifted = nil }()
 	ids := make([]string, 0, len(cards))
-	if err := p.db.Tx(func(tx *sqlpipe.Tx) error {
+	if err := inTx(p.db, func(tx *sqlpipe.Tx) error {
 		for _, c := range cards {
 			ids = append(ids, c.ID)
 			if err := tx.Exec(`INSERT INTO card (id, name, resolved, open, acted) VALUES (?, ?, ?, ?, ?)
@@ -581,7 +583,7 @@ func (p *factStore) publishBoard(cards []cardFact, requests func(lifted []lifted
 	if err != nil {
 		return errors.Join(failed, err)
 	}
-	if err := p.db.Tx(func(tx *sqlpipe.Tx) error {
+	if err := inTx(p.db, func(tx *sqlpipe.Tx) error {
 		keys := make([]string, 0, len(wanted))
 		for _, r := range wanted {
 			keys = append(keys, r.Topic+"|"+r.Kind+"|"+r.Arg)
@@ -644,9 +646,11 @@ func (p *factStore) wouldHold(kind, topic, arg string) (bool, string, error) {
 // its card says.
 type given struct {
 	presenceRows
-	Holds    []holdRow
-	Lifted   []liftedRow
-	Problems map[string]string
+	Revision  uint64
+	Completed map[string]bool
+	Holds     []holdRow
+	Lifted    []liftedRow
+	Problems  map[string]string
 }
 
 // asleep is the cards a hold keeps asleep at now.
@@ -663,10 +667,26 @@ func (g given) asleep(now int64) map[string]bool {
 func (p *factStore) given() (given, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.givenLocked()
+}
+
+func (p *factStore) givenLocked() (given, error) {
 	var out given
 	var err error
 	if out.presenceRows, err = p.readPresence(); err != nil {
 		return out, err
+	}
+	completed, err := query(p.db, terminalCompletionQuery)
+	if err != nil {
+		return out, err
+	}
+	out.Completed = make(map[string]bool, len(completed))
+	for _, r := range completed {
+		key := terminalBlockKey
+		if rowInt(r, "stable") == 1 {
+			key = terminalOccurrenceKey
+		}
+		out.Completed[key(rowText(r, "topic_id"), rowText(r, "part"), int(rowInt(r, "position")), rowText(r, "hash"))] = true
 	}
 	rows, err := query(p.db, "SELECT "+holdColumns+" FROM hold ORDER BY topic, kind, arg")
 	if err != nil {

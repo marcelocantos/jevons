@@ -23,7 +23,7 @@ const (
 func nicknamePad(t *testing.T) *outboundPad {
 	t.Helper()
 	p := newOutboundPad(t)
-	db, err := openOwnerDB(":memory:")
+	db, err := openOwnerDB(":memory:", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -460,6 +460,48 @@ func TestANamesNoticeIsNeverReplacedByAWeakerOne(t *testing.T) {
 	say("nickname", "Lee Another", `warning kit: "Kit" now means Lee Another in your Signal messages. It meant Lee Third before.`)
 	if !shown() {
 		t.Fatal("a dismissed notice hid a later change")
+	}
+	// Dismissed again, it stays away while nothing changes, and going back to
+	// the person it meant then is a change like any other.
+	if dismiss(p.l.known[id]); shown() {
+		t.Fatal("not dismissed a second time")
+	}
+	p.say(OutboundCommand{Op: "nickname", Spoken: "Kit", ToName: "Lee Another"})
+	if shown() {
+		t.Fatal("entering what already holds brought it back")
+	}
+	p.say(OutboundCommand{Op: "nickname-remove", Spoken: "Kit"})
+	if !shown() {
+		t.Fatal("a dismissed notice hid the name's removal")
+	}
+}
+
+// One name's card is not mistaken for another's: dismissing one leaves the
+// others, and what is left says which name it is about where the card's name
+// shows, not only in its words.
+func TestEachNamesNoticeIsToldApart(t *testing.T) {
+	p := nicknamePad(t)
+	for _, name := range []string{"Kat", "Cat"} {
+		p.say(OutboundCommand{Op: "nickname", Spoken: name, ToName: "Lee Example"})
+	}
+	names := func() string {
+		t.Helper()
+		p.l.mu.Lock()
+		defer p.l.mu.Unlock()
+		if err := p.l.projectTopics(); err != nil {
+			t.Fatal(err)
+		}
+		return p.row("SELECT group_concat(badge, '; ') FROM (SELECT badge FROM topic WHERE id LIKE 'notice:signal/nickname-%' ORDER BY id)")
+	}
+	if got := names(); got != `Who "Cat" means changed; Who "Kat" means changed` {
+		t.Fatalf("both: %s", got)
+	}
+	const kat = "notice:signal/nickname-kat"
+	p.l.mu.Lock()
+	err := p.l.snoozeTopic(kat, "dismiss", time.Now().UnixMilli(), p.l.known[kat])
+	p.l.mu.Unlock()
+	if got := names(); err != nil || got != `Who "Cat" means changed` {
+		t.Fatalf("after Kat was dismissed: %v: %s", err, got)
 	}
 }
 

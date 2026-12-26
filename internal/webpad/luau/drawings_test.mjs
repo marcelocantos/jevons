@@ -22,7 +22,7 @@ bundle.exchange = 'return { request = host.request, flush = function() end }'
 
 const ddl = readFileSync(new URL('../../service/chat.sql', import.meta.url), 'utf8')
 const table = (name) => ddl.match(new RegExp(`CREATE TABLE ${name} \\([\\s\\S]*?\\);\\n`))[0]
-const TABLES = ['topic_identity', 'topic', 'topic_source', 'topic_selected', 'topic_choice', 'terminal_block', 'specialist_thread', 'remembered', 'open_request', 'command_note',
+const TABLES = ['topic_identity', 'topic', 'topic_source', 'topic_selected', 'topic_choice', 'terminal_block', 'specialist_thread', 'remembered', 'open_request', 'command_note_shared',
   'machine_status', 'machine_metric', 'machine_workload', 'machine_incident', 'machine_sample']
 
 const DOC = '01M8TH6MER99M9RR0R83TAXSCV'

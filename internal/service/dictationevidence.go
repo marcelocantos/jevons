@@ -107,7 +107,7 @@ func (e *dictationEvidence) keep(device string, rows []dictationRow) error {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.db.Tx(func(tx *sqlpipe.Tx) error {
+	return inTx(e.db, func(tx *sqlpipe.Tx) error {
 		for _, r := range rows {
 			if r.sent == "" {
 				// A new wording of an earlier message is in owner_words alone.
@@ -158,7 +158,7 @@ func (e *dictationEvidence) prune(now time.Time) error {
 		return nil
 	}
 	e.pruned = now
-	return e.db.Tx(func(tx *sqlpipe.Tx) error {
+	return inTx(e.db, func(tx *sqlpipe.Tx) error {
 		if err := tx.Exec(`UPDATE dictation_evidence SET raw = '', composed = '', sent = '', tokens = '', withheld = 'expired'
  WHERE withheld = '' AND sent_at < ?`, now.Add(-dictationEvidenceKeep).UnixMilli()); err != nil {
 			return err

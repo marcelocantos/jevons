@@ -162,7 +162,7 @@ func TestSpecialistRoutingAndRevocation(t *testing.T) {
 			l := s.sessionOf(pad.id)
 			l.mu.Lock()
 			defer l.mu.Unlock()
-			words, chosen := l.speechRequest(&credentialRequest{Thread: specialist, Message: "reply-" + specialist}, main)
+			words, chosen := l.speechRequest(&spokenAsk{Thread: specialist, Message: "reply-" + specialist}, main)
 			if words == "" || chosen != keeper {
 				t.Fatalf("expert reply missing spoken form or chosen voice: voice=%q", chosen)
 			}

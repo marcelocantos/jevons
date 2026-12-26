@@ -6,10 +6,18 @@ import CSqlpipe
 
 /// Both device state and a microphone stream are device-owned masters.
 /// A new convergence reconciles hashes after a lost acknowledgement.
+///
+/// The pad's own database holds the service's tables too (PadChannels.h): its master publishes only
+/// the pad's, and `service` is the replica that writes the others.
 @MainActor
 final class OutgoingRows {
     private let db: OpaquePointer
-    private let master: OpaquePointer
+    /// nil only while the last try to make it again has failed (remaster).
+    private var master: OpaquePointer?
+    /// The tables the master publishes, for the service (X-Jevons-Tables); nil for a stream.
+    private var own: String?
+    /// Goes up when the master is made again: a round out from before then is over.
+    private var masters = 0
     /// The module's subscriptions on this database (host.device_watch), made at the first one.
     private var watch: OpaquePointer?
     private var live = false
@@ -17,7 +25,8 @@ final class OutgoingRows {
     /// calling the rows live.
     private var epoch = 0
 
-    init(path: String, ddl: String) throws {
+    /// shared: this is the pad's own database, which holds the service's tables too.
+    init(path: String, ddl: String, shared: Bool = false) throws {
         var ptr: OpaquePointer?
         guard sqlite3_open(path, &ptr) == SQLITE_OK, let handle = ptr,
               pad_configure(handle) != 0,
@@ -33,20 +42,45 @@ final class OutgoingRows {
         }
 
         db = handle
-        var m: OpaquePointer?
+        _ = sqldeep_register_sqlite(handle)
         do {
-            try PadReplica.check(sqlpipe_master_new(handle, sqlpipe_master_config(), &m))
+            if shared {
+                try PadReplica.explained { pad_channels_ready(handle, $0) != 0 }
+                try openMaster()
+            } else {
+                try PadReplica.check(sqlpipe_master_new(handle, sqlpipe_master_config(), &master))
+            }
         } catch {
             sqlite3_close(handle)
             throw error
         }
-        master = m!
     }
 
     deinit {
         if let watch { sqlpipe_query_watch_free(watch) }
-        sqlpipe_master_free(master)
+        if let master { sqlpipe_master_free(master) }
         sqlite3_close(db)
+    }
+
+    private func openMaster() throws {
+        try PadReplica.explained { pad_open_master(db, &master, $0) != 0 }
+        own = try PadReplica.rows(db, """
+            SELECT name FROM main.sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite~_%' ESCAPE '~'
+            AND name NOT LIKE '~_%' ESCAPE '~' AND name NOT IN (SELECT name FROM main._jevons_incoming) ORDER BY name
+            """, []).compactMap { $0["name"] as? String }.joined(separator: ",")
+    }
+
+    /// The master again, over the pad's tables as they are now: it follows those it found when it
+    /// opened. The service's tables and the watches are on the same connection, and stay.
+    func remaster() throws {
+        live = false
+        masters += 1
+        try openMaster()
+    }
+
+    /// The service's tables in this database.
+    func service(applied: @escaping () -> Void) throws -> PadReplica {
+        try PadReplica(in: db, owner: self, applied: applied)
     }
 
     /// A subscription to a query over the database, kept by sqlpipe's query watch: its own session
@@ -114,6 +148,7 @@ final class OutgoingRows {
     }
 
     private func messages(_ wire: Data? = nil) throws -> [Data] {
+        if master == nil { try openMaster() } // the last remaster could not
         // sqlpipe builds insert patchsets in its own attached :memory:
         // database. This synchronous call cannot interleave with a VM call.
         sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, 1)
@@ -134,7 +169,7 @@ final class OutgoingRows {
     func send(to client: DaemonClient, kind: DaemonClient.Pipe, session: String) async throws -> Bool {
         // Live again only at the end of a round, or when there is nothing to send: whatever fails
         // before then, the flush included, may have lost changes, and only converging finds them.
-        let wasLive = live, round = epoch
+        let wasLive = live, round = epoch, made = masters
         live = false
         let flushed = try messages()
         if wasLive && flushed.isEmpty {
@@ -143,8 +178,18 @@ final class OutgoingRows {
         }
         var body = wasLive ? SqlpipeWire.batch(flushed) : Data()
         for _ in 0..<24 {
-            let response = try await client.pipe(kind, body, session: session)
-            let incoming = SqlpipeWire.split(response.data)
+            let answer: Data
+            if let own {
+                let sent = SqlpipeWire.sentAs(.master, body)
+                let response = try await client.pipe(kind, sent, session: session, held: false, tables: own)
+                answer = try SqlpipeWire.sentBy(.replica, response.data)
+            } else {
+                answer = try await client.pipe(kind, body, session: session, held: false, tables: nil).data
+            }
+            guard made == masters else {
+                throw PadReplica.Failure(description: "the pad's tables changed during a sync")
+            }
+            let incoming = SqlpipeWire.split(answer)
             guard !incoming.isEmpty else { throw URLError(.badServerResponse) }
             let next = try incoming.flatMap { try messages($0) }
             if next.isEmpty {
@@ -183,12 +228,11 @@ final class DeviceSync {
         """
 
     private let pad: String
-    private let path: String
-    private var rows: OutgoingRows
-    /// The bundle's own tables (host.device_schema), applied on every open.
+    private let rows: OutgoingRows
+    /// The service's tables, in the same database.
+    private(set) var service: PadReplica!
+    /// The bundle's own tables (host.device_schema).
     private var tables = "", declared: [String] = []
-    /// The database has tables its open master does not know of.
-    private var reopen = false
     private var client: DaemonClient?
     private var session = PadReplica.newSession()
     private var task: Task<Void, Never>?
@@ -197,12 +241,16 @@ final class DeviceSync {
 
     init(pad: String, directory: URL) throws {
         self.pad = pad
-        var file = directory.appendingPathComponent("jevons-device.db")
-        path = file.path
-        rows = try OutgoingRows(path: file.path, ddl: Self.ddl)
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try file.setResourceValues(values)
+        let file = directory.appendingPathComponent("jevons-device.db").path
+        rows = try OutgoingRows(path: file, ddl: Self.ddl, shared: true)
+        service = try rows.service { [weak self] in self?.told() }
+        // Cover a new sidecar even when SQLite recreates it after this open.
+        for path in [directory.path, file, file + "-wal", file + "-shm"] where FileManager.default.fileExists(atPath: path) {
+            var url = URL(fileURLWithPath: path)
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try url.setResourceValues(values)
+        }
         if let commit = Bundle.main.object(forInfoDictionaryKey: "JevonsAppCommit") as? String {
             state("app", ["platform": "ios", "app_commit": commit])
         }
@@ -219,26 +267,15 @@ final class DeviceSync {
 
     /// host.device_schema(statements). Additive: a table or column the
     /// bundle declares and the database lacks is added; nothing is dropped.
-    /// sqlpipe's master tracks the tables it found when it opened, so it
-    /// opens again over the new ones, and the service's replica adopts them.
+    /// sqlpipe's master tracks the tables it found when it opened, so it is
+    /// made again over the new ones, and the service's replica adopts them.
     func schema(_ statements: [String]) throws -> Bool {
-        if try rows.declare(statements) { reopen = true }
-        let changed = reopen
-        // The names a module may use are only those of a database that opened over them: an
-        // open that fails leaves them as they were, and the next declaration tries again.
-        if reopen {
-            rows = try OutgoingRows(path: path, ddl: Self.ddl)
-            reopen = false
-        }
+        let changed = try rows.declare(statements)
         declared = DeviceSchema.merge(declared, statements)
         tables = DeviceSchema.tables(declared)
         guard changed else { return false }
-        schedule()
-        // The database opened again holds no subscription: each is made again.
-        for (token, w) in watches {
-            w.id = nil
-            subscribe(token, w)
-        }
+        defer { schedule() }
+        try rows.remaster()
         return true
     }
 
@@ -297,7 +334,7 @@ final class DeviceSync {
 
     /// After a write: the watchers whose rows it changed are given them.
     private func told() {
-        guard !watches.isEmpty else { return }
+        // (With nobody watching too: sqlpipe's record of what was written is emptied here.)
         do {
             let told = try rows.told()
             for r in told.results {
@@ -415,7 +452,7 @@ final class DeviceSync {
                 let pull = needsChat
                 needsChat = false
                 do {
-                    if try await rows.send(to: client, kind: .device, session: session), pull { synced() }
+                    if try await rows.send(to: client, kind: .sync, session: session), pull { synced() }
                     delay = 1
                 } catch {
                     guard !Task.isCancelled else { return }

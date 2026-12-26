@@ -45,3 +45,21 @@ CREATE TABLE hold_lifted (
   kept INTEGER NOT NULL DEFAULT 0,
   UNIQUE (topic, kind, arg)
 );
+-- Older shell completions used the fence number. Keep reading them.
+CREATE TABLE terminal_completion (
+  pk INTEGER PRIMARY KEY,
+  topic_id TEXT NOT NULL,
+  part TEXT NOT NULL,
+  n INTEGER NOT NULL,
+  hash TEXT NOT NULL,
+  UNIQUE (topic_id, part, n, hash)
+);
+-- Shell completions from the Mac, independent of any pad's request history.
+CREATE TABLE terminal_block_completion (
+  pk INTEGER PRIMARY KEY,
+  topic_id TEXT NOT NULL,
+  part TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  occurrence INTEGER NOT NULL CHECK (occurrence > 0),
+  UNIQUE (topic_id, part, hash, occurrence)
+);

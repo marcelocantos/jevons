@@ -77,6 +77,9 @@ final class SystemUi {
     } catch (RuntimeException unavailable) {
       HostLog.w("SystemUi", "no window layout tracking", unavailable);
     }
+    // Before the first layout, not with the rest of apply(): a phone held sideways as the app
+    // opens is not drawn that way first.
+    orient();
     decor.post(this::apply);
   }
   void detach(Activity gone) {
@@ -231,6 +234,36 @@ final class SystemUi {
     apply();
   }
 
+  /**
+   * The orientation asked of the platform. A bundle's own ask wins. With none ("any"), a
+   * display whose smallest width is compact (a phone, a folding phone's outer screen) stays in
+   * portrait, and any larger one follows the device. The breakpoint is the one above which
+   * Android 16 ignores an app's orientation lock.
+   */
+  static int requested(String orientation, double smallestWidthDp) {
+    switch (orientation) {
+      case "portrait":
+        return ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT;
+      case "landscape":
+        return ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
+      case "locked":
+        return ActivityInfo.SCREEN_ORIENTATION_LOCKED;
+      default:
+        return smallestWidthDp < WIDTH_MEDIUM ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                                              : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+    }
+  }
+  /**
+   * Judged on the display the window is on, whole, so neither rotation nor a split changes the
+   * answer. Folding and unfolding rebuild the activity, which attaches and asks again.
+   */
+  private void orient() {
+    Rect display = activity.getWindowManager().getMaximumWindowMetrics().getBounds();
+    int wanted = requested(orientation, Math.min(display.width(), display.height()) / density());
+    if (activity.getRequestedOrientation() != wanted)
+      activity.setRequestedOrientation(wanted);
+  }
+
   private void flag(Window window, int flag, boolean on) {
     if (on)
       window.addFlags(flag);
@@ -251,22 +284,7 @@ final class SystemUi {
       params.screenBrightness = wanted;
       window.setAttributes(params);
     }
-    int requested;
-    switch (orientation) {
-      case "portrait":
-        requested = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT;
-        break;
-      case "landscape":
-        requested = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
-        break;
-      case "locked":
-        requested = ActivityInfo.SCREEN_ORIENTATION_LOCKED;
-        break;
-      default:
-        requested = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
-    }
-    if (activity.getRequestedOrientation() != requested)
-      activity.setRequestedOrientation(requested);
+    orient();
     WindowInsetsController controller = window.getInsetsController();
     if (controller != null) {
       // "light" bars are light behind dark icons, as the app always had them.

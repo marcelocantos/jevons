@@ -44,6 +44,16 @@ final class DirectRecognition implements VoiceLink {
   /** The longest the relay waits for the service to answer the grant's ending report. */
   static final long PRE_RELAY_REPORT_MS = 2_500;
 
+  // One clock for all listens. A delayed UI frame must never delay the pacer, the
+  // heartbeat or the deadline that notices a dead connection. Callbacks into the
+  // pad still go through HostedSpeech.step on the main thread.
+  private static final java.util.concurrent.ScheduledExecutorService TIMER =
+      java.util.concurrent.Executors.newSingleThreadScheduledExecutor(task -> {
+        Thread clock = new Thread(task, "voice-clock");
+        clock.setDaemon(true);
+        return clock;
+      });
+
   private final PadSession session;
   /** Told when a tap took the key kept warm, so another is asked for; null in tests. */
   private final DirectVoice.Ahead ahead;
@@ -56,6 +66,11 @@ final class DirectRecognition implements VoiceLink {
   /** The listen's start fields; package-private so a test can hand a link over without a session. */
   Map<String, Object> start;
   WebSocket socket;
+  // A parked check cuts one live connection, never the microphone or the network.
+  static final long CHECK_DROP_MS = 2500;
+  boolean checkDrop, cut;
+  WebSocket.Factory transport;
+  Consumer<Boolean> resuming = on -> {};
   java.util.function.BiConsumer<Runnable, Long> schedule;
   private VoiceLink relay;
   private String problem;
@@ -84,7 +99,9 @@ final class DirectRecognition implements VoiceLink {
   DirectRecognition(PadSession session, DirectVoice.Ahead ahead, String dictation,
       Consumer<String> receive, Consumer<String> failed, Supplier<VoiceLink> relayLink) {
     this.session = session;
-    schedule = (task, delay) -> session.main.postDelayed(task, delay);
+    transport = session == null ? null : session.http;
+    schedule = (task, delay) -> TIMER.schedule(HostedSpeech.guarded(task,
+        problem -> lost("The voice connection stopped")), delay, java.util.concurrent.TimeUnit.MILLISECONDS);
     this.ahead = ahead;
     this.dictation = dictation;
     this.receive = receive;
@@ -136,7 +153,8 @@ final class DirectRecognition implements VoiceLink {
     try {
       grant = DirectVoice.grant(session, map("kind", "recognition", "session", dictation));
     } catch (DirectVoice.Problem p) {
-      toRelay(p.getMessage(), p.quiet);
+      if (p.unavailable || p.declined) unavailable(p.getMessage());
+      else toRelay(p.getMessage(), p.quiet);
       return;
     }
     if (ahead != null)
@@ -170,7 +188,7 @@ final class DirectRecognition implements VoiceLink {
       reader.maxSeconds = grant.maxSeconds;
       // The start message was made by the service at the tap: the owner's context as of now.
       String body = grant.body;
-      socket = session.http.newBuilder().build().newWebSocket(request, new WebSocketListener() {
+      WebSocketListener events = new WebSocketListener() {
         @Override public void onOpen(WebSocket ws, Response response) {
           opened(ws, body);
         }
@@ -181,10 +199,27 @@ final class DirectRecognition implements VoiceLink {
           ended(ws, "Soniox closed the dictation");
         }
         @Override public void onFailure(WebSocket ws, Throwable t, Response response) {
-          ended(ws, response != null ? "Soniox refused the dictation (" + response.code() + ")"
-                                     : "Soniox could not be reached");
+          int code = response == null ? 0 : response.code();
+          if (Soniox.unavailable(code)) {
+            synchronized (DirectRecognition.this) {
+              if (ws != socket) return;
+            }
+            // A temporary key the provider will not take is a new grant's to fix: the keeper
+            // makes one, once. A revoked key is refused by the Mac when it is asked for.
+            end(code == 401 && kept ? "credential" : "unavailable", reader.refusal(code, ""));
+          } else {
+            ended(ws, code == 0 ? "Soniox could not be reached" : "Soniox refused the dictation (" + code + ")");
+          }
         }
-      });
+      };
+      if (request.url().isHttps()) {
+        SonioxStream stream = new SonioxStream(transport, request, events, schedule, resuming);
+        socket = stream;
+        stream.connect();
+      } else {
+        // The lab's loopback provider does not speak Soniox reconnect.
+        socket = transport.newWebSocket(request, events);
+      }
     }
   }
 
@@ -219,6 +254,15 @@ final class DirectRecognition implements VoiceLink {
       writeFailed();
       return;
     }
+    if (checkDrop && ws instanceof SonioxStream stream) {
+      schedule.accept(() -> {
+        synchronized (this) {
+          if (closed || done || relaying || ws != socket || stopped || stream.resuming()) return;
+          cut = true;
+        }
+        stream.interrupt();
+      }, CHECK_DROP_MS);
+    }
     answered = clock.getAsLong();
     schedule.accept(() -> watch(ws), WATCH_MS);
     pump();
@@ -234,22 +278,50 @@ final class DirectRecognition implements VoiceLink {
   LongSupplier clock = System::nanoTime;
   /** When the provider last said anything, and how much it had been sent by then. */
   private long answered, answeredBytes;
+  private boolean probed;
 
   private void watch(WebSocket ws) {
+    SonioxStream probe = null;
     synchronized (this) {
       if (closed || done || relaying || ws != socket)
         return;
       boolean owed = sentStop || bytes - answeredBytes >= STALLED_MS / 2 * 2 * HostedSpeech.SAMPLE_RATE / 1000;
-      if (!owed || clock.getAsLong() - answered < STALLED_MS * 1_000_000) {
+      if (!owed || clock.getAsLong() - answered < STALLED_MS * 1_000_000
+          || (ws instanceof SonioxStream stream && stream.resuming())) {
         schedule.accept(() -> watch(ws), WATCH_MS);
         return;
       }
+      if (!probed && ws instanceof SonioxStream stream) {
+        probe = stream;
+        probed = true;
+        answered = clock.getAsLong();
+        schedule.accept(() -> watch(ws), WATCH_MS);
+      }
+    }
+    if (probe != null) {
+      probe.interrupt();
+      return;
     }
     try {
-      session.network.execute(() -> ended(ws, "Soniox stopped answering"));
+      session.network.execute(() -> stalled(ws));
     } catch (java.util.concurrent.RejectedExecutionException closing) {
       failed.accept(CLOSING);
     }
+  }
+
+  /**
+   * The provider says nothing more. A listen whose keeper owns the audio is told of a stopped
+   * one as an end without a confirmation, not as a lost connection: the keeper asks once more,
+   * and no oftener.
+   */
+  void stalled(WebSocket ws) {
+    boolean ended;
+    synchronized (this) {
+      if (ws != socket) return;
+      ended = kept && stopped && open;
+    }
+    if (ended) end("", "Soniox stopped answering");
+    else ended(ws, "Soniox stopped answering");
   }
 
   // Match the relay: 100 ms PCM frames, with a small margin to catch up.
@@ -371,24 +443,39 @@ final class DirectRecognition implements VoiceLink {
       secs = seconds();
       reported = true;
     }
-    if (!id.isEmpty()) {
-      // The relay waits for the report's first answer, so the day's allowance is not held by
-      // this grant when it starts, but no longer than PRE_RELAY_REPORT_MS: the retries cover a
-      // slow service, and the audio waits here meanwhile (never past MAX_WAITING + MAX_REPLAY).
-      java.util.concurrent.CountDownLatch tried = new java.util.concurrent.CountDownLatch(1);
-      try {
-        session.network.execute(() -> DirectVoice.report(session, id, dictation, secs, true, tried::countDown));
-        tried.await(PRE_RELAY_REPORT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
-      } catch (java.util.concurrent.RejectedExecutionException closing) {
-        relayFailed(null, CLOSING, closing);
-        return;
-      } catch (InterruptedException interrupted) {
-        Thread.currentThread().interrupt();
+    if (session == null) {
+      startRelay(); // Socket-free fixtures have no network executor.
+      return;
+    }
+    // The status report may release reserved budget. Its HTTP call and the
+    // relay's open never hold the shared voice clock or a socket callback.
+    try {
+      if (id.isEmpty()) {
+        session.network.execute(this::startRelay);
+      } else {
+        session.network.execute(() -> DirectVoice.report(session, id, dictation, secs, true, this::startRelay));
+        schedule.accept(() -> {
+          try {
+            session.network.execute(this::startRelay);
+          } catch (java.util.concurrent.RejectedExecutionException closing) {
+            relayFailed(null, CLOSING, closing);
+          }
+        }, PRE_RELAY_REPORT_MS);
       }
+    } catch (java.util.concurrent.RejectedExecutionException closing) {
+      relayFailed(null, CLOSING, closing);
+    }
+  }
+
+  private boolean relayOpening;
+
+  private void startRelay() {
+    synchronized (this) {
+      if (closed || done || relay != null || relayOpening) return;
+      relayOpening = true;
     }
     VoiceLink r = null;
     try {
-      r = relayLink.get();
       Map<String, Object> relayStart;
       synchronized (this) {
         if (closed)
@@ -397,9 +484,10 @@ final class DirectRecognition implements VoiceLink {
         // it does not take it for audio arriving too quickly (voice.go).
         relayStart = new java.util.HashMap<>(start);
         relayStart.put("backlog", backlogSeconds(waiting));
-        relayStart.put("retried", bytes > 0);
+        relayStart.put("retried", bytes > 0 || yes(start.get("retried")));
         HostLog.i("Jevons", "voice: the relay takes the dictation with " + waiting.size() + " frames kept");
       }
+      r = relayLink.get();
       r.start(relayStart);
       synchronized (this) {
         if (closed) {
@@ -470,7 +558,7 @@ final class DirectRecognition implements VoiceLink {
   }
 
   @Override public synchronized boolean mending() {
-    return relay != null && relay.mending();
+    return socket instanceof SonioxStream stream ? stream.resuming() : relay != null && relay.mending();
   }
 
   @Override public synchronized void ended() {
@@ -520,12 +608,25 @@ final class DirectRecognition implements VoiceLink {
         return;
       answered = clock.getAsLong();
       answeredBytes = bytes;
+      probed = false;
       reader.waited = waited();
+      reader.progress = kept;
       out = reader.read(text, sentStop, bytes);
       for (Map<String, Object> record : out) {
         if ("end".equals(s(record, "type"))) {
+          if ("unavailable".equals(s(record, "failure"))) {
+            if (kept && Soniox.errorCode(text) == 401) record.put("failure", "credential");
+            done = true;
+            break;
+          }
+          if (kept && socket instanceof SonioxStream && "error".equals(s(record, "reason"))) {
+            // A provider refusal or an expired session needs a new grant: the keeper is told of
+            // the end, keeps the audio and decides how often to ask again.
+            done = true;
+            break;
+          }
           if (sent != null && ("error".equals(s(record, "reason")) ||
-              (bytes > 0 && reader.finalText.length() == 0 && !silence())))
+              (!kept && bytes > 0 && reader.finalText.length() == 0 && !silence())))
             refused = "Soniox did not finish the dictation";
           else
             done = true;
@@ -544,8 +645,12 @@ final class DirectRecognition implements VoiceLink {
     for (Map<String, Object> record : out) {
       record.put("engine", "direct");
       record.put("session", dictation);
-      if ("end".equals(s(record, "type")))
+      if ("end".equals(s(record, "type"))) {
+        synchronized (this) {
+          if (socket instanceof SonioxStream stream) stream.close(1000, null);
+        }
         HostLog.i("Jevons", "voice timing: dictation direct end reason=" + s(record, "reason"));
+      }
       receive.accept(json(record));
     }
   }
@@ -562,10 +667,29 @@ final class DirectRecognition implements VoiceLink {
         && reader.heardSeconds >= seconds() - 1;
   }
 
+  private void unavailable(String why) {
+    end("unavailable", why);
+  }
+
+  /** The link's own end, told as a record; failure names what kind, or is empty. */
+  private void end(String failure, String why) {
+    String record;
+    synchronized (this) {
+      if (closed || done || relay != null || relaying) return;
+      done = true;
+      Map<String, Object> m = map("type", "end", "reason", "error", "complete", false,
+          "message", why, "engine", "direct", "session", dictation, "seconds", seconds());
+      if (!failure.isEmpty()) m.put("failure", failure);
+      record = json(m);
+    }
+    receive.accept(record);
+  }
+
   private void lost(String why) {
     synchronized (this) {
       if (closed || done || relay != null || relaying)
         return;
+      done = true;
     }
     failed.accept(why);
   }
@@ -586,7 +710,7 @@ final class DirectRecognition implements VoiceLink {
     boolean spoke;
     double heardSeconds;
     /** The listen waited for a voice: it is told how much has been heard while there are no words. */
-    boolean waited;
+    boolean waited, progress;
 
     /** The error a Soniox response carries; 0 for none or an unreadable one. */
     static int errorCode(String text) {
@@ -608,7 +732,10 @@ final class DirectRecognition implements VoiceLink {
       }
       int code = (int) num(r.get("error_code"), 0);
       if (code != 0) {
-        out.add(end("error", false, refusal(code, s(r, "error_type")), bytesSent));
+        String type = s(r, "error_type");
+        Map<String, Object> end = end("error", false, refusal(code, type), bytesSent);
+        if (permanentRefusal(code, type)) end.put("failure", "unavailable");
+        out.add(end);
         return out;
       }
       if (r.get("total_audio_proc_ms") instanceof Number heard)
@@ -648,6 +775,7 @@ final class DirectRecognition implements VoiceLink {
         List<Words.Token> all = new ArrayList<>(finalTokens);
         all.addAll(partialTokens);
         Map<String, Object> words = map("type", "text", "final", finalText.toString(), "partial", partial.toString());
+        if (heardSeconds > 0) words.put("heard_ms", Math.round(heardSeconds * 1000));
         // How much of the audio the final words cover (the relay says the same): a link that
         // takes over is sent only what follows (MendedLink).
         if (r.get("final_audio_proc_ms") instanceof Number covered && covered.doubleValue() > 0)
@@ -655,20 +783,22 @@ final class DirectRecognition implements VoiceLink {
         List<Object> doubts = new ArrayList<>(Words.doubts(all));
         if (!doubts.isEmpty())
           words.put("doubts", doubts);
-        if (timed) {
+        if (timed || progress) {
           words.put("tokens_from", told);
           words.put("tokens_final", new ArrayList<>(finalTimed.subList(told, finalTimed.size())));
           words.put("tokens_partial", partialTimed);
           told = finalTimed.size();
         }
         out.add(words);
-      } else if (waited && finalText.length() == 0 && r.get("total_audio_proc_ms") instanceof Number heard) {
+      } else if ((progress || (waited && finalText.length() == 0)) && r.get("total_audio_proc_ms") instanceof Number heard) {
         // Listened to, and no words so far: a hands-free wait goes on after a noise (WaitingLink).
         out.add(map("type", "heard", "seconds", heard.doubleValue() / 1000));
       }
       if (yes(r.get("finished"))) {
         if (stopping) {
-          out.add(map("type", "text", "final", finalText.toString(), "partial", ""));
+          Map<String, Object> words = map("type", "text", "final", finalText.toString(), "partial", "");
+          if (timed || progress) words.put("tokens_from", told);
+          out.add(words);
           out.add(end("stopped", true, "", bytesSent));
         } else {
           out.add(end("error", false, "Soniox ended the dictation early", bytesSent));
@@ -686,6 +816,14 @@ final class DirectRecognition implements VoiceLink {
       if (!doubts.isEmpty())
         m.put("doubts", doubts);
       return m;
+    }
+
+    static boolean permanentRefusal(int code, String type) {
+      return unavailable(code) && !"temp_api_key_session_expired".equals(type) && !"reconnect_failed".equals(type);
+    }
+
+    static boolean unavailable(int code) {
+      return code == 401 || code == 402 || code == 403;
     }
 
     /** Soniox's refusal in the owner's words; its own message is the service's, kept out. */

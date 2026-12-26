@@ -48,7 +48,7 @@ const (
 	// A source picture larger than this is not an icon.
 	repoIconMaxSource = 4 << 20
 	// Each converter run.
-	repoIconTimeout = 10 * time.Second
+	repoIconTimeout = 30 * time.Second
 )
 
 // repoIconCandidates are T3 Code's own (ProjectFaviconResolver.ts), in its

@@ -17,6 +17,9 @@ enum DeviceCapabilities {
             "clipboard_peek": true,
             // A text field with `accepts` takes an image pasted from the edit menu.
             "receive_content": true,
+            // Its `content_tag` comes back with the content ("<id>.content", tag), as it was when
+            // the paste was made.
+            "content_tag": true,
             "camera": UIImagePickerController.isSourceTypeAvailable(.camera),
             "photo_library": true,
             // host.capture_view and the newest screenshot in Photos.
@@ -25,6 +28,11 @@ enum DeviceCapabilities {
             "document_scan": DocumentScanner.isSupported,
             "share": true,
             "save_file": true,
+            // host.fetch_image, host.draw_image and host.save_image: a picture the service
+            // keeps, a display list as a PNG, and one into the photos.
+            "fetch_image": true,
+            "draw_image": true,
+            "save_image": true,
             "open_file": true,
             // A drawing of the tree repaints when an image op's picture loads
             // (DrawingNode observes ImageCache).
@@ -53,19 +61,14 @@ enum DeviceCapabilities {
             // host.listen({hosted = true}): the microphone streamed to the
             // daemon, which has it transcribed by the service the owner chose.
             "speech_hosted": Microphone.isAvailable,
+            "speech_resume": Microphone.isAvailable,
             // The hosted finals may carry doubts: the words the recogniser was unsure of.
             "speech_doubts": Microphone.isAvailable,
             // host.listen({hosted = true, direct = true, session = id}) streams to
-            // the provider itself and host.play_audio({speech = ...}) fetches a
-            // spoken reply itself, each with a credential only this host holds
-            // (DirectVoice). Finals say engine = "direct", or carry relayed = why
-            // when the relay through the Mac stood in.
+            // the provider itself with a credential only this host holds (DirectVoice).
+            // Finals say engine = "direct", or carry relayed = why when the relay
+            // through the Mac stood in.
             "speech_direct": Microphone.isAvailable,
-            // The credential request of a spoken reply carries the pad's name for the
-            // fetch ("grant", DirectVoice.speech), which the Mac keeps for the grant.
-            // A host without this flag drops the name, and the pad then gives the
-            // Mac none to settle the grant by.
-            "speech_grant_id": Microphone.isAvailable,
             // on_speech({started = true}) says the microphone is open.
             "speech_started": Microphone.isAvailable,
             // {type = "level_meter"}: bars for what the listen under way hears,
@@ -91,6 +94,7 @@ enum DeviceCapabilities {
         for name in HostSurface.capabilities { can[name] = true }
         #if JEVONS_MAC_LAB
         can["speech_hosted"] = true
+        can["speech_resume"] = true
         can["speech_doubts"] = true
         can["speech_direct"] = true
         can["speech_grant_id"] = true
@@ -98,7 +102,7 @@ enum DeviceCapabilities {
         can["level_meter"] = true
         can["level_ring"] = true
         can["level_orbit"] = true
-        for feature in ["notifications", "haptics", "clipboard", "clipboard_write", "clipboard_peek", "receive_content"] {
+        for feature in ["notifications", "haptics", "clipboard", "clipboard_write", "clipboard_peek", "receive_content", "save_image"] {
             can[feature] = false
         }
         #endif

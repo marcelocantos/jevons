@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"slices"
 	"strings"
@@ -89,7 +90,8 @@ type presenceFact struct {
 	Confidence float64 `json:"confidence"`
 	// Signal is what the source saw: for mac_input, "input", "idle",
 	// "locked", "display_off" or "unreadable".
-	Signal string `json:"signal"`
+	Signal  string `json:"signal"`
+	Expires int64  `json:"expires"`
 }
 
 // presenceContext is a context's resolved state, and the fact it rests on.
@@ -99,6 +101,7 @@ type presenceContext struct {
 	Since      int64   `json:"since"`
 	Source     string  `json:"source"`
 	Confidence float64 `json:"confidence"`
+	Expires    int64   `json:"expires"`
 }
 
 // presenceKind is the kind of a context or of a source: its name up to any
@@ -116,7 +119,7 @@ func presenceKind(name string) string {
 func resolvePresence(facts []presenceFact) []presenceContext {
 	best := map[string]presenceContext{}
 	for _, f := range facts {
-		claim := presenceContext{f.Context, f.State, f.Since, f.Source, f.Confidence}
+		claim := presenceContext{f.Context, f.State, f.Since, f.Source, f.Confidence, f.Expires}
 		switch {
 		case f.State == presencePresent && slices.Contains(presenceAsserts[presenceKind(f.Context)], presenceKind(f.Source)):
 		case f.State == presenceAway:
@@ -188,29 +191,47 @@ type factStore struct {
 	kindOf map[sqlpipe.SubscriptionID]*kindState
 	now    func() int64
 	// lifted are the holds lifted during the publication under way.
-	lifted []holdKey
+	lifted             []holdKey
+	nextPresenceExpiry int64
 }
 
-// openFactStore opens the store at path with the kinds of wake condition
-// its hold engine answers; a test passes kinds of its own.
-func openFactStore(path string, kinds ...wakeKind) (*factStore, error) {
-	db, err := openServiceDB(path, presenceDDL)
+const presenceLease = 3 * time.Minute
+const presenceRenew = time.Minute
+
+// openFactStore opens a database of facts at path, which only the owner can
+// read, and what watches its rows.
+func openFactStore(path, ddl string) (*sqlpipe.Database, *sqlpipe.QueryWatch, error) {
+	db, err := openServiceDB(path, ddl)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if path != ":memory:" {
 		if err := os.Chmod(path, 0o600); err != nil {
 			_ = db.Close()
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	watch, err := sqlpipe.NewQueryWatch(db)
 	if err != nil {
 		_ = db.Close()
+		return nil, nil, err
+	}
+	return db, watch, nil
+}
+
+// openPresence opens the store at path with the kinds of wake condition
+// its hold engine answers; a test passes kinds of its own.
+func openPresence(path string, kinds ...wakeKind) (*factStore, error) {
+	db, watch, err := openFactStore(path, presenceDDL)
+	if err != nil {
 		return nil, err
 	}
 	p := &factStore{db: db, watch: watch, subs: map[sqlpipe.SubscriptionID]func(*sqlpipe.Database, []record) error{},
 		kindOf: map[sqlpipe.SubscriptionID]*kindState{}, now: func() int64 { return time.Now().UnixMilli() }}
+	if err := p.expirePresence(); err != nil {
+		_ = p.close()
+		return nil, err
+	}
 	// The resolver is the first subscriber: each context's state follows
 	// from the facts, whoever wrote them.
 	if err := p.subscribe(factColumns, resolveInto); err != nil {
@@ -319,19 +340,52 @@ func (p *factStore) tell() error {
 	return errors.Join(append(failures, errors.New("store: the subscribers did not settle"))...)
 }
 
-// put is a source writing its own fact of a context. A fact whose state
-// and signal are unchanged is the same fact, and nobody is told.
+// put records a source's observation. Renewing its lease preserves when
+// the current state began.
 func (p *factStore) put(f presenceFact) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.db == nil {
 		return errStoreClosed
 	}
+	if f.State == presencePresent && f.Expires == 0 {
+		f.Expires = p.now() + presenceLease.Milliseconds()
+	}
+	if f.Expires > 0 && (p.nextPresenceExpiry == 0 || f.Expires < p.nextPresenceExpiry) {
+		p.nextPresenceExpiry = f.Expires
+	}
 	return p.changeFacts(func(tx *sqlpipe.Tx) error {
-		return tx.Exec(`INSERT INTO presence_fact (context, source, state, since, confidence, signal) VALUES (?, ?, ?, ?, ?, ?)
- ON CONFLICT(context, source) DO UPDATE SET state=excluded.state, since=excluded.since, confidence=excluded.confidence, signal=excluded.signal
- WHERE presence_fact.state!=excluded.state OR presence_fact.signal!=excluded.signal`, f.Context, f.Source, f.State, f.Since, f.Confidence, f.Signal)
+		return tx.Exec(`INSERT INTO presence_fact (context, source, state, since, confidence, signal, expires) VALUES (?, ?, ?, ?, ?, ?, ?)
+ ON CONFLICT(context, source) DO UPDATE SET state=excluded.state, confidence=excluded.confidence, signal=excluded.signal,
+ since=CASE WHEN presence_fact.state!=excluded.state OR presence_fact.signal!=excluded.signal THEN excluded.since ELSE presence_fact.since END,
+ expires=excluded.expires
+ WHERE presence_fact.state!=excluded.state OR presence_fact.signal!=excluded.signal OR presence_fact.expires!=excluded.expires`,
+			f.Context, f.Source, f.State, f.Since, f.Confidence, f.Signal, f.Expires)
 	})
+}
+
+// Expiry is evaluated even while no pad is syncing. Unknown cannot beat
+// a fresh away report, and an expired claim cannot reappear after restart.
+func (p *factStore) expirePresence() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.db == nil {
+		return errStoreClosed
+	}
+	now := p.now()
+	if p.nextPresenceExpiry > now {
+		return nil
+	}
+	if err := p.changeFacts(func(tx *sqlpipe.Tx) error {
+		return tx.Exec("UPDATE presence_fact SET state='unknown', confidence=0, signal='expired', expires=0 WHERE state='present' AND expires <= ?", now)
+	}); err != nil {
+		return err
+	}
+	rows, err := query(p.db, "SELECT coalesce(min(expires), ?) AS next FROM presence_fact WHERE state='present'", int64(math.MaxInt64))
+	if err == nil {
+		p.nextPresenceExpiry = rowInt(rows[0], "next")
+	}
+	return err
 }
 
 // changeFacts makes change to the facts and resolves each context from them
@@ -341,7 +395,7 @@ func (p *factStore) put(f presenceFact) error {
 // held a card for an instant and let it go again, and the card then said it
 // had come back when it had never left. The caller holds the lock.
 func (p *factStore) changeFacts(change func(*sqlpipe.Tx) error) error {
-	if err := p.db.Tx(func(tx *sqlpipe.Tx) error {
+	if err := inTx(p.db, func(tx *sqlpipe.Tx) error {
 		if err := change(tx); err != nil {
 			return err
 		}
@@ -356,7 +410,8 @@ func (p *factStore) changeFacts(change func(*sqlpipe.Tx) error) error {
 	return p.tell()
 }
 
-const factColumns = "SELECT context, source, state, since, confidence, signal FROM presence_fact ORDER BY context, source"
+const factColumns = "SELECT context, source, state, since, confidence, signal, expires FROM presence_fact ORDER BY context, source"
+const contextColumns = "SELECT context, state, since, source, confidence, expires FROM presence ORDER BY context"
 
 var errStoreClosed = errors.New("the service's store is closed")
 
@@ -373,12 +428,12 @@ func (p *factStore) readPresence() (presenceRows, error) {
 		return presenceRows{}, errStoreClosed
 	}
 	var out presenceRows
-	facts, err := p.db.Query("SELECT context, source, state, since, confidence, signal FROM presence_fact ORDER BY context, source")
+	facts, err := p.db.Query(factColumns)
 	if err != nil {
 		return out, err
 	}
 	out.Facts = factsOf(rowsOf(facts))
-	contexts, err := p.db.Query("SELECT context, state, since, source, confidence FROM presence ORDER BY context")
+	contexts, err := p.db.Query(contextColumns)
 	if err != nil {
 		return out, err
 	}
@@ -409,7 +464,7 @@ func rowFloat(r record, key string) float64 {
 func factsOf(rows []record) []presenceFact {
 	out := make([]presenceFact, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, presenceFact{rowText(r, "context"), rowText(r, "source"), rowText(r, "state"), rowInt(r, "since"), rowFloat(r, "confidence"), rowText(r, "signal")})
+		out = append(out, presenceFact{rowText(r, "context"), rowText(r, "source"), rowText(r, "state"), rowInt(r, "since"), rowFloat(r, "confidence"), rowText(r, "signal"), rowInt(r, "expires")})
 	}
 	return out
 }
@@ -417,7 +472,7 @@ func factsOf(rows []record) []presenceFact {
 func contextsOf(rows []record) []presenceContext {
 	out := make([]presenceContext, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, presenceContext{rowText(r, "context"), rowText(r, "state"), rowInt(r, "since"), rowText(r, "source"), rowFloat(r, "confidence")})
+		out = append(out, presenceContext{rowText(r, "context"), rowText(r, "state"), rowInt(r, "since"), rowText(r, "source"), rowFloat(r, "confidence"), rowInt(r, "expires")})
 	}
 	return out
 }
@@ -425,17 +480,17 @@ func contextsOf(rows []record) []presenceContext {
 // resolveInto is the resolver as a subscriber of presence_fact: it writes
 // each context's state to presence, and a row only when it differs.
 func resolveInto(db *sqlpipe.Database, facts []record) error {
-	return db.Tx(func(tx *sqlpipe.Tx) error { return writeContexts(tx, resolvePresence(factsOf(facts))) })
+	return inTx(db, func(tx *sqlpipe.Tx) error { return writeContexts(tx, resolvePresence(factsOf(facts))) })
 }
 
 func writeContexts(tx *sqlpipe.Tx, contexts []presenceContext) error {
 	ids := make([]string, 0, len(contexts))
 	for _, c := range contexts {
 		ids = append(ids, c.Context)
-		if err := tx.Exec(`INSERT INTO presence (context, state, since, source, confidence) VALUES (?, ?, ?, ?, ?)
- ON CONFLICT(context) DO UPDATE SET state=excluded.state, since=excluded.since, source=excluded.source, confidence=excluded.confidence
- WHERE presence.state!=excluded.state OR presence.since!=excluded.since OR presence.source!=excluded.source OR presence.confidence!=excluded.confidence`,
-			c.Context, c.State, c.Since, c.Source, c.Confidence); err != nil {
+		if err := tx.Exec(`INSERT INTO presence (context, state, since, source, confidence, expires) VALUES (?, ?, ?, ?, ?, ?)
+ ON CONFLICT(context) DO UPDATE SET state=excluded.state, since=excluded.since, source=excluded.source, confidence=excluded.confidence, expires=excluded.expires
+ WHERE presence.state!=excluded.state OR presence.since!=excluded.since OR presence.source!=excluded.source OR presence.confidence!=excluded.confidence OR presence.expires!=excluded.expires`,
+			c.Context, c.State, c.Since, c.Source, c.Confidence, c.Expires); err != nil {
 			return err
 		}
 	}
@@ -448,10 +503,10 @@ func writePresence(tx *sqlpipe.Tx, rows presenceRows) error {
 	keys := make([]string, 0, len(rows.Facts))
 	for _, f := range rows.Facts {
 		keys = append(keys, f.Context+"|"+f.Source)
-		if err := tx.Exec(`INSERT INTO presence_fact (context, source, state, since, confidence, signal) VALUES (?, ?, ?, ?, ?, ?)
- ON CONFLICT(context, source) DO UPDATE SET state=excluded.state, since=excluded.since, confidence=excluded.confidence, signal=excluded.signal
- WHERE presence_fact.state!=excluded.state OR presence_fact.since!=excluded.since OR presence_fact.confidence!=excluded.confidence OR presence_fact.signal!=excluded.signal`,
-			f.Context, f.Source, f.State, f.Since, f.Confidence, f.Signal); err != nil {
+		if err := tx.Exec(`INSERT INTO presence_fact (context, source, state, since, confidence, signal, expires) VALUES (?, ?, ?, ?, ?, ?, ?)
+ ON CONFLICT(context, source) DO UPDATE SET state=excluded.state, since=excluded.since, confidence=excluded.confidence, signal=excluded.signal, expires=excluded.expires
+ WHERE presence_fact.state!=excluded.state OR presence_fact.since!=excluded.since OR presence_fact.confidence!=excluded.confidence OR presence_fact.signal!=excluded.signal OR presence_fact.expires!=excluded.expires`,
+			f.Context, f.Source, f.State, f.Since, f.Confidence, f.Signal, f.Expires); err != nil {
 			return err
 		}
 	}
@@ -475,11 +530,12 @@ func (f *topicFeed) followStore(p *factStore) error {
 	}
 	var failures []error
 	for _, query := range []string{
-		"SELECT context, source, state, since, confidence, signal FROM presence_fact ORDER BY context, source",
-		"SELECT context, state, since, source, confidence FROM presence ORDER BY context",
+		factColumns,
+		contextColumns,
 		"SELECT topic, kind, arg, reason, back, since, until, waits_for FROM hold ORDER BY topic, kind, arg",
 		"SELECT topic, kind, arg, back, at FROM hold_lifted ORDER BY topic, kind, arg",
 		"SELECT kind, problem FROM wake_kind ORDER BY kind",
+		terminalCompletionQuery,
 	} {
 		failures = append(failures, p.subscribe(query, bump))
 	}
@@ -601,7 +657,12 @@ func (s *Server) UseMacPresence(ctx context.Context, probe func(deep bool) (MacA
 					log.Printf("presence: this Mac's input cannot be read, so no card waits for the owner to be at it: %v", err)
 				}
 				failed = err != nil
-				if next := macFact(prev, a, err, time.Now()); next != prev {
+				now := time.Now()
+				next := macFact(prev, a, err, now)
+				if next.State == presencePresent && next.Expires <= now.Add(presenceLease-presenceRenew).UnixMilli() {
+					next.Expires = now.Add(presenceLease).UnixMilli()
+				}
+				if next != prev {
 					if err := s.store.put(next); err != nil {
 						faultOnce(&s.presenceFailed, "presence: the Mac's fact could not be written: %v", err)
 					} else {
@@ -685,10 +746,8 @@ func Presence(root string, c PresenceCommand) (PresenceReading, error) {
 // not). Only what a pad may speak of is taken (padSources). The caller
 // holds l.mu.
 //
-// It is state, not an event: the pad's row stands for as long as it is
-// true, and an unchanged row writes nothing here (factStore.put). A pad
-// that has gone quiet leaves its last fact standing: a phone out of
-// coverage in the car is still in the car.
+// A phone's positive claim stands only until its lease expires, even if
+// the device disconnects and never writes another observation.
 //
 // Only a device database that cannot be read is an error here. A store
 // that will not take a fact is logged and passed over: presence never
@@ -699,7 +758,11 @@ func (l *session) takePresenceReports() error {
 		return nil
 	}
 	now := time.Now()
-	for r := range l.device.db.Rows("SELECT context, source, state, since, confidence, signal FROM presence_report ORDER BY context, source") {
+	query := "SELECT context, source, state, since, confidence, signal, 0 FROM presence_report ORDER BY context, source"
+	if l.hasDeviceColumns("presence_report", "expires") {
+		query = "SELECT context, source, state, since, confidence, signal, expires FROM presence_report ORDER BY context, source"
+	}
+	for r := range l.device.db.Rows(query) {
 		if err := r.Err(); err != nil {
 			return err
 		}
@@ -708,7 +771,15 @@ func (l *session) takePresenceReports() error {
 			continue
 		}
 		switch f.State {
-		case presencePresent, presenceAway:
+		case presencePresent:
+			end := r.Int64(6)
+			if end <= now.UnixMilli() || end > now.Add(presenceLease+time.Minute).UnixMilli() {
+				f.State, f.Confidence, f.Signal, f.Expires = presenceUnknown, 0, "expired", 0
+				break
+			}
+			f.Expires = min(end, now.Add(presenceLease).UnixMilli())
+			f.Confidence = min(max(f.Confidence, 0), 1)
+		case presenceAway:
 			f.Confidence = min(max(f.Confidence, 0), 1)
 		default:
 			f.State, f.Confidence = presenceUnknown, 0

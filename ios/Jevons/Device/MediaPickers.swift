@@ -69,19 +69,26 @@ final class PhotoLibraryPicker: PresentedFlow, PHPickerViewControllerDelegate {
         let maxPixels = maxPixels
         Task {
             var images: [[String: Any]] = []
+            var failure: String?
             for p in providers {
-                guard let loaded = await Media.loadImage(from: p) else { continue }
+                guard let loaded = await Media.loadImage(from: p) else {
+                    failure = failure ?? "the photo could not be read"
+                    continue
+                }
                 let name = p.suggestedName
                 let encoded: [String: Any] = await Task.detached(priority: .userInitiated) {
                     do {
-                        return try Media.imageTable(data: loaded.data, image: loaded.image, type: loaded.type,
+                        return try Media.imageTable(data: loaded.data, type: loaded.type,
                                                     maxPixels: maxPixels, filename: name)
                     } catch let e as MediaError { return e.answer } catch { return ["error": error.localizedDescription] }
                 }.value
-                if encoded["error"] != nil { return finish(encoded) }
-                images.append(encoded)
+                if let why = encoded["error"] as? String {
+                    failure = failure ?? why
+                } else {
+                    images.append(encoded)
+                }
             }
-            finish(images.isEmpty ? ["error": "the photos could not be read"] : ["images": images])
+            finish(ContentReceiver.received(images, selected: providers.count, failure: failure))
         }
     }
 }

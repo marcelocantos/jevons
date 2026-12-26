@@ -95,6 +95,7 @@ struct Reading {
     var top: CGFloat = 0
     var late = 0
     var pulls = false
+    private(set) var readerMoves = 0
     static let gap: CGFloat = 10
     var newestTop: CGFloat { rows.last!.top - top }
     var bottom: CGFloat { max(0, content - room) }
@@ -116,11 +117,20 @@ struct Reading {
     }
     var content: CGFloat { heights.reduce(0, +) + Self.gap * CGFloat(max(0, heights.count - 1)) }
     func onScreen(_ id: String) -> CGFloat? { rows.first { $0.id == id }.map { $0.top - top } }
-    mutating func measure() {
+    mutating func measure(dragBy: CGFloat? = nil) {
+        if let dragBy {
+            owed = nil
+            top += dragBy
+        }
         if let scroll = owed {
             owed = scroll.left > 0 ? (scroll.left - 1, scroll.move) : nil
-            if scroll.left == 0, let row = rows.first(where: { $0.id == scroll.move.id }) {
-                top = row.top + scroll.move.anchor * (row.height - room)
+            if scroll.left == 0 {
+                if let row = rows.first(where: { $0.id == scroll.move.id }) {
+                    top = row.top + scroll.move.anchor * (row.height - room)
+                } else if scroll.move.id == nil {
+                    let marker = ReaderAnchor.endMarkerHeight
+                    top = content - marker + scroll.move.anchor * (marker - room)
+                }
             }
         }
         top = max(0, min(top, content - room))
@@ -129,8 +139,9 @@ struct Reading {
             newest: rows.last.map { .init(id: $0.id, top: $0.top, pulls: pulls) }, gap: Self.gap)
         let move = anchor.update(rows: rows, contentHeight: content, scrollY: top, viewport: room, atEnd: follow.following)
         if let goal { top = goal }
-        if let move, owed == nil {
-            owed = (late, move)
+        if let move {
+            readerMoves += 1
+            if dragBy == nil, owed == nil { owed = (late, move) }
         }
     }
     mutating func settle() { for _ in 0..<(2 * late + 6) { measure() } }
@@ -206,9 +217,16 @@ for late in 0...2 {
     check("a tall message stops with its top in view (\(late) late): \(s.newestTop)", abs(s.newestTop - Reading.gap) <= 1)
     check("which is following", s.follow.following)
     check("with the bottom out of view", !s.follow.bottomShown)
+    check("only the host anchors the top of a tall reply", !s.follow.adjustsToContentBottom)
+    s.change {
+        $0.heights[0] -= 100
+        $0.heights[$0.heights.count - 1] += 100
+    }
+    check("the top follows a tall reply even when the overall height is unchanged", abs(s.newestTop - Reading.gap) <= 1)
     s.change { $0.ids.append("mine"); $0.heights.append(90) }
     at(s, "the next message goes to the bottom", s.bottom)
     check("with the bottom in view", s.follow.bottomShown)
+    check("the system can track the bottom of a short reply", s.follow.adjustsToContentBottom)
     s.change { $0.ids.append("live"); $0.heights.append(60) }
     for _ in 0..<40 {
         s.change { $0.heights[$0.heights.count - 1] += 45 }
@@ -237,6 +255,7 @@ for late in 0...2 {
     let from = s.top
     for k in 1...10 { s.top = from + (s.bottom - from) * CGFloat(k) / 10; s.measure() }
     check("the tap reaches the bottom (\(late) late)", s.follow.stand == .bottom && s.follow.bottomShown)
+    check("the system can also track the bottom of a tall reply", s.follow.adjustsToContentBottom)
     s.change { $0.heights[$0.heights.count - 1] += 100 }
     at(s, "and stays there as it grows", s.bottom)
     s.change { $0.ids.append("tall3"); $0.heights.append(3000) }
@@ -244,6 +263,99 @@ for late in 0...2 {
     s.scrollUp(400)
     reading = s.top
     check("scrolled up, away (\(late) late)", !s.follow.following)
+}
+
+// SwiftUI leaves the offset alone after a layout change while reading. A
+// transient row and its neighbours can vanish in the same replica update.
+do {
+    let before: [ReaderAnchor.Row] = [
+        .init(id: "card-above", top: 0, height: 300),
+        .init(id: "previous", top: 310, height: 110),
+        .init(id: "divider", top: 430, height: 40),
+        .init(id: "card-below", top: 480, height: 310),
+        .init(id: "next", top: 800, height: 110),
+    ]
+    let previous = ReaderAnchor.Row(id: "previous", top: 0, height: 110)
+    for (remaining, survivor, offset, target): ([ReaderAnchor.Row], String, CGFloat, CGFloat) in [
+        ([previous, .init(id: "next", top: 120, height: 110)], "previous", -110, 110),
+        ([.init(id: "next", top: 0, height: 110)], "next", 380, 0),
+        ([previous, .init(id: "card-below", top: 120, height: 310), .init(id: "next", top: 440, height: 110)],
+         "card-below", 60, 60),
+    ] {
+        var reader = ReaderAnchor()
+        _ = reader.update(rows: before, contentHeight: 1700, scrollY: 420, viewport: 500, atEnd: false)
+        check("the reader is holding the transient divider", reader.reading?.id == "divider")
+        let move = reader.update(rows: remaining, contentHeight: 1000, scrollY: 420, viewport: 500, atEnd: false)
+        let movedRow = remaining.first { $0.id == survivor }!
+        let actual = move.map { movedRow.top + $0.anchor * (movedRow.height - 500) } ?? 420
+        check("after rows disappear, \(survivor) restores scroll offset \(target); got \(actual)",
+              move?.id == survivor && abs(actual - target) <= 1)
+        check("the surviving row carries its old screen offset \(offset)",
+              reader.reading?.id == survivor && reader.reading?.offset == offset)
+    }
+}
+
+do {
+    var screen = Reading([300, 600, 400, 650])
+    screen.follow.leave()
+    screen.anchor.place(id: "m1", offset: -30)
+    screen.settle()
+    screen.change { $0.heights[0] += 200; $0.heights[2] -= 200 }
+    check("an equally tall row keeps its offset", abs((screen.onScreen("m1") ?? 0) + 30) <= 1)
+}
+
+// Only the two pieces of shared transcript furniture survive a topic switch.
+do {
+    func transcript(_ topic: String, messages: Int) -> [ReaderAnchor.Row] {
+        [.init(id: "vstack.0", top: 0, height: 1)] +
+            (0..<messages).map { .init(id: "\(topic).\($0)", top: CGFloat($0) * 200 + 11, height: 190) } +
+            [.init(id: "chat.topicline.slot", top: CGFloat(messages) * 200 + 11, height: 26)]
+    }
+    var reader = ReaderAnchor()
+    let old = transcript("old", messages: 20), new = transcript("new", messages: 60)
+    _ = reader.update(rows: old, contentHeight: 4050, scrollY: 3000, viewport: 500, atEnd: false)
+    let jump = reader.update(rows: new, contentHeight: 12050, scrollY: 3000, viewport: 500, atEnd: false)
+    check("a distant shared spacer or divider slot cannot move the reader after replacement", jump == nil)
+    check("after replacement the visible conversation supplies the new anchor", reader.reading?.id == "new.15")
+
+    // Even a surviving row with the same ID on screen belongs to the new
+    // conversation. Only use its newly measured position.
+    reader.useConversation("first")
+    _ = reader.update(rows: old, contentHeight: 4050, scrollY: 3000, viewport: 500, atEnd: false)
+    reader.useConversation("second")
+    let relocated = old.map { ReaderAnchor.Row(id: $0.id, top: $0.top + 400, height: $0.height) }
+    let reused = reader.update(rows: relocated, contentHeight: 4450, scrollY: 2750, viewport: 500, atEnd: false)
+    check("a conversation change drops even a nearby shared row's old position", reused == nil)
+    check("the shared row can be read afresh", reader.reading?.id == "old.12")
+}
+
+// A layout change asks for a scroll, but the reader's drag prevents it from
+// landing. No retries should pull them back during the drag or momentum.
+do {
+    var screen = Reading([300, 900, 120, 400, 1400, 200, 350, 500])
+    screen.scrollUp(1650)
+    screen.heights[0] += 300
+    screen.measure()
+    let moves = screen.readerMoves
+    check("growth above the reader first asks for a correction", moves == 1)
+    for step in [-10, -5] as [CGFloat] {
+        for _ in 0..<8 { screen.measure(dragBy: step) }
+    }
+    screen.settle()
+    check("the reader's drag cancels the pending scroll without a retry", screen.readerMoves == moves)
+    check("the reader's new position is recorded",
+          screen.anchor.reading.map { screen.onScreen($0.id) == $0.offset } == true)
+}
+
+do {
+    let row = ReaderAnchor.Row(id: "same-height", top: 1000, height: 600)
+    let next = ReaderAnchor.Row(id: "next", top: 1610, height: 100)
+    let goal: CGFloat = 1030
+    let move = ReaderAnchor.Move.to(goal, through: row, rows: [row, next], contentHeight: 12500, viewport: 600)
+    let viewportUsedByScroll: CGFloat = 601
+    let actual = next.top + move.anchor * (next.height - viewportUsedByScroll)
+    check("an equally tall row can use a nearby target even with a viewport mismatch",
+          move.id == next.id && abs(actual - goal) <= 2)
 }
 
 // A place the module asked for (`place`, the owner's place kept through an
@@ -272,6 +384,42 @@ for late in 0...2 {
     e.settle()
     check("a place past what the content allows stops at its end (\(late) late)", abs(e.top - e.bottom) <= 1)
 }
+
+// What is above the transcript grows a line and goes again (the strip of
+// topics when a card opens, a notice): the row being read stays where it was
+// on the screen, and a reader at the end stays at the end.
+for late in 0...2 {
+    var s = Reading([300, 900, 120, 400, 1400, 200, 350, 500])
+    s.late = late
+    s.scrollUp(900)
+    var edge: CGFloat = 100
+    guard let row = s.anchor.reading?.id, let was = s.onScreen(row) else { failures.append("nothing is being read"); continue }
+    for by in [45, -45] as [CGFloat] {
+        let to = edge + by, bottom = edge + s.room
+        s.anchor.pushed(ReaderAnchor.topPushed(from: edge, bottom, to: to, bottom))
+        s.change { $0.room -= by }
+        edge = to
+        check("the strip changing by \(by) leaves the row on the screen (\(late) late): \(edge + (s.onScreen(row) ?? 0))",
+            abs(edge + (s.onScreen(row) ?? 0) - (100 + was)) <= 1)
+    }
+}
+// A few points short of the end is at the end: the view alone resizing keeps
+// them so far short of it, and a message arriving is followed to the end.
+for late in 0...3 {
+    var screen = Screen()
+    screen.late = late
+    screen.top -= 15
+    screen.settle()
+    check("just short of the end is following (\(late) late)", screen.follow.following)
+    screen.change { $0.room -= 45 }
+    check("the strip growing keeps them just short (\(late) late): \(screen.distance)", screen.distance == 15)
+    screen.change { $0.room += 45 }
+    check("and going (\(late) late): \(screen.distance)", screen.distance == 15)
+    screen.change { $0.content += 80 }
+    check("a message is followed (\(late) late): \(screen.distance)", screen.distance == 0)
+}
+check("the keyboard pushes nothing", ReaderAnchor.topPushed(from: 100, 700, to: 100, 400) == 0)
+check("nor does a sheet sliding in", ReaderAnchor.topPushed(from: 500, 1100, to: 100, 700) == 0)
 
 for what in failures { print("FAIL", what) }
 if !failures.isEmpty { exit(1) }

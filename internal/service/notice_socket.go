@@ -210,6 +210,19 @@ func (s *Server) serveNotice(c *net.UnixConn) {
 	reply := "ok"
 	if len(data) > maxNoticeBytes || !utf8.Valid(data) || json.Unmarshal(data, &n) != nil {
 		reply = "invalid notice request"
+	} else if n.OwnerCall != nil {
+		if n.Heard != nil || n.Why != nil || n.Presence != nil || n.State != nil || n.PadView != nil ||
+			n.Outbound != nil || n.Open != nil || n.Memory != nil || n.StepUp != nil || n.Practice != nil ||
+			n.Applet != nil || n.Location != nil || n.NoticeChange.given() {
+			reply = "ambiguous local request"
+		} else if result, err := s.controlOwnerCall(*n.OwnerCall, time.Now()); err != nil {
+			reply = err.Error()
+		} else {
+			if err := json.NewEncoder(c).Encode(result); err != nil {
+				log.Printf("owner call response: %v", err)
+			}
+			return
+		}
 	} else if n.Heard != nil {
 		if n.Why != nil || n.Presence != nil || n.State != nil || n.PadView != nil || n.Outbound != nil || n.Open != nil || n.Memory != nil || n.StepUp != nil || n.Practice != nil || n.Applet != nil || n.Location != nil || n.NoticeChange.given() {
 			reply = "ambiguous local request"
@@ -263,6 +276,17 @@ func (s *Server) serveNotice(c *net.UnixConn) {
 		} else {
 			if err := json.NewEncoder(c).Encode(result); err != nil {
 				log.Printf("state response: %v", err)
+			}
+			return
+		}
+	} else if n.CameraLook != nil {
+		if n.PadView != nil || n.Outbound != nil || n.Open != nil || n.Memory != nil || n.StepUp != nil || n.Practice != nil || n.Applet != nil || n.Location != nil || n.NoticeChange.given() {
+			reply = "ambiguous local request"
+		} else if result, err := s.controlCameraLook(*n.CameraLook, time.Now()); err != nil {
+			reply = err.Error()
+		} else {
+			if err := json.NewEncoder(c).Encode(result); err != nil {
+				log.Printf("camera look response: %v", err)
 			}
 			return
 		}

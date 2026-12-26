@@ -7,9 +7,10 @@ import (
 	"cmp"
 	_ "embed"
 	"errors"
+	"iter"
 	"log"
 	"os"
-	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,7 +36,6 @@ var ownerDDL = baseOwnerDDL + "\n" + ownerPracticeDDL
 type ownerWords struct {
 	mu          sync.Mutex
 	db          *sqlpipe.Database
-	ids         map[string]bool
 	version     int
 	unavailable bool
 	path        string
@@ -56,6 +56,7 @@ func (w *ownerWords) wrote() {
 type ownerWord struct {
 	id, thread, text, pictures string
 	request, uploads, binding  string
+	lateT3                     string
 	attempted, accepted        int64
 	// awaited: the message this one rewords is not in T3 yet. passed: a
 	// later message has landed since T3 failed to take this one.
@@ -72,12 +73,24 @@ type ownerWord struct {
 
 const landedWordsKept = 24 * time.Hour
 
-func openOwnerDB(path string) (*sqlpipe.Database, error) {
+// ownerStore is the row in trust.db that says owner.db was made: once it was,
+// one that is missing is lost, and is not started again as an empty one.
+const ownerStore = "owner.db"
+
+// openOwnerDB opens the owner's own database. trust (nil in a test) is where
+// it is written down that there is one.
+func openOwnerDB(path string, trust *trustStore) (*sqlpipe.Database, error) {
 	if path != ":memory:" {
-		if info, err := os.Stat(path); os.IsNotExist(err) || err == nil && info.Size() == 0 {
-			if _, seen := os.Stat(path + ".created"); seen == nil {
+		// Looked at before it is opened: opening makes the file.
+		if info, err := os.Stat(path); errors.Is(err, os.ErrNotExist) || err == nil && info.Size() == 0 {
+			made, err := trust.made(ownerStore)
+			if err != nil {
+				return nil, err
+			}
+			// A service from before that row left a file beside it.
+			if _, seen := os.Stat(path + ".created"); made || seen == nil {
 				return nil, errMissingOwner
-			} else if !os.IsNotExist(seen) {
+			} else if !errors.Is(seen, os.ErrNotExist) {
 				return nil, seen
 			}
 		} else if err != nil {
@@ -88,73 +101,32 @@ func openOwnerDB(path string) (*sqlpipe.Database, error) {
 	if err != nil {
 		return nil, err
 	}
-	if path != ":memory:" {
-		if err := keepBeforeMigration(db, path); err != nil {
-			_ = db.Close()
-			return nil, err
+	if err := func() error {
+		if path == ":memory:" {
+			return db.Migrate(ownerDDL)
 		}
 		if err := os.Chmod(path, 0o600); err != nil {
-			_ = db.Close()
-			return nil, err
+			return err
 		}
-	}
-	if err := db.Migrate(ownerDDL); err != nil {
+		if err := db.Migrate(ownerDDL); err != nil {
+			return err
+		}
+		return trust.make(ownerStore)
+	}(); err != nil {
 		_ = db.Close()
 		return nil, err
-	}
-	if path != ":memory:" {
-		if err := os.WriteFile(path+".created", nil, 0600); err != nil {
-			_ = db.Close()
-			return nil, err
-		}
 	}
 	return db, nil
 }
 
 var errMissingOwner = errors.New("owner storage missing")
 
-// VACUUM INTO copies a consistent SQLite snapshot, including the WAL.
-func keepBeforeMigration(db *sqlpipe.Database, path string) error {
-	for r := range db.Rows("SELECT count(*) FROM pragma_table_info('owner_words') WHERE name IN ('id','accepted_at')") {
-		if err := r.Err(); err != nil {
-			return err
-		}
-		if r.Int64(0) != 1 {
-			return nil
-		}
-	}
-	backup := filepath.Join(filepath.Dir(path), "owner.before-submissions")
-	if _, err := os.Stat(backup); err == nil {
-		return nil
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".owner-copy-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := db.Exec("VACUUM INTO ?", tmp.Name()); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), backup)
-}
-
 func openOwnerWords(db *sqlpipe.Database) (*ownerWords, error) {
-	w := &ownerWords{db: db, ids: map[string]bool{}, version: 1}
+	w := &ownerWords{db: db, version: 1}
 	if err := db.Exec(`UPDATE owner_words SET accepted_at = written_at,
  request_id = 'jevons-pad-' || device_id || '-' || id, attempted_at = written_at
  WHERE request_id = ''`); err != nil {
 		return nil, err
-	}
-	for r := range db.Rows("SELECT id FROM owner_words") {
-		if err := r.Err(); err != nil {
-			return nil, err
-		}
-		w.ids[r.Text(0)] = true
 	}
 	return w, nil
 }
@@ -162,7 +134,19 @@ func openOwnerWords(db *sqlpipe.Database) (*ownerWords, error) {
 func (w *ownerWords) has(id string) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.ids[id]
+	held, err := w.held(w.db.Rows, id)
+	if err != nil {
+		log.Printf("owner words: %v", err)
+	}
+	return held
+}
+
+// held says the words are here, by rows: the database's or a transaction's.
+func (w *ownerWords) held(rows func(string, ...any) iter.Seq[*sqlpipe.Row], id string) (bool, error) {
+	for r := range rows("SELECT 1 FROM owner_words WHERE id = ?", id) {
+		return r.Err() == nil, r.Err()
+	}
+	return false, nil
 }
 
 // keep writes the words a device has said, all or none.
@@ -175,9 +159,11 @@ func (w *ownerWords) keep(dev Device, words []ownerWord) error {
 	if !w.present() {
 		return errMissingOwner
 	}
-	err := w.db.Tx(func(tx *sqlpipe.Tx) error {
+	err := inTx(w.db, func(tx *sqlpipe.Tx) error {
 		for _, m := range words {
-			if w.ids[m.id] {
+			if held, err := w.held(tx.Rows, m.id); err != nil {
+				return err
+			} else if held {
 				continue
 			}
 			if m.resends != "" {
@@ -222,9 +208,6 @@ func (w *ownerWords) keep(dev Device, words []ownerWord) error {
 	if err != nil {
 		return err
 	}
-	for _, m := range words {
-		w.ids[m.id] = true
-	}
 	w.wrote()
 	return nil
 }
@@ -234,7 +217,7 @@ func (w *ownerWords) settle(id string, what landing) error {
 	if what.At == 0 && what.T3 != "" {
 		what.At = time.Now().UnixMilli()
 	}
-	return w.change(id, `UPDATE owner_words SET t3_message_id=?,landed_at=?,refused=?,trying_since=0 WHERE id=? AND t3_message_id=''`, what.T3, what.At, what.Refused, id)
+	return w.change(id, `UPDATE owner_words SET t3_message_id=?,landed_at=?,refused=?,trying_since=0 WHERE id=? AND t3_message_id='' AND replaced=0 AND withdrawn=0`, what.T3, what.At, what.Refused, id)
 }
 
 func (w *ownerWords) trying(id string, since int64) error {
@@ -251,7 +234,9 @@ func (w *ownerWords) change(id, sql string, args ...any) error {
 	if !w.present() {
 		return errMissingOwner
 	}
-	if !w.ids[id] {
+	if held, err := w.held(w.db.Rows, id); err != nil {
+		return err
+	} else if !held {
 		return errors.New("unknown submission")
 	}
 	if err := w.db.Exec(sql, args...); err != nil {
@@ -354,6 +339,24 @@ func (l *session) writeOwnerWords() error {
 	return l.projectTopics()
 }
 
+// unsentName is the title and badge of the card for a message that was not
+// sent: its own first words and when it was written, so that two of them are
+// two on the strip.
+func unsentName(text string, at int64) (title, badge string) {
+	words := strings.Join(strings.Fields(noticeShownOnly(text)), " ")
+	first := func(n int) string {
+		if r := []rune(words); len(r) > n {
+			return strings.TrimSpace(string(r[:n])) + "…"
+		}
+		return words
+	}
+	title, badge = "Message not sent, "+time.UnixMilli(at).In(time.Local).Format("3:04 pm"), "Not sent"
+	if words != "" {
+		title, badge = title+": “"+first(60)+"”", badge+": “"+first(20)+"”"
+	}
+	return title, badge
+}
+
 func (l *session) copyOwnerWords(w *ownerWords) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -381,9 +384,13 @@ func (l *session) copyOwnerWords(w *ownerWords) error {
 		if r.Text(11) == "" && r.Int64(10) == 0 && r.Text(3) == l.user.service.config.Thread {
 			key := "context:send/" + digest(root)
 			if r.Text(13) != "" {
-				failed[key] = contextTopic{Title: "Message not sent", Badge: "Not sent", Purpose: "warning", Action: "message:" + id, Raised: r.Int64(6)}
+				// Each refusal is a state of its own: put away once, the card is
+				// back when a retry is refused too. While a retry is under way it
+				// is still about the refusal before it.
+				title, badge := unsentName(r.Text(4), r.Int64(6))
+				failed[key] = contextTopic{Title: title, Badge: badge, Purpose: "warning", Action: "message:" + id, Raised: r.Int64(6), Kind: noticeState, Revision: id}
 			} else if prior != "" {
-				failed[key] = contextTopic{Title: "Sending again", Badge: "Sending", Purpose: "work", Action: "message:" + id, Raised: r.Int64(6)}
+				failed[key] = contextTopic{Title: "Sending again", Badge: "Sending", Purpose: "work", Action: "message:" + id, Raised: r.Int64(6), Kind: noticeState, Revision: prior}
 			}
 		}
 		problem := waitingProblem(r.Int64(14), r.Int64(16) != 0, r.Text(17))
@@ -399,7 +406,7 @@ func (l *session) copyOwnerWords(w *ownerWords) error {
 		}
 		open = append(open, r.Text(0))
 	}
-	err := l.chat.db.Tx(func(tx *sqlpipe.Tx) error {
+	err := inTx(l.chat.db, func(tx *sqlpipe.Tx) error {
 		// Two simultaneous Send again taps can have different local ids.
 		// Each landing projects the outcome of the single chosen successor.
 		for r := range w.db.Rows(`SELECT m.id,chosen.t3_message_id,chosen.landed_at,chosen.refused,chosen.trying_since,chosen.passed,chosen.waiting_why

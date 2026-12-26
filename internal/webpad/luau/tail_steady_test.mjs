@@ -40,6 +40,8 @@ const modules = {
   transcript: readFileSync(new URL('../../padmod/bundle/transcript.luau', import.meta.url), 'utf8'),
   compose: readFileSync(new URL('../../padmod/bundle/compose.luau', import.meta.url), 'utf8'),
   facts: readFileSync(new URL('../../padmod/bundle/facts.luau', import.meta.url), 'utf8'),
+  viewstate: readFileSync(new URL('../../padmod/bundle/viewstate.luau', import.meta.url), 'utf8'),
+  onscreen: readFileSync(new URL('../../padmod/bundle/onscreen.luau', import.meta.url), 'utf8'),
   park: readFileSync(new URL('../../padmod/bundle/park.luau', import.meta.url), 'utf8'),
   markdown: readFileSync(new URL('../../padmod/bundle/markdown.luau', import.meta.url), 'utf8'),
   replyimages: readFileSync(new URL('../../padmod/bundle/replyimages.luau', import.meta.url), 'utf8'),

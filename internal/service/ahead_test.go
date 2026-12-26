@@ -329,6 +329,7 @@ func TestSonioxRefusingKeysFallsBackQuietly(t *testing.T) {
 	var refusal struct {
 		Problem string
 		Quiet   bool
+		Failure string
 	}
 	if json.Unmarshal(c.call("POST", "voice/credential", []byte(`{"kind":"recognition","session":"tap-1"}`), 502), &refusal) != nil ||
 		!refusal.Quiet || !strings.Contains(refusal.Problem, "Soniox declined the request (429)") {
@@ -360,8 +361,21 @@ func TestSonioxRefusingKeysFallsBackQuietly(t *testing.T) {
 	s.grants.mu.Unlock()
 	refusal.Quiet, refusal.Problem = false, ""
 	if json.Unmarshal(c.call("POST", "voice/credential", []byte(`{"kind":"recognition","session":"tap-loud"}`), 502), &refusal) != nil ||
-		refusal.Quiet || !strings.Contains(refusal.Problem, "(401)") {
+		refusal.Quiet || refusal.Failure != "unavailable" || !strings.Contains(refusal.Problem, "(401)") {
 		t.Fatalf("a revoked key was refused quietly: %+v", refusal)
+	}
+	// A refusal no host takes as permanent does not end the dictation: it
+	// keeps its words, and the host still relays.
+	g.mu.Lock()
+	g.refuse = 400
+	g.mu.Unlock()
+	s.grants.mu.Lock()
+	s.grants.buckets = nil
+	s.grants.mu.Unlock()
+	refusal.Quiet, refusal.Problem, refusal.Failure = false, "", ""
+	if json.Unmarshal(c.call("POST", "voice/credential", []byte(`{"kind":"recognition","session":"tap-odd"}`), 502), &refusal) != nil ||
+		refusal.Quiet || refusal.Failure != "" || !strings.Contains(refusal.Problem, "(400)") {
+		t.Fatalf("a request Soniox rejected was reported as permanent: %+v", refusal)
 	}
 	// Soniox answers again: the next note's key is made and handed over.
 	g.mu.Lock()

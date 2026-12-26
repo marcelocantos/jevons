@@ -13,7 +13,9 @@ import (
 	"log"
 	"math"
 
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/marcelocantos/jevons/internal/voice"
 )
@@ -22,6 +24,12 @@ import (
 // Use 90 ms per 100 ms of PCM to catch up gradually. Never bank idle time.
 const frameBytes = 2 * voice.SampleRate / 10
 const replaySeconds = 15
+
+// The relay may recover 15 ms of jitter per ordinary frame (the spacing
+// enforced by TestDelayedRelayBatch). A delayed write must not turn the
+// following packets into a burst. Only the initial pre-roll goes faster.
+const relayPace = 90 * time.Millisecond
+const closestPace = 75 * time.Millisecond
 
 // The start of a listen that waited for a voice is already past when it
 // arrives: it goes at five times the speed it was spoken, this many frames
@@ -34,6 +42,27 @@ const quickPace = 20 * time.Millisecond
 // time between frames is counted from when each was due, so a write that is
 // slow does not put all the audio after it further behind the voice.
 const latePace = 500 * time.Millisecond
+
+// voicePacing uses wall time and timers by default. A test can supply both
+// clock operations before starting the writer.
+type voicePacing struct {
+	now  func() time.Time
+	wait func(context.Context, time.Duration) error
+}
+
+func waitVoiceFrame(ctx context.Context, delay time.Duration) error {
+	if delay <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
 
 // Provider error strings can contain request data. Only emit fixed kinds
 // and the numeric refusal code, even for a wrapped provider error.
@@ -56,16 +85,17 @@ func recognitionFailure(err error) string {
 }
 
 type listen struct {
-	backend     *Server
-	stream      voice.Stream
-	cancel      context.CancelFunc
-	results     chan voice.Result
-	stopping    bool
-	text        string
-	tokens      []voice.Token
+	backend  *Server
+	stream   voice.Stream
+	cancel   context.CancelFunc
+	results  chan voice.Result
+	refused  chan *voice.DeclinedError
+	stopping bool
+	text     string
+	tokens   []voice.Token
 	// toldTokens is how many of tokens a text record has carried with
 	// their times: each record carries only the final ones after these.
-	toldTokens int
+	toldTokens  int
 	bytes       int
 	reserved    int
 	id          string
@@ -83,7 +113,10 @@ type listen struct {
 	// first audio is the past, so it goes faster, and until there are words
 	// the device is told how much has been heard (heardSeconds), so that it
 	// can close again after a noise.
-	waited       bool
+	waited bool
+	// Recovering hosts use provider progress, even after the first word, to
+	// distinguish caught-up silence from a replay that still owes them speech.
+	progress, recover bool
 	// carried marks a listen that takes up where the turn's last one
 	// stopped: silence in it is the owner having finished, however long.
 	carried      bool
@@ -132,9 +165,16 @@ func (s *listen) emit(v record) error {
 	return s.words.db.Exec("INSERT INTO words(pk,value) VALUES(?,?)", s.seq, encoded(v))
 }
 func (s *listen) end(reason, msg string) error {
+	return s.endWith(reason, msg, "")
+}
+
+func (s *listen) endWith(reason, msg, failure string) error {
 	s.shutdown()
 	s.done = true
 	end := record{"type": "end", "reason": reason, "complete": reason == "stopped", "message": msg}
+	if failure != "" {
+		end["failure"] = failure
+	}
 	if doubts := s.doubts(nil); len(doubts) > 0 {
 		end["doubts"] = doubts
 	}
@@ -150,6 +190,9 @@ func (s *listen) doubts(partial []voice.Token) []string {
 // wordsRecord is the text record for what was heard so far.
 func (s *listen) wordsRecord(partial string, partialTokens []voice.Token) record {
 	r := record{"type": "text", "final": s.text, "partial": partial}
+	if s.progress {
+		r["heard_ms"] = int64(math.Round(s.listened * 1000))
+	}
 	if s.finalHeard > 0 {
 		r["final_ms"] = int64(math.Round(s.finalHeard * 1000))
 	}
@@ -162,6 +205,23 @@ func (s *listen) wordsRecord(partial string, partialTokens []voice.Token) record
 	// provisional tail. A provider that gives no times sends none.
 	told := min(s.toldTokens, len(s.tokens))
 	final, tail := voice.TimedTokens(s.tokens[told:]), voice.TimedTokens(partialTokens)
+	if s.recover {
+		// These hosts track the final token cursor even over a batch of
+		// untimed pieces. Older hosts may rely on nil for untimed spans.
+		if final == nil {
+			for _, token := range s.tokens[told:] {
+				final = append(final, map[string]any{"t": token.Text})
+			}
+		}
+		if tail == nil {
+			for _, token := range partialTokens {
+				tail = append(tail, map[string]any{"t": token.Text})
+			}
+		}
+		if end, ok := finalWordEnd(s.tokens); ok {
+			r["final_word_end_ms"] = end
+		}
+	}
 	if final != nil || tail != nil {
 		r["tokens_from"] = told
 		if final != nil {
@@ -174,6 +234,22 @@ func (s *listen) wordsRecord(partial string, partialTokens []voice.Token) record
 	s.toldTokens = len(s.tokens)
 	return r
 }
+
+// A pause after the final words is a safe place to resume. A trailing
+// untimed word makes that boundary unknown, while punctuation has no duration.
+func finalWordEnd(tokens []voice.Token) (float64, bool) {
+	for i := len(tokens) - 1; i >= 0; i-- {
+		token := tokens[i]
+		if token.Timed {
+			return token.To, true
+		}
+		if strings.ContainsFunc(token.Text, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }) {
+			break
+		}
+	}
+	return 0, false
+}
+
 func (s *listen) advance() error {
 	if s.done {
 		return nil
@@ -185,6 +261,8 @@ func (s *listen) advance() error {
 		var x struct {
 			Type, Data string
 			Retried    bool
+			Progress   bool
+			Recover    bool
 			Waited     bool
 			Carried    bool
 		}
@@ -195,14 +273,18 @@ func (s *listen) advance() error {
 		switch x.Type {
 		case "start":
 			s.fellBack, s.waited, s.carried = x.Retried, x.Waited, x.Carried
+			s.progress, s.recover = x.Progress, x.Recover
 			if s.backend != nil {
 				if err := s.begin(); err != nil {
 					// Why the service will not take a dictation now, in the
 					// words the owner can act on, as a direct grant's refusal
 					// gives them; else the provider was unreachable.
-					var refused unavailable
+					var refused recognitionProblem
 					if errors.As(err, &refused) {
-						return s.end("error", "Dictation is unavailable: "+string(refused)+".")
+						return s.endWith("error", "Dictation is unavailable: "+refused.words+".", refused.failure)
+					}
+					if voice.Declined(err) && !voice.Transient(err) {
+						return s.endWith("error", "Soniox refused the dictation. Check the voice settings.", "unavailable")
 					}
 					return s.end("error", "Soniox is unavailable. Check the voice settings.")
 				}
@@ -210,16 +292,16 @@ func (s *listen) advance() error {
 		case "audio":
 			pcm, err := base64.StdEncoding.DecodeString(x.Data)
 			if err != nil || len(pcm) == 0 || len(pcm)%2 != 0 || len(pcm) > 32000 {
-				return s.end("error", "Invalid audio. Try again.")
+				return s.endWith("error", "Invalid audio. Try again.", "invalid_audio")
 			}
 			s.bytes += len(pcm)
 			if s.bytes > 2*voice.SampleRate*maxDictationSeconds || s.stopping {
-				return s.end("error", "Dictation is too long. Review the draft.")
+				return s.endWith("error", "Dictation is too long. Review the draft.", "limit")
 			}
 			if s.stream != nil {
 				if s.bytes > 2*s.reserved {
-					if why := s.backend.reserve(voice.SampleRate); why != "" {
-						return s.end("error", why)
+					if why := s.backend.reserveRecognition(voice.SampleRate); why.words != "" {
+						return s.endWith("error", why.words, why.failure)
 					}
 					s.reserved += voice.SampleRate
 				}
@@ -307,17 +389,24 @@ type unavailable string
 
 func (u unavailable) Error() string { return string(u) }
 
+type recognitionProblem struct {
+	words, failure string
+}
+
+func (p recognitionProblem) Error() string { return p.words }
+
 func (s *listen) begin() error {
 	if st := s.backend.recognitionStatus(); st["available"] != true {
 		reason, _ := st["reason"].(string)
 		if reason == "" {
 			reason = "recognition is not available"
 		}
-		return unavailable(reason)
+		failure, _ := st["failure"].(string)
+		return recognitionProblem{words: reason, failure: failure}
 	}
 	brief := s.backend.briefFor(s.session)
 	s.terms = brief.Terms
-	s.replayOK = !s.fellBack
+	s.replayOK = !s.fellBack && !s.recover
 	return s.open(brief)
 }
 
@@ -342,11 +431,12 @@ func (s *listen) open(brief voice.Brief) error {
 	// Bound even pathological tiny frames. A whole ordinary dictation fits,
 	// with one extra slot for stop. Never sleep under the replica lock.
 	s.audio = make(chan []byte, maxDictationSeconds*10+1)
-	go writePaced(ctx, cancel, stream, s.audio, s.waited)
+	go s.backend.voicePace.write(ctx, cancel, stream, s.audio, s.waited)
 	s.stream = stream
 	s.cancel = cancel
 	results := make(chan voice.Result, 32)
-	s.results = results
+	refused := make(chan *voice.DeclinedError, 1)
+	s.results, s.refused = results, refused
 
 	go func() {
 		defer close(results)
@@ -354,6 +444,11 @@ func (s *listen) open(brief voice.Brief) error {
 		for {
 			result, err := stream.Next(ctx)
 			if err != nil {
+				var denial *voice.DeclinedError
+				if errors.As(err, &denial) && (denial.Code == 401 || denial.Code == 402 || denial.Code == 403) {
+					s.backend.noteSonioxRefusal(err)
+					refused <- denial
+				}
 				if !errors.Is(err, context.Canceled) {
 					log.Printf("voice: provider read: %s", recognitionFailure(err))
 				}
@@ -382,7 +477,17 @@ func (s *listen) enqueue(pcm []byte) bool {
 }
 
 func writePaced(ctx context.Context, cancel context.CancelFunc, stream voice.Stream, audio <-chan []byte, waited bool) {
-	var next time.Time
+	voicePacing{}.write(ctx, cancel, stream, audio, waited)
+}
+
+func (p voicePacing) write(ctx context.Context, cancel context.CancelFunc, stream voice.Stream, audio <-chan []byte, waited bool) {
+	if p.now == nil {
+		p.now = time.Now
+	}
+	if p.wait == nil {
+		p.wait = waitVoiceFrame
+	}
+	var next, earliest time.Time
 	quick := 0
 	if waited {
 		quick = quickFrames * frameBytes
@@ -395,7 +500,7 @@ func writePaced(ctx context.Context, cancel context.CancelFunc, stream voice.Str
 		case pcm = <-audio:
 		}
 		if next.IsZero() {
-			next = time.Now()
+			next = p.now()
 		}
 		if pcm == nil {
 			call, stop := context.WithTimeout(ctx, 3*time.Second)
@@ -408,12 +513,12 @@ func writePaced(ctx context.Context, cancel context.CancelFunc, stream voice.Str
 			return
 		}
 		for len(pcm) > 0 {
-			if delay := time.Until(next); delay > 0 {
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(delay):
-				}
+			due := next
+			if earliest.After(due) {
+				due = earliest
+			}
+			if err := p.wait(ctx, due.Sub(p.now())); err != nil {
+				return
 			}
 			if ctx.Err() != nil {
 				return
@@ -427,12 +532,14 @@ func writePaced(ctx context.Context, cancel context.CancelFunc, stream voice.Str
 				cancel()
 				return
 			}
-			pace := 90 * time.Millisecond
+			pace := relayPace
 			if quick > 0 {
 				pace = quickPace
 				quick -= n
 			}
-			if late := time.Now().Add(-latePace); next.Before(late) {
+			now := p.now()
+			earliest = now.Add(min(pace, closestPace) * time.Duration(n) / frameBytes)
+			if late := now.Add(-latePace); next.Before(late) {
 				next = late
 			}
 			next = next.Add(pace * time.Duration(n) / frameBytes)
@@ -459,7 +566,7 @@ func (s *listen) fallBack() bool {
 	if s.fellBack || !s.replayOK {
 		return false
 	}
-	s.fellBack, s.replayOK = !s.fellBack, false
+	s.fellBack, s.replayOK = !s.fellBack && !s.recover, false
 	s.shutdown()
 	if s.open(voice.Brief{Terms: s.terms}) != nil {
 		return false
@@ -480,6 +587,11 @@ func (s *listen) drain() error {
 		select {
 		case r, ok := <-s.results:
 			if !ok {
+				select {
+				case <-s.refused:
+					return s.endWith("error", "Soniox refused the dictation. Check the voice settings.", "unavailable")
+				default:
+				}
 				if s.fallBack() {
 					continue
 				}
@@ -487,7 +599,7 @@ func (s *listen) drain() error {
 			}
 
 			if len(s.text)+len(r.Final)+len(r.Partial) > 64<<10 {
-				return s.end("error", "Review this draft before continuing.")
+				return s.endWith("error", "Review this draft before continuing.", "limit")
 			}
 			s.text += r.Final
 			s.tokens = append(s.tokens, r.FinalTokens...)
@@ -499,8 +611,8 @@ func (s *listen) drain() error {
 					return err
 				}
 			}
-			// Once a second is enough, and never once there are words.
-			if s.waited && !r.Changed && s.text == "" && (r.Heard >= s.heardSeconds+1 || r.Heard < s.heardSeconds) {
+			// Hands-free needs this only until words. A replay also needs the trailing silence.
+			if (s.progress || (s.waited && s.text == "")) && !r.Changed && (r.Heard >= s.heardSeconds+1 || r.Heard < s.heardSeconds) {
 				s.heardSeconds = r.Heard
 				if err := s.emit(record{"type": "heard", "seconds": r.Heard}); err != nil {
 					return err
@@ -523,6 +635,9 @@ func (s *listen) drain() error {
 					}
 					if s.fallBack() {
 						continue
+					}
+					if s.recover && s.stopping {
+						return s.endWith("error", lostWords, "unconfirmed")
 					}
 					return s.end("error", lostWords)
 				}

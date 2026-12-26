@@ -14,6 +14,11 @@ the app, pairs with a fresh backend and code, and must reach the chat the first 
 the resume journey's pairing retries hid this fault). It then ends the process once the delayed
 write has had time to finish and requires the app to still be paired on the next launch.
 
+Each attempt pairs another way a code can come: delivered by a device tool, carried by a link, and
+typed after a link whose code the service refuses. The host keeps all three from the module
+(Pairing.java), so afterwards the code must be in no file of the app's, no line of the device's log
+and no file of the service's.
+
 Needs an emulator (never the owner's device), the lab APK built with a LAB_ORIGIN of
 http://127.0.0.1:PORT, and the lab backend binary (bin/jevons). Run:
     uv run --no-project scripts/lab_emulator.py -- make android-cold-pairing-journey
@@ -30,7 +35,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import android_resume_journey as journey  # noqa: E402
 
-ATTEMPTS = 3
 KEYSTORE_DELAY_MS = 600  # above the pad's 250 ms limit, as 486 ms was on the Fold
 PAIR_TIMEOUT = 30.0
 RELAUNCH_TIMEOUT = 30.0
@@ -45,13 +49,71 @@ def make_cold():
                   f"'mkdir -p files && echo {KEYSTORE_DELAY_MS} > {DELAY_FILE}'")  # adb joins its arguments
 
 
-def pair_once(port, host_port, code):
+def tap(what, found_by):
+    journey.shell("input", "tap", *map(str, journey.center(journey.wait_for(what, found_by, PAIR_TIMEOUT))))
+
+
+def says(words):
+    """A node whose text holds words."""
+    return lambda found: next((n for n in found if words in (n.get("text") or "")), None)
+
+
+def field(found):
+    return next((n for n in found if n.get("class") == "android.widget.EditText"), None)
+
+
+def open_link(code):
+    journey.shell("am", "start", "-a", "android.intent.action.VIEW", "-d", f"'jevons://pair?code={code}'", "-p", journey.PACKAGE)
+    journey.wait_for("the sheet that says the link brought a code", says("The code came with the link"), PAIR_TIMEOUT)
+    shown = [t for t in journey.visible_text(journey.nodes()) if code in t]
+    assert not shown, "the link's code is on screen, so the module was given it"
+
+
+def delivered(code):
+    # A delivered code pairs by itself: no sheet, nothing to tap.
+    journey.shell("am", "start", "-n", journey.ACTIVITY, "--es", journey.PAIRING_EXTRA, code)
+
+
+def linked(code):
+    open_link(code)
+    tap("Pair", lambda found: journey.with_text(found, "Pair"))
+
+
+def typed(code):
+    open_link("WRONGCODE")
+    tap("Pair", lambda found: journey.with_text(found, "Pair"))
+    journey.wait_for("why the link's code did not work", says("That code did not work"), PAIR_TIMEOUT)
+    tap("the field for another code", field)
+    journey.shell("input", "text", code)
+    journey.wait_for("the typed code", says(code), PAIR_TIMEOUT)
+    journey.shell("input", "keyevent", "KEYCODE_ENTER")  # the keyboard's Done
+
+
+WAYS = [delivered, linked, typed]
+ATTEMPTS = len(WAYS)
+
+
+def kept_nowhere(code, scratch):
+    """The spent code is in none of the app's files, the device's log or the service's files."""
+    found = []
+    if journey.shell("run-as", journey.PACKAGE, "sh", "-c", f"'grep -rl {code} . 2>/dev/null'", check=False).strip():
+        found.append("the app's files")
+    # The app's own lines: the activity manager logs the intent a tool or a link sent.
+    uid = journey.shell("pm", "list", "packages", "-U", journey.PACKAGE).rsplit("uid:", 1)[1].split()[0]
+    if code in journey.shell("logcat", "-d", f"--uid={uid}", check=False):
+        found.append("the app's log")
+    for path in Path(scratch).rglob("*"):
+        if path.is_file() and code.encode() in path.read_bytes():
+            found.append("the service's " + path.name)
+    assert not found, "the pairing code was kept in " + ", ".join(found)
+
+
+def pair_once(port, host_port, code, way):
     make_cold()
     journey.adb("reverse", f"tcp:{port}", f"tcp:{host_port}")
     journey.shell("input", "keyevent", "KEYCODE_WAKEUP")
     journey.shell("wm", "dismiss-keyguard")
-    # A delivered code pairs by itself: no sheet, nothing to tap.
-    journey.shell("am", "start", "-n", journey.ACTIVITY, "--es", journey.PAIRING_EXTRA, code)
+    way(code)
     try:
         journey.expect_chat("after pairing on a cold Keystore", PAIR_TIMEOUT)
     except AssertionError as failed:
@@ -81,14 +143,15 @@ def main():
     journey.adb("install", "-r", args.apk, timeout=180)
     failures = []
     try:
-        for attempt in range(1, ATTEMPTS + 1):
+        for attempt, way in enumerate(WAYS, 1):
             lab, host_port, code = journey.start_lab(args.lab, scratch)
             try:
-                pair_once(args.port, host_port, code)
+                pair_once(args.port, host_port, code, way)
                 still_paired()
-                print(f"PASS pairing attempt {attempt} of {ATTEMPTS}", flush=True)
+                kept_nowhere(code, scratch)
+                print(f"PASS pairing attempt {attempt} of {ATTEMPTS}: {way.__name__}", flush=True)
             except AssertionError as failed:
-                print(f"FAIL pairing attempt {attempt} of {ATTEMPTS} - {failed}", flush=True)
+                print(f"FAIL pairing attempt {attempt} of {ATTEMPTS}: {way.__name__} - {failed}", flush=True)
                 failures.append(attempt)
             finally:
                 lab.terminate()

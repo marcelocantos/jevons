@@ -4,9 +4,10 @@
 import Foundation
 import CSqlpipe
 
-/// A read-only replica for the conversation or one listen. An empty database is told the daemon's
-/// in the first converge's reply and adopts it, so a daemon schema change
-/// needs no app release.
+/// A read-only replica: the service's tables in the pad's own database
+/// (docs/sqlpipe-model.md, "Topology"), or one listen's words in a database of their own. An
+/// empty one is told the daemon's schema in the first converge's reply and adopts it, so a
+/// daemon schema change needs no app release.
 ///
 /// Main thread only, like the Luau runtime that calls it.
 final class PadReplica {
@@ -39,7 +40,6 @@ final class PadReplica {
     /// sqlpipe_replica_config.schema_policy: take the master's schema.
     static let schemaPolicyAdopt: UInt8 = 1
 
-    let path: String
     /// This replica's sync session (X-Jevons-Replica). A new one
     /// after every reset, so the daemon never mixes two streams.
     private(set) var session = PadReplica.newSession()
@@ -49,9 +49,25 @@ final class PadReplica {
     /// daemon's stream is not known. Until one succeeds, or the replica is opened again, it is in
     /// error here: a live one asks only for what changed, and would miss what was lost.
     private var unreset = false
+    /// What keeps the pad's database open; nil when the database is this replica's own.
+    private let owner: AnyObject?
+    /// What a module's read of these tables is allowed (PadSQL.h).
+    private var scope = "chat"
+    /// Called after an answer was taken in, whatever it changed.
+    private let applied: () -> Void
+
+    /// The service's tables in the pad's own database, on its one connection (PadChannels.h).
+    init(in db: OpaquePointer, owner: AnyObject, applied: @escaping () -> Void) throws {
+        self.owner = owner
+        self.applied = applied
+        self.db = db
+        try Self.explained { pad_open_replica(db, &replica, $0) != 0 }
+        readScope()
+    }
 
     init(path: String, tables: [String]) throws {
-        self.path = path
+        owner = nil
+        applied = {}
         var handle: OpaquePointer?
         guard sqlite3_open_v2(path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
               let handle else {
@@ -85,27 +101,26 @@ final class PadReplica {
             throw error
         }
         replica = rep
-        if path != ":memory:" {
-            // Cover a new sidecar even when SQLite recreates it after this open.
-            for file in [URL(fileURLWithPath: path).deletingLastPathComponent().path, path, path + "-wal", path + "-shm"]
-                where FileManager.default.fileExists(atPath: file) {
-                var url = URL(fileURLWithPath: file)
-                var values = URLResourceValues()
-                values.isExcludedFromBackup = true
-                try url.setResourceValues(values)
-            }
-        }
     }
 
     deinit {
         if let replica { sqlpipe_replica_free(replica) }
-        if let db { sqlite3_close(db) }
+        if owner == nil, let db { sqlite3_close(db) }
+    }
+
+    /// Runs one of PadChannels.h's calls, which say why they failed.
+    static func explained(_ call: (pad_error) -> Bool) throws {
+        var why = [CChar](repeating: 0, count: 512)
+        let ok = why.withUnsafeMutableBufferPointer { call(pad_error(text: $0.baseAddress, size: $0.count)) }
+        guard ok else { throw Failure(description: String(cString: why)) }
     }
 
     static func newSession() -> String { UUID().uuidString.lowercased() }
 
     var state: SyncState {
-        unreset ? .error : replica.flatMap { SyncState(rawValue: sqlpipe_replica_state($0)) } ?? .error
+        if unreset { return .error }
+        guard let replica else { return owner == nil ? .error : .initial }
+        return SyncState(rawValue: sqlpipe_replica_state(replica)) ?? .error
     }
 
     var isLive: Bool { state == .live }
@@ -142,13 +157,28 @@ final class PadReplica {
         session = Self.newSession()
     }
 
+    /// One answer: its messages, whether the daemon holds more, and its tables' names when it gave them.
+    typealias Answer = (data: Data, more: Bool, tables: String?)
+
     /// Exchanges batches with the daemon until it has nothing more to say; true when rows changed.
+    /// A replica that is level asks what is new, and that question alone may be held until there is
+    /// news. One that does not know which tables these are asks for their names.
     @MainActor
-    func pull(_ exchange: (Data) async throws -> (data: Data, more: Bool)) async throws -> Bool {
-        var body = isLive ? Data() : try converge()
+    func pull(_ exchange: (_ body: Data, _ held: Bool) async throws -> Answer) async throws -> Bool {
+        var body = isLive || replica == nil ? Data() : try converge()
+        var held = isLive
         var changed = false
         for _ in 0..<24 {
-            let response = try await exchange(body)
+            let response = try await exchange(body, held)
+            // (An answer to a sync that was given up belongs to a stream that has started over.)
+            try Task.checkCancellation()
+            held = false
+            defer { applied() }
+            if let tables = response.tables, try follow(tables) {
+                // Other tables than were asked about: what came with them answers the old question.
+                body = try converge()
+                continue
+            }
             let received = try receive(response.data)
             changed = changed || received.changed
             if let reply = received.reply {
@@ -165,8 +195,76 @@ final class PadReplica {
         throw URLError(.cannotParseResponse)
     }
 
+    // MARK: The service's tables in the pad's database (PadChannels.h)
+
+    /// Takes the service's list of its tables. True when it is not the one held: the replica is
+    /// then opened again over the new list, and must converge. A list the pad cannot take, one
+    /// that names a table of its own above all, changes nothing.
+    private func follow(_ tables: String) throws -> Bool {
+        guard let db, owner != nil else { return false }
+        var why = [CChar](repeating: 0, count: 512)
+        let changed = pad_follow(db, &replica, tables, &why, why.count)
+        guard changed >= 0 else { throw Failure(description: String(cString: why)) }
+        if changed > 0 { opened() }
+        return changed > 0
+    }
+
+    /// Converge from nothing: these tables are dropped, and no other row of the pad's is touched.
+    func rebuild() throws {
+        guard let db, owner != nil else { return }
+        defer {
+            opened()
+            applied()
+        }
+        try Self.explained { pad_forget_incoming(db, &replica, $0.text, $0.size) != 0 }
+    }
+
+    /// Copies one table of the database these were in until 2026-12-25, and says whether to call
+    /// again: a step for each, so that nothing on the main thread waits for the whole conversation.
+    /// The old files go when all of it is in, or when it cannot be: the service gives it again.
+    func importOld(_ old: URL) -> Bool {
+        guard let db, owner != nil, FileManager.default.fileExists(atPath: old.path) else { return false }
+        var why = [CChar](repeating: 0, count: 512)
+        // (Rows are copied under a replica only before it is first opened.)
+        let more = replica == nil || importing ? pad_import(db, old.path, &why, why.count) : 0
+        importing = more > 0
+        if importing {
+            readScope()
+            applied()
+            return true
+        }
+        if more < 0 {
+            HostLog.w("replica", "the old conversation could not be moved; the service gives it again: \(String(cString: why))")
+        } else {
+            HostLog.i("replica", "the conversation was moved into the pad's own database")
+        }
+        do { try Self.explained { pad_open_replica(db, &replica, $0) != 0 } }
+        catch { HostLog.w("replica", "the moved conversation could not be opened: \(error)") }
+        opened()
+        for suffix in ["-wal", "-shm", "-journal", ""] {
+            try? FileManager.default.removeItem(atPath: old.path + suffix)
+        }
+        return false
+    }
+    private var importing = false
+
+    /// The replica was opened again, over other tables or none.
+    private func opened() {
+        unreset = false
+        session = Self.newSession()
+        readScope()
+    }
+
+    private func readScope() {
+        guard let db, owner != nil, let text = pad_service_scope(db) else { return }
+        scope = String(cString: text)
+        sqlite3_free(text)
+    }
+
     func receive(_ batch: Data) throws -> Received {
-        guard let replica else { throw Failure(description: "replica closed") }
+        guard let replica else {
+            throw Failure(description: owner == nil ? "replica closed" : "the service did not say which tables it writes")
+        }
         guard !unreset else { throw Failure(description: "the replica has not started over") }
         guard batch.count >= MemoryLayout<UInt32>.size, SqlpipeWire.count(batch) > 0 else {
             return Received(reply: nil, changed: false)
@@ -188,7 +286,7 @@ final class PadReplica {
     /// Rows as column → value (Int64, Double, String, Data; NULL is absent).
     func query(_ sql: String, _ args: [Any] = [], readOnly: Bool = false) throws -> [[String: Any]] {
         guard let db else { throw Failure(description: "replica closed") }
-        if readOnly { return try Self.scoped(db, sql, args, "chat") }
+        if readOnly { return try Self.scoped(db, sql, args, scope) }
         return try Self.rows(db, sql, args)
     }
 
@@ -287,6 +385,38 @@ final class PadReplica {
 
 /// sqlpipe's byte formats at the C boundary (sqlpipe_capi.h).
 enum SqlpipeWire {
+    /// The ends of a channel, as the one address names a message's sender (sqlpipe's PeerMessage).
+    enum Sender: UInt8 { case master = 0, replica = 1 }
+
+    /// A batch as the one address takes it: each message [u32 len][sender][body]. Nothing stays
+    /// nothing: that asks a question of its own.
+    static func sentAs(_ sender: Sender, _ batch: Data) -> Data {
+        guard !batch.isEmpty else { return batch }
+        let messages = split(batch)
+        var out = Data()
+        appendU32(&out, UInt32(messages.count))
+        for m in messages {
+            appendU32(&out, UInt32(m.count - 4 + 1))
+            out.append(sender.rawValue)
+            out.append(m.dropFirst(4))
+        }
+        return out
+    }
+
+    /// The messages of an answer that `sender` sent, as a batch.
+    static func sentBy(_ sender: Sender, _ answer: Data) throws -> Data {
+        let all = split(answer)
+        guard answer.count >= 4, all.count == count(answer), all.allSatisfy({ $0.count >= 6 }) else {
+            throw URLError(.cannotParseResponse)
+        }
+        return batch(all.map { [UInt8]($0) }.filter { $0[4] == sender.rawValue }.map { m in
+            var plain = Data()
+            appendU32(&plain, UInt32(m.count - 4 - 1))
+            plain.append(contentsOf: m[5...])
+            return plain
+        })
+    }
+
     /// [u32 count][message]..., each message a serialized ([u32 len][body])
     /// sqlpipe message.
     static func batch(_ messages: [Data]) -> Data {

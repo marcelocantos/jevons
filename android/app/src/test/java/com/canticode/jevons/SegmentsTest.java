@@ -79,6 +79,35 @@ public class SegmentsTest {
     assertEquals("what is on", hit(s.result("")).rest);
   }
 
+  private static int hear(Segments s, String now) {
+    s.partial(now);
+    PhraseMatch.Hit hit = hit(now);
+    return s.follow(hit != null && !hit.rest.isBlank());
+  }
+
+  @Test public void continuousSpeechDoesNotWaitForTheTwelveSecondCut() {
+    Segments s = segments();
+    assertEquals(0, hear(s, "The road ahead hey Jevons"));
+    int timer = hear(s, "The road ahead hey Jevons find");
+    assertTrue(timer > 0);
+    assertEquals(0, hear(s, "The road ahead hey Jevons find a park"));
+    assertEquals("find a park", hit(s.due(timer)).rest);
+    assertEquals(0, hear(s, "The road ahead hey Jevons find a park\nhey Jevons find a park"));
+    assertEquals(0, hear(s, "near here"));
+    assertEquals("find a park near here", hit(s.due(timer)).rest);
+  }
+
+  @Test public void correctedWakeCannotFireAndASecondWakeGetsItsOwnTime() {
+    Segments s = segments();
+    int first = hear(s, "Hey Jevons go");
+    assertEquals(0, hear(s, "Hey Kevin's going"));
+    assertEquals("", s.due(first));
+    int next = hear(s, "Hey Kevin's going hey Jevons check");
+    assertEquals("", s.due(first));
+    assertEquals("check", hit(s.due(next)).rest);
+    assertEquals(0, hear(segments(), "open otherapp"));
+  }
+
   @Test
   public void aCommandKeepsItsOwnWords() {
     Segments s = segments();

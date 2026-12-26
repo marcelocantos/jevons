@@ -114,13 +114,13 @@ func TestNoNewKeyIsTakenOnAListOlderThanThirtyDays(t *testing.T) {
 	}
 	// What is enrolled stays on an old list, and the old list's revocation drops it.
 	f.book.recheck()
-	if len(f.book.keys()) != 2 {
-		t.Fatalf("keys were dropped on an old list that names none: %+v", f.book.keys())
+	if len(f.book.heldKeys()) != 2 {
+		t.Fatalf("keys were dropped on an old list that names none: %+v", f.book.heldKeys())
 	}
 	f.book.policy.status.copy.Entries["2"] = stepUpStatusEntry{Status: "REVOKED", Reason: "KEY_COMPROMISE"}
 	f.book.recheck()
-	if len(f.book.keys()) != 0 {
-		t.Fatalf("an old list's revocation did not drop the keys: %+v", f.book.keys())
+	if len(f.book.heldKeys()) != 0 {
+		t.Fatalf("an old list's revocation did not drop the keys: %+v", f.book.heldKeys())
 	}
 	// The list refreshed: it is taken.
 	at(time.Hour, "")
@@ -159,15 +159,15 @@ func TestAnOfferedKeyWhoseChainWasRevokedMeanwhileIsNotEnrolled(t *testing.T) {
 	if got := f.status(t, enrol.ID); got != "cancelled" {
 		t.Fatalf("the enrolment is %s", got)
 	}
-	if k := f.book.state.Keys["fold"]; k.Offered != "" || k.Challenge != "" || k.OfferedSerials != "" {
+	if k := f.book.heldKey("fold"); k.Offered != "" || k.Challenge != "" || k.OfferedSerials != "" {
 		t.Fatalf("the offer stands: %+v", k)
 	}
-	if msg := f.book.view("pippa").results[enrol.ID]; msg != problem {
+	if msg := refusalsOf(f.book.view("pippa").refused)[enrol.ID]; msg != problem {
 		t.Fatalf("the approving pad was told %q", msg)
 	}
 	// It is kept: the next process finds no offer, and the old key.
 	f.open(t)
-	if k := f.book.state.Keys["fold"]; k.PublicKey != f.fold.public || k.Offered != "" {
+	if k := f.book.heldKey("fold"); k.PublicKey != f.fold.public || k.Offered != "" {
 		t.Fatalf("not kept: %+v", k)
 	}
 	// With the list unable to say, the same approval is refused: a chain that cannot be checked is not taken.
@@ -202,11 +202,11 @@ func TestADropThatCannotBeKeptStillTellsThePads(t *testing.T) {
 	f.enrolApproved(t, "pippa", newStepUpFinger(t))
 	f.book.policy.status.copy.Entries["2"] = stepUpStatusEntry{Status: "REVOKED", Reason: "KEY_COMPROMISE"}
 	// The book's file can no longer be written: its directory is gone.
-	f.book.path = filepath.Join(t.TempDir(), "gone", "step-up.json")
+	f.book.store.refuse = errTestDisk
 	before := f.book.view("fold").version
 	f.book.recheck()
-	if len(f.book.keys()) != 0 {
-		t.Fatalf("the revoked keys still approve: %+v", f.book.keys())
+	if len(f.book.heldKeys()) != 0 {
+		t.Fatalf("the revoked keys still approve: %+v", f.book.heldKeys())
 	}
 	after := f.book.view("fold")
 	if after.version == before {

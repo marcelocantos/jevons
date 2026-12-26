@@ -43,7 +43,7 @@ spec.loader.exec_module(base)
 PACKAGE = base.PACKAGE
 WAIT = 60.0
 DEVICE_DB = "no_backup/jevons-device.db"
-CHAT_DB = "files/jevons-replica/chat.db"
+CHAT_DB = DEVICE_DB  # (one database; until 2026-12-25 the service's tables had their own)
 AGENT_REPLY = "I’ll keep that in the notes."
 # The lab's T3 answers "Try again." (503) to the first message carrying this, once.
 TURNED_AWAY_ONCE = "Please keep both routes"

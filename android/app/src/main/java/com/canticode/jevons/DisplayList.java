@@ -19,6 +19,24 @@ final class DisplayList {
     this.session = session;
     density = session.context.getResources().getDisplayMetrics().density;
   }
+  /** Draws at this many pixels to a point, not the screen's (host.draw_image). */
+  DisplayList(PadSession session, float scale) {
+    this.session = session;
+    density = scale;
+  }
+
+  /** Whether every picture these ops draw is here; one that is not is asked for. */
+  boolean ready(List<Object> ops, int depth) {
+    boolean all = true;
+    for (Object raw : ops) {
+      Map<String, Object> m = obj(raw);
+      if (s(m, "op").equals("image"))
+        all &= sessionImage(m) != null;
+      else if (s(m, "op").equals("group") && depth < 32)
+        all &= ready(list(m.get("ops")), depth + 1);
+    }
+    return all;
+  }
 
   static int color(Object v, int fallback) {
     String s = str(v);

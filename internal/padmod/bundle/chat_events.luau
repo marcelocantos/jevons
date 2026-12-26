@@ -119,6 +119,10 @@ function app.on_car_mic(info: any)
 end
 
 function app.on_speech(ev: any)
+	if type(ev) == "table" and ev.check then
+		voice.check_event(ev)
+		return
+	end
 	-- A command said at the end of a dictation is taken off its words.
 	local command = ears.on_speech(ev)
 	-- ("Jevons, mic off" in the words: ears.on_speech left only what came
@@ -133,6 +137,7 @@ end
 
 -- A phrase this bundle registered was heard (host.phrases, ears.luau).
 function app.on_phrase(ev: any)
+	if voice.checking and voice.checking() and type(ev) == "table" and ev.other_recording == nil and ev.trouble == nil then return end
 	ears.on_phrase(ev)
 	if type(ev) == "table" and ev.other_recording == true then
 		require("turn").dispatch({ type = "mic_elsewhere" })

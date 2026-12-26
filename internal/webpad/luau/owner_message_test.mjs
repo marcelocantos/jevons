@@ -30,7 +30,7 @@ const api = {
   device_exec: (sql, args) => { const n = device.prepare(sql).run(...(Array.isArray(args) ? args : [])).changes; if (fail) throw new Error('cut off'); return n },
   device_query: (sql, args) => rows(device, sql, args),
 }
-const modules = { clock: source('clock'), json: source('json'), facts: source('facts'), compose: source('compose'), state: 'return { can = function() return false end }' }
+const modules = { clock: source('clock'), json: source('json'), facts: source('facts'), exchange: source('exchange'), compose: source('compose'), state: 'return { can = function() return false end }' }
 const vm = await createVM({ hostNames: Object.keys(api), host: (name, args) => api[name](...args) })
 vm.load(modules, 'compose')
 for (const t of timers.splice(0)) vm.invoke(t.fn)

@@ -6,6 +6,8 @@ local clock = require("clock")
 local compose = require("compose")
 local exchange = require("exchange")
 local facts = require("facts")
+local viewstate = require("viewstate")
+local encode = require("onscreen").encode
 local request = exchange.request
 
 -- The owner's chat (🎯T50, 🎯T147): a button at the bottom right opens a
@@ -113,6 +115,8 @@ local has_usage, usage = pcall(require, "usage")
 -- So is the Mac's status beside it (machine.luau).
 local has_machine, machine = pcall(require, "machine")
 local has_system, system = pcall(require, "system")
+-- The menu a held picture opens (imagemenu.luau).
+local has_imagemenu, imagemenu = pcall(require, "imagemenu")
 if not has_machine then
 	machine = {
 		step = function() end,
@@ -131,6 +135,9 @@ if not has_usage then
 end
 
 local M = {}
+-- One more choice for the attach row, lent by the app (jevons.luau): its
+-- action id and its words, or nil when there is none on this device.
+M.attach_choice = nil :: (() -> (string?, string?))?
 M.quote_lines = quote_lines
 
 -- How tall the text field grows before it scrolls, in lines.
@@ -212,6 +219,12 @@ local place_sent = false
 -- How the transcript stands in the tree (M.transcript_shape): "" in place,
 -- else what is over or in place of it.
 local shape = ""
+local function transcript_context(c: any): string?
+	if c == nil or type(c.thread_id) ~= "string" then
+		return nil
+	end
+	return tostring(#c.thread_id) .. ":" .. c.thread_id .. tostring(c.binding or "")
+end
 -- This bundle took a drawn transcript over from the one before it (restore):
 -- the host holds where the reader is, and says so again (on_end_token).
 local took_over = false
@@ -241,6 +254,7 @@ local SWIPED = COMPOSER .. ".swipe"
 local PARK_RESTORE = "park.restore."
 local PARK_ASK = "park.ask."
 local PARK_DROP_YES = "park.drop.yes."
+local PARK_DROP_NO = "park.drop.no."
 -- The parked draft slides out in this many steps, this many seconds apart,
 -- before the box gives its words up: local view state, nothing is kept
 -- of it (the words are parked, or not, at the end of the last step).
@@ -360,12 +374,13 @@ local LONG_PRESS = ".long_press"
 -- The Edit button a tap on the owner's message opens under it.
 local EDIT_TAP = ".edit"
 -- The quiet line under an amended reply. A tap shows the word diff in
--- place; the next tap hides it. Which replies are open is this table
--- alone: not a row, not in save(), gone when the app restarts. The
--- owner's own messages have no mark and no diff, only their latest words
+-- place; the next tap hides it. The open replies are kept by message id.
+-- The owner's own messages have no mark and no diff, only their latest words
 -- (the owner, 2026-12-24).
 local EDIT_DIFF = "chat.edited"
-local diff_shown: { [number]: boolean } = {}
+local diff_shown: { [string]: boolean } = {}
+local diff_thread: string? = nil
+local diff_value: string? = nil
 local EDIT_QUIET_SIZE = 13
 -- The line under a message still on its way, and the colours of one being
 -- edited and of one whose edit has not reached the thread.
@@ -431,9 +446,9 @@ end
 --   attachments  the images staged with it, by the daemon's handles, in the
 --              order they go: turn.luau's, like the draft
 --   staged     the images picked that are not on the daemon yet, in order:
---              {key, state = "uploading"|"failed", why?}. Their bytes are
---              held outside this table (unsent). Once there, an image is one
---              of c.attachments and nothing else
+--              {key, id, state = "uploading"|"failed", why?}, as their rows
+--              say (compose.luau, attaching; take_up). Once there, an image
+--              is one of c.attachments and nothing else
 --   tile_keys  the key each image on the daemon is shown by, by its handle
 --   attach_open  the row of places to attach from is showing
 --   recent     what the attach row offers of the system's newest screenshot
@@ -539,6 +554,22 @@ local function can(name: string): boolean
 	return S.can ~= nil and S.can(name) == true
 end
 
+-- Where something the owner began belongs: the conversation that was shown
+-- when it began and, with rev, the revision of its draft. Whatever takes time
+-- to land (a picker, a paste, a picture being looked at, a question left on
+-- the screen) keeps this from its start and asks `still` where it lands: what
+-- was begun for a conversation or a draft that is no longer the one shown
+-- does nothing to the one that is. (Plain values, so a question is kept with
+-- the chat across a new bundle.)
+local function origin(c: any, with_rev: boolean?): any
+	return { thread = c.thread_id, rev = if with_rev then c.draft_rev else nil }
+end
+
+local function still(c: any, from: any): boolean
+	return S.chat == c and type(from) == "table" and type(from.thread) == "string" and from.thread == c.thread_id
+		and (from.rev == nil or (c.draft_of == c.thread_id and c.draft_rev == from.rev))
+end
+
 -- How large a picture the host is to hand over, with more said in extra.
 local function attach_options(longest: number, extra: any?): any
 	local o: any = if extra then extra else {}
@@ -577,7 +608,7 @@ end
 -- them, a failed one gives them back), in the order they go, then those
 -- still on their way or that did not get there. Each {key, state,
 -- handle?, ref?, why?}: ref is the handle with its crop (crop.luau).
-local function staged(c: any): { any }
+local function staged(c: any, shared: { string }?): { any }
 	if type(c.tile_keys) ~= "table" then
 		c.tile_keys = {}
 	end
@@ -585,7 +616,7 @@ local function staged(c: any): { any }
 	local seen: { [string]: boolean } = {}
 	local function add(ref: string)
 		local h = crop.hash(ref)
-		if seen[h] or #list >= MAX_STAGED then
+		if seen[h] then
 			return
 		end
 		seen[h] = true
@@ -598,7 +629,13 @@ local function staged(c: any): { any }
 	for _, h in (if type(c.attachments) == "table" then c.attachments else {}) do
 		add(h)
 	end
-	for _, h in turn.shared_handles(c) do
+	shared = shared or turn.shared_handles(c)
+	if shared then
+		c.shared_pictures, c.shared_pictures_of = shared, c.thread_id
+	elseif c.shared_pictures_of == c.thread_id then
+		shared = c.shared_pictures
+	end
+	for _, h in shared or {} do
 		add(h)
 	end
 	for _, it in pending(c) do
@@ -607,94 +644,191 @@ local function staged(c: any): { any }
 	return list
 end
 
--- The bytes of staged images that have not reached the daemon yet, by the
--- image's key. They are large and are kept out of S.chat, which the host
--- saves: an image whose bytes are lost with a bundle is dropped, visibly
--- (M.restore).
-local unsent: { [number]: any } = {}
-
 -- The daemon forgets an image that will not be sent.
-local function discard(handle: string?)
-	if handle then
-		request("POST", ATTACH_PATH .. "/discard", { handle = handle }, nil)
-	end
-end
-
--- The images not on the daemon yet go (the conversation changed, the chat
--- closed): their bytes are only in memory. Those on the daemon are part of
--- the draft and stay with it.
-local function drop_pending(c: any)
-	for _, item in pending(c) do
-		unsent[item.key] = nil
-	end
-	c.staged, c.tile_keys, c.attach_open, c.recent = {}, nil, nil, nil
-end
-
--- Uploads a staged image to the daemon. Until it is there the message
--- cannot be sent; if it fails the tile says so and a tap tries again. One
--- goes at a time: several together are more than one sync may carry.
-local function upload(c: any, item: any)
-	local media = unsent[item.key]
-	if not media then
-		return
-	end
-	item.state, item.why = "uploading", nil
-	for _, other in pending(c) do
-		if other.asked then
-			return
-		end
-	end
-	item.asked = true
-	request("POST", ATTACH_PATH, { data = media.data, thread = c.thread_id }, function(ok, res, status)
-		item.asked = nil
-		host.after(0, function()
-			for _, other in (if S.chat == c then pending(c) else {}) do
-				if other.state == "uploading" and not other.asked then
-					return upload(c, other)
-				end
-			end
-		end)
-		local got = if ok and type(res) == "table" and type(res.handle) == "string" then res.handle else nil
-		local at = if S.chat == c then table.find(pending(c), item) else nil
-		if not at then
-			-- Removed, or the chat closed, while it was on its way.
-			discard(got)
-			return
-		end
-		if got then
-			-- Now part of the message (turn.luau), shown by the same tile.
-			table.remove(c.staged, at)
-			unsent[item.key] = nil
-			if type(c.tile_keys) ~= "table" then
-				c.tile_keys = {}
-			end
-			c.tile_keys[got] = item.key
-			turn.dispatch({ type = "stage", handle = got })
-		else
-			item.state, item.why = "failed", failure(status, res)
-			c.error = "An image was not attached: " .. item.why .. " Tap it to try again, or remove it."
-		end
+local function discard(handle: string, done: (boolean, string) -> ())
+	local request = host.request_id()
+	exchange.keep(request, "POST", ATTACH_PATH .. "/discard", { handle = handle }, function(kept)
+		done(kept, request)
 	end)
 end
 
--- Stages an image the host handed over (a media table).
-local function stage(c: any, media: any)
+-- What is shown of the images goes with what was shown (the conversation
+-- changed, the chat closed). The images are rows of their conversation.
+local function drop_pending(c: any)
+	c.staged, c.tile_keys, c.attach_open, c.recent = {}, nil, nil, nil
+end
+
+-- Whether the question about clearing the draft is up, for the very draft it
+-- was asked about. One asked of another conversation or an earlier revision
+-- (or left by a bundle that did not say which) is no longer a question.
+local function clear_asked(c: any): boolean
+	if c.clear_asked == nil then
+		return false
+	end
+	if still(c, c.clear_asked) then
+		return true
+	end
+	c.clear_asked = nil
+	return false
+end
+
+-- Whether the kept draft names a picture.
+local function draft_holds(c: any, handle: string): boolean
+	local kept = c.kept
+	return type(kept) == "table"
+		and (crop.find(kept.attachments, handle) or crop.find(kept.editing and kept.editing.attachments, handle)) ~= nil
+end
+
+-- Reads what has become of the pictures on their way (compose.luau): one the
+-- service has now joins the message of its own conversation, once that is the
+-- one shown, by the same tile. Rows that cannot be read are not "no pictures":
+-- what was shown stands, and nothing is sent until they are read
+-- (turn.env.refuse).
+local taking_up, take_up_again = false, false
+local letting_go: { [string]: boolean } = {}
+local take_up: (any) -> ()
+local function read_attaching(c: any)
+	local rows = compose.attaching(failure)
+	if not rows then
+		c.attach_unsure = true
+		return
+	end
+	c.attach_unsure = nil
+	local list: { any } = {}
+	local told: { [string]: boolean } = {}
+	for _, it in pending(c) do
+		if it.id and it.state == "failed" then
+			told[it.id] = true
+		end
+	end
+	local function again()
+		if take_up_again then
+			return
+		end
+		take_up_again = true
+		host.after(1, function()
+			take_up_again = false
+			if S.chat == c then
+				take_up(c)
+				host.invalidate()
+			end
+		end)
+	end
+	local spent = false
+	for _, r in rows do
+		if r.joined then
+			-- Its draft has it: only its row is left to go, asked at every read.
+			spent = true
+			compose.attached(r.id)
+			if r.thread_id == c.thread_id and type(c.tile_keys) == "table" then
+				c.tile_keys[r.id] = nil
+			end
+		elseif r.removed then
+			if r.thread_id == c.thread_id and c.draft_of == c.thread_id and not c.unsure
+				and not turn.putting_back(c, r.handle, r.at) then
+				local _, present = turn.shared_handles(c)
+				if draft_holds(c, r.handle) or (present and present[r.handle] and not (c.dropped and c.dropped[r.handle])) then
+					turn.dispatch({ type = "unstage", handle = r.handle })
+				end
+				if present and not present[r.handle] and not draft_holds(c, r.handle) then
+					compose.attached(r.id)
+				end
+			end
+		elseif r.gone or r.lost then
+			-- The service lets go of it before its row does, so a cut between
+			-- the two leaves a row that asks again, never a picture kept for
+			-- nobody.
+			local let_go = r.handle == "" or (r.thread_id == c.draft_of and draft_holds(c, r.handle))
+			if let_go and (r.lost or r.handle ~= "" or r.problem ~= "") then
+				compose.attached(r.id)
+			elseif not let_go and not letting_go[r.id] then
+				letting_go[r.id] = true
+				discard(r.handle, function(kept, _request)
+					letting_go[r.id] = nil
+					if kept then compose.attached(r.id) end
+				end)
+			end
+			if r.lost and not r.gone then
+				c.notice = "An image that was still being attached was dropped. Attach it again."
+			end
+		elseif r.thread_id == c.thread_id then
+			if type(c.tile_keys) ~= "table" then
+				c.tile_keys = {}
+			end
+			local key = c.tile_keys[r.id]
+			if not key then
+				c.next_stage = (c.next_stage or 0) + 1
+				key = c.next_stage
+				c.tile_keys[r.id] = key
+			end
+			local joined = false
+			if r.handle ~= "" and c.draft_of == c.thread_id and not c.unsure then
+				c.tile_keys[r.handle] = key
+				-- (One write: the draft holds the picture and names its row.)
+				turn.dispatch({ type = "stage", handle = r.handle, joins = r.id })
+				joined = c.joins == nil and not c.unkept
+			end
+			if joined then
+				spent = true
+				compose.attached(r.id)
+				c.tile_keys[r.id] = nil
+			else
+				if r.problem ~= "" and not told[r.id] then
+					c.error = "An image was not attached: " .. r.problem .. (if compose.held(r.id) then " Tap it to try again, or remove it." else " Remove it and attach it again.")
+				end
+				table.insert(list, { key = key, id = r.id, state = if r.problem ~= "" then "failed" else "uploading",
+					why = if r.problem ~= "" then r.problem else nil })
+				if r.handle ~= "" then
+					-- (The draft could not take it this moment.)
+					again()
+				end
+			end
+		end
+	end
+	if spent then
+		compose.tidy_joined()
+	end
+	c.staged = list
+end
+
+take_up = function(c: any)
+	-- (A picture that joins the draft has the rows read again under this.)
+	if taking_up or type(c.thread_id) ~= "string" then
+		return
+	end
+	taking_up = true
+	local ok, why = pcall(read_attaching, c)
+	taking_up = false
+	if not ok then
+		c.attach_unsure = true
+		error(why, 0)
+	end
+end
+
+-- Why a picture was not accepted, in the owner's words.
+local function not_kept(why: string?): string
+	return if why == "room" then "Not attached: other images are still on their way to the Mac, and there is no room for this one beside them. Attach it again when they are in."
+		else "Not attached: this device could not keep the image. Check its storage, then attach it again."
+end
+
+-- Stages an image the host handed over (a media table). It is accepted only
+-- once it is kept (compose.attach): one that cannot be is refused here, and
+-- said, before anything shows it as part of the message.
+local function stage(c: any, media: any, from: any, done: (string?) -> ())
 	if type(media) ~= "table" or type(media.data) ~= "string" or media.data == "" then
+		done("Not attached: the image could not be read.")
 		return
 	end
-	local list = staged(c)
-	if #list >= MAX_STAGED then
-		c.error = "A message carries at most " .. tostring(MAX_STAGED) .. " images."
+	if #staged(c) + compose.writing(from.thread, true) >= MAX_STAGED then
+		done("A message carries at most " .. tostring(MAX_STAGED) .. " images.")
 		return
 	end
-	c.next_stage = (c.next_stage or 0) + 1
-	local item = { key = c.next_stage, state = "uploading" }
-	unsent[item.key] = media
-	table.insert(pending(c), item)
-	c.error = nil
 	-- The owner's hand on the message: from now nothing sends it but them.
 	turn.dispatch({ type = "stage" })
-	upload(c, item)
+	compose.attach(from.thread, media.data, function(id, why)
+		if id and still(c, from) then take_up(c) end
+		done(if id then nil else not_kept(why))
+	end)
 end
 
 local function find_staged(c: any, key: number): any?
@@ -706,26 +840,43 @@ local function find_staged(c: any, key: number): any?
 	return nil
 end
 
+local removing: { [string]: any } = {}
 local function unstage(c: any, key: number)
 	local item = find_staged(c, key)
 	if not item then
 		return
 	end
-	local at = table.find(pending(c), item)
-	if at then
-		table.remove(c.staged, at)
+	if item.id then
+		if not compose.unattach(item.id) then
+			c.error = "Not removed: this device could not write it. Check its storage, then remove the image again."
+			return
+		end
+		take_up(c)
+		c.error = nil
+		return
 	end
-	unsent[item.key] = nil
-	discard(item.handle)
-	c.error = nil
-	turn.dispatch({ type = "unstage", handle = item.handle })
+	local from = origin(c)
+	local handle = item.handle
+	if not handle or removing[handle] then return end
+	removing[handle] = from
+	discard(handle, function(kept, request)
+		removing[handle] = nil
+		if not kept or not compose.removed(from.thread, request, handle) then
+			local message = "Not removed: this device could not write it. Check its storage, then remove the image again."
+			if still(c, from) then c.error = message else S.show_toast(message) end
+		elseif still(c, from) then
+			c.error = nil
+			-- The kept removal will reconcile both the local draft and the
+			-- replica's stage, even when the owner leaves between these steps.
+			take_up(c)
+		end
+	end)
 end
 
 -- Cropping (crop.luau). A crop being made is part of the draft from the
 -- moment it opens, so it is there after an update; Done makes it the
--- picture's, Cancel leaves what was. borrowed: pictures that are on the other
--- pad's draft and not in this one's, opened here.
-local borrowed: { [string]: boolean } = {}
+-- picture's, Cancel leaves what was. Borrowed means the picture was on
+-- the other Pad and entered this draft only to open this crop.
 
 local function open_crop(c: any): crop.Ref?
 	for _, ref in (if type(c.attachments) == "table" then c.attachments else {}) do
@@ -746,17 +897,20 @@ local function edit_picture(c: any, item: any)
 		return
 	end
 	local w, h, through = picture_facts(item.handle)
-	if not crop.open(item.ref, w, h, false, through) then
+	if not crop.open(item.ref, w, h, false, through, origin(c)) then
 		S.show_toast("This image can’t be cropped here")
 		return
 	end
 	local r = crop.parse(item.ref)
-	if not crop.find(c.attachments, item.ref) then
-		borrowed[r.hash] = true
-	end
+	viewstate.replaced("crop_edit")
+	r.borrowed = crop.find(c.attachments, item.ref) == nil
 	r.open = crop.standing()
 	keep_crop(r)
 end
+
+-- The conversation a picture being looked at was opened in (origin). What
+-- is done from the picture (Attach again, a hold) lands there or nowhere.
+local look_from: any = nil
 
 -- A picture in a sent message, seen whole with what was sent of it marked.
 local function look_at_picture(key: number, n: number)
@@ -764,25 +918,32 @@ local function look_at_picture(key: number, n: number)
 	local ref = if m and type(m.pictures) == "table" then m.pictures[n] else nil
 	if ref then
 		local w, h, through = picture_facts(crop.hash(ref))
-		if not crop.open(ref, w, h, true, through) then
+		if crop.open(ref, w, h, true, through) then
+			look_from = if S.chat then origin(S.chat) else nil
+		else
 			S.show_toast("This image can’t be opened here")
 		end
 	end
 end
+
+local MOVED = "Not attached: the conversation changed. Open the image in this conversation to attach it here."
 
 -- The same picture on the message being written, open to be cropped afresh.
 local function attach_again(c: any)
 	local now = crop.showing()
 	local r = { hash = now.hash, crop = crop.result(), open = crop.standing() }
 	crop.close()
-	if c.editing then
+	if not still(c, look_from) then
+		c.error = MOVED
+	elseif c.editing then
 		c.error = "Not attached: an earlier message is being edited. Save or cancel the edit, then attach."
 	elseif #staged(c) >= MAX_STAGED and not crop.find(c.attachments, r.hash) then
 		c.error = "A message carries at most " .. tostring(MAX_STAGED) .. " images."
 	else
 		c.error = nil
-		turn.dispatch({ type = "stage", handle = r.hash })
-		keep_crop(r)
+		viewstate.replaced("crop_edit")
+		-- (One event: the message never holds the whole picture between.)
+		turn.dispatch({ type = "stage", handle = r.hash, ref = crop.format(r) })
 	end
 end
 
@@ -796,21 +957,31 @@ local function crop_action(id: string, value: any): boolean
 		return true
 	end
 	local r = open_crop(c)
+	if not now.look then
+		if not r or not still(c, now.owner) or r.hash ~= now.hash or not now.control_id then return true end
+		local suffix = "." .. now.control_id
+		if string.sub(id, -#suffix) ~= suffix then return true end
+		id = string.sub(id, 1, -#suffix - 1)
+	end
 	if id == crop.CANVAS then
-		if crop.pointer(value) and r then
-			r.open = crop.standing()
-			keep_crop(r)
+		local changed = crop.pointer(value)
+		if r and not now.look then
+			local place = crop.place()
+			if changed or (type(value) == "table" and value.phase == "ended" and place ~= (r.place or "")) then
+				r.open, r.place = crop.standing(), place
+				keep_crop(r)
+			end
 		end
 	elseif now.look then
 		if id == "crop.again" then
 			attach_again(c)
-		else
+		elseif id == "crop.dismiss" then
 			crop.close()
 		end
 	elseif id == "crop.reset" then
 		crop.reset()
 		if r then
-			r.open = crop.standing()
+			r.open, r.place = crop.standing(), crop.place()
 			keep_crop(r)
 		end
 	elseif id == "crop.done" or id == "crop.cancel" or id == "crop.dismiss" then
@@ -821,12 +992,11 @@ local function crop_action(id: string, value: any): boolean
 				request("POST", ATTACH_PATH .. "/crop", { handle = r.hash, crop = if r.crop then crop.text(r.crop) else "" }, nil)
 			end
 			r.open = nil
-			if id ~= "crop.done" and borrowed[r.hash] then
+			if id ~= "crop.done" and r.borrowed then
 				turn.dispatch({ type = "crop", handle = r.hash })
 			else
 				keep_crop(r)
 			end
-			borrowed[r.hash] = nil
 		end
 		crop.close()
 	end
@@ -843,9 +1013,9 @@ function M.crop_sheet(): any?
 		return nil
 	end
 	local r = open_crop(c)
-	if r and (not now or now.look or now.hash ~= r.hash) then
+	if r and (not now or now.look or not still(c, now.owner) or now.hash ~= r.hash) then
 		local w, h, through = picture_facts(r.hash)
-		if not crop.open(crop.format(r), w, h, false, through) then
+		if not crop.open(crop.format(r), w, h, false, through, origin(c)) then
 			return nil -- its facts have not come from the service yet
 		end
 	elseif not r and now and not now.look then
@@ -864,10 +1034,40 @@ function M.crop_sheet(): any?
 	return crop.sheet(w, h, S.left_handed == true)
 end
 
+viewstate.fact("crop_edit", function(): string?
+	local c = S.chat
+	if not c or not c.thread_id or c.draft_of ~= c.thread_id or c.unsure then return nil end
+	local r, now = open_crop(c), crop.showing()
+	if not r then return "" end
+	if not now or now.look or not still(c, now.owner) or now.hash ~= r.hash then return nil end
+	return string.format("%s:%s\n%s\n%s", r.hash, if r.borrowed then "1" else "0", r.place or "", c.thread_id)
+end, function(value: string): boolean
+	local c = S.chat
+	if not c or not c.thread_id or c.draft_of ~= c.thread_id or c.unsure then return false end
+	local hash, was_borrowed, place, thread = string.match(value, "^([^:]+):([01])\n([^\n]*)\n(.+)$")
+	local r = open_crop(c)
+	if thread ~= c.thread_id or not r or hash ~= r.hash then return true end
+	-- Older drafts kept these two fields in the current view only.
+	if was_borrowed == "1" and not r.borrowed or place ~= "" and not r.place then
+		r.borrowed, r.place = was_borrowed == "1" or r.borrowed, r.place or place
+		keep_crop(r)
+		if c.unkept then return false end
+	end
+	local w, h, through = picture_facts(r.hash)
+	if not crop.open(crop.format(r), w, h, false, through, origin(c)) then return false end
+	return true
+end)
+
 -- What a host call for images answered: its images are staged, a refusal
 -- is said, and backing out says nothing.
-local function take_images(c: any, res: any, what: string)
+-- from: where it was asked for (origin), kept from the moment the owner
+-- began. Every way in gives one, and one that does not hold attaches nothing.
+local function take_images(c: any, res: any, what: string, from: any)
 	if S.chat ~= c or type(res) ~= "table" or res.cancelled then
+		return
+	end
+	if not still(c, from) then
+		c.error = "Not attached: the conversation changed before the image was here. Attach it again."
 		return
 	end
 	if c.editing then
@@ -875,26 +1075,175 @@ local function take_images(c: any, res: any, what: string)
 		c.error = "Not attached: an earlier message is being edited. Save or cancel the edit, then attach."
 		return
 	end
-	if res.error then
-		local why = tostring(res.error)
+	local function media_failure(why: string): string
 		-- (A copied image the system no longer lets this app read, say one
 		-- copied before the app was installed again, is refused the same way:
 		-- there is no permission to give, only the copy to make again.)
-		c.error = if why == "denied" and what == "the clipboard" then "Not attached: the copied image could not be read. Copy it again, then paste."
+		return if why == "denied" and what == "the clipboard" then "Not attached: the copied image could not be read. Copy it again, then paste."
 			elseif why == "denied" then "Not attached: this app is not allowed to use " .. what .. "."
 			elseif why == "unavailable" then "Not attached: this device has no " .. what .. "."
 			elseif why == "too_large" then "Not attached: the image is too large."
 			else "Not attached: " .. why
+	end
+	local left = if type(res.omitted) == "number" then math.max(0, math.floor(res.omitted)) else 0
+	local reasons: { string } = {}
+	if res.failure then table.insert(reasons, media_failure(tostring(res.failure))) end
+	if res.error then
+		c.error = media_failure(tostring(res.error))
+		if left > 1 then c.error = tostring(left) .. " images were left out. " .. c.error end
 		return
 	end
+	local media = {}
 	if type(res.image) == "table" then
-		stage(c, res.image)
+		table.insert(media, res.image)
 	end
 	if type(res.images) == "table" then
-		for _, media in res.images do
-			stage(c, media)
+		for _, image in res.images do table.insert(media, image) end
+	end
+	if #media == 0 and left == 0 then return end
+	local accepted = 0
+	local pending_images = #media
+	local function report()
+		local problems = table.concat(reasons, " ")
+		local message = if left == 0 then nil elseif left == 1 and accepted == 0 then problems
+			else tostring(left) .. (if left == 1 then " image was left out. " else " images were left out. ") .. problems
+		if still(c, from) then
+			c.error = message
+		elseif message then
+			S.show_toast(message)
 		end
 	end
+	if pending_images == 0 then report() end
+	for _, image in media do
+		stage(c, image, from, function(why)
+			if why then
+				left += 1
+				if not table.find(reasons, why) then table.insert(reasons, why) end
+			else
+				accepted += 1
+			end
+			pending_images -= 1
+			if pending_images == 0 then report() end
+		end)
+	end
+end
+
+-- The image menu's way to the pictures the chat holds (imagemenu.luau): what
+-- is saved or copied is the picture at its full size, not its tile.
+if has_imagemenu then
+	-- A picture the service keeps, by its use in a message (crop.luau): the
+	-- part that was sent, or all of it.
+	local function kept(c: any, ref: any, whole: boolean?, of: any?): any
+		local from = of or origin(c)
+		local r = crop.parse(ref)
+		local path = ATTACH_PATH .. "?" .. (if r.crop and not whole then "crop=" .. crop.text(r.crop) .. "&" else "") .. "handle=" .. r.hash
+		return {
+			attached = crop.find(c.attachments, r.hash) ~= nil,
+			load = function(done: (any?, string?) -> ())
+				if not can("fetch_image") then
+					return done(nil, "update")
+				end
+				host.fetch_image(path, function(res: any)
+					if type(res) == "table" and type(res.image) == "table" then
+						done(res.image)
+					else
+						done(nil, if type(res) == "table" and res.error then tostring(res.error) else "the image could not be fetched")
+					end
+				end)
+			end,
+			-- (The service has it: the message names it again, no bytes sent.)
+			attach = function()
+				if S.chat ~= c then
+					return
+				elseif not still(c, from) then
+					c.error = MOVED
+				elseif c.editing then
+					c.error = "Not attached: an earlier message is being edited. Save or cancel the edit, then attach."
+				elseif #staged(c) >= MAX_STAGED then
+					c.error = "A message carries at most " .. tostring(MAX_STAGED) .. " images."
+				else
+					c.error = nil
+					turn.dispatch({ type = "stage", handle = r.hash, ref = crop.format({ hash = r.hash, crop = r.crop }) })
+				end
+			end,
+		}
+	end
+	local function held(data: string): any
+		return { load = function(done: (any?, string?) -> ())
+			done(imagemenu.media(data))
+		end }
+	end
+	local function source(id: string): any?
+		local c = S.chat
+		if not c then
+			return nil
+		end
+		-- A picture in a reply, a topic's card or a message sent from T3.
+		local t = replyimages.tapped(id)
+		if t then
+			local pic = replyimages.whole(t.src, t.alt)
+			return if pic then held(pic.data) else nil
+		end
+		-- One the owner sent from a pad.
+		local key, n = string.match(id, "^chat%.picture%.(%-?%d+)%.(%d+)$")
+		if key then
+			local m = find(tonumber(key) :: number)
+			local ref = if m and type(m.pictures) == "table" then m.pictures[tonumber(n) :: number] else nil
+			return if ref then kept(c, ref) else nil
+		end
+		-- One on the message being written.
+		local tile = string.match(id, "^chat%.staged%.(%d+)$")
+		local item = if tile then find_staged(c, tonumber(tile) :: number) else nil
+		if item and item.ref then
+			local s = kept(c, item.ref)
+			s.attached = true
+			return s
+		end
+		return nil
+	end
+	-- The picture being looked at closely: all of it, as it is there.
+	crop.held = function()
+		local c, now = S.chat, crop.showing()
+		if not c or not now or not now.look then
+			return
+		end
+		-- (For the conversation the picture was opened in, whatever is shown now.)
+		local from = look_from or {}
+		imagemenu.open(if now.data then held(now.data) else kept(c, now.hash, true, from), from.thread or "")
+	end
+	imagemenu.lend({
+		source = source,
+		figure = function(id: string): (string?, { any }?)
+			if string.sub(id, 1, 8) == "machine." and has_machine then
+				return machine.figure(id)
+			elseif has_usage then
+				return usage.figure(id)
+			end
+			return nil, nil
+		end,
+		ready = function(): boolean
+			local c = S.chat
+			return c ~= nil and c.mirror == true and not c.specialist
+		end,
+		where = function(): string?
+			return if S.chat then S.chat.thread_id else nil
+		end,
+		attach = function(media: any, to: string?)
+			local c = S.chat
+			if c then
+				take_images(c, { image = media }, "that image", { thread = to })
+			end
+		end,
+		-- What lies over the composer goes, so the picture is seen on it.
+		show = function()
+			local now = crop.showing()
+			if now and now.look then
+				crop.close()
+			end
+			if has_usage then pcall(usage.action, "usage.close") end
+			if has_machine then pcall(machine.action, "machine.close") end
+		end,
+	})
 end
 
 -- Pictures another app shared to this one, or opened with it, until the chat
@@ -907,14 +1256,36 @@ local function take_shared()
 	end
 	local items = shared_in
 	shared_in = {}
-	for _, item in items do
-		if can("image_area") then
-			host.read_image(item.file, attach_options(ATTACH_PHOTO_PIXELS, { clean = true }), function(res)
-				take_images(c, res, "that image")
-				host.file_release(item.file)
-			end)
-		else
-			c.error = "Not attached: update the app to share images to it."
+	local from = origin(c)
+	for _, selection in items do
+		local reads = #selection.images
+		local images = {}
+		local omitted, failure = selection.unread, if selection.unread > 0 then "the shared file could not be read. Share it again." else nil
+		local function finish()
+			local ready = {}
+			for i = 1, #selection.images do
+				if images[i] then table.insert(ready, images[i]) end
+			end
+			take_images(c, { images = ready, omitted = omitted, failure = failure }, "that image", from)
+		end
+		if reads == 0 then finish() end
+		for i, item in selection.images do
+			if can("image_area") then
+				host.read_image(item.file, attach_options(ATTACH_PHOTO_PIXELS, { clean = true }), function(res)
+					host.file_release(item.file)
+					if type(res) == "table" and type(res.image) == "table" then
+						images[i] = res.image
+					else
+						omitted += 1
+						failure = failure or (if type(res) == "table" and res.error then tostring(res.error) else "the shared file could not be read. Share it again.")
+					end
+					reads -= 1
+					if reads == 0 then finish() end
+				end)
+			else
+				if host.file_release then host.file_release(item.file) end
+				c.error = "Not attached: update the app to share images to it."
+			end
 		end
 	end
 end
@@ -923,26 +1294,21 @@ function M.on_intent(ev: any)
 	if type(ev) ~= "table" or (ev.kind ~= "share" and ev.kind ~= "view") then
 		return
 	end
-	local pictures, others, unread = 0, 0, 0
+	local pictures, others, unread = {}, 0, 0
 	for _, item in (if type(ev.items) == "table" then ev.items else {}) do
 		if type(item) == "table" and type(item.file) == "string" and string.sub(tostring(item.mime), 1, 6) == "image/" then
-			table.insert(shared_in, item)
-			pictures += 1
+			table.insert(pictures, item)
 		elseif type(item) == "table" and item.error then
 			unread += 1
 		else
 			others += 1
 		end
 	end
-	if unread > 0 then
-		local why = "Not attached: the shared file could not be read. Share it again."
-		if S.chat then
-			S.chat.error = why
-		else
-			S.show_toast(why, true)
-		end
-	elseif others > 0 then
-		S.show_toast(if pictures > 0 then "Only the images were attached" else "Only images can be attached")
+	if #pictures > 0 or unread > 0 then
+		table.insert(shared_in, { images = pictures, unread = unread })
+	end
+	if others > 0 then
+		S.show_toast(if #pictures > 0 then "Only images can be attached from this selection" else "Only images can be attached")
 	end
 	take_shared()
 end
@@ -969,8 +1335,38 @@ end
 
 -- Why the message on the composer cannot go yet, or nil: every image on it
 -- goes with the words or none does (turn.luau asks before a send).
-turn.env.refuse = function(c: any): string?
-	local list = staged(c)
+turn.env.refuse = function(c: any, shared: { string }): string?
+	-- A send goes by the rows as they are now, never by what was last shown:
+	-- rows that cannot be read, or that hold a picture this view has not
+	-- taken up, stop it. (Read only: this is asked inside the machine.)
+	local on_way: { string }?, removed: { string }? = {}, {}
+	if type(c.thread_id) == "string" then on_way, removed = compose.on_way(c.thread_id) end
+	if not on_way or c.attach_unsure then
+		return "Not sent: this device could not read the images on this message. Send again in a moment."
+	end
+	if compose.writing(c.thread_id) > 0 then
+		return "Not sent: an image is still being attached. Send again in a moment."
+	end
+	for _, from in removing do
+		if still(c, from) then return "Not sent: an image is still being removed. Send again in a moment." end
+	end
+	for _, handle in removed or {} do
+		if crop.find(c.attachments, handle) or crop.find(shared, handle) then
+			return "Not sent: an image is still being removed. Send again in a moment."
+		end
+	end
+	local shown: { [string]: boolean } = {}
+	for _, it in pending(c) do
+		if it.id then
+			shown[it.id] = true
+		end
+	end
+	for _, id in on_way do
+		if not shown[id] then
+			return "Not sent: an image is still being attached. Send again in a moment."
+		end
+	end
+	local list = staged(c, shared)
 	for _, item in list do
 		if item.state == "uploading" then
 			return "Not sent: an image is still being attached. Send again in a moment."
@@ -990,9 +1386,17 @@ end
 -- old one's transcript and chosen topic go, and the sheet says so until the
 -- owner next sends.
 local function leave_conversation(c: any, now_shows: string, chosen: boolean?)
-	-- An image not on the daemon yet is in no row.
-	local lost_images = #pending(c) > 0
+	place, place_ask, place_sent = nil, nil, false
+	local left_images = #pending(c) > 0
 	drop_pending(c)
+	-- A question that was up was about the conversation that is leaving: it
+	-- is not left to be answered about the one that comes. (A picture being
+	-- looked at, and a menu held open on one, stay: what they do is held to
+	-- the conversation they were opened in, look_from and imagemenu.luau.)
+	c.clear_asked, c.park_asked = nil, nil
+	c.dropped = nil
+	local canvas = crop.showing()
+	if canvas and not canvas.look then crop.close() end
 	-- A dictation under way belongs to the conversation that was shown: it
 	-- ends, and nothing it delivers afterwards is taken (voice.abandon).
 	-- (The box is put away first, and the new conversation's draft shown.)
@@ -1013,7 +1417,7 @@ local function leave_conversation(c: any, now_shows: string, chosen: boolean?)
 	local head = (if chosen then "" else "The conversation changed: this chat now shows " .. now_shows .. ".")
 		.. (if not away then "" elseif away.kept then " What you were writing was not sent. It is kept with the other conversation."
 			else " What you were writing was not sent, and this device could not keep it")
-	local tail = (if lost_images then " An image that was still being attached was dropped." else "")
+	local tail = (if left_images and not chosen then " An image that was still being attached is kept with the other conversation." else "")
 		.. (if edits > 0 then " An edit that had not been sent was dropped." else "")
 	-- Words that could not be kept are quoted to the owner, on this device
 	-- alone: whatever leaves it says the same without them (public_notice).
@@ -1430,7 +1834,7 @@ local function chosen_conversation(c: any): any?
 	return if topics.conversation then topics.conversation(c) else nil
 end
 
-local function refresh(c: any, told: boolean?)
+local function read_rows(c: any, told: boolean?)
 	if c.unpaired then
 		return
 	end
@@ -1547,6 +1951,13 @@ local function refresh(c: any, told: boolean?)
 	c.replica = key
 end
 
+local function refresh(c: any, told: boolean?)
+	read_rows(c, told)
+	if not c.unpaired then
+		take_up(c)
+	end
+end
+
 -- A command the pad took has left its words and reply (acknowledge.luau):
 -- the next build asks the rows again, which now include them.
 acknowledge.on_note(function()
@@ -1589,6 +2000,21 @@ function M.interrupted()
 	end
 end
 
+-- The owner's own rows are asked once the device's database is open, however
+-- this chat came to be (opened, or taken over from the bundle before): on a
+-- host that opens it without being waited for, the first reads found nothing
+-- to read. Old rows are dropped then too, not only after a later correction.
+local function follow_facts(c: any)
+	facts.when_ready(function()
+		prune_or_report()
+		if S.chat == c and not c.unpaired then
+			refresh(c)
+			-- (A host that only draws when asked, as some tests are, has nothing to tell.)
+			if host.invalidate then host.invalidate() end
+		end
+	end)
+end
+
 function M.open()
 	if S.chat or S.read_only then
 		return
@@ -1598,6 +2024,7 @@ function M.open()
 	place, place_ask, place_sent = nil, nil, false
 	shape = ""
 	table.clear(diff_shown)
+	diff_thread, diff_value = nil, nil
 	-- (A bundle that began with no saved state takes up what the journal
 	-- holds: the sends that were on their way keep their names.)
 	turn.resume()
@@ -1614,15 +2041,7 @@ function M.open()
 		return
 	end
 	local c = S.chat
-	-- Old rows are dropped when the chat opens, not only after a later
-	-- correction; and the owner's own rows are asked once the device's
-	-- database is open.
-	facts.when_ready(function()
-		prune_or_report()
-		if S.chat == c and c.mirror then
-			refresh(c)
-		end
-	end)
+	follow_facts(c)
 	-- What the chat is: a view of the chat thread when the service names one
 	-- (its `thread` row), asked of the replica now and at every change to it.
 	refresh(c)
@@ -1945,6 +2364,8 @@ function M.send()
 	-- A Send that cannot go says so: it is never swallowed (the owner pressed a
 	-- key and must be able to see why nothing was sent).
 	if c and c.mirror and not c.editing then
+		-- (The pictures as their rows have them now.)
+		take_up(c)
 		if trim(c.draft or "") == "" and #staged(c) == 0 then
 			S.show_toast("Nothing to send: write a message first")
 			return
@@ -2012,6 +2433,7 @@ function M.close()
 	-- Pairing closes the sheet. The pending focus is about the conversation,
 	-- not about this sheet, so it stays. An open diff goes with the sheet.
 	table.clear(diff_shown)
+	diff_thread, diff_value = nil, nil
 	pan_x, pan_ease = 0, false
 	away, following, away_key = false, true, nil
 	place, place_ask, place_sent = nil, nil, false
@@ -2059,6 +2481,10 @@ function M.save(): any
 	-- (What the rows said is asked of them again.)
 	saved.q, saved.objects, saved.replica, saved.thread_facts, saved.voice_raw, saved.voice_settings = nil, nil, nil, nil, nil, nil
 	return saved
+end
+
+function M.picture_write_pending(): boolean
+	return compose.writing() > 0 or next(removing) ~= nil
 end
 
 function M.restore(saved: any)
@@ -2122,18 +2548,30 @@ function M.restore(saved: any)
 		end
 		if type(S.chat.topics) == "table" then
 			S.chat.topics.fetching = nil
+			-- (A confirmation that was up comes back from its row, where it
+			-- names the question it was about: topics.luau, topic_question.)
+			S.chat.topics.confirm = nil
 			S.chat.topics.pending = nil
 			-- The next read is the server's. A stored version must not
 			-- skip a topic row that retired a prompt while the app was down.
 			S.chat.topics.replica_key = nil
 			S.chat.topics.version = nil
 		end
-		-- An image not yet on the daemon went with the last bundle, which held
-		-- its bytes: it is dropped, and the sheet says so.
-		if type(S.chat.staged) == "table" and #S.chat.staged > 0 then
-			S.chat.notice = "An image that was still being attached was dropped. Attach it again."
+		-- Images on their way are rows, which refresh, below, reads. A bundle
+		-- before those rows held the bytes itself, and they went with it.
+		for _, it in (if type(S.chat.staged) == "table" then S.chat.staged else {}) do
+			if it.id == nil then
+				S.chat.notice = "An image that was still being attached was dropped. Attach it again."
+			end
 		end
 		S.chat.staged = {}
+		-- What was asked or open in the bundle before is not taken from its
+		-- memory: each is a row of view_state that names what it was about,
+		-- and is put back from there only where that is still so
+		-- (viewstate.luau). A picture whose taking into the draft was not
+		-- written is taken again from its row.
+		S.chat.clear_asked, S.chat.park_asked, S.chat.attach_open = nil, nil, nil
+		S.chat.joins, S.chat.attach_unsure = nil, nil
 		voice.reset()
 	end
 	-- The machine takes the state up: what was in flight, and a turn that
@@ -2146,6 +2584,7 @@ function M.restore(saved: any)
 		if not c.mirror and not c.unpaired then
 			c.opening = true
 		end
+		follow_facts(c)
 		refresh(c)
 	end
 end
@@ -2615,7 +3054,7 @@ local function bubble(m: any, newest: any?, L: any): any
 	-- (And its reaction, which changes with no change to its text.)
 	local reaction = if not mine and m.from == "agent" then reactions.mark(m.id) else nil
 	local reacted = if reaction then reaction.text else nil
-	local showing = diff_shown[m.key] == true
+	local showing = diff_shown[m.id] == true
 	local was = if mine then nil else drawn[m]
 	local when = when_of(m)
 	if was and was.text == m.text and was.level == level and was.size == L.text_size
@@ -3157,6 +3596,56 @@ local function topic_label(c: any, id: string, name: string?): string
 	return if type(short) == "string" and short ~= "" then short else given
 end
 
+-- The place at the transcript's end for the divider of the next message, and
+-- the words that hold it open when there is none (a no-break space: a line
+-- of text as tall as any other, with nothing to see).
+local NEXT_SLOT = "chat.topicline.slot"
+local NO_LABEL = utf8.char(0xA0)
+
+-- The divider's own margin at each side, and the size of its label's font
+-- (caption).
+local DIVIDER_INSET = 24
+local DIVIDER_TEXT = 12
+-- A topic's name cut to the one line a divider has for it. Android wraps a
+-- text whatever its `lines` says, so a long name made the divider, and the
+-- place kept for it, a line taller. room: the line's width, 0 when unknown.
+local fitted: { [string]: string } = {}
+local fitted_count = 0
+local function one_line(label: string, room: number): string
+	if room <= 0 or label == "" or host.measure_text == nil then
+		return label
+	end
+	local key = tostring(math.floor(room)) .. "|" .. label
+	local known = fitted[key]
+	if known then
+		return known
+	end
+	local function fits(text: string): boolean
+		local m = host.measure_text(text, { size = DIVIDER_TEXT })
+		return type(m) ~= "table" or type(m.width) ~= "number" or m.width <= room
+	end
+	local out = label
+	if not fits(label) then
+		-- The most characters that fit with the mark that says there are more.
+		local low, high = 0, utf8.len(label) or 0
+		while low < high do
+			local middle = math.ceil((low + high) / 2)
+			if fits(string.sub(label, 1, (utf8.offset(label, middle + 1) or #label + 1) - 1) .. "…") then
+				low = middle
+			else
+				high = middle - 1
+			end
+		end
+		out = string.gsub(string.sub(label, 1, (utf8.offset(label, low + 1) or #label + 1) - 1), "%s+$", "") .. "…"
+	end
+	if fitted_count >= 200 then
+		fitted, fitted_count = {}, 0
+	end
+	fitted[key] = out
+	fitted_count += 1
+	return out
+end
+
 local function topic_divider(key: string, label: string, by_owner: boolean): any
 	local side = if by_owner then "trailing" else "leading"
 	local children: { any } = { { type = "divider", opacity = 0.5 } }
@@ -3174,7 +3663,7 @@ local function topic_divider(key: string, label: string, by_owner: boolean): any
 			align = side,
 		})
 	end
-	return { type = "vstack", id = key, spacing = 2, padding = { 6, 24, 0, 24 }, max_width = "infinity", children = children }
+	return { type = "vstack", id = key, spacing = 2, padding = { 6, DIVIDER_INSET, 0, DIVIDER_INSET }, max_width = "infinity", children = children }
 end
 
 -- The button that takes the owner back to the newest message while the
@@ -3296,6 +3785,7 @@ local function transcript(c: any, L: any): ({ any }, any?, string?)
 	end
 	local newest = newest_reply(c)
 	local topic = ""
+	local label_room = if L.across > 0 then L.across - 2 * DIVIDER_INSET else 0
 	local final: any? = nil
 	local named: any = nil -- made when a reply first names a card
 	for _, m in c.messages do
@@ -3303,7 +3793,7 @@ local function transcript(c: any, L: any): ({ any }, any?, string?)
 			final = m
 			if m.from == "owner" and type(m.topic_id) == "string" and m.topic_id ~= topic then
 				topic = m.topic_id
-				table.insert(rows, topic_divider("chat.topicline." .. tostring(m.key or m.name or m.id), topic_label(c, topic, m.topic_name), not m.topic_system))
+				table.insert(rows, topic_divider("chat.topicline." .. tostring(m.key or m.name or m.id), one_line(topic_label(c, topic, m.topic_name), label_room), not m.topic_system))
 			end
 			table.insert(rows, bubble(m, newest, L))
 			if m.cards and c.mirror and topics.reply_cards ~= nil then
@@ -3319,11 +3809,23 @@ local function transcript(c: any, L: any): ({ any }, any?, string?)
 	if not c.mirror and last and last.from == "owner" and not last.pending and not last.failed then
 		table.insert(rows, note("chatWaiting", "Waiting for a reply…", "secondary"))
 	end
+	-- The divider of a topic chosen and not yet written about has a place of
+	-- its own, always there and always as tall: opening a card put a row
+	-- here and took it away again when the card closed, and a transcript at
+	-- its end went up and down by that row each time (the owner, 2026-12-25:
+	-- "Why does opening a card change the vertical scroll position of the
+	-- chat view slightly?"). Empty, it holds the same divider unseen, so it
+	-- is as tall as the real one at any size of text, on every host.
 	local next_topic = if topics.snapshot ~= nil then topics.snapshot(c) else nil
+	local coming: any
 	if type(next_topic) == "table" and next_topic.chosen == true and type(next_topic.id) == "string"
 		and next_topic.id ~= "" and next_topic.id ~= topic then
-		table.insert(rows, topic_divider("chat.topicline.next", topic_label(c, next_topic.id, next_topic.name), true))
+		coming = topic_divider("chat.topicline.next", one_line(topic_label(c, next_topic.id, next_topic.name), label_room), true)
+	else
+		coming = topic_divider("chat.topicline.none", NO_LABEL, true)
+		coming.opacity = 0
 	end
+	table.insert(rows, { type = "vstack", id = NEXT_SLOT, spacing = 0, max_width = "infinity", children = { coming } })
 	return rows, final, if final then "chat.message." .. tostring(final.key) else nil
 end
 
@@ -3485,6 +3987,14 @@ local function attach_row(c: any): any?
 	end
 	if clipboard_has_image() then
 		choice("chat.attach.paste", "Paste")
+	end
+	-- Not a picture to attach: the camera left watching a screen (watch.luau,
+	-- lent by jevons.luau as M.attach_choice).
+	if M.attach_choice then
+		local extra_id, extra_title = M.attach_choice()
+		if extra_id and extra_title then
+			choice(extra_id, extra_title)
+		end
 	end
 	if #choices == 0 then
 		-- (The menu opened for the parked drafts alone, on a host that
@@ -3702,6 +4212,8 @@ function M.sheet(): any?
 				-- image/gif among them (a keyboard shows its GIF search for it); a GIF
 				-- tapped there is a picture the owner put in the draft, and shows as a tile.
 				accepts = if c.mirror and not c.specialist then KEYBOARD_IMAGES else nil,
+				-- (Given back with the content: where it was put, chat.draft.content.)
+				content_tag = if c.mirror and not c.specialist then c.thread_id else nil,
 				content_max_pixels = if c.mirror then attach_options(ATTACH_PHOTO_PIXELS).max_pixels else nil,
 				content_max_area = if c.mirror then attach_options(ATTACH_PHOTO_PIXELS).max_area else nil,
 				disabled = not ready,
@@ -3782,7 +4294,10 @@ function M.sheet(): any?
 		place_sent = true
 	end
 	table.insert(transcript_rows, 1, { type = "vstack", height = 1, children = {} })
-	table.insert(transcript_rows, { type = "vstack", height = 1, children = {} })
+	-- (The place kept for the next divider is room enough below the last message.)
+	if transcript_rows[#transcript_rows].id ~= NEXT_SLOT then
+		table.insert(transcript_rows, { type = "vstack", height = 1, children = {} })
+	end
 	-- The strip stays above the card. The card's scrim covers the transcript,
 	-- not the chips: a chip is how the owner opens and switches a topic. The
 	-- list of every topic, when open, is another copy of the strip, over both.
@@ -3813,6 +4328,7 @@ function M.sheet(): any?
 		-- ask to put them back where they were (TRANSCRIPT_PLACE).
 		on_place = if places then true else nil,
 		place = if places then place_ask else nil,
+		scroll_context = transcript_context(c),
 		-- A clearly sideways drag to the left is reported as TRANSCRIPT's own
 		-- action; the bubbles follow it by pan_x (and pan_move, on each bubble).
 		on_pan = true,
@@ -3853,6 +4369,11 @@ function M.sheet(): any?
 		local others = voice.others(c)
 		if others then
 			table.insert(said, others)
+		end
+		-- After a call: hands-free offered back, for the owner to tap.
+		local resume = if voice.after_call then voice.after_call() else nil
+		if resume then
+			table.insert(said, { type = "hstack", id = "callResume", align = "center", padding = { 4, 16 }, max_width = "infinity", children = { resume } })
 		end
 		-- What tidying changed in the draft (phrase.tidy), to take back.
 		local tidied = voice.tidied(c)
@@ -3898,7 +4419,7 @@ function M.sheet(): any?
 			table.insert(about, replay)
 		end
 	end
-	if c.clear_asked and not c.editing and trim(c.draft or "") ~= "" then
+	if clear_asked(c) and not c.editing and trim(c.draft or "") ~= "" then
 		-- Clearing the draft is asked first: the words cannot be brought back.
 		-- The two answers sit apart, side by side, whole (decide.luau).
 		table.insert(about, {
@@ -4135,7 +4656,7 @@ end
 -- scrolling has settled: {row, offset} or {at_end = true} (TRANSCRIPT_PLACE).
 -- Anything it says after an ask has gone out answers the ask.
 function M.transcript_place(value: any)
-	if type(value) ~= "table" then
+	if type(value) ~= "table" or (value.conversation ~= nil and value.conversation ~= transcript_context(S.chat)) then
 		return
 	end
 	if value.at_end == true or value.at_end == 1 then
@@ -4212,7 +4733,7 @@ end
 -- the newest, and one before them (a note, the blank row at the top of the
 -- transcript, which a host may say when the reader is at its very top) for
 -- the oldest.
-local AFTER_MESSAGES = { [TOPIC_ROW .. "next"] = true, chatWaiting = true }
+local AFTER_MESSAGES = { [NEXT_SLOT] = true, [TOPIC_ROW .. "next"] = true, chatWaiting = true }
 local function kept_place(c: any, at: any): string?
 	if type(c.thread_id) ~= "string" then
 		return nil
@@ -4396,13 +4917,14 @@ function M.park(): boolean
 	return true
 end
 
--- Asks whether to clear the draft: the question comes up above the box.
+-- Asks whether to clear the draft: the question comes up above the box. It
+-- is about this conversation's draft as it is now (origin), and no other.
 function M.ask_clear(): boolean
 	local c = S.chat
 	if not c or not M.parkable() then
 		return false
 	end
-	c.clear_asked = true
+	c.clear_asked = origin(c, true)
 	host.invalidate()
 	return true
 end
@@ -4452,22 +4974,20 @@ function M.action(id: string, value: any): boolean
 		end
 		return true
 	elseif string.sub(id, 1, #PARK_ASK) == PARK_ASK then
-		if S.chat then
-			S.chat.park_asked = string.sub(id, #PARK_ASK + 1)
+		local c, parked = S.chat, string.sub(id, #PARK_ASK + 1)
+		if c and c.attach_open and park.find(c.thread_id, parked) then
+			c.park_asked = { id = parked, from = origin(c), control_id = host.request_id() }
 			host.invalidate()
 		end
 		return true
-	elseif id == "park.drop.no" then
-		if S.chat then
-			S.chat.park_asked = nil
-			host.invalidate()
-		end
-		return true
-	elseif string.sub(id, 1, #PARK_DROP_YES) == PARK_DROP_YES then
+	elseif string.sub(id, 1, #PARK_DROP_YES) == PARK_DROP_YES or string.sub(id, 1, #PARK_DROP_NO) == PARK_DROP_NO then
 		local c = S.chat
-		if c then
-			local gone = park.find(c.thread_id, string.sub(id, #PARK_DROP_YES + 1))
+		local asked = c and c.park_asked
+		local yes = string.sub(id, 1, #PARK_DROP_YES) == PARK_DROP_YES
+		local prefix = if yes then PARK_DROP_YES else PARK_DROP_NO
+		if c and c.attach_open and asked and still(c, asked.from) and id == prefix .. asked.control_id then
 			c.park_asked = nil
+			local gone = if yes then park.find(c.thread_id, asked.id) else nil
 			if gone and park.release(gone) then
 				S.show_toast("Parked draft thrown away")
 			end
@@ -4485,6 +5005,7 @@ function M.action(id: string, value: any): boolean
 		M.ask_clear()
 		return true
 	elseif id == "chat.clear.no" then
+		viewstate.replaced("composer_clear_question")
 		if S.chat then
 			S.chat.clear_asked = nil
 			host.invalidate()
@@ -4492,7 +5013,8 @@ function M.action(id: string, value: any): boolean
 		return true
 	elseif id == "chat.clear.yes" then
 		local c = S.chat
-		if c and c.clear_asked then
+		-- (Yes is taken only for the draft the question was about.)
+		if c and clear_asked(c) then
 			c.clear_asked = nil
 			if turn.dispatch({ type = "clear_draft" }) == true then
 				S.show_toast("Draft cleared")
@@ -4532,7 +5054,9 @@ function M.action(id: string, value: any): boolean
 	if string.sub(id, 1, 5) == "rimg." then
 		local t = replyimages.tapped(id)
 		local pic = if t then replyimages.whole(t.src, t.alt) else nil
-		if not pic or not crop.open_data(pic) then
+		if pic and crop.open_data(pic) then
+			look_from = if S.chat then origin(S.chat) else nil
+		else
 			S.show_toast("This image can’t be opened here")
 		end
 		return true
@@ -4570,6 +5094,7 @@ function M.action(id: string, value: any): boolean
 	elseif id == "chat.draft.selection" then
 		-- Where the owner put the caret, or what they selected.
 		if type(value) == "table" then
+			viewstate.replaced("composer_range")
 			turn.dispatch({ type = "selection", start = value.start, finish = value["end"], unit = value.unit })
 		end
 	elseif id == "chat.send" or id == "chat.draft.submit" then
@@ -4591,8 +5116,14 @@ function M.action(id: string, value: any): boolean
 	elseif string.sub(id, 1, #EDIT_DIFF + 1) == EDIT_DIFF .. "." then
 		local key = tonumber(string.sub(id, #EDIT_DIFF + 2))
 		local m = if key ~= nil then find(key) else nil
-		if key ~= nil and m ~= nil and m.from ~= "owner" and m.edited then
-			diff_shown[key] = if diff_shown[key] then nil else true
+		if m ~= nil and type(m.id) == "string" and m.from ~= "owner" and m.edited then
+			if diff_thread ~= S.chat.thread_id then
+				table.clear(diff_shown)
+				diff_thread = S.chat.thread_id
+			end
+			diff_shown[m.id] = if diff_shown[m.id] then nil else true
+			diff_value = nil
+			viewstate.replaced("reply_diffs")
 		end
 	elseif string.sub(id, 1, #BUBBLE_ACTION + 1) == BUBBLE_ACTION .. "." then
 		local rest = string.sub(id, #BUBBLE_ACTION + 2)
@@ -4620,6 +5151,7 @@ function M.action(id: string, value: any): boolean
 			end
 		end
 	elseif id == "chat.attach" then
+		viewstate.replaced("composer_tray")
 		if S.chat then
 			S.chat.attach_open = if S.chat.attach_open then nil else true
 			if S.chat.attach_open then
@@ -4639,9 +5171,10 @@ function M.action(id: string, value: any): boolean
 			if MAX_STAGED - #staged(c) <= 0 then
 				c.error = "A message carries at most " .. tostring(MAX_STAGED) .. " images."
 			else
+				local from = origin(c)
 				local function capture()
 					host.capture_view({ max_pixels = ATTACH_SCREEN_PIXELS }, function(res)
-						take_images(c, res, "the screen")
+						take_images(c, res, "the screen", from)
 					end)
 				end
 				if host.next_frame then
@@ -4666,8 +5199,9 @@ function M.action(id: string, value: any): boolean
 				else
 					c.recent_taken = c.recent_taken or {}
 					c.recent_taken[r.id] = true
+					local from = origin(c)
 					host.read_screenshot(r.id, { max_pixels = ATTACH_SCREEN_PIXELS }, function(res)
-						take_images(c, res, "your screenshots")
+						take_images(c, res, "your screenshots", from)
 					end)
 				end
 			elseif r.access == "denied" and not c.shot_asked then
@@ -4689,16 +5223,17 @@ function M.action(id: string, value: any): boolean
 		local c = S.chat
 		if c and c.mirror then
 			c.attach_open = nil
+			local from = origin(c)
 			local room = MAX_STAGED - #staged(c)
 			if room <= 0 then
 				c.error = "A message carries at most " .. tostring(MAX_STAGED) .. " images."
 			elseif id == "chat.attach.photos" then
 				host.pick_photo(attach_options(ATTACH_PHOTO_PIXELS, { limit = room, clean = true }), function(res)
-					take_images(c, res, "your photos")
+					take_images(c, res, "your photos", from)
 				end)
 			elseif id == "chat.attach.camera" then
 				host.take_photo(attach_options(ATTACH_PHOTO_PIXELS, { clean = true }), function(res)
-					take_images(c, res, "the camera")
+					take_images(c, res, "the camera", from)
 				end)
 			else
 				host.clipboard(attach_options(ATTACH_PHOTO_PIXELS, { clean = true }), function(res)
@@ -4710,15 +5245,24 @@ function M.action(id: string, value: any): boolean
 						end
 						return
 					end
-					take_images(c, res, "the clipboard")
+					take_images(c, res, "the clipboard", from)
 				end)
 			end
 		end
 	elseif id == "chat.draft.content" then
 		-- The keyboard's image suggestion, a paste or a drop into the draft.
+		-- The host says which conversation the field was for when the content
+		-- came to it (content_tag, echoed as tag): encoding an image takes
+		-- time, and the conversation may have changed by now. A host that
+		-- omits the tag cannot identify the destination.
 		local c = S.chat
 		if c and c.mirror then
-			take_images(c, value, "that image")
+			local from = { thread = if type(value) == "table" then value.tag else nil }
+			if type(from.thread) == "string" and from.thread ~= "" then
+				take_images(c, value, "that image", from)
+			else
+				c.error = "Not attached: this app could not identify the conversation for the pasted image. Use Attach to try again."
+			end
 		end
 	elseif string.sub(id, 1, 12) == "chat.staged." then
 		local c, key = S.chat, tonumber(string.sub(id, 13))
@@ -4739,8 +5283,18 @@ function M.action(id: string, value: any): boolean
 			else
 				local item = find_staged(c, key)
 				if item and item.state == "failed" then
-					c.error = nil
-					upload(c, item)
+					local from = origin(c)
+					compose.reattach(item.id, function(ok, why)
+						if not still(c, from) then return end
+						if ok then
+							c.error = nil
+							take_up(c)
+						elseif why == "lost" then
+							c.error = "This device no longer has that image. Remove it and attach it again."
+						else
+							c.error = not_kept(why)
+						end
+					end)
 				end
 			end
 		end
@@ -4788,6 +5342,7 @@ overlay.layer({
 	end,
 	close = function()
 		if S.chat then
+			viewstate.replaced("composer_tray")
 			S.chat.attach_open, S.chat.recent, S.chat.park_asked = nil, nil, nil
 		end
 	end,
@@ -4801,7 +5356,7 @@ overlay.layer({
 		return crop.showing() ~= nil
 	end,
 	close = function()
-		M.action("crop.dismiss")
+		M.action(crop.control("crop.dismiss"))
 	end,
 })
 
@@ -4850,5 +5405,89 @@ overlay.layer({
 	open = linkmenu.is_open,
 	close = linkmenu.close,
 })
+
+-- Offsets belong to an exact revision of a conversation's draft. If its
+-- words were edited or sent before a restart, an old range has no meaning.
+do
+	local thread, rev, start, finish, encoded
+	viewstate.fact("composer_range", function(): string?
+		local c = S.chat
+		if not c or not c.thread_id or c.draft_of ~= c.thread_id or c.unsure then return nil end
+		local range = c.caret
+		if not range then return "" end
+		if thread ~= c.draft_of or rev ~= c.draft_rev or start ~= range[1] or finish ~= range[2] then
+			thread, rev, start, finish = c.draft_of, c.draft_rev, range[1], range[2]
+			encoded = string.format("%d:%d:%d:%s", rev, start, finish, thread)
+		end
+		return encoded
+	end, function(value: string): boolean
+		local c = S.chat
+		if not c or not c.thread_id or c.draft_of ~= c.thread_id or c.unsure then return false end
+		local revision, a, b, id = string.match(value, "^(%d+):(%d+):(%d+):(.+)$")
+		if id == c.draft_of and tonumber(revision) == c.draft_rev then
+			-- The field's normal edit path clamps to UTF-8 character boundaries.
+			turn.dispatch({ type = "selection", start = a, finish = b, unit = "utf8" })
+			c.caret_put = true
+		end
+		return true
+	end)
+end
+
+-- The attachment tray and the parked draft it asks about belong to the
+-- conversation. Restore the question only while that parked draft exists.
+viewstate.fact("composer_tray", function(): string?
+	local c = S.chat
+	if not c or not c.thread_id then return nil end
+	if not c.attach_open then return "" end
+	return (if c.park_asked then c.park_asked.id else "") .. "\n" .. c.thread_id
+end, function(value: string): boolean
+	local c = S.chat
+	if not c or not c.thread_id or c.draft_of ~= c.thread_id or c.unsure then return false end
+	local parked, thread = string.match(value, "^([^\n]*)\n(.+)$")
+	if c.thread_id == thread then
+		c.attach_open = true
+		if parked and parked ~= "" and park.find(thread, parked) then
+			c.park_asked = { id = parked, from = origin(c), control_id = host.request_id() }
+		end
+		look_for_screenshot(c)
+	end
+	return true
+end)
+
+-- A question about discarding a draft always takes a fresh answer. A new
+-- revision already supersedes the question that was left open.
+viewstate.fact("composer_clear_question", function(): string?
+	local c = S.chat
+	if not c or not c.thread_id or c.draft_of ~= c.thread_id or c.unsure then return nil end
+	return if clear_asked(c) then string.format("%d:%s", c.draft_rev, c.thread_id) else ""
+end, function(value: string): boolean
+	local c = S.chat
+	if not c or not c.thread_id or c.draft_of ~= c.thread_id or c.unsure then return false end
+	local rev, thread = string.match(value, "^(%d+):(.+)$")
+	if thread == c.thread_id and tonumber(rev) == c.draft_rev and M.parkable() then
+		c.clear_asked = origin(c, true)
+	end
+	return true
+end)
+
+viewstate.fact("reply_diffs", function(): string?
+	local c = S.chat
+	if not c or not c.thread_id or not c.q then return nil end
+	if diff_thread ~= c.thread_id or next(diff_shown) == nil then return "" end
+	if not diff_value then diff_value = encode({ thread = diff_thread, open = diff_shown }) end
+	return diff_value
+end, function(value: string): boolean
+	local c = S.chat
+	if not c or not c.thread_id or not c.q then return false end
+	local saved = json.decode(value)
+	if type(saved) ~= "table" or saved.thread ~= c.thread_id or type(saved.open) ~= "table" then return true end
+	for _, m in c.messages do
+		if type(m.id) == "string" and m.edited and m.from ~= "owner" and saved.open[m.id] == true then
+			diff_shown[m.id] = true
+		end
+	end
+	diff_thread, diff_value = c.thread_id, nil
+	return true
+end)
 
 return M

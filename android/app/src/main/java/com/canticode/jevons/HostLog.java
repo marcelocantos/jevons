@@ -182,8 +182,8 @@ final class HostLog {
   }
 
   /**
-   * A value that must never leave the device in a log line: the pad and daemon tokens and what a
-   * module keeps in the keychain. Lines are searched for each before they are written.
+   * A value that must never leave the device in a log line: the pad token and what else is
+   * kept in the keystore. Lines are searched for each before they are written.
    */
   static void secret(String value) {
     if (value != null && value.length() >= MIN_SECRET)
@@ -223,7 +223,7 @@ final class HostLog {
       new HashSet<>(Arrays.asList("v1", "pad", "pair", "mcp", "healthz", "debug"));
   /** Field names whose text value is a credential, whatever it looks like. */
   static final Set<String> SECRET_FIELDS = new HashSet<>(Arrays.asList("token", "pad_token",
-      "daemon_token", "authorization", "password", "secret", "pairing_code"));
+      "authorization", "password", "secret", "pairing_code"));
 
   /**
    * The one redaction pass: registered secrets, pad tokens, bearer credentials and the

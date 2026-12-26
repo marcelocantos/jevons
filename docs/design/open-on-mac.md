@@ -1,7 +1,7 @@
 # Open on Mac
 
 The owner reads topics on the Fold or Pippa. Some topics hold a command
-to run in Terminal on the Mac: a go-live script, a `sudo` install. Typing
+to run in a terminal on the Mac: a go-live script, a `sudo` install. Typing
 it from the phone's screen into the Mac's keyboard is error-prone. The
 owner asked for a longer-term solution on 2026-12-22.
 
@@ -55,24 +55,51 @@ Mac" cannot turn that tap into a run.
 
 A cmux that is installed but not running is started first (`open -g -b
 com.cmuxterm.app`, behind whatever is on screen) and its socket tried every
-200 ms for up to 8 s (`cmuxLaunchWait`; the socket opens in about a second).
-A cmux that does not answer in time (a loaded Mac) is asked again for up to
-25 s (`cmuxBusyWait`, 10 s a call) and not started; cmux's whole part is
-bounded by `cmuxBudget` (45 s). Why it was Terminal ("Not in cmux: …") stays
-on the card however the command ends.
-A cmux that is running but refuses the service is not
-started again.
-When cmux cannot be used (not installed, could not be started or did not open
-its socket in time, or its socket closed to the service) the command opens in
-a Terminal window instead, and the pad says so and why ("Running in Terminal
-on the Mac… cmux was started but its socket did not open in time.").
-It is never silent. Out of the box cmux's socket accepts only
-processes started inside cmux (`cmuxOnly`), so the service, a LaunchAgent,
-is refused until the owner sets `automation.socketControlMode` to
+200 ms for up to 30 s (`cmuxLaunchWait`).
+
+**cmux is the only place a command goes.** No other app is ever opened in its
+place (the owner, 2026-12-25: "why does it do it ever, for that matter?";
+until then a cmux that did not answer sent the command to a Terminal window).
+A tap cmux cannot take is refused and the card says why, in red: "Not opened.
+cmux didn't respond; tap to try again." The button is still there, and the
+service's log names the call that failed. Out of the box cmux's socket accepts
+only processes started inside cmux (`cmuxOnly`), so the service, a
+LaunchAgent, is refused until the owner sets `automation.socketControlMode` to
 `automation` in `~/.config/cmux/cmux.json` (or Settings › Automation); the
-pad's note says this. Jevons does not change cmux's settings. If the owner
-prefers cmux's `password` mode, the service passes its own
-`CMUX_SOCKET_PASSWORD` environment variable on to cmux's command line.
+card says this. Jevons does not change cmux's settings. If the owner prefers
+cmux's `password` mode, the service passes its own `CMUX_SOCKET_PASSWORD`
+environment variable on to cmux's command line.
+
+### A slow cmux
+
+A loaded Mac is normal here, and a slow answer is not a failure.
+
+Measured 2026-12-25 at load average 75-115, screen locked, `ping`, `workspace
+list` and `tree --all` every few seconds: medians 30-300 ms, with answers of
+4.3, 6.4, 7.6 and 8.9 s; in the preceding day, at higher load, the 10 s then
+given to a call was passed often enough to send 3 taps in 22 to Terminal and
+to log "cmux could not be asked" dozens of times. From a shell on an idle cmux
+the same calls take 10-40 ms, so the command line's own start is not the cost.
+The cmux app was running at priority 4, the background band macOS gives a
+hidden app (App Nap), against 31 for the service and for cmux's shells, so
+under load it gets little processor. Activating it while the screen is locked
+did not raise it.
+
+So (`terminal_darwin.go`):
+
+- One call to cmux is given 30 s (`cmuxStep`); its command line is told to wait
+  longer than that, or it gives up first with "Command timed out".
+- A call that changes nothing (`ping`, `list-pane-surfaces`, `tree`) that is
+  not answered is made once more.
+- A `workspace create` that is not answered may have made the workspace: it is
+  looked for by the request's mark (the description) and taken if there;
+  otherwise it is asked once more.
+- A `send` is never repeated: the first may be running, and the second would
+  be typed into it (below).
+- A workspace cmux names and then does not know ("Workspace ref not found") is
+  asked about for 10 s (`cmuxNewWait`), then dropped for a new one, once.
+- The whole tap is bounded by `terminalTimeout` (150 s); the card reads
+  "Opening on the Mac…" meanwhile.
 
 ## What is offered
 
@@ -126,7 +153,7 @@ closes it, so a block of four can show an example of three.
 | `terminal_block` | chat, service | rowid; (`topic_id`, `part`, `n`) UNIQUE | A block this device may offer: its `text`, `run` (1: a tap runs it; 0: marked `type-only`) and `hash` (SHA-256, hex, of the words and of `run`). Written with the topic rows, only into an allowed device's chat database. |
 | `terminal_request` | device, pad | rowid; `id` UNIQUE | The owner tapped Open on Mac under block `n` of `topic_id`/`part`, shown with `hash`, at `at`; `run` is 1 when the button said it runs the command (Run on Mac), 0 when it said "not run". Holds no words. The pad keeps its newest 20. The service runs a command only when both the file (`terminal_block.run`) and the request say so: a bundle that predates `run` has no such column (or the host adds it as 0), drew every button "not run", and its taps only type. |
 | `terminal_open` | chat, service | rowid; `request` UNIQUE | The service's answer: `opening`, `opened` or `refused` with `problem`. |
-| `terminal_run` | chat, service | rowid; `request` UNIQUE | Where an opened request's command went (`via`: `cmux` or `Terminal`), why not cmux (`note`, the owner's words, empty when it was cmux), `mode` (`starting`: asked to run, and the window's shell has not yet reported; `unheard`: nothing heard for 30 s, so whether it ran is not known; `run`: the shell said the Mac started it; `type`: only typed in, the owner presses Return; `held`: it was to run and the shell left it typed; `nodir`: the window could not go to the topic's folder, and neither typed nor ran it; `notrun`: the shell accepted the words but did not run them as shown: a hook of the owner's rewrote the line, or it could not parse it) and how it ended: `ended` (ms, 0 until it has), `code` (exit status), `took` (ms). Never the output. |
+| `terminal_run` | chat, service | rowid; `request` UNIQUE | Where an opened request's command went (`via`: `cmux`; rows from before 2026-12-25 may say `Terminal`), what the owner should know about it (`note`, the owner's words, usually empty), `mode` (`starting`: asked to run, and the window's shell has not yet reported; `unheard`: nothing heard for 30 s, so whether it ran is not known; `run`: the shell said the Mac started it; `type`: only typed in, the owner presses Return; `held`: it was to run and the shell left it typed; `nodir`: the window could not go to the topic's folder, and neither typed nor ran it; `notrun`: the shell accepted the words but did not run them as shown: a hook of the owner's rewrote the line, or it could not parse it) and how it ended: `ended` (ms, 0 until it has), `code` (exit status), `took` (ms). Never the output. |
 | `terminal_workspace` | chat, service | rowid; `workspace_id` UNIQUE, `request` UNIQUE | A cmux workspace Jevons made, by the UUID cmux returned, for `request` (and its `topic_id`, `part`, `n`, `hash`): `created`, `started`, `ended` and `code` (NULL until the shell reports), then `closed` (ms, NULL while it is open) and `closed_how` (`closed`: Jevons closed it; `gone`: it was already gone from cmux). Kept apart from the pad's rolling list of requests, and the only ground on which a workspace is ever closed. |
 
 A run is a fact about one request, written with its `opened` answer and
@@ -247,25 +274,20 @@ later. Now the second sight is "That tap was already handled."
   no quoting. A topic whose `repo` names no such folder refuses the tap: a
   command written for a repo never runs in the home folder instead. A topic
   with no `repo`, and every notice, runs in the home folder. The window's own
-  shell goes there (`cd`) before it loads the words, so a Terminal window
-  (which knows nothing of `--cwd`), or a cmux workspace that opened somewhere
-  else, is in the same folder;
+  shell goes there (`cd`) before it loads the words, so a workspace that
+  opened somewhere else is in the same folder;
   if it cannot go there, it stops, types and runs nothing, and the pad says
-  so in red (`nodir`). If a step fails with an error from
-  cmux, it falls back. The service saves the UUID returned by cmux in
+  so in red (`nodir`). The service saves the UUID returned by cmux in
   `terminal_workspace` before sending the command. The fact links the workspace
   to its request and fence and records the shell’s timestamps and exit code
   when it finishes. A workspace is closed later, on those facts ("Closing its
-  workspaces" below), never as part of opening, including when a setup step
-  fails. If `send` does not
+  workspaces" below), never as part of opening, except the empty one cmux
+  does not know ("A slow cmux"). If `send` does not
   answer in time, the line may be in the shell and running, so it neither
-  closes the workspace nor tries again anywhere. It counts as opened, with
+  closes the workspace nor sends again. It counts as opened, with
   the note "cmux didn't confirm it got the command, so Jevons did not try
   again. Look in the workspace …": its start and end are watched for like
   any other, and the same block is not run again while it may be going.
-- Else runs `osascript` with a fixed script that takes one argument. It
-  passes Terminal's `do script` the same fixed line, typed into a new
-  window's shell. The result says Terminal, and why not cmux.
 
 ### Closing its workspaces
 
@@ -361,12 +383,6 @@ The owner's words never pass through AppleScript string quoting, a shell
 parser or a keystroke. The typed line contains only a path that the
 service chose and checked against `^[A-Za-z0-9/._-]+$`. No Accessibility
 keystroke injection is used.
-
-The first time, macOS asks on the Mac whether Jevons may control Terminal
-(Automation). If that is refused, the pad says to allow it in System
-Settings › Privacy & Security › Automation. A Terminal that does not answer
-within 20 s leaves the request refused. If the window fails to open but
-the clipboard was set (type-only), the pad says so.
 
 ## Multi-line blocks
 
@@ -481,7 +497,7 @@ shows.
 | **Stale topic**: a topic the Overseer has retired or rewritten, or a topic file that is unreadable, still runs from the service's cached copy | The topic file is read again for each request, not taken from the watcher's last copy (`terminalText` polls, and refuses on a read problem). A retired topic is "gone"; rewritten words fail the digest; a half-written or malformed file vouches for nothing, where the watcher would keep serving its last good copy. Tests: retired, rewritten, malformed, missing, then restored. |
 | **Replay** of a tap: the pad's row dropped and brought back by a sync, a duplicate delivery, a refused request retried | The service's own ledger (`terminal-requests`, outside the swept directory, synced before it decides) holds each request id's token for 30 days; a second sight is "That tap was already handled" whatever the pad's rows or the chat database say. The old code kept only the answer row in the chat database, which it deleted when the pad dropped the request, and a dropped-and-returned row ran the command again. A ledger that cannot be read turns the feature off. |
 | The same button tapped twice while its command runs (a new request id each time) | A block to run is refused while its last run, opened less than two minutes ago, has not ended; the 2 s gap and the rate limit also apply. Two taps are two runs only after the first has ended, or once two minutes have passed. |
-| A second window handed the same request (a cmux retry, the Terminal fallback) runs the command twice | The window's hook claims `claim-<token>` with `mkdir` (atomic) before it loads anything; a second finds it and prints that the command was already started. If cmux does not answer `send` in time, the line may already be running, so the service neither closes the workspace (which would stop it part way) nor falls back, and says where to look. |
+| A second window handed the same request (a cmux retry) runs the command twice | The window's hook claims `claim-<token>` with `mkdir` (atomic) before it loads anything; a second finds it and prints that the command was already started. If cmux does not answer `send` in time, the line may already be running, so the service neither closes the workspace (which would stop it part way) nor sends it again, and says where to look. |
 | A misspelt or unknown marker runs a command the Overseer meant to hold | Run is the case only when nothing follows the fence's language. `typeonly`, `type_only`, `{.x}` and any other word keep the block from running. |
 | The shell's editor buffer is not the words when the hook accepts the line (a prompt theme, a plugin, an earlier line) | The hook accepts the line only if the buffer is exactly the words, else it leaves them typed and writes "held"; the pad says "Typed in cmux on the Mac, but it didn't start". Silence for 30 s says the same. |
 | The pad's parser and the service's disagree on block numbering | The button is drawn only when the service's words for that number equal the words drawn. |
@@ -489,23 +505,23 @@ shows.
 | Visual deception (bidi, zero-width characters, look-alike spaces, backspaces) | Refused. With a tap that runs, nobody reviews the words in the window first, so the filter, and the pad drawing exactly the words that are run, are the review. Commands that need the owner's eyes at the prompt are marked `type-only`. |
 | An unpaired or other paired device | The request needs a paired session (token). It is refused unless the pairing ID is in `terminal_devices`, and such a device is never offered a block. |
 | Delay (old rows on re-sync, a service restart) | Requests more than 60 s from the Mac's clock are refused. An interrupted `opening` is refused and never re-run. (Replay proper: the ledger, above.) |
-| Typing into a window the owner already has (a restored ssh session, an editor, a password prompt) | The script is a bare `do script`, never `in window`, whether or not Terminal was running, so the line always gets a new window. A test holds the script to that. |
+| Typing into a window the owner already has (a restored ssh session, an editor, a password prompt) | The line is sent only to the surface of a workspace made for that request (or found by its mark). |
 | Two blocks whose topic and question ids run together (`proj`/`q#2` and `proj#q`/`2`) | The pad names a block, for its button and for what the tap writes, with each part's length first, so the names differ. A test taps both and reads back the requests. |
 | Window flooding | 2 s gap and 6 per 5 minutes, shared by all devices. |
 | A long id written by a device filling the log | Topic and question ids are cut at 64 characters in log lines. |
 | Execution through cmux: `send` types keystrokes | What is sent is the fixed line (a service-chosen path in single quotes, checked against `^[A-Za-z0-9/._-]+$`) and Return. The owner's words reach the shell only through `print -z`, never as keystrokes, so none of their line breaks can run anything. |
 | **A forged tap runs a command** (a compromised or stolen allowed pad, a bundle that taps by itself) | Run on tap raises what a forged request is worth, so what it can do is bounded and stated: it can only name a block that is in the Overseer's topic file or an open notice **now**, fenced as a shell (`sh`, `bash`, `zsh`, `shell`) with the exact digest, not marked `type-only`, with a request that says `run`; it cannot supply or edit text, cannot reuse an id, cannot run a block faster than the rate limit (6 windows in 5 minutes, 2 s apart) or twice at once, and works only from a device named in `terminal_devices`. It leaves a window on the Mac's screen, a log line and a fact in the pad. What it cannot be stopped from is running any current shell block of the Overseer's or of an open notice that the pad could have run: the fingerprint on each tap is what holds that. |
-| cmux's socket open to other programs | A cmux setting the owner makes, which Jevons never makes for them. Any program of the owner's account can then drive cmux, as it can already drive Terminal by AppleScript. `password` mode is supported through `CMUX_SOCKET_PASSWORD`. |
+| cmux's socket open to other programs | A cmux setting the owner makes, which Jevons never makes for them. Any program of the owner's account can then drive cmux, as any of them can already run commands of its own. `password` mode is supported through `CMUX_SOCKET_PASSWORD`. |
 | A device steers the directory or the name | Neither comes from the request. The directory is the topic file's `repo`, checked as an existing directory under the owner's home after following symlinks; the name is the topic's title, printable characters only. Both go to cmux as arguments, never through a shell; the directory also goes into the hook, only when its name is letters, digits and `/._-`. |
 | **Mixed versions** (security review, 2026-12-22): a pad on an older bundle draws "Open on Mac, not run" and echoes the digest it was given, which for a block that runs is the run digest | The request carries the pad's own word (`terminal_request.run`); a request without it (an older bundle) or with 0 only types. A tap runs only when the file and the pad both say so. Test: an old bundle's tap on a running block types it. |
 | **Unlabelled text runs** (security review): a bare fence (a log, a quoted message) or a console transcript runs on a tap | Only `sh`, `bash`, `zsh` and `shell` fences run; everything else is typed only. The Overseer's record tool refuses an unmarked shell fence with a destructive pattern until it is marked `run` or `type-only`. Tests: bare, `console`, `run` as a language, four-backtick blocks. |
-| **Wrong folder** (security review): the Terminal fallback ignored the repo, and a missing repo ran in the home folder | The hook `cd`s to the repo (the home folder when there is none) or stops (`nodir`); a repo that is not there, or leads out of the home folder through a symlink, refuses the tap. Tests: the hook in zsh with a folder, without one and with a missing one; live: Terminal runs the command in the repo. |
+| **Wrong folder** (security review): a fallback window ignored the repo, and a missing repo ran in the home folder | The hook `cd`s to the repo (the home folder when there is none) or stops (`nodir`); a repo that is not there, or leads out of the home folder through a symlink, refuses the tap. Tests: the hook in zsh with a folder, without one and with a missing one. |
 | **The command run is not the command shown** (re-review, 2026-12-23): zsh expands `!` after accept-line; with `hist_verify` the altered line was left at the prompt while the pad said "Ran… It succeeded", and the next Return ran it. Aliases, global aliases, spelling correction and a plugin's wrapped accept-line change the line the same way | The hook has zsh read the accepted line literally (`terminalLiteral`) and accepts it with `.accept-line`; only preexec seeing exactly the words says "ran", and anything else says `notrun`, with no end. The options stay off until the command ends, so aliases do not expand inside `$(...)`, backticks or `<(...)` either (found in the final review, 2026-12-23), and are back as the owner had them afterwards. Tests: a real interactive zsh on a pty, per option (`!!` with and without `hist_verify`, `^a^b`, aliases, aliases inside substitutions and the options back at the next prompt, correction, comments, several lines, a line-finish rewrite, a wrapped accept-line, a parse error). |
 | A restart while a command runs turns it into "didn't start", inviting a second run | The start note stays until the end is read; the watch resumes when a session opens. Test: a restart mid-run stays "Running…" past the 30 s start limit and reports the end. |
 | A device forges a command's end | `terminal_run` is written only by the service, from a file in its own `0700` directory, named by a token derived from the device and request. The request id from the device never makes a path. |
 | Secrets in commands reaching logs, the clipboard | The words are never logged. The temp file is `0600` in a `0700` directory, removed by the window's shell or swept after 10 minutes. A command that runs is not put on the clipboard; only a type-only block is. |
 | Shell injection via the file path | The path is service-chosen, checked against a safe charset and single-quoted. The words are read with `$(<file)`, which does not re-parse them. |
-| A non-zsh Terminal shell | The wrapper prints a notice and removes the file. Nothing is loaded. |
+| A non-zsh shell | The wrapper prints a notice and removes the file. Nothing is loaded. |
 
 Residue: the words of a type-only block are visible on the Mac's clipboard
 until the owner copies something else. Anyone at the unlocked Mac sees the
@@ -527,7 +543,7 @@ else, shows the words typed and says so after 30 s.
 
 Every status under the button is a row the Mac wrote from something that
 happened, or says it is still waiting. No `terminal_run` row: "Starting on the
-Mac…", never a guessed Terminal. Asked to run: "Starting" until the window's
+Mac…", never a guessed app. Asked to run: "Starting" until the window's
 shell reports; silence is "not heard", not "held". While a new tap waits for the
 fingerprint, the last tap's answer is hidden, and every answer says when its tap
 was ("Tapped 00:11."), so an earlier one cannot pass for this one.

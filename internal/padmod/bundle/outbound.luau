@@ -564,6 +564,15 @@ local function contact_card(c: any): any
 	return { type = "vstack", id = "outbound.card." .. k, padding = { 12, 16 }, spacing = 10, background = "background", corner = 12, children = rows }
 end
 
+-- Sent, and their phone has not said it arrived: late, or never (the Mac
+-- has stopped asking). Such a card has a Dismiss of its own.
+local function undelivered(m: any): (boolean, boolean)
+	local delivery = deliveries[m.id]
+	local sent = m.status == "sent"
+	local never = sent and delivery ~= nil and delivery.state == "undelivered"
+	return never or (sent and delivery ~= nil and delivery.state == "late"), never
+end
+
 local function message_card(m: any): any
 	local k = m.id
 	local c = contacts[m.contact]
@@ -573,8 +582,7 @@ local function message_card(m: any): any
 	-- does. Late: it has not said so for ten minutes. Never: nor for a
 	-- day, and the Mac has stopped asking.
 	local delivery = deliveries[k]
-	local never = sent and delivery ~= nil and delivery.state == "undelivered"
-	local late = never or (sent and delivery ~= nil and delivery.state == "late")
+	local late, never = undelivered(m)
 	local flying = sent and delivery ~= nil and delivery.state == "sent" and delivery.watched == 1
 	table.insert(rows, words(if never then "Sent, not delivered." elseif late then "Sent, not delivered yet." elseif sent then "Sent by Signal." else "Jevons wants to send this by Signal.",
 		{ id = "outbound.kind." .. k, font = { size = 17, weight = "semibold" } }))
@@ -665,7 +673,10 @@ local function message_card(m: any): any
 	elseif m.status == "changes" then
 		table.insert(rows, box("outbound.asked." .. k, "You asked for changes", m.changes))
 		table.insert(rows, words("A new draft will replace this one. Nothing is sent meanwhile.", { id = "outbound.waiting." .. k, color = "secondary", font = { size = 13 } }))
-	elseif (m.status == "failed" or m.status == "unsure") and type(m.problem) == "string" and m.problem ~= "" then
+	end
+	-- Why the last send failed, and whether an earlier one may have gone: said
+	-- of a draft too, whose words may be the second the person gets.
+	if not sent and m.status ~= "sending" and type(m.problem) == "string" and m.problem ~= "" then
 		table.insert(rows, words(m.problem, { id = "outbound.failed." .. k, color = "red" }))
 	end
 	if results[k] then
@@ -815,6 +826,14 @@ local function approvers_card(a: any): any
 		table.insert(rows, words(problem[k], { id = "outbound.problem." .. k, color = "red" }))
 	end
 	return { type = "vstack", id = "outbound.card." .. k, padding = { 12, 16 }, spacing = 10, background = "background", corner = 12, children = rows }
+end
+
+-- Whether the card under this topic draws its own Dismiss.
+function M.has_dismiss(id: string): boolean
+	local m = string.match(id, MESSAGE)
+	local row = if m then messages[m] else nil
+	if row == nil then return false end
+	return (undelivered(row))
 end
 
 -- The card under this topic, or nil. Nothing of a message, a person or who

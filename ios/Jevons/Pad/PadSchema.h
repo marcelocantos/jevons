@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "PadSQL.h"
-#include "../../../vendor/github.com/marcelocantos/sqlpipe/swift/Sources/CSqlpipe/include/sqlpipe_capi.h"
+#include "PadChannels.h"
 
 // host.device_schema, shared by JNI and Swift: a module's table declarations.
 //
@@ -20,8 +19,6 @@
 // Then the same statements are run on the device database in one transaction.
 
 #define PAD_SCHEMA_RESERVED "sqlpipe_"
-
-typedef struct { char *text; size_t size; } pad_error;
 
 static inline void pad_refuse(pad_error why, const char *table, const char *what) {
     sqlite3_snprintf((int)why.size, why.text, "%s: %s", table, what);
@@ -186,6 +183,15 @@ static inline int pad_declare(sqlite3 *db, int count, const char *const *tables,
     why_text[0] = 0;
     if (!ok) pad_refuse(why, "device_schema", "cannot open a database to check it on");
     ok = ok && pad_copy_schema(db, copy, why);
+    // A table has one writer: one the service writes is not a module's to declare.
+    pad_names incoming = {NULL, 0};
+    if (ok && pad_has_table(db, PAD_INCOMING)) ok = pad_incoming(db, &incoming, why);
+    for (int i = 0; ok && i < count; ++i)
+        if (pad_names_has(&incoming, tables[i])) {
+            pad_refuse(why, tables[i], "the service writes this table");
+            ok = 0;
+        }
+    pad_names_free(&incoming);
     for (int i = 0; ok && i < count; ++i) {
         const char *table = tables[i], *statement = statements[i];
         for (const char *at = statement; ok && *at; ++at)

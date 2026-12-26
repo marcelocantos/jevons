@@ -13,7 +13,9 @@ static inline int pad_configure(sqlite3 *db) {
     return sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, &enabled) == SQLITE_OK && enabled;
 }
 
-// Scope is "chat", or "r,name,..." / "w,name,..." for declared device tables.
+// Scope is "chat" for a database that is only a copy (all of it may be read);
+// "c,name,..." for the service's tables in the pad's own database; or "r,name,..."
+// / "w,name,..." for the device tables a module declared.
 // The caller owns this string until the statement has been finalized.
 // `prepared` and `triggers` are pad_prepare's, and stay as it left them until the
 // next pad_prepare or scope: SQLite preparing the statement again, and what
@@ -101,9 +103,9 @@ static inline int pad_authorize(void *opaque, int op, const char *table, const c
     }
     if (!database || strcmp(database, "main") || !table || *table == '_' ||
         !sqlite3_strnicmp(table,"sqlite_",7) || !sqlite3_strnicmp(table,"pragma_",7)) return SQLITE_DENY;
-    if (*scope == 'c') return SQLITE_OK;
+    if (*scope == 'c' && scope[1] != ',') return SQLITE_OK;
     if (!sqlite3_stricmp(table,"pad_state") || !sqlite3_stricmp(table,"pad_log") ||
-        !sqlite3_stricmp(table,"served_bundle")) return SQLITE_DENY;
+        (*scope != 'c' && !sqlite3_stricmp(table,"served_bundle"))) return SQLITE_DENY;
     for (const char *name = strchr(scope, ','); name; name = strchr(name, ',')) {
         ++name;
         size_t n = strcspn(name, ",");

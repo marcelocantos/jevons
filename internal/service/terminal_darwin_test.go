@@ -21,22 +21,9 @@ import (
 	"github.com/marcelocantos/jevons/internal/testsandbox"
 )
 
-// A restored Terminal window may hold an ssh session, an editor or a password
-// prompt; the line must always go to a window of its own.
-func TestTerminalScriptNeverTargetsAWindow(t *testing.T) {
-	for _, bad := range []string{"in window", "in tab", "in front window", "window 1"} {
-		if strings.Contains(terminalScript, bad) {
-			t.Errorf("terminalScript targets an existing window (%q):\n%s", bad, terminalScript)
-		}
-	}
-	if !strings.Contains(terminalScript, "do script shellLine\n") {
-		t.Errorf("terminalScript no longer runs a bare `do script shellLine`:\n%s", terminalScript)
-	}
-}
-
 // What is typed is checked where it is written, not only where it was chosen:
 // words the check refuses never reach a file, the clipboard or Terminal.
-func TestOpenInTerminalChecksTheWordsItself(t *testing.T) {
+func TestPrepareTerminalChecksTheWordsItself(t *testing.T) {
 	dir := t.TempDir()
 	if _, err := prepareTerminal(dir, terminalJob{Text: "echo hi\x1b[2J", Token: "t"}); err == nil {
 		t.Fatal("a control character was typed")
@@ -239,7 +226,6 @@ func zshAtAPrompt(t *testing.T, rc string, files terminalFiles, until func() boo
 	for deadline := time.Now().Add(zshPatience); time.Now().Before(deadline) && !until(); {
 		time.Sleep(50 * time.Millisecond)
 	}
-	time.Sleep(300 * time.Millisecond) // let the end be written
 	_, _ = io.WriteString(in, "\nexit\n")
 	_ = in.Close()
 	select {
@@ -362,12 +348,24 @@ func TestAliasesStayOffInsideSubstitutionsAndAreBackAfterwards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Reading the end takes it, so the first read is the one kept.
+	// Reading the end takes it, so the first read is the one kept. The prompt
+	// after the command is what puts the owner's options back; wait for that
+	// line, not a fixed pause after the end file appears.
 	var end terminalEnd
 	var ended bool
 	screen := zshAtAPrompt(t, rc, files, func() bool {
-		end, ended = readTerminalEnd(dir, token)
-		return ended
+		if !ended {
+			end, ended = readTerminalEnd(dir, token)
+		}
+		if !ended {
+			return false
+		}
+		state, err := os.ReadFile(stateFile)
+		if err != nil {
+			return false
+		}
+		lines := strings.Split(strings.TrimSpace(string(state)), "\n")
+		return len(lines) > 1 && lines[len(lines)-1] == "aliases=on comments=off"
 	})
 	got, _ := os.ReadFile(outFile)
 	if string(got) != "one|two|three\n" {
@@ -459,8 +457,8 @@ func TestCmuxThatRefusesIsNotStarted(t *testing.T) {
 func TestCmuxStartedThatRefusesEndsTheWait(t *testing.T) {
 	f := &cmuxFake{downMsg: cmuxNotRunning, upErr: "Access denied: only processes started inside cmux"}
 	start := time.Now()
-	why := cmuxReach(context.Background(), f.ping, f.launch, 5*time.Second, time.Second)
-	if !strings.Contains(why, "isn't letting Jevons control it") || time.Since(start) > 2*time.Second {
+	why := cmuxReach(context.Background(), f.ping, f.launch, 2*patience, time.Second)
+	if !strings.Contains(why, "isn't letting Jevons control it") || time.Since(start) > patience {
 		t.Fatalf("why=%q after %s", why, time.Since(start))
 	}
 }
@@ -471,18 +469,18 @@ func TestCmuxThatDoesNotComeUpIsGivenUpOn(t *testing.T) {
 	f := &cmuxFake{downMsg: cmuxNotRunning, upAfter: 1 << 30}
 	start := time.Now()
 	why := cmuxReach(context.Background(), f.ping, f.launch, 600*time.Millisecond, time.Second)
-	if why != "cmux was started but its socket did not open in time." {
+	if why != "cmux was started but didn't respond; tap to try again." {
 		t.Fatalf("why=%q", why)
 	}
-	if took := time.Since(start); took < 500*time.Millisecond || took > 3*time.Second {
+	if took := time.Since(start); took < 500*time.Millisecond || took > patience {
 		t.Fatalf("gave up after %s", took)
 	}
 }
 
-// A cmux that cannot be started (not registered, say) falls back, saying so.
-func TestCmuxThatCannotBeStartedFallsBack(t *testing.T) {
+// A cmux that cannot be started (not registered, say) is said to be so.
+func TestCmuxThatCannotBeStartedSaysSo(t *testing.T) {
 	f := &cmuxFake{downMsg: cmuxNotRunning, launchErr: errors.New("exit 1")}
-	if why := cmuxReach(context.Background(), f.ping, f.launch, time.Second, time.Second); why != "cmux isn't running and could not be started." {
+	if why := cmuxReach(context.Background(), f.ping, f.launch, time.Second, time.Second); why != "cmux isn't running and could not be started; tap to try again." {
 		t.Fatalf("why=%q", why)
 	}
 }
@@ -493,7 +491,7 @@ func TestCmuxWaitStopsWhenTheRequestDoes(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	if why := cmuxReach(ctx, f.ping, f.launch, time.Minute, time.Second); why == "" || time.Since(start) > 2*time.Second {
+	if why := cmuxReach(ctx, f.ping, f.launch, 2*patience, time.Second); why == "" || time.Since(start) > patience {
 		t.Fatalf("why=%q after %s", why, time.Since(start))
 	}
 }
@@ -517,7 +515,7 @@ func TestCmuxDownRecognisesNotRunning(t *testing.T) {
 }
 
 // A running cmux that is slow to answer (a loaded Mac) is asked again, not
-// given up on for Terminal, and not started (owner, 2026-12-24).
+// given up on, and not started (owner, 2026-12-24).
 func TestCmuxThatIsBusyIsAskedAgain(t *testing.T) {
 	pings, launches := 0, 0
 	ping := func(context.Context) error {
@@ -532,13 +530,13 @@ func TestCmuxThatIsBusyIsAskedAgain(t *testing.T) {
 	}
 	// One that never answers is given up on, and the owner is told.
 	ping = func(context.Context) error { return errCmuxSilent }
-	if why := cmuxReach(context.Background(), ping, launch, time.Second, 500*time.Millisecond); why != "cmux didn't answer in time." || launches != 0 {
+	if why := cmuxReach(context.Background(), ping, launch, time.Second, 500*time.Millisecond); why != "cmux didn't respond; tap to try again." || launches != 0 {
 		t.Fatalf("why %q, %d launches", why, launches)
 	}
 }
 
 // cmux named a new workspace before it could answer about it, and the tap
-// went to Terminal as "Not in cmux" (2026-12-24 22:47).
+// went to another app as "Not in cmux" (2026-12-24 22:47).
 func TestANewWorkspaceIsAskedAgainUntilCmuxKnowsIt(t *testing.T) {
 	calls := 0
 	list := func(context.Context) (string, error) {

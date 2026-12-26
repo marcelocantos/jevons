@@ -21,6 +21,33 @@ local M = {}
 -- device says is ephemeral"), and a new table says which kind it is in
 -- internal/service/padtables_test.go, or the gate fails.
 local TABLES = {
+	-- One row a call. All of a live call that the owner would notice is here,
+	-- so a new bundle or process takes it up as it was (owner_call.luau):
+	-- muted; greeted (the reason was said through, or passed over);
+	-- hands_free_before (what hands-free was before the voice took the call:
+	-- -1 not yet, 0 off, 1 on, 2 on with the draft held); panel_hidden (0 the
+	-- call screen, 1 dismissed, 2 behind the call's settings). mode (alert,
+	-- ask, talk), urgency and expected (an ask's answers, JSON) are the
+	-- service's; outcome and answer are what an ask came to here.
+	[[CREATE TABLE owner_call_state (
+  pk INTEGER PRIMARY KEY,
+  call_id TEXT NOT NULL UNIQUE,
+  state TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  ring_until INTEGER NOT NULL,
+  reason TEXT NOT NULL,
+  address TEXT NOT NULL,
+  missed_shown INTEGER NOT NULL DEFAULT 0,
+  panel_hidden INTEGER NOT NULL DEFAULT 0,
+  muted INTEGER NOT NULL DEFAULT 0,
+  greeted INTEGER NOT NULL DEFAULT 0,
+  hands_free_before INTEGER NOT NULL DEFAULT -1,
+  mode TEXT NOT NULL DEFAULT 'talk',
+  urgency TEXT NOT NULL DEFAULT 'normal',
+  expected TEXT NOT NULL DEFAULT '',
+  outcome TEXT NOT NULL DEFAULT '',
+  answer TEXT NOT NULL DEFAULT ''
+)]],
     [[CREATE TABLE practice_observation (
   pk INTEGER PRIMARY KEY,
   kind TEXT NOT NULL,
@@ -112,6 +139,8 @@ local TABLES = {
 	-- page and the run then going, '' when none. NULL while the draft is
 	-- empty. Replies that finish after that are the owner's to hear after
 	-- they send (voice.luau).
+	-- joined: the ids of the attaching rows this draft has taken, one a line,
+	-- for as long as those rows are there (compose.luau, tidy_joined).
 	[[CREATE TABLE thread_draft (
   pk INTEGER PRIMARY KEY,
   thread_id TEXT NOT NULL UNIQUE,
@@ -128,7 +157,30 @@ local TABLES = {
   updated_at INTEGER NOT NULL,
   adopted TEXT NOT NULL DEFAULT '',
   began_over INTEGER,
-  began_run TEXT NOT NULL DEFAULT ''
+  began_run TEXT NOT NULL DEFAULT '',
+  joined TEXT NOT NULL DEFAULT ''
+)]],
+	-- A picture put on a conversation's message and not part of its draft yet,
+	-- from the moment it is accepted (compose.luau): id is this device's name
+	-- for it. request names the device's row that holds its bytes and carries
+	-- them to the service, written before this row is; size is their length.
+	-- handle is what the service named it, once it has it; problem is why it
+	-- would not. gone: the owner took it off the message before that was known.
+	-- The draft takes it by naming this row's id in thread_draft.joined, in the
+	-- statement that puts the picture in the draft; the row goes after that, or
+	-- when the picture is let go.
+	-- A ready picture taken off the draft has size 0 and gone = 1. That
+	-- removal stands until neither the local draft nor the replica shows it.
+	[[CREATE TABLE attaching (
+  pk INTEGER PRIMARY KEY,
+  id TEXT NOT NULL UNIQUE,
+  thread_id TEXT NOT NULL,
+  request TEXT NOT NULL DEFAULT '',
+  size INTEGER NOT NULL,
+  handle TEXT NOT NULL DEFAULT '',
+  problem TEXT NOT NULL DEFAULT '',
+  gone INTEGER NOT NULL DEFAULT 0,
+  at INTEGER NOT NULL
 )]],
 	-- An earlier bundle's one draft (pk 1), whatever conversation it was for.
 	-- Read once, by its own conversation, and blanked (compose.luau, adopt).
@@ -380,8 +432,10 @@ local TABLES = {
   at INTEGER NOT NULL
 )]],
 	-- One drive's record of what "Hey Jevons" heard (wakedrive.luau; the owner
-	-- agreed to it on 2026-12-25). wake_drive is that the drive was recorded,
-	-- by its name, so no other is: when it began and ended (0: under way),
+	-- agreed to it on 2026-12-25). wake_drive is that drive's one row, by its
+	-- name; once it ended with words in it, no other is recorded (a time with
+	-- none has why beginning "no words heard", and the next reopens the row):
+	-- when it began and ended (0: under way),
 	-- when it was last seen under way, why it ended and when its words went.
 	[[CREATE TABLE wake_drive (
   pk INTEGER PRIMARY KEY,
@@ -465,6 +519,18 @@ local TABLES = {
 	-- ends sooner, when the car's Bluetooth connection ends, which deletes the
 	-- row; one made without (car mode entered by hand) holds until the owner
 	-- leaves it. A row past expires_at is no choice.
+	-- The owner's latest tap on "try the low-charge card" (targets.luau,
+	-- car/low): one row, which the service answers with a sample card.
+	[[CREATE TABLE car_sample (
+  pk INTEGER PRIMARY KEY,
+  at INTEGER NOT NULL
+)]],
+	-- The owner's latest tap on "try the charge plan" (targets.luau,
+	-- car/plan): one row, which the service answers with a preview card.
+	[[CREATE TABLE car_plan_try (
+  pk INTEGER PRIMARY KEY,
+  at INTEGER NOT NULL
+)]],
 	[[CREATE TABLE car_override (
   pk INTEGER PRIMARY KEY,
   choice TEXT NOT NULL,
@@ -496,6 +562,7 @@ local TABLES = {
   since INTEGER NOT NULL,
   confidence REAL NOT NULL,
   signal TEXT NOT NULL DEFAULT '',
+  expires INTEGER NOT NULL DEFAULT 0,
   UNIQUE (context, source)
 )]],
 	-- The owner's latest arrival in a car (car.luau writes it when the car
@@ -534,6 +601,53 @@ local TABLES = {
   body TEXT NOT NULL,
   bundle TEXT NOT NULL DEFAULT '',
   at INTEGER NOT NULL
+)]],
+	-- Camera watch (watch.luau, docs/design/camera-watch.md): the watch as it
+	-- stands and the latest picture it kept, together so a stop withdraws
+	-- the whole picture and each new picture carries its own change count.
+	[[CREATE TABLE camera_watch (
+  pk INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  session TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT 'off',
+  thread TEXT NOT NULL DEFAULT '',
+  started_at INTEGER NOT NULL DEFAULT 0,
+  ended_at INTEGER NOT NULL DEFAULT 0,
+  ended_by TEXT NOT NULL DEFAULT '',
+  zoom REAL NOT NULL DEFAULT 1,
+  changes INTEGER NOT NULL DEFAULT 0,
+  at INTEGER NOT NULL,
+  frame TEXT NOT NULL DEFAULT '',
+  seq INTEGER NOT NULL DEFAULT 0,
+  score REAL NOT NULL DEFAULT 0,
+  captured_at INTEGER NOT NULL DEFAULT 0,
+  width INTEGER NOT NULL DEFAULT 0,
+  height INTEGER NOT NULL DEFAULT 0,
+  bytes INTEGER NOT NULL DEFAULT 0,
+  mime TEXT NOT NULL DEFAULT '',
+  text TEXT NOT NULL DEFAULT '',
+  text_read INTEGER NOT NULL DEFAULT 0,
+  image TEXT NOT NULL DEFAULT ''
+)]],
+	-- Older bundles wrote pictures here. The watch clears any row left by
+	-- those bundles before starting a new session.
+	[[CREATE TABLE camera_frame (
+  pk INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  frame TEXT NOT NULL,
+  session TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  change INTEGER NOT NULL DEFAULT 0,
+  score REAL NOT NULL DEFAULT 0,
+  captured_at INTEGER NOT NULL,
+  zoom REAL NOT NULL DEFAULT 1,
+  width INTEGER NOT NULL DEFAULT 0,
+  height INTEGER NOT NULL DEFAULT 0,
+  bytes INTEGER NOT NULL DEFAULT 0,
+  mime TEXT NOT NULL DEFAULT '',
+  text TEXT NOT NULL DEFAULT '',
+  text_read INTEGER NOT NULL DEFAULT 0,
+  image TEXT NOT NULL DEFAULT ''
 )]],
 	-- Where the owner is in the app (viewstate.luau), by fact: Settings and
 	-- its page, a sheet over it, the topic card put away, the cursor, the
@@ -867,6 +981,18 @@ local TABLES = {
   game TEXT NOT NULL,
   at INTEGER NOT NULL
 )]],
+	-- The owner's games installed on this device (games.luau): one row a
+	-- package in its catalogue that the system says is here, with its version
+	-- and who installed it. Rewritten from the system, never kept elsewhere.
+	[[CREATE TABLE installed_game (
+  pk INTEGER PRIMARY KEY,
+  package TEXT NOT NULL UNIQUE,
+  version TEXT NOT NULL,
+  version_code INTEGER NOT NULL,
+  installer TEXT NOT NULL,
+  updated INTEGER NOT NULL,
+  at INTEGER NOT NULL
+)]],
 	-- This device wants an agent reply read aloud in its own voice
 	-- (voice.luau): the reply's id and thread, and when it asked. The
 	-- service answers each in its chat table speech_outcome, keyed by the
@@ -876,25 +1002,6 @@ local TABLES = {
   pk INTEGER PRIMARY KEY,
   message TEXT NOT NULL UNIQUE,
   thread_id TEXT NOT NULL,
-  at INTEGER NOT NULL
-)]],
-	-- This device's account of one fetch of words from the speech provider
-	-- under a key the Mac granted (voice.luau), keyed by the pad's own id
-	-- for the fetch: the grant it named (empty from a host built before the
-	-- name, when thread_id and message, or sample, say which words), and
-	-- whether it was made or failed with the provider's code. The service
-	-- settles each grant's charge once (voicefacts.go). Rows older than a
-	-- day are pruned.
-	[[CREATE TABLE speech_fetch (
-  pk INTEGER PRIMARY KEY,
-  id TEXT NOT NULL UNIQUE,
-  grant_id TEXT NOT NULL DEFAULT '',
-  thread_id TEXT NOT NULL DEFAULT '',
-  message TEXT NOT NULL DEFAULT '',
-  sample INTEGER NOT NULL DEFAULT 0,
-  voice TEXT NOT NULL DEFAULT '',
-  outcome TEXT NOT NULL,
-  code INTEGER NOT NULL DEFAULT 0,
   at INTEGER NOT NULL
 )]],
 }

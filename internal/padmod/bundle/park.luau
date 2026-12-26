@@ -96,7 +96,7 @@ function M.list(thread: string): { Parked }
 		end
 	end
 	take(facts.query("SELECT " .. COLUMNS .. " FROM parked_draft WHERE thread_id = ?", { thread }))
-	take(chat_rows("SELECT " .. COLUMNS .. " FROM parked_draft WHERE thread_id = ?", { thread }))
+	take(chat_rows("SELECT " .. COLUMNS .. " FROM parked_draft_shared WHERE thread_id = ?", { thread }))
 	local list: { Parked } = {}
 	for id, r in latest do
 		if (tonumber(r.gone) or 0) == 0 and text_of(r.text) ~= "" then
@@ -208,10 +208,10 @@ local ASK_ROW = 84
 -- parked items above the standard entries ... no permanent parked list on
 -- the main UI"). Each row: the start of its words (and its card's badge when
 -- it had one) as one button that brings it back, and, set well apart from
--- it, a cross that asks whether to throw it away. asking is the id of the
--- one that is being asked about: its row says so, in two buttons far apart.
+-- it, a cross that asks whether to throw it away. The open question's own
+-- controls become stale when the question closes, even if it is asked again.
 -- The node and the height it takes, or nil when nothing is parked.
-function M.menu(thread: string, asking: string?): (any?, number)
+function M.menu(thread: string, asking: any?): (any?, number)
 	local list = M.list(thread)
 	if #list == 0 then
 		return nil, 0
@@ -220,15 +220,15 @@ function M.menu(thread: string, asking: string?): (any?, number)
 	local extra = 0
 	for _, p in list do
 		local row: { any }
-		if p.id == asking then
+		if asking and p.id == asking.id then
 			extra = ASK_ROW - ROW
 			table.insert(rows, {
 				type = "vstack", spacing = 4, align = "leading", max_width = "infinity", min_height = ASK_ROW,
 				children = {
 					{ type = "text", text = "Throw this draft away?", font = { size = 16 }, align = "leading", max_width = "infinity", lines = 1 },
 					decide.row({
-						{ type = "button", id = "park.drop.no", title = "Keep it", style = "bordered" },
-						{ type = "button", id = "park.drop.yes." .. p.id, title = "Throw away", style = "bordered", role = "destructive" },
+						{ type = "button", id = "park.drop.no." .. asking.control_id, title = "Keep it", style = "bordered" },
+						{ type = "button", id = "park.drop.yes." .. asking.control_id, title = "Throw away", style = "bordered", role = "destructive" },
 					}),
 				},
 			})

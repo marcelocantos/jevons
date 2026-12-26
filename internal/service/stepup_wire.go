@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -42,6 +43,10 @@ type StepUpCommand struct {
 	Secret string `json:",omitempty"`
 	// From is who asks, for the card, which shows it as not checked.
 	From string `json:",omitempty"`
+	// Claimant is the durable nonsecret identity of the waiting caller (e.g.
+	// MCP instance/agent). Stored alongside the nonsecret outcome; a challenge
+	// asked for with one is answered only to it, and still requires Secret.
+	Claimant string `json:",omitempty"`
 }
 
 // StepUpKeyInfo is one enrolled device, for `jevons stepup keys`.
@@ -104,13 +109,21 @@ type StepUpReply struct {
 	StepUp bool
 	// Secret goes with ID in the reply to a request, and in no other.
 	Secret string `json:",omitempty"`
+	// Claimant, DecidedBy and DecidedAt carry the durable nonsecret waiter
+	// binding and decision outcome for callers holding the request's proof.
+	Claimant  string `json:",omitempty"`
+	DecidedBy string `json:",omitempty"`
+	DecidedAt int64  `json:",omitempty"`
 }
 
-func (b *stepUpBook) keys() []StepUpKeyInfo {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+func (b *stepUpBook) keys() ([]StepUpKeyInfo, error) {
+	if err := b.begin(); err != nil {
+		return nil, err
+	}
+	defer b.unlock()
 	var out []StepUpKeyInfo
-	for id, k := range b.state.Keys {
+	for _, d := range b.facts.device.all() {
+		id, k := d.ID, d.stepUpKey
 		if k.PublicKey == "" {
 			continue // a first key that waits for another device's approval
 		}
@@ -118,22 +131,24 @@ func (b *stepUpBook) keys() []StepUpKeyInfo {
 			Platform: k.Platform, Blocked: b.blockedLocked(k.Platform, k.Proof)})
 	}
 	slices.SortFunc(out, func(a, c StepUpKeyInfo) int { return strings.Compare(a.Device, c.Device) })
-	return out
+	return out, nil
 }
 
 // unenrolled is every device named to approve that has no key enrolled,
 // with why: its key was refused (the reason the pad shows too), it waits for
 // another device's fingerprint, the device is not paired with chat, or no
 // key has come from it.
-func (b *stepUpBook) unenrolled() []StepUpUnenrolled {
+func (b *stepUpBook) unenrolled() ([]StepUpUnenrolled, error) {
 	if b.devices == nil {
-		return nil
+		return nil, nil
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	if err := b.begin(); err != nil {
+		return nil, err
+	}
+	defer b.unlock()
 	var out []StepUpUnenrolled
 	for _, id := range b.devices() {
-		k := b.state.Keys[id]
+		k := b.device(id)
 		if k.PublicKey != "" || slices.ContainsFunc(out, func(u StepUpUnenrolled) bool { return u.Device == id }) {
 			continue
 		}
@@ -141,22 +156,29 @@ func (b *stepUpBook) unenrolled() []StepUpUnenrolled {
 		switch {
 		case !b.listed(id):
 			why = "It is not paired with chat, so it cannot approve."
-		case b.problems[id] != "":
+		case k.Problem != "":
 			// The Mac's own words to the device, which the pad shows too.
-			why = "Refused. As the device is told: " + b.problems[id]
+			why = "Refused. As the device is told: " + k.Problem
 		case k.Offered != "":
 			why = "Its key waits for the fingerprint of a device that already approves."
 		}
 		out = append(out, StepUpUnenrolled{Device: id, Name: b.name(id), Why: why})
 	}
-	return out
+	return out, nil
 }
 
+// approvers is the devices that approve now, by name, for whoever waits on
+// one: "" too when they cannot be read, since the request stands without it.
 func (b *stepUpBook) approvers() string { return b.view("").approvers }
 
-// command answers one local request. There is no op that approves.
+// command answers one local request. There is no op that approves. When the
+// book cannot be read the reply has a problem and no status: never that there
+// is no such request, key or pairing.
 func (b *stepUpBook) command(c StepUpCommand) StepUpReply {
 	reply := StepUpReply{StepUp: true}
+	unread := func(err error) StepUpReply {
+		return StepUpReply{StepUp: true, Problem: stepUpUnreadError(err).Error()}
+	}
 	switch c.Op {
 	case "request":
 		err := stepUpDetail(c.Detail)
@@ -165,7 +187,7 @@ func (b *stepUpBook) command(c StepUpCommand) StepUpReply {
 		}
 		var r stepUpRecord
 		if err == nil {
-			r, err = b.request(c.Action, c.Subject, c.Summary, append([]StepUpLine{stepUpAskedLine(c.From)}, c.Detail...), time.Duration(c.TTL)*time.Second)
+			r, err = b.requestBy(c.Action, c.Subject, c.Summary, c.Claimant, append([]StepUpLine{stepUpAskedLine(c.From)}, c.Detail...), time.Duration(c.TTL)*time.Second)
 		}
 		switch {
 		case errors.Is(err, errStepUpUnavailable):
@@ -173,13 +195,23 @@ func (b *stepUpBook) command(c StepUpCommand) StepUpReply {
 		case err != nil:
 			reply.Problem = err.Error()
 		default:
-			reply.ID, reply.Secret, reply.Status, reply.Expires, reply.Approvers = r.ID, r.secret, r.Status, r.Expires, b.approvers()
+			reply.ID, reply.Secret, reply.Status, reply.Expires, reply.Approvers, reply.Claimant = r.ID, r.secret, r.Status, r.Expires, b.approvers(), r.Claimant
 		}
 	case "status":
-		if r, ok := b.status(c.ID); !ok || !b.held(c.ID, c.Secret, true) {
+		r, ok, err := b.status(c.ID)
+		if ok {
+			ok, err = b.heldClaimant(c.ID, c.Secret, c.Claimant, true)
+		}
+		if err != nil {
+			return unread(err)
+		}
+		if !ok {
 			reply.Status = "unknown"
 		} else {
-			reply.ID, reply.Status, reply.Expires = r.ID, r.Status, r.Expires
+			reply.ID, reply.Status, reply.Expires, reply.Claimant, reply.DecidedAt = r.ID, r.Status, r.Expires, r.Claimant, r.At
+			if r.By != "" {
+				reply.DecidedBy = b.name(r.By)
+			}
 			if r.Status == "pending" {
 				reply.Approvers = b.approvers() // whoever waits names the device
 			}
@@ -189,21 +221,39 @@ func (b *stepUpBook) command(c StepUpCommand) StepUpReply {
 		}
 	case "redeem":
 		reply.ID, reply.Status = c.ID, "unknown"
-		if b.held(c.ID, c.Secret, false) {
+		held, err := b.heldClaimant(c.ID, c.Secret, c.Claimant, false)
+		if err != nil {
+			return unread(err)
+		}
+		if held {
 			reply.Redeemed, reply.Status = b.redeem(c.ID)
 		}
 	case "cancel":
 		reply.ID, reply.Status = c.ID, "unknown"
-		if b.held(c.ID, c.Secret, false) && b.cancel(c.ID) {
+		held, err := b.heldClaimant(c.ID, c.Secret, c.Claimant, false)
+		if held {
+			held, err = b.cancel(c.ID)
+		}
+		if err != nil {
+			return unread(err)
+		}
+		if held {
 			reply.Status = "cancelled"
 		}
 	case "keys":
-		reply.Keys, reply.Approvers, reply.Unenrolled = b.keys(), b.approvers(), b.unenrolled()
-		reply.Pairings, reply.Gated = b.pairings()
+		v := b.view("")
+		var errs [3]error
+		reply.Keys, errs[0] = b.keys()
+		reply.Unenrolled, errs[1] = b.unenrolled()
+		reply.Pairings, reply.Gated, errs[2] = b.pairings()
+		if err := errors.Join(v.err, errs[0], errs[1], errs[2]); err != nil {
+			return unread(err)
+		}
+		reply.Approvers = v.approvers
 		if b.policy.status != nil {
 			reply.Revocation = b.policy.status.state().words()
 		}
-		for _, w := range b.view("").warnings {
+		for _, w := range v.warnings {
 			said := time.UnixMilli(w.At).Format("2006-01-02 15:04") + "  " + w.words()
 			if w.Seen != 0 {
 				said += " (Dismissed on " + w.SeenBy + ", " + time.UnixMilli(w.Seen).Format("2006-01-02 15:04") + ".)"
@@ -215,7 +265,10 @@ func (b *stepUpBook) command(c StepUpCommand) StepUpReply {
 	case "forget":
 		reply = b.askForget(c.Device)
 	case "pairings":
-		reply.Pairings, reply.Gated = b.pairings()
+		var err error
+		if reply.Pairings, reply.Gated, err = b.pairings(); err != nil {
+			return unread(err)
+		}
 		reply.Approvers = b.approvers()
 	case "trust":
 		reply = b.trust(c.Device, c.Confirm)
@@ -282,11 +335,18 @@ func (s *Server) stepUpName(device string) string {
 	return "a paired device"
 }
 
-// openStepUp opens the service's book. A file that cannot be read leaves
-// step-up with no enrolled device (every approval is then refused), never
-// unguarded.
+// openStepUp opens the service's book on trust.db. A database that cannot be
+// read leaves step-up with no enrolled device (every approval is then refused),
+// never unguarded.
 func (s *Server) openStepUp(root string) error {
-	book, err := openStepUpBook(root+string(os.PathSeparator)+"step-up.json", s.stepUpListed, s.stepUpName)
+	if s.trust == nil {
+		store, err := openTrustStore(root + string(os.PathSeparator) + "trust.db")
+		if err != nil {
+			return fmt.Errorf("step-up: %w", err)
+		}
+		s.trust = store
+	}
+	book, err := openStepUpBookInStore(s.trust, root+string(os.PathSeparator)+"step-up.json", s.stepUpListed, s.stepUpName)
 	if err != nil {
 		return err
 	}
@@ -295,14 +355,29 @@ func (s *Server) openStepUp(root string) error {
 	// Who is named and paired with chat on, by the registry's word alone
 	// (not the book's): set here, not left to openStepUpBook's order.
 	book.named = s.stepUpListed
+	book.registered = func() error { _, err := s.registry.Devices(); return err }
 	// The book asks this with its lock held. A device approves only while
 	// its own pairing's chat stands (stepup_pairing.go).
 	book.listed = func(device string) bool { return s.stepUpListed(device) && book.pairingOKLocked(device) }
 	s.stepupChanged = make(chan struct{}, 1)
-	book.changed = func() {
+	signalStepUp := func() {
 		select {
 		case s.stepupChanged <- struct{}{}:
 		default:
+		}
+	}
+	book.changed = signalStepUp
+	// Subscribe to the step-up fact tables in trust.db so pad projections
+	// react to committed rows rather than only manual callbacks.
+	for _, q := range []string{
+		"SELECT id, status, decided_by, decided_at, redeemed FROM step_up_challenge ORDER BY id",
+		"SELECT id, public_key, offered_public_key, enrol_ask, problem FROM step_up_key ORDER BY id",
+		"SELECT id, seen_at FROM step_up_warning_fact ORDER BY id",
+		"SELECT id, state, challenge_id FROM step_up_pairing ORDER BY id",
+		"SELECT id, problem FROM step_up_device_result ORDER BY id",
+	} {
+		if err := s.trust.subscribe(q, signalStepUp); err != nil {
+			return fmt.Errorf("step-up subscribe: %w", err)
 		}
 	}
 	// Which app's keys are taken (stepup_attest.go). Without it no Android
@@ -315,9 +390,9 @@ func (s *Server) openStepUp(root string) error {
 		}
 		book.policy.signers = append(book.policy.signers, digest)
 	}
-	// Google's list of revoked attestation certificates: the kept copy now,
+	// Google's list of revoked attestation certificates: kept in trust.db now,
 	// refreshed by watchStepUpStatus. A key it has come to revoke is dropped.
-	book.policy.status = openStepUpStatus(root + string(os.PathSeparator) + "step-up-attestation-status.json")
+	book.policy.status = openStepUpStatusInStore(s.trust, root+string(os.PathSeparator)+"step-up-attestation-status.json", time.Now)
 	// Before the prune: the first review is what says the pairings there
 	// are keep their chat, and so that an enrolled device still approves.
 	s.reviewPairings()
@@ -351,11 +426,61 @@ func (s *Server) watchStepUps(ctx context.Context) {
 			return
 		case <-ticker.C:
 			s.stepup.sweep()
+			s.tendTrust()
 		case <-s.stepupChanged:
 			s.shareStepUps()
 		}
 	}
 }
+
+// tendTrust sees trust.db through a failure. A book that could not read or
+// write it says nothing new to the pads, so while that lasts the owner is told
+// in a notice, which goes, with every pad written afresh, once it works. The
+// first look also takes down one that a restart left up.
+func (s *Server) tendTrust() {
+	var failing error
+	mended := false
+	books := []*factBook{&s.stepup.factBook}
+	if s.outbound != nil {
+		books = append(books, &s.outbound.factBook)
+	}
+	for _, book := range books {
+		was, still := book.mend()
+		failing = errors.Join(failing, still)
+		mended = mended || was && still == nil
+	}
+	if mended {
+		s.shareStepUps()
+		if s.outbound != nil && s.outbound.changed != nil {
+			s.outbound.changed()
+		}
+	}
+	said := trustNoticeDown
+	var items map[string]contextTopic
+	const id = "notice:jevons/trust"
+	if failing != nil {
+		said = trustNoticeUp
+		n := NoticeChange{Source: "jevons", Key: "trust", Title: "Check approvals storage", Severity: "critical", Kind: noticeState,
+			Body: "The Mac cannot read or save its record of fingerprint approvals and Signal messages (trust.db). Their cards here may be out of date, and approving or sending may not work until it can. Check the Mac's disk. This goes when it works again."}
+		items = map[string]contextTopic{id: toolTopic(n, time.Now().UnixMilli())}
+	}
+	if s.trustNotice == said || s.topics == nil {
+		return
+	}
+	if err := s.topics.replaceContext(id, false, items); err != nil {
+		log.Printf("the notice about trust.db: %v", err)
+		return // again at the next look
+	}
+	s.trustNotice = said
+	s.shareTopics()
+}
+
+// What the owner was last told of trust.db (tendTrust): nothing since the
+// service started, that it does not work, or that it does.
+const (
+	trustNoticeUp = 1 + iota
+	trustNoticeDown
+)
 
 // shareStepUps writes the book to every open session that holds an older
 // version.
@@ -453,7 +578,10 @@ func (l *session) writeStepUps() error {
 	}
 	device := l.deviceID()
 	v := book.view(device)
-	if v.version == l.stepUpWritten {
+	if v.err != nil || v.version == l.stepUpWritten {
+		// A book that cannot be read says nothing of what is on the pad: its
+		// rows stay as they are, and are written once it reads (tendTrust,
+		// which tells the owner meanwhile).
 		return nil
 	}
 	ids := make([]string, 0, len(v.records))
@@ -488,11 +616,11 @@ func (l *session) writeStepUps() error {
 		v.state, v.key, v.approvers, v.ask, v.problem); err != nil {
 		return err
 	}
-	noted := make([]string, 0, len(v.results))
-	for id, problem := range v.results {
-		noted = append(noted, id)
+	noted := make([]string, 0, len(v.refused))
+	for _, r := range v.refused {
+		noted = append(noted, r.Item)
 		if err := l.chat.db.Exec(`INSERT INTO step_up_result (id, problem) VALUES (?, ?)
- ON CONFLICT(id) DO UPDATE SET problem = excluded.problem WHERE step_up_result.problem != excluded.problem`, id, problem); err != nil {
+ ON CONFLICT(id) DO UPDATE SET problem = excluded.problem WHERE step_up_result.problem != excluded.problem`, r.Item, r.Problem); err != nil {
 			return err
 		}
 	}
@@ -652,12 +780,13 @@ func (l *session) labStepUpReport(w http.ResponseWriter, _ *http.Request) {
 		warnings = append(warnings, record{"kind": w.Kind, "after": w.After, "key": w.Key, "proof": w.Proof, "words": w.words(), "seen": w.Seen != 0})
 	}
 	proof := ""
-	for _, k := range book.keys() {
+	keys, _ := book.keys()
+	for _, k := range keys {
 		if k.Device == l.deviceID() {
 			proof = k.Proof
 		}
 	}
-	sendJSON(w, record{"device": l.deviceID(), "state": v.state, "key": v.key, "proof": proof, "problem": v.problem, "challenges": challenges, "results": len(v.results),
+	sendJSON(w, record{"device": l.deviceID(), "state": v.state, "key": v.key, "proof": proof, "problem": v.problem, "challenges": challenges, "results": len(v.refused),
 		"taps": taps, "warnings": warnings})
 }
 

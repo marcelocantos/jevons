@@ -45,6 +45,7 @@ local CATALOGUE: { Entry } = {
 	{ name = "jevonsVoiceHosted", scope = "global", section = "Voice", title = "The hosted reply voice", fallback = "", pref = "jevonsVoiceHosted" },
 	-- "off" or "chime" ("sentence" is the next step, presence.md).
 	{ name = "jevonsCarReminder", scope = "global", section = "Car mode", title = "When I get in and there is something to check", fallback = "chime" },
+	{ name = "owner_call_tone", scope = "device", section = "Calls", title = "Jevons ringtone URI", fallback = "" },
 	{ name = "device_voice", scope = "device", section = "Voice", title = "This device's own reply voice", fallback = "", pref = "jevonsVoiceId" },
 	{ name = "mute_media", scope = "device", section = "Voice", title = "Listening also mutes media sound (Android)", fallback = false, pref = "jevonsVoiceMuteMedia" },
 	{ name = "left_handed", scope = "device", section = "Layout", title = "Left-handed", fallback = false, pref = "jevonsLeftHanded" },

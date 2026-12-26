@@ -19,7 +19,12 @@ enum HostFiles {
     static let lifetime: TimeInterval = 24 * 60 * 60
 
     private static var handles: URL {
-        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("handles")
+        #if JEVONS_MAC_LAB
+        let caches = MacLab.directory(.cachesDirectory)
+        #else
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        #endif
+        return caches.appendingPathComponent("handles")
     }
 
     // MARK: Handles

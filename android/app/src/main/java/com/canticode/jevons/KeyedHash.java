@@ -16,7 +16,7 @@ import javax.crypto.spec.SecretKeySpec;
  * address: without the key the name cannot be traced back by trying every value.
  */
 final class KeyedHash {
-  /** The key's name among the credentials; no module can read it (theirs all begin "module."). */
+  /** The key's name among the credentials; no module can read any of them. */
   static final String KEY = "hash-key";
 
   private KeyedHash() {}

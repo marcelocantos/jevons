@@ -67,6 +67,7 @@ targets:
         excludes:
           - Info.plist
           - "*.entitlements"
+      - path: tests/TranscriptLab.swift
       - path: ../vendor/github.com/luau-lang/luau/Common/src
         compilerFlags: ["-O2", "-w"]
       - path: ../vendor/github.com/luau-lang/luau/Ast/src

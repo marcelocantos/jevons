@@ -33,6 +33,56 @@ enum Media {
     static let denied: [String: Any] = MediaError.denied.answer
     static let unavailable: [String: Any] = MediaError.unavailable.answer
 
+    /// The most pixels of one picture ever decoded here (64 MB as RGBA). A
+    /// file's size says nothing about this: 100 KB of PNG can claim 64
+    /// million pixels.
+    static let maxDecodedPixels: CGFloat = 16_000_000
+    /// A picture whose header claims more than this is not decoded at all.
+    /// JPEG and HEIC are read small; the rest (PNG, WebP, …) are decoded
+    /// whole on the way down (360 MB at the peak for 64 million pixels, on an
+    /// iPad simulator), so they are refused sooner.
+    static let maxSourcePixels: CGFloat = 268_000_000
+    static let maxWholePixels: CGFloat = 100_000_000
+
+    /// A picture's pixels, upright, at most maxPixels on the long edge (0:
+    /// no limit of its own) and never more than maxDecodedPixels in all, read
+    /// at that size rather than decoded whole and scaled. Throws too_large for
+    /// a header past maxSourcePixels; nil for what is not an image.
+    static func decoded(_ data: Data, maxPixels: CGFloat) throws -> UIImage? {
+        guard let size = pixelSize(of: data), size.width >= 1, size.height >= 1,
+              let src = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
+        else { return nil }
+        let area = size.width * size.height
+        let type = (CGImageSourceGetType(src) as String?).flatMap { UTType($0) }
+        let small = [UTType.jpeg, .heic, .heif].contains { type?.conforms(to: $0) == true }
+        guard area <= (small ? maxSourcePixels : maxWholePixels) else { throw MediaError.tooLarge }
+        var longest = max(size.width, size.height)
+        if area > maxDecodedPixels { longest = (longest * (maxDecodedPixels / area).squareRoot()).rounded(.down) }
+        if maxPixels > 0 { longest = min(longest, maxPixels) }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: Int(longest),
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: image)
+    }
+
+    /// A picture to save or copy, as the bytes it came in when they are a
+    /// kind Photos and the pasteboard take (no pixel is decoded, whatever its
+    /// size); anything else through imageTable.
+    static func original(_ data: Data) throws -> [String: Any] {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let ident = CGImageSourceGetType(src) as String?, let type = UTType(ident),
+              let pixels = pixelSize(of: data)
+        else { throw MediaError(code: "the image could not be read") }
+        if data.count <= sendImageBytes, [UTType.jpeg, .png, .gif, .webP].contains(type) {
+            return try table(data, mime: mime(for: type), pixels: pixels)
+        }
+        return try imageTable(data: data, type: type, maxPixels: 0, filename: nil)
+    }
+
     /// One media table, or too_large.
     static func table(_ data: Data, mime: String, filename: String? = nil,
                       pixels: CGSize? = nil, duration: Double? = nil) throws -> [String: Any] {
@@ -145,23 +195,26 @@ enum Media {
 
     /// Loads an image an item provider offers (a drop, a photo pick) as
     /// its original bytes, and whether it may carry transparency.
-    static func loadImage(from provider: NSItemProvider) async -> (image: UIImage, data: Data, type: UTType)? {
+    static func loadImage(from provider: NSItemProvider) async -> (data: Data, type: UTType)? {
         let ident = provider.registeredTypeIdentifiers.first { UTType($0)?.conforms(to: .image) == true }
         guard let ident, let type = UTType(ident) else { return nil }
         let data: Data? = await withCheckedContinuation { c in
             _ = provider.loadDataRepresentation(forTypeIdentifier: ident) { data, _ in c.resume(returning: data) }
         }
-        guard let data, let image = UIImage(data: data) else { return nil }
-        return (image, data, type)
+        guard let data, pixelSize(of: data) != nil else { return nil }
+        return (data, type)
     }
 
     /// Image bytes as a media table: PNG and JPEG as they are, other
     /// formats (HEIC, TIFF, …) re-encoded so the daemon can draw them.
-    static func imageTable(data: Data, image: UIImage, type: UTType, maxPixels: CGFloat, filename: String?) throws -> [String: Any] {
-        let longest = max(image.size.width * image.scale, image.size.height * image.scale)
-        let fits = maxPixels <= 0 || longest <= maxPixels
+    static func imageTable(data: Data, type: UTType, maxPixels: CGFloat, filename: String?) throws -> [String: Any] {
+        guard let size = pixelSize(of: data) else { throw MediaError(code: "the image could not be read") }
+        let fits = maxPixels <= 0 || max(size.width, size.height) <= maxPixels
         if fits, type.conforms(to: .png) || type.conforms(to: .jpeg), data.count <= sendImageBytes {
-            return try table(data, mime: mime(for: type), filename: filename, pixels: pixelSize(of: data))
+            return try table(data, mime: mime(for: type), filename: filename, pixels: size)
+        }
+        guard let image = try decoded(data, maxPixels: maxPixels) else {
+            throw MediaError(code: "the image could not be read")
         }
         let png = !type.conforms(to: .jpeg) && !type.conforms(to: .heic) && !type.conforms(to: .heif)
         return try self.image(image, maxPixels: maxPixels, png: png, filename: filename)

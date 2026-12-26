@@ -78,7 +78,7 @@ func (f *rememberedFacts) assignExpertVoices(threads []string) error {
 	if len(choices) == 0 {
 		return nil
 	}
-	if err := f.db.Tx(func(tx *sqlpipe.Tx) error {
+	if err := inTx(f.db, func(tx *sqlpipe.Tx) error {
 		for _, c := range choices {
 			if err := tx.Exec(`INSERT INTO remembered (device, source, key, value, at) VALUES ('', ?, ?, ?, 0)`,
 				expertVoiceSource, c.key, c.value); err != nil {

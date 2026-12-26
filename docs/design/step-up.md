@@ -487,11 +487,19 @@ first.
   `step_up_devices` that has no key, with why: refused (the same words),
   waiting for another device's fingerprint, not paired with chat, or no key
   received. It also says how the revocation list stands.
-- Enrolments and warnings are kept in `step-up.json` in the service's
-  private home. A decision that cannot be written there changes nothing,
+- Enrolments and warnings are rows of `trust.db` in the service's private
+  home, which no device is given (`trust.sql`; a `step-up.json` from an
+  earlier build is taken once and left as a note of where its facts went;
+  when it takes the place of anything already in `trust.db`, every pad is
+  warned until a fingerprint dismisses it).
+  A decision that cannot be written there changes nothing,
   and neither does a key a device presents: an enrolment, its warning or an
-  offer the file does not hold is put back as it was, the device is told
-  the Mac could not record it, and it is tried at the next sync.
+  offer the database does not hold is put back as it was, the device is told
+  the Mac could not record it, and it is tried at the next sync. A read
+  that fails is never taken for there being nothing: an operation reads the
+  whole book first (`factBook.begin`), and one that cannot decides nothing,
+  drops nothing, leaves every pad's rows as they are, and says so
+  (`notice:jevons/trust` on the pads, an error on the Mac).
 
 What attestation proves, and what it does not:
 
@@ -511,7 +519,7 @@ Google publishes the attestation certificates it no longer stands behind
 (`stepup_revoked.go`).
 
 - The service fetches it at start and daily, and keeps the copy in its
-  private home (`step-up-attestation-status.json`). This is the one outside
+  private home (`trust.db`). This is the one outside
   call step-up makes; it sends nothing but the request.
 - A serial is looked up as lowercase hex and as decimal (the list holds
   both spellings). Any entry for it refuses the chain, whatever its status.
@@ -564,7 +572,7 @@ separately.
   name, its pairing id, its tailnet node, and what chat gives it. Approve
   with fingerprint on an enrolled pad gives it chat; until then the device
   is answered as one with chat off.
-- The approval is kept with what was signed (`Pairings` in `step-up.json`:
+- The approval is kept with what was signed (`step_up_pairing` in `trust.db`:
   the challenge text and the signature).
 - **It is of one pairing.** Chat turned off and on again, a pairing made
   again (a new id and token), or the same id put back under another token
@@ -602,7 +610,7 @@ keeps its chat this way, and is not itself a device named to approve, is a
 warning on every pad** ("… kept the chat it had when pairings first needed
 a fingerprint …") that only a fingerprint dismisses. At the real first time
 that is one dismissal for each other pad. It is there for the second time:
-`step-up.json` deleted and the service started again takes stock afresh,
+`trust.db` deleted and the service started again takes stock afresh,
 and a pairing that was still waiting for a fingerprint then keeps chat it
 never had. That is now seen on every pad, not only in the log.
 
@@ -630,7 +638,7 @@ the only way chat is given without a fingerprint.
 2. **Not within an hour of the last approver going.** When the devices
    that approve go from some to none (the approver's pairing revoked, its
    chat turned off, its key forgotten or revoked, the list emptied), the
-   service keeps when (`NobodySince` in `step-up.json`), and for an hour
+   service keeps when (`nobody_since` in `trust.db`), and for an hour
    `jevons pad trust` refuses and says until when. Ending the only
    approver's pairing is how a process on the Mac reaches the Mac's word:
    the owner has that hour to find the Fold dead before another device is
@@ -678,7 +686,7 @@ the result is loud, not skipped.
 | `jevons pad trust ID` when nobody can approve | Chat | No: the bootstrap rule (not within an hour of the last approver going), confirmed and warned of. The confirmation is a field any process of the owner's can send: Residue |
 | `jevons stepup request`, `status`, `redeem`, `cancel`, `keys` | Nothing. A requester cannot ask for `pair-device`, `forget-key`, `enrol-key`, `run-on-mac` or `dismiss-warning`, and cannot withdraw a pairing's card into an approval | Not applicable |
 | `jevons.json` (`step_up_devices`, `step_up_app`, `terminal_devices`, `revoke_devices`, `tailnet_pairing`, …) | Who may approve, run, revoke, pair | No command writes these lists (revoke only takes a node off). They are edited by hand: Residue |
-| `devices.json`, `step-up.json` written directly | Anything | Residue: the Mac's own files |
+| `devices.json`, `trust.db` written directly | Anything | Residue: the Mac's own files |
 
 ## Facts (sqlpipe)
 
@@ -720,7 +728,7 @@ checker ◀─approved (once)── service
    `jevons stepup request --action A --wait` with the subject, summary and
    detail as JSON on stdin (never in arguments, which other processes can
    read). The service makes the challenge (a random nonce, an expiry ten
-   minutes out, fifteen at most), keeps it in `step-up.json`, writes the
+   minutes out, fifteen at most), keeps it in `trust.db`, writes the
    `step_up` row to every pad and raises its topic.
 2. The pad's card (`stepup.luau`) shows the summary, the requester's detail
    each in a box as the requester's own words, when it lapses, and
@@ -908,7 +916,7 @@ Stated plainly, for the security review.
 
 - **A process running as the owner on the Mac that edits the Mac's own
   files.** It can rewrite `confidential-check`, skip it, edit
-  `step-up.json`, `jevons.json` (the listed devices, `step_up_app`) or
+  `trust.db`, `jevons.json` (the listed devices, `step_up_app`) or
   `devices.json`, or replace the service. Step-up makes approval impossible
   through the tooling as built; it does not make the Mac tamper-proof
   against its own user. Closing that needs the verifier off the Mac or a
@@ -927,7 +935,7 @@ Stated plainly, for the security review.
   this design does not have. The same process could write the files instead
   (above). A second enrolled device does not change this: a key needs a
   fingerprint to forget, and a pairing needs none to revoke.
-- **Deleting `step-up.json`** (weaker than writing it) loses every approval,
+- **Deleting `trust.db`** (weaker than writing it) loses every approval,
   key and warning, and the hour of rule 2 with them. After a restart the
   pairings with chat on keep it, one that was waiting included. That is
   loud (a warning for each that is not a named device, and one when the

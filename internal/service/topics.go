@@ -45,10 +45,12 @@ type topicFeed struct {
 
 	// Only the selection watcher calls T3. A slow call must never
 	// hold the feed lock or a pad's database lock.
-	notify     chan struct{}
-	lastChange selectionChange
-	retry      sendRetry
-	refused    bool
+	notify chan struct{}
+	// selectionPass lets a test wait for a send decision by the watcher.
+	selectionPass chan chan struct{}
+	lastChange    selectionChange
+	retry         sendRetry
+	refused       bool
 
 	// overseerWake is the earliest snooze_until still ahead in the file.
 	overseerWake int64
@@ -133,7 +135,14 @@ type snooze struct {
 	// a time. WokeOn are the Overseer's dependencies the owner ended by
 	// waking the topic; a different one snoozes again.
 	Depends, WokeOn []dependency `json:",omitempty"`
+	// Gone are the tokens of the events the owner dismissed under this id
+	// (eventHash), the latest goneKept of them. An event is one thing that
+	// happened: once dismissed it stays so, also if its tool clears it and
+	// raises it again, or raises another under the same key in between.
+	Gone []string `json:",omitempty"`
 }
+
+const goneKept = 16
 
 // overseerSnooze is the wake time the Overseer put on a topic in the topic
 // file ("snooze_until", an RFC 3339 time with offset), in wall-clock
@@ -328,10 +337,13 @@ func (f *topicFeed) shown() uint64 { return f.revision + f.storeChanges.Load() }
 // holds nothing: every card is shown. The caller holds the feed's lock.
 func (f *topicFeed) publishLogged() given {
 	if f.store == nil {
-		return given{}
+		return given{Revision: f.shown()}
 	}
 	err := f.publish()
-	g, readErr := f.store.given()
+	f.store.mu.Lock()
+	g, readErr := f.store.givenLocked()
+	g.Revision = f.shown()
+	f.store.mu.Unlock()
 	if err = errors.Join(err, readErr); err != nil {
 		faultOnce(&f.storeFailed, "holds: the service's store is not answering as it should, so a card may not be held by it: %v", err)
 	} else {
@@ -416,12 +428,17 @@ func (f *topicFeed) poll() error {
 		}
 		if trialKey(topic) != "" {
 			topic["state"] = "waiting_on_owner"
-			if ask, _ := topic["ask"].(string); ask == "" {
-				topic["ask"] = "Does it work?"
+			// A card of several checks keeps them; any other trial asks the
+			// one question.
+			if !hasChecks(topic) {
+				if ask, _ := topic["ask"].(string); ask == "" {
+					topic["ask"] = "Does it work?"
+				}
+				topic["options"] = []any{record{"label": "Yes, it works", "send": "Yes, it works"}, record{"label": "Still wrong", "send": "Still wrong"}}
+				delete(topic, "asks")
 			}
-			topic["options"] = []any{record{"label": "Yes, it works", "send": "Yes, it works"}, record{"label": "Still wrong", "send": "Still wrong"}}
-			delete(topic, "asks")
 		}
+		markChecks(topic)
 		offerAssumed(topic)
 		for _, problem := range prepareTopicLinks(topic) {
 			f.problems.seen(problem)
@@ -512,6 +529,17 @@ func (f *topicFeed) expire() error {
 	// (publish, forgetMet). An empty list is a file not yet read, and says
 	// nothing about any question.
 	for id, w := range next.Snoozes {
+		// A dismissal is of one occurrence: a card asking something new, or
+		// raised again, is not dismissed. (A card not listed now says nothing.)
+		if w.Dismissed && hashes[id] != "" && hashes[id] != w.Hash {
+			if !cloned {
+				cloned = true
+				next.Snoozes = maps.Clone(next.Snoozes)
+			}
+			w.Dismissed = false
+			next.Snoozes[id] = w
+			changed = true
+		}
 		timed := w.Until > 0 && (w.Until <= now || hashes[id] != w.Hash)
 		met := len(w.Depends) > 0 && len(f.source.Topics) > 0 && hashes[id] != w.Hash
 		if !timed && !met {
@@ -542,49 +570,66 @@ func (f *topicFeed) expire() error {
 
 const topicCadence = 250 * time.Millisecond
 
+// topicPass is one watcher's place in the topics loop: which revision it has
+// projected, and the registry file that projection read.
+type topicPass struct {
+	projected uint64
+	registry  os.FileInfo
+}
+
 func (s *Server) watchTopics(ctx context.Context) {
 	tick := time.NewTicker(topicCadence)
 	defer tick.Stop()
-	var projected uint64
-	var registry os.FileInfo
-	path := filepath.Join(s.registry.Root, "devices.json")
+	var pass topicPass
 	for {
-		if err := s.topics.poll(); err != nil {
-			log.Printf("topics: %v", err)
-		}
-		s.topics.lookForRepoIcons(ctx)
-		s.topics.lookForVellumReader()
-		// The board reaches the store whether or not a pad is there to be
-		// given the answer.
-		s.topics.publishNow()
-		s.shareTopics()
-
-		// Registry writes replace the file atomically. A new chat grant
-		// needs the current feed even when the topics haven't changed.
-		s.topics.mu.Lock()
-		rev := s.topics.shown()
-		s.topics.mu.Unlock()
-		info, err := os.Lstat(path)
-		if err == nil || os.IsNotExist(err) {
-			faultCleared(&s.topicDevicesFailed, "topic devices: the registry file can be looked at again")
-		}
-		switch {
-		case os.IsNotExist(err):
-			registry = nil
-		case err != nil:
-			faultOnce(&s.topicDevicesFailed, "topic devices: %v", err)
-		case projected != rev || registry == nil || !os.SameFile(info, registry) || info.ModTime() != registry.ModTime():
-			if err := s.projectOfflineTopics(); err != nil {
-				faultOnce(&s.topicsFailed, "topics for absent pads: %v", err)
-			} else {
-				faultCleared(&s.topicsFailed, "topics for absent pads: projected again")
-				projected, registry = rev, info
-			}
-		}
+		s.maintainTopics(ctx, &pass)
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
+		}
+	}
+}
+
+// maintainTopics is one pass of watchTopics. A test calls it directly so a
+// fault is met several times without waiting out the cadence.
+func (s *Server) maintainTopics(ctx context.Context, pass *topicPass) {
+	if err := s.store.expirePresence(); err != nil {
+		faultOnce(&s.presenceExpiryFailed, "presence: expiring old observations: %v", err)
+	} else {
+		faultCleared(&s.presenceExpiryFailed, "presence: old observations expire again")
+	}
+	if err := s.topics.poll(); err != nil {
+		log.Printf("topics: %v", err)
+	}
+	s.topics.lookForRepoIcons(ctx)
+	s.topics.lookForVellumReader()
+	// The board reaches the store whether or not a pad is there to be
+	// given the answer.
+	s.topics.publishNow()
+	s.shareTopics()
+
+	// Registry writes replace the file atomically. A new chat grant
+	// needs the current feed even when the topics haven't changed.
+	s.topics.mu.Lock()
+	rev := s.topics.shown()
+	s.topics.mu.Unlock()
+	path := filepath.Join(s.registry.Root, "devices.json")
+	info, err := os.Lstat(path)
+	if err == nil || os.IsNotExist(err) {
+		faultCleared(&s.topicDevicesFailed, "topic devices: the registry file can be looked at again")
+	}
+	switch {
+	case os.IsNotExist(err):
+		pass.registry = nil
+	case err != nil:
+		faultOnce(&s.topicDevicesFailed, "topic devices: %v", err)
+	case pass.projected != rev || pass.registry == nil || !os.SameFile(info, pass.registry) || info.ModTime() != pass.registry.ModTime():
+		if err := s.projectOfflineTopics(); err != nil {
+			faultOnce(&s.topicsFailed, "topics for absent pads: %v", err)
+		} else {
+			faultCleared(&s.topicsFailed, "topics for absent pads: projected again")
+			pass.projected, pass.registry = rev, info
 		}
 	}
 }
@@ -659,6 +704,9 @@ func (f *topicFeed) watchSelection(ctx context.Context) {
 			f.checkTrials(ctx, now)
 		case <-f.notify:
 			f.tellAgent(ctx, client)
+		case done := <-f.selectionPass:
+			f.tellAgent(ctx, client)
+			close(done)
 		}
 	}
 }
@@ -693,7 +741,7 @@ func (l *session) projectTopics() error {
 	// The store answers for the feed as it stands before a pad is given
 	// either: a card and what holds it are written together.
 	stored := f.publishLogged()
-	rev, file, state, problem, logos := f.shown(), f.source, f.state, f.problem, f.repoIcons.icons
+	rev, file, state, problem, logos := stored.Revision, f.source, f.state, f.problem, f.repoIcons.icons
 	reader, handedBack, apps := f.vellum.reader, f.handedBack, f.apps
 	f.mu.Unlock()
 	if rev == l.topicRevision {
@@ -721,7 +769,10 @@ func (l *session) projectTopics() error {
 		}
 		file.Links = links
 	}
-	l.questions = file.questions
+	l.questions = maps.Clone(file.questions)
+	if l.questions == nil {
+		l.questions = map[string]questionSet{}
+	}
 	l.known = map[string]string{}
 	l.asking = map[string]bool{}
 	l.topics = nil
@@ -755,9 +806,18 @@ func (l *session) projectTopics() error {
 			}
 		}
 		l.asking[id] = status == "" || status == "waiting_on_owner"
-		if f.server != nil && !contextual(id) {
+		asksCall := strings.HasPrefix(id, callTopicPrefix) && t["ask"] != nil
+		if asksCall {
+			// The card's one question is named by the card's own token, which
+			// its dismissal and snooze are of too.
+			q := questionID{Topic: id, Hash: hash}
+			l.questions[id] = questionSet{whole: hash, questions: map[string]questionID{hash: q}, words: map[questionID]record{q: t}}
+		}
+		if f.server != nil && (!contextual(id) || asksCall) {
 			l.projectQuestion(t, id, hash)
-			if trialKey(t) != "" && t["answered"] == true {
+			// A check that failed keeps its card, as "Still wrong" does on a
+			// card with one question: the owner is about to say what is wrong.
+			if trialKey(t) != "" && t["answered"] == true && !checkFailed(t) {
 				delete(l.known, id)
 				delete(l.asking, id)
 				continue
@@ -860,8 +920,8 @@ func (l *session) writeTopicRows(file topicFile, selected pick, problem string) 
 	// What holds a card, and why one is back, are part of the version: the
 	// strip changes with them, though no topic row does. So is where the
 	// owner is, which a pad is given with them.
-	version := digest(encoded([]any{l.topics, l.focus, file.Icons, file.Links, problem, snoozeOptions, l.stored.Contexts, l.stored.Holds, l.stored.Lifted}))
-	err := l.chat.db.Tx(func(tx *sqlpipe.Tx) error {
+	version := digest(encoded([]any{l.topics, l.focus, file.Icons, file.Links, problem, snoozeOptions, l.stored.Contexts, l.stored.Facts, l.stored.Holds, l.stored.Lifted}))
+	err := inTx(l.chat.db, func(tx *sqlpipe.Tx) error {
 		// A selection can change without changing a single topic.
 		if version != l.topicVersion {
 			// Before the version, which is what a pad reads again for.
@@ -962,7 +1022,8 @@ func (l *session) writeFeedRows(tx *sqlpipe.Tx, file topicFile, version, problem
 			}
 		}
 		ephemeral := 0
-		if contextual(id) {
+		// (A call's question is a card like the Overseer's own, buttons and all.)
+		if contextual(id) && !strings.HasPrefix(id, callTopicPrefix) {
 			ephemeral = 1
 		}
 		raised, _ := t["raised_at"].(int64)
@@ -971,30 +1032,30 @@ func (l *session) writeFeedRows(tx *sqlpipe.Tx, file topicFile, version, problem
 		// rows (hold.sql). The column stays for replicas that have it.
 		waits := ""
 		binding, _ := t["specialist"].(specialistBinding)
-		if err := tx.Exec(`INSERT INTO topic (pk,id,ord,badge,title,state,summary,ask,ask_hash,options,detail,answered_hash,snoozed_until,icon,links,asks,thread,repo,push_key,needs,fallback,secret,snoozed_at,kind,answer_problem,purpose,ephemeral,action,severity,raised_at,symbol,waits_on,expires_at,needs_presence,specialist_id,specialist_title,specialist_model,specialist_provider,specialist_binding,specialist_link,specialist_problem,wake_problem)
- SELECT pk,id,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? FROM topic_identity WHERE id=?
+		if err := tx.Exec(`INSERT INTO topic (pk,id,ord,badge,title,state,summary,ask,ask_hash,options,detail,answered_hash,snoozed_until,icon,links,asks,thread,repo,push_key,needs,fallback,secret,snoozed_at,kind,answer_problem,purpose,ephemeral,action,severity,raised_at,symbol,waits_on,expires_at,needs_presence,specialist_id,specialist_title,specialist_model,specialist_provider,specialist_binding,specialist_link,specialist_problem,wake_problem,notice_kind,revision)
+ SELECT pk,id,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? FROM topic_identity WHERE id=?
  ON CONFLICT(id) DO UPDATE SET ord=excluded.ord,badge=excluded.badge,title=excluded.title,state=excluded.state,
  summary=excluded.summary,ask=excluded.ask,ask_hash=excluded.ask_hash,options=excluded.options,detail=excluded.detail,
  answered_hash=excluded.answered_hash,snoozed_until=excluded.snoozed_until,icon=excluded.icon,links=excluded.links,
  asks=excluded.asks,thread=excluded.thread,repo=excluded.repo,push_key=excluded.push_key,needs=excluded.needs,
  fallback=excluded.fallback,secret=excluded.secret,snoozed_at=excluded.snoozed_at,kind=excluded.kind,answer_problem=excluded.answer_problem,purpose=excluded.purpose,ephemeral=excluded.ephemeral,action=excluded.action,severity=excluded.severity,raised_at=excluded.raised_at,symbol=excluded.symbol,waits_on=excluded.waits_on,expires_at=excluded.expires_at,needs_presence=excluded.needs_presence,
  specialist_id=excluded.specialist_id,specialist_title=excluded.specialist_title,specialist_model=excluded.specialist_model,
- specialist_provider=excluded.specialist_provider,specialist_binding=excluded.specialist_binding,specialist_link=excluded.specialist_link,specialist_problem=excluded.specialist_problem,wake_problem=excluded.wake_problem
+ specialist_provider=excluded.specialist_provider,specialist_binding=excluded.specialist_binding,specialist_link=excluded.specialist_link,specialist_problem=excluded.specialist_problem,wake_problem=excluded.wake_problem,notice_kind=excluded.notice_kind,revision=excluded.revision
  WHERE (topic.ord,topic.badge,topic.title,topic.state,topic.summary,
         topic.ask,topic.ask_hash,topic.options,topic.detail,topic.answered_hash,
         topic.snoozed_until,topic.icon,topic.links,topic.asks,topic.thread,
         topic.repo,topic.push_key,topic.needs,topic.fallback,topic.secret,
         topic.snoozed_at,topic.kind,topic.answer_problem,topic.purpose,topic.ephemeral,topic.action,topic.severity,topic.raised_at,topic.symbol,topic.waits_on,topic.expires_at,topic.needs_presence,
-        topic.specialist_id,topic.specialist_title,topic.specialist_model,topic.specialist_provider,topic.specialist_binding,topic.specialist_link,topic.specialist_problem,topic.wake_problem)
+        topic.specialist_id,topic.specialist_title,topic.specialist_model,topic.specialist_provider,topic.specialist_binding,topic.specialist_link,topic.specialist_problem,topic.wake_problem,topic.notice_kind,topic.revision)
  IS NOT (excluded.ord,excluded.badge,excluded.title,excluded.state,excluded.summary,
         excluded.ask,excluded.ask_hash,excluded.options,excluded.detail,excluded.answered_hash,
         excluded.snoozed_until,excluded.icon,excluded.links,excluded.asks,excluded.thread,
         excluded.repo,excluded.push_key,excluded.needs,excluded.fallback,excluded.secret,
         excluded.snoozed_at,excluded.kind,excluded.answer_problem,excluded.purpose,excluded.ephemeral,excluded.action,excluded.severity,excluded.raised_at,excluded.symbol,excluded.waits_on,excluded.expires_at,excluded.needs_presence,
-        excluded.specialist_id,excluded.specialist_title,excluded.specialist_model,excluded.specialist_provider,excluded.specialist_binding,excluded.specialist_link,excluded.specialist_problem,excluded.wake_problem)`,
+        excluded.specialist_id,excluded.specialist_title,excluded.specialist_model,excluded.specialist_provider,excluded.specialist_binding,excluded.specialist_link,excluded.specialist_problem,excluded.wake_problem,excluded.notice_kind,excluded.revision)`,
 			i, str("badge"), str("title"), str("state"), str("summary"), str("ask"), str("ask_hash"), encoded(t["options"]), str("detail"),
 			str("answered_hash"), until, str("repo_icon"), links, encoded(t["asks"]), str("thread"), str("repo"), str("push_key"),
-			str("needs"), encoded(t["fallback"]), encoded(t["secret"]), at, str("kind"), str("answer_problem"), purpose, ephemeral, str("action"), str("severity"), raised, str("symbol"), waits, expires, str(needsPresence), binding.ID, binding.Title, binding.Model, binding.Provider, binding.Key, str("specialist_link"), str("specialist_problem"), str("wake_problem"), id); err != nil {
+			str("needs"), encoded(t["fallback"]), encoded(t["secret"]), at, str("kind"), str("answer_problem"), purpose, ephemeral, str("action"), str("severity"), raised, str("symbol"), waits, expires, str(needsPresence), binding.ID, binding.Title, binding.Model, binding.Provider, binding.Key, str("specialist_link"), str("specialist_problem"), str("wake_problem"), str("notice_kind"), str("revision"), id); err != nil {
 			return err
 		}
 	}
@@ -1038,6 +1099,12 @@ func (l *session) takeTopicFacts() error {
 		if err := l.takePadTopics(); err != nil {
 			return err
 		}
+	}
+	if err := l.takeCarSample(); err != nil {
+		return err
+	}
+	if err := l.takeCarPlanTry(); err != nil {
+		return err
 	}
 	// A pick or a wish dated ahead of the clock is not taken (aheadOfClock), and
 	// that stays so. Taken, it would stand over every choice any device made
@@ -1251,7 +1318,7 @@ func (l *session) snoozeTopic(id, choice string, at int64, hash string) error {
 	if at < old.At || at == old.At && device <= old.Device {
 		return nil
 	}
-	w := snooze{At: at, Device: device, Hash: l.known[id], Woke: old.Woke, WokeOn: old.WokeOn}
+	w := snooze{At: at, Device: device, Hash: l.known[id], Woke: old.Woke, WokeOn: old.WokeOn, Gone: old.Gone}
 	if choice == "" {
 		// Waking ends the Overseer's snooze too, whatever its time.
 		for _, topic := range f.source.Topics {
@@ -1266,13 +1333,21 @@ func (l *session) snoozeTopic(id, choice string, at int64, hash string) error {
 		}
 		switch choice {
 		case "dismiss":
-			// What a name of the owner's now means is only told: nothing else
-			// ever ends that notice.
-			if !strings.HasPrefix(id, "context:send/") && !strings.HasPrefix(id, privateEndedPrefix) &&
-				!strings.HasPrefix(id, "notice:"+nicknameNoticeSource+"/"+nicknameNoticeKey("")) || hash != w.Hash {
+			// Every card can be put away from the card itself (the owner,
+			// 2026-12-25: "I have no way to dismiss it without talking to
+			// you"). One takes more than a tap: a warning that who approves
+			// changed is dismissed with a fingerprint (stepup.go, dismiss).
+			if strings.HasPrefix(id, stepUpWarningPrefix) || hash != w.Hash {
 				return nil
 			}
 			w.Dismissed = true
+			if f.server != nil && strings.HasPrefix(id, callTopicPrefix) {
+				f.server.callsPending.Store(true) // its call settles (sweepCalls)
+			}
+			if next.Context[id].Kind == noticeEvent && !slices.Contains(w.Gone, w.Hash) {
+				w.Gone = append(slices.Clone(w.Gone), w.Hash)
+				w.Gone = w.Gone[max(0, len(w.Gone)-goneKept):]
+			}
 			if next.Selection.ID == id {
 				next.Selection = pick{At: max(at, next.Selection.At+1), ClearedBy: "agent"}
 			}

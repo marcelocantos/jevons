@@ -25,7 +25,7 @@ const CHAT_DDL = `CREATE TABLE terminal_block (pk INTEGER PRIMARY KEY, topic_id 
   detail TEXT NOT NULL DEFAULT '', detail_digest TEXT NOT NULL DEFAULT '', done INTEGER NOT NULL DEFAULT 0, UNIQUE (topic_id, part, n));
 CREATE TABLE terminal_open (pk INTEGER PRIMARY KEY, request TEXT NOT NULL UNIQUE, state TEXT NOT NULL, problem TEXT NOT NULL, at INTEGER NOT NULL);`
 const RUN_DDL = `CREATE TABLE terminal_run (pk INTEGER PRIMARY KEY, request TEXT NOT NULL UNIQUE, via TEXT NOT NULL, note TEXT NOT NULL,
-  ended INTEGER NOT NULL, code INTEGER NOT NULL, took INTEGER NOT NULL, mode TEXT NOT NULL DEFAULT 'type');`
+  ended INTEGER NOT NULL, code INTEGER NOT NULL, took INTEGER NOT NULL, mode TEXT NOT NULL DEFAULT 'type', completion_problem TEXT NOT NULL DEFAULT '');`
 // A service that predates the run mode: neither column exists.
 const LEGACY_CHAT_DDL = CHAT_DDL.replace(" run INTEGER NOT NULL DEFAULT 0, prompt TEXT NOT NULL DEFAULT '',\n  detail TEXT NOT NULL DEFAULT '', detail_digest TEXT NOT NULL DEFAULT '', done INTEGER NOT NULL DEFAULT 0,", '')
 // A service that offers a block to run with a line for the prompt, and not the command whole for the host to draw.
@@ -34,7 +34,7 @@ const NO_DETAIL_CHAT_DDL = CHAT_DDL.replace("\n  detail TEXT NOT NULL DEFAULT ''
 const STEP_UP_DDL = `CREATE TABLE step_up_device (pk INTEGER PRIMARY KEY, state TEXT NOT NULL, key_name TEXT NOT NULL DEFAULT '', approvers TEXT NOT NULL DEFAULT '',
   enrol_challenge TEXT NOT NULL DEFAULT '', problem TEXT NOT NULL DEFAULT '');`
 const PROMPT = 'Run on the Mac: cd ~/work/github.com/canticode/storetool (and 1 more line)'
-const LEGACY_RUN_DDL = RUN_DDL.replace(", mode TEXT NOT NULL DEFAULT 'type'", '')
+const LEGACY_RUN_DDL = RUN_DDL.replace(", mode TEXT NOT NULL DEFAULT 'type', completion_problem TEXT NOT NULL DEFAULT ''", '')
 
 const GO_LIVE = 'cd ~/work/github.com/canticode/storetool\nuv run python tools/go_live.py --tenant gamea2'
 const HASH = 'a'.repeat(64)
@@ -97,7 +97,7 @@ async function boot({ chatTables = true, runTable = false, legacy = false, noDet
   })
   vm.load({
     links: source('links'), linkmenu: source('linkmenu'), system: source('system'), state: source('state'), replyimages: source('replyimages'), topicart: source('topicart'), markdown: source('markdown'),
-    json: source('json'), clock: source('clock'), compose: source('compose'), facts: source('facts'), terminal: source('terminal'), stepup: source('stepup'), decide: source('decide'),
+    json: source('json'), clock: source('clock'), exchange: source('exchange'), compose: source('compose'), facts: source('facts'), terminal: source('terminal'), stepup: source('stepup'), decide: source('decide'),
     probe: `
 local md = require("markdown")
 local terminal = require("terminal")
@@ -277,12 +277,12 @@ await check('Done writes one topic answer and survives a bundle restart', async 
   const done = buttons(view(h))[1].id
   h.vm.call('tap', done)
   h.vm.call('tap', done)
-  assert.deepEqual(buttons(view(h)), [])
+  assert.deepEqual(buttons(view(h)).map(({ title }) => title), ['Run again on Mac'])
   assert.ok(texts(view(h)).includes('✓ Done'))
   const restarted = await boot({ device: h.dbs.device })
   offer(restarted, GO_LIVE, 1, '', 1)
   assert.ok(texts(view(restarted)).includes('✓ Done'))
-  assert.deepEqual(buttons(view(restarted)), [])
+  assert.deepEqual(buttons(view(restarted)).map(({ title }) => title), ['Run again on Mac'])
   restarted.vm.call('tap', done)
   const rows = h.dbs.device.prepare('SELECT topic_id, ask_hash, text FROM owner_message').all()
   assert.deepEqual(rows.map((r) => ({ ...r })), [{
@@ -324,7 +324,16 @@ await check('a block a tap runs says Run on Mac, and the pad says it is running,
   h.dbs.chat.prepare("UPDATE terminal_run SET mode = 'run', ended = 5, code = 0, took = 2000").run()
   assert.ok(texts(view()).includes('Ran in cmux on the Mac. It succeeded, in 2 s.'))
   assert.ok(texts(view()).includes('✓ Done'))
-  assert.deepEqual(buttons(view()), [])
+  assert.deepEqual(buttons(view()).map(({ title }) => title), ['Run again on Mac'])
+  h.vm.call('tap', buttons(view())[0].id)
+  assert.equal(h.touch(), 1, 'running again asks for a fresh fingerprint')
+  assert.equal(h.signed.length, 2)
+  const retry = h.dbs.device.prepare('SELECT id FROM terminal_request ORDER BY pk DESC LIMIT 1').get().id
+  assert.notEqual(retry, id)
+  h.dbs.chat.prepare("INSERT INTO terminal_open (request, state, problem, at) VALUES (?, 'opened', '', 1)").run(retry)
+  h.dbs.chat.prepare("INSERT INTO terminal_run (request, via, note, ended, code, took, mode, completion_problem) VALUES (?, 'cmux', '', 6, 0, 500, 'run', ?)").run(retry, "Jevons couldn't save Done across your pads.")
+  assert.ok(texts(view()).some((text) => text.includes("Jevons couldn't save Done across your pads.")))
+  assert.ok(!texts(view()).includes('Running in cmux on the Mac…'))
   // Marked type-only: the button says it is only opened.
   const t = await boot()
   offer(t)

@@ -70,60 +70,13 @@ final class AudioHost {
     played = null;
     answer.error("nothing to play");
   }
-  /** A clip this host fetches itself (a direct spoken reply): {data, mime}, or the reason not. */
-  interface Fetch {
-    Map<String, Object> get() throws DirectVoice.Problem;
-  }
-
-  /**
-   * Plays a clip fetched off the main thread. A stop or another play while it is fetched answers
-   * this one stopped, and the clip, when it comes, is dropped. A failure to fetch it is answered
-   * as {error = "direct: why"}, for the module to fall back and show why.
-   */
-  void playFetched(Fetch fetch, double lead, String playback, PadSession.Answer answer) {
-    stop();
-    int generation = ++playGeneration;
-    played = answer;
-    session.network.execute(() -> {
-      Map<String, Object> clip = null;
-      String problem;
-      try {
-        clip = fetch.get();
-        problem = null;
-      } catch (DirectVoice.Problem p) {
-        problem = (p.declined ? "declined: " : "direct: ") + p.getMessage();
-      } catch (RuntimeException p) {
-        problem = "direct: the reply could not be fetched";
-      }
-      Map<String, Object> source = clip;
-      String why = problem;
-      session.main.post(() -> {
-        if (generation != playGeneration)
-          return;
-        played = null;
-        if (source == null) {
-          answer.error(why);
-          return;
-        }
-        if (session.audioAllowed()) {
-          Map<String, Object> led = new LinkedHashMap<>(source);
-          led.put("lead", lead);
-          led.put("playback", playback);
-          play(led, answer);
-        }
-        else
-          answer.stopped();
-      });
-    });
-  }
-
   interface Source {
     void set(MediaPlayer player) throws IOException;
   }
   private void start(PadSession.Answer answer, Source source, double leadSeconds, String playback) {
     MediaPlayer p = new MediaPlayer();
     AudioAttributes attributes = new AudioAttributes.Builder()
-            .setUsage(session.backgroundAudio() ? AudioAttributes.USAGE_VOICE_COMMUNICATION : AudioAttributes.USAGE_MEDIA)
+            .setUsage((session.backgroundAudio() || PadCallService.onCall()) ? AudioAttributes.USAGE_VOICE_COMMUNICATION : AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_UNKNOWN)
             .build();
     p.setAudioAttributes(attributes);

@@ -669,7 +669,7 @@ func (f machineFacts) publishIncidents(feed *topicFeed) error {
 			continue
 		}
 		key := fmt.Sprintf("incident:%d", i.ID)
-		items["notice:loadmon/"+key] = toolTopic(NoticeChange{Source: "loadmon", Key: key, Title: i.Name + " · " + strings.ReplaceAll(i.Rule, "_", " "), Body: i.Finding, Severity: i.Severity, Action: "machine"}, i.Opened)
+		items["notice:loadmon/"+key] = toolTopic(NoticeChange{Source: "loadmon", Key: key, Title: i.Name + " · " + strings.ReplaceAll(i.Rule, "_", " "), Body: i.Finding, Severity: i.Severity, Action: "machine", Kind: noticeState, Revision: i.Rule}, i.Opened)
 	}
 	return feed.replaceContext("notice:loadmon/", true, items)
 }

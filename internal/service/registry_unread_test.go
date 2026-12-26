@@ -395,7 +395,7 @@ func TestRetireWakeCannotRecreateTheFileOfADeviceRevokedBetweenJudgingAndWriting
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(patience):
 		t.Fatal("the revoke never finished")
 	}
 	if exists(path) {
@@ -420,15 +420,15 @@ func TestTheRoutesAnswer503ForAnUnreadableRegistryAnd410ForARevokedDevice(t *tes
 			return w.Code
 		}},
 		{"pipe", func(s *Server, token string) int {
-			r := httptest.NewRequest(http.MethodPost, "/v1/pipe/device", strings.NewReader(""))
-			r.SetPathValue("kind", "device")
+			r := httptest.NewRequest(http.MethodPost, "/v1/pipe/sync", strings.NewReader(""))
+			r.SetPathValue("kind", "sync")
 			r.Header.Set(tokenHeader, token)
 			w := httptest.NewRecorder()
 			s.ServeHTTP(w, r)
 			return w.Code
 		}},
-		{"speech credential", func(s *Server, token string) int {
-			r := httptest.NewRequest(http.MethodPost, "/v1/voice/credential", strings.NewReader(`{"kind":"speech"}`))
+		{"voice credential", func(s *Server, token string) int {
+			r := httptest.NewRequest(http.MethodPost, "/v1/voice/credential", strings.NewReader(`{"kind":"recognition","session":"d1"}`))
 			r.Header.Set(tokenHeader, token)
 			w := httptest.NewRecorder()
 			s.ServeHTTP(w, r)
@@ -549,18 +549,22 @@ func TestAPersistentRegistryFaultIsLoggedOnceAndOnRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer s.Close()
+		// Join the startup watchers before the test drives the topic passes.
+		s.stopTopics()
+		s.watchers.Wait()
 		pairForRevoke(t, s.registry, "Mine")
 		restore := breakRegistry(t, root)
-		// The projection runs every topicCadence; let it meet the fault many times.
-		time.Sleep(6 * topicCadence)
+		// The projection's own passes, not the background cadence: each one
+		// meets the fault, and only the first may say so.
+		var pass topicPass
+		for range 5 {
+			s.maintainTopics(t.Context(), &pass)
+		}
 		if n := out.count("topics for absent pads:"); n != 1 {
 			t.Errorf("the fault was logged %d times over many passes, want once:\n%s", n, logged.String())
 		}
 		restore()
-		deadline := time.Now().Add(5 * time.Second)
-		for out.count("topics for absent pads: projected again") == 0 && time.Now().Before(deadline) {
-			time.Sleep(topicCadence / 2)
-		}
+		s.maintainTopics(t.Context(), &pass)
 		if n := out.count("topics for absent pads: projected again"); n != 1 {
 			t.Errorf("the recovery was logged %d times, want once", n)
 		}

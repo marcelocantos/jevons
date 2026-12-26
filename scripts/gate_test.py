@@ -36,7 +36,7 @@ GATE_STEPS = [
     "go vet ./...", "go test -count=1 -run ^TestRuntimePrivacy$ ./service", "install_service_test.py", "unittest_shards.py schema_rollback_test", "install_pad_test.py", "publish_test.py", "check_logs_test.py",
     "android_early_tap_test.py", "confidential_check_test.py", "check_test_clocks_test.py", "gate_test.py", "fold_update_drill_test.py", "sandbox_test.py", "make -C android test", "make -C ios test",
 ]
-CHECK_SOURCE_STEPS = ["check.py source", "check.py storage", "check.py clocks", "check.py test-clocks", "check.py voice-audio", "check.py logs"]
+CHECK_SOURCE_STEPS = ["go -C scripts/sqlpipecheck run .", "go -C scripts/sqlpipecheck test -count=1 -v .", "check.py source", "check.py storage", "check.py clocks", "check.py test-clocks", "check.py voice-audio", "check.py credentials", "check.py logs"]
 
 
 class Stubs:
@@ -201,24 +201,44 @@ exit 0
 class StepsRunSideBySideTest(unittest.TestCase):
     """The gate's steps run at once, except two that share a build directory, and one at a time on request."""
 
-    SLOW = """#!/bin/sh
-echo "start $(basename "$0") $*" >> "$GATE_STUB_LOG"
-case "$*" in *"-C android test"*|*"-C ios test"*|*"test-go"*) sleep 0.4;; esac
-echo "end $(basename "$0") $*" >> "$GATE_STUB_LOG"
-exit 0
+    LOG_STEPS = r"""
+import os
+from pathlib import Path
+import sys
+import time
+
+log = Path(os.environ["GATE_STUB_LOG"])
+step = "make " + " ".join(sys.argv[1:])
+with log.open("a") as stream:
+    stream.write(f"start {step}\n")
+
+# Both steps stay live until their peer starts. The timeout diagnoses a
+# stalled scheduler; it does not decide how much overlap counts.
+peers = {"make -C android test": "make test-go", "make test-go": "make -C android test"}
+if os.environ.get("GATE_STUB_RENDEZVOUS") == "1" and step in peers:
+    peer = f"start {peers[step]}"
+    deadline = time.monotonic() + 90
+    while peer not in log.read_text().splitlines():
+        if time.monotonic() >= deadline:
+            sys.exit(f"{step} is still waiting for {peer}")
+        time.sleep(0.05)
+
+with log.open("a") as stream:
+    stream.write(f"end {step}\n")
 """
 
-    def run_slow(self, **extra):
+    def run_logged(self, *, jobs, rendezvous=False):
         stubs = Stubs(self)
-        (stubs.bin / "make").write_text(self.SLOW)
-        done, log = stubs.run("gate", extra=extra)
-        return done, log
+        (stubs.bin / "make").write_text(f"#!{sys.executable}\n" + self.LOG_STEPS)
+        return stubs.run("gate", extra={"GATE_JOBS": str(jobs), "GATE_STUB_RENDEZVOUS": str(int(rendezvous))})
 
     def index(self, log, line):
         return next(i for i, entry in enumerate(log) if entry == line)
 
     def test_android_and_ios_never_overlap_and_the_rest_do(self):
-        done, log = self.run_slow()
+        lanes = {step.name: step.lane for step in gate.gate()}
+        self.assertEqual(lanes["android test"], lanes["ios test"])
+        done, log = self.run_logged(jobs=8, rendezvous=True)
         self.assertEqual(done.returncode, 0, done.stdout)
         end_android, start_ios = self.index(log, "end make -C android test"), self.index(log, "start make -C ios test")
         self.assertLess(end_android, start_ios, "android and ios both build build/sqlpipe-host: one lane")
@@ -227,15 +247,15 @@ exit 0
         self.assertLess(self.index(log, "start make test-go"), self.index(log, "end make -C android test"))
 
     def test_one_job_runs_them_one_after_another(self):
-        done, log = self.run_slow(GATE_JOBS="1")
+        done, log = self.run_logged(jobs=1)
         self.assertEqual(done.returncode, 0, done.stdout)
         starts = [i for i, entry in enumerate(log) if entry.startswith("start ")]
         for i in starts:
             self.assertTrue(log[i + 1].startswith("end "), "one at a time: " + log[i])
 
     def test_the_summary_says_what_each_step_cost(self):
-        done, _ = self.run_slow()
-        self.assertRegex(done.stdout, r"gate summary: 24 of 24 passed in [\d.]+s \(steps' cpu [\d.]+s; jobs 8\)")
+        done, _ = self.run_logged(jobs=8)
+        self.assertRegex(done.stdout, r"gate summary: 26 of 26 passed in [\d.]+s \(steps' cpu [\d.]+s; jobs 8\)")
         self.assertRegex(done.stdout, r"ok\s+test-go  \([\d.]+s, [\d.]+s cpu\)")
 
 

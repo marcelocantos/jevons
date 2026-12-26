@@ -34,6 +34,35 @@ final class Media {
 
   private Media() {}
 
+  /**
+   * The most pixels of one picture ever decoded here (64 MB as ARGB, and a turn or a scale
+   * holds one more copy beside it). A file's size says nothing about this: 100 KB of PNG can
+   * claim 64 million pixels.
+   */
+  static final long MAX_DECODED_PIXELS = 16_000_000L;
+  /** A picture whose header claims more than this is not decoded at all. */
+  static final long MAX_SOURCE_PIXELS = 268_000_000L;
+
+  /** How a width x height picture is decoded: every sample-th pixel, then width x height. */
+  record Decode(int sample, int width, int height) {}
+
+  /**
+   * The decode for a picture wanted at most maxPixels on its long edge (0: as it is): the
+   * result and what is decoded on the way to it both stay within MAX_DECODED_PIXELS, so a
+   * larger picture comes out smaller than asked.
+   */
+  static Decode decode(int width, int height, double maxPixels) throws TooLarge {
+    if ((long) width * height > MAX_SOURCE_PIXELS)
+      throw new TooLarge();
+    int[] size = fitted(width, height, longest(width, height, maxPixels, MAX_DECODED_PIXELS));
+    int longest = Math.max(width, height);
+    int sample = sampleSize(longest, Math.max(size[0], size[1]));
+    while ((long) (width / sample) * (height / sample) > MAX_DECODED_PIXELS) sample *= 2;
+    if (longest / sample < Math.max(size[0], size[1]))
+      size = fitted(width, height, longest / sample);
+    return new Decode(sample, size[0], size[1]);
+  }
+
   static Map<String, Object> media(
       byte[] data, String mime, String filename, Integer width, Integer height, Double duration)
       throws TooLarge {
@@ -131,6 +160,20 @@ final class Media {
       out.add(mime);
     }
     return out.isEmpty() ? new String[] {ANY} : out.toArray(new String[0]);
+  }
+
+  /**
+   * What a text field's content is reported as: the images that were read (or why none was), with
+   * the field's content_tag as it stood when the content arrived. The module put that tag there to
+   * say what the field was for (a conversation); reading the images takes time, and it is the tag
+   * from before the reading that says where they belong. A field with no tag reports none.
+   */
+  static Map<String, Object> tagged(Map<String, Object> result, String tag) {
+    if (tag == null)
+      return result;
+    Map<String, Object> out = new java.util.LinkedHashMap<>(result);
+    out.put("tag", tag);
+    return out;
   }
 
   /**

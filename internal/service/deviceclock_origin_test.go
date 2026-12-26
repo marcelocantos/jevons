@@ -180,7 +180,7 @@ func TestStoredTimesAreHeldToTheClockWhenLoaded(t *testing.T) {
 // What the service remembers of a pad's choices is held the same way, the time
 // in the value with the row's: the pad compares its own row with the value's.
 func TestRememberedTimesAreHeldToTheClockWhenTheServiceStarts(t *testing.T) {
-	db, err := openOwnerDB(filepath.Join(t.TempDir(), "owner.db"))
+	db, err := openOwnerDB(filepath.Join(t.TempDir(), "owner.db"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,59 +223,6 @@ func TestRememberedTimesAreHeldToTheClockWhenTheServiceStarts(t *testing.T) {
 	}
 	if v, err := f.voice(); err != nil || v["voice"] != "Aoede" {
 		t.Fatalf("the voice chosen was lost: %v %v", v, err)
-	}
-}
-
-// A named grant's account is found by the grant's name, whatever time the pad
-// wrote on it: two hours old (outside any window of time) or an hour ahead
-// (not taken as a time), the refund is made.
-func TestANamedGrantsAccountIsReadByNameNotByItsTime(t *testing.T) {
-	for name, skew := range map[string]time.Duration{"two hours slow": -2 * time.Hour, "an hour fast": time.Hour, "right": 0} {
-		t.Run(name, func(t *testing.T) {
-			r := newGrantRig(t)
-			r.sample("a")
-			if r.pending() != 1 || r.charged() == 0 {
-				t.Fatalf("the grant: %d pending, %d charged", r.pending(), r.charged())
-			}
-			r.writeFetch("f1", "a", "failed", 500, time.Now().Add(skew).UnixMilli())
-			r.rescan()
-			if r.pending() != 0 || r.charged() != 0 {
-				t.Fatalf("the account left the grant: %d pending, %d charged", r.pending(), r.charged())
-			}
-			// Read again, it settles nothing more; and an account that names a
-			// grant this run never made finds none.
-			r.sample("b")
-			r.writeFetch("f0", "old-run", "failed", 500, time.Now().UnixMilli())
-			r.rescan()
-			if r.pending() != 1 {
-				t.Fatalf("an account of another grant settled this one: %d pending", r.pending())
-			}
-		})
-	}
-}
-
-// Every pending grant of a device is looked for in one read of the pad's
-// accounts, and each is settled by the first row that names it.
-func TestSeveralNamedGrantsAreSettledInOneReadByTheirFirstAccount(t *testing.T) {
-	r := newGrantRig(t)
-	r.sample("a")
-	r.sample("b")
-	r.sample("c")
-	if r.pending() != 3 {
-		t.Fatalf("%d grants pending, want 3", r.pending())
-	}
-	now := time.Now().UnixMilli()
-	r.writeFetch("f1", "a", "failed", 500, now)
-	r.writeFetch("f2", "c", "failed", 500, now-int64(2*time.Hour/time.Millisecond))
-	// A second account of a grant already named by an earlier row is not read.
-	r.writeFetch("f3", "a", "made", 0, now)
-	r.rescan()
-	if r.pending() != 1 {
-		t.Fatalf("%d grants pending after the accounts of two, want the one that has none", r.pending())
-	}
-	r.rescan()
-	if r.pending() != 1 {
-		t.Fatalf("read again, %d pending", r.pending())
 	}
 }
 

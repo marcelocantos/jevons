@@ -34,6 +34,7 @@ const NOT_A_CHOICE = [
   ['voice.luau', 'speech_wish', 'a request to the service, answered by the reply it names; its time only ages it out'],
   ['voice.luau', 'reply_voice', 'the state of one reply read aloud, written and read here alone'],
   ['onscreen.luau', 'screen_shown', 'what this device shows, one writer, read by agents with its age; never compared with another device'],
+  ['watch.luau', 'camera_watch', 'the camera watch on this device, one writer, read by the service as it stands; its time is never compared'],
   ['viewstate.luau', 'view_state', 'where the owner is on this device, one writer, put back here alone; its time is never compared'],
   ['applets.luau', 'applet_status', 'a report of what runs here: one writer, the service reads it as it stands'],
   ['car.luau', 'car_listed', 'the addresses this device last listed: one writer, read back here'],

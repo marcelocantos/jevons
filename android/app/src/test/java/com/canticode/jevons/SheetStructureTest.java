@@ -83,7 +83,7 @@ public final class SheetStructureTest {
     assertNull(PadViews.readingAt(PadViews.Stand.AT_BOTTOM, "chat.message.7", -900));
     assertNull(PadViews.readingAt(PadViews.Stand.AWAY, "", 0));
     // Put there, with the row's top 40 px above the view's.
-    assertEquals(940, PadViews.settleTarget(PadViews.Stand.AWAY, true, true, false, false, 2000,
+    assertEquals(940, PadViews.settleTarget(PadViews.Stand.AWAY, true, true, false, false, 0, 2000,
         2000, 0, 900, -40));
   }
 

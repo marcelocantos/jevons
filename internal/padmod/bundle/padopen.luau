@@ -18,9 +18,8 @@
 -- A request past its deadline is left alone, never replayed.
 --
 -- What the owner sees of it: a place that opens says in a toast that an
--- agent opened it, and a switch an agent throws (car mode, the speaker) is
--- said in the conversation, on every device, since it changes how the pad
--- behaves after the screen has moved on. Nothing is opened under a
+-- agent opened it. Switches and game launches are said in the conversation
+-- on every device, where the words remain after the screen moves on. Nothing is opened under a
 -- dictation (the request waits for it to end), nor over pairing or a sheet
 -- the owner is doing something in (refused, with which).
 
@@ -41,7 +40,7 @@ local waiting = false
 
 -- What holds the screen that a request must not take it from, in words
 -- (jevons.luau sets it).
-M.held = function(): string?
+M.held = function(_address: string): string?
 	return nil
 end
 
@@ -80,6 +79,29 @@ local function later()
 		waiting = false
 		M.sync()
 	end)
+end
+
+-- The host reports whether it accepted the launch asynchronously. The
+-- conversation has a record before another app can cover Jevons.
+local function launch(id: string, address: string, game: string)
+	local pad = where()
+	if pad == "" then
+		pad = if S.pad_id and S.pad_id ~= "" then " on pad " .. S.pad_id else " on this pad"
+	end
+	local who = game .. pad .. " by an agent on the Mac"
+	local note = acknowledge.say("Starting " .. who .. "…")
+	if not note then
+		finish(id, "refused", "Could not record the game launch in the conversation.")
+		return
+	end
+	local function ended(ok: boolean, words: string)
+		acknowledge.revise(note, if ok then "Started " .. who .. "." else "Could not start " .. who .. ". " .. words)
+		finish(id, if ok then "opened" else "refused", words)
+	end
+	local sent, why = deeplink.open(address, "agent", ended)
+	if not sent then
+		ended(false, why or "The launch was refused.")
+	end
 end
 
 -- Looks at the service's requests and acts on the one this pad may act on.
@@ -124,13 +146,17 @@ function M.sync()
 			continue
 		end
 		local address = if type(url) == "string" and string.sub(url, 1, #SCHEME) == SCHEME then string.sub(url, #SCHEME + 1) else nil
-		local held = M.held()
+		local held = if address then M.held(address) else nil
 		if address == nil then
 			finish(id, "refused", "not an address of a place in the app")
 		elseif held then
 			finish(id, "refused", held)
 		else
 			local target = deeplink.resolve(address, "agent")
+			if target and target.launch then
+				launch(id, address, target.launch)
+				return
+			end
 			local switched = target ~= nil and target.switch ~= nil and not target.settled
 			local opened, words = deeplink.open(address, "agent")
 			if not opened then

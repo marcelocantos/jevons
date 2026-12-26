@@ -145,7 +145,12 @@ assert.equal(vm.call('overlay'), null)
 assert.equal(vm.call('action', 'machine.open'), true)
 const panel = vm.call('overlay')
 const said = texts(panel).join('\n')
-assert.equal(panel.id, 'machine.dismiss')
+// The scrim lies beside the card and holds nothing; the card keeps its own taps.
+const [scrim, holder] = panel.children
+assert.deepEqual([scrim.id, scrim.on_tap, Object.keys(scrim.children ?? {}).length], ['machine.dismiss', true, 0])
+assert.deepEqual([holder.children[0].id, holder.children[0].on_tap], ['machinePanel', true])
+assert.equal(vm.call('action', 'machinePanel'), true)
+assert.ok(vm.call('overlay'), 'a tap on the card leaves it up')
 assert.match(said, /Fine\./)
 assert.match(said, /CPU\n70%\nGPU\n0%\nMemory, pressure normal\n68%\nNet\n5%\nDisk I\/O, internal\n20%\nDisk I\/O, external\n12%\nStorage, internal/)
 assert.match(said, /Storage, internal\n223 GiB free · 84%\nStorage, external\n88 GiB free · 92%\nInternal full in about 2 days at this rate\./)

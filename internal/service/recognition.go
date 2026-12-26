@@ -223,6 +223,12 @@ func termsOf(glossary []string, replacements []Replacement) []string {
 // alone when there is none. Each start reads the latest shared corrections
 // and the cached brief, including while a conversation read holds l.mu.
 func (s *Server) briefFor(l *session) voice.Brief {
+	if s.remembered != nil {
+		s.remembered.refresh()
+	}
+	if s.learning != nil {
+		s.learning.refresh()
+	}
 	var base *voice.Brief
 	names := s.nicknameTerms.Load()
 	var terms *[]string

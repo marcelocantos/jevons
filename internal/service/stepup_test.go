@@ -133,7 +133,7 @@ func (f *stepUpFixture) ask(t *testing.T, subject string) stepUpRecord {
 
 func (f *stepUpFixture) status(t *testing.T, id string) string {
 	t.Helper()
-	r, ok := f.book.status(id)
+	r, ok, _ := f.book.status(id)
 	if !ok {
 		return "unknown"
 	}
@@ -248,8 +248,8 @@ func TestOnlyAnEnrolledKeysSignatureApproves(t *testing.T) {
 		}
 	}
 	// Every rejection is told to the device that tried, not swallowed.
-	if v := f.book.view("fold"); len(v.results) != 1 || !strings.Contains(v.results[r.ID], "did not verify") {
-		t.Fatalf("%+v", v.results)
+	if told := f.book.view("fold").refused; len(told) != 1 || !strings.Contains(refusalsOf(told)[r.ID], "did not verify") {
+		t.Fatalf("%+v", told)
 	}
 	// A decision that is neither word is nothing.
 	f.book.answer("fold", r.ID, "approved", "", f.fold.sign(r.Text))
@@ -356,7 +356,7 @@ func TestARefusalStandsAndAnyPadMayRefuse(t *testing.T) {
 	}
 	// The detail is the requester's words: gone from the record once it settles.
 	f.book.answer("fold", again.ID, "refuse", "", "")
-	if got, _ := f.book.status(again.ID); got.Detail != nil {
+	if got, _, _ := f.book.status(again.ID); got.Detail != nil {
 		t.Fatalf("%+v", got.Detail)
 	}
 }
@@ -441,7 +441,7 @@ func TestAFirstKeyIsTakenOnlyOnItsAttestation(t *testing.T) {
 	// A device that is not listed enrols nothing, attested or not.
 	stranger := newStepUpFinger(t)
 	f.book.offer("agent", stranger.offer(attestKey{challenge: f.book.view("agent").ask}))
-	if got := f.book.keys(); len(got) != 1 {
+	if got := f.book.heldKeys(); len(got) != 1 {
 		t.Fatalf("%+v", got)
 	}
 	// Nor does something that is not a P-256 key in its one encoding.
@@ -470,7 +470,7 @@ func TestAFirstKeyIsTakenOnlyOnItsAttestation(t *testing.T) {
 	// digest of the attestation it came with.
 	offered := pippa.offer(attestKey{challenge: ask})
 	f.book.offer("pippa", offered)
-	if v := f.book.view("pippa"); v.state != "approval" || len(f.book.keys()) != 1 || len(f.warnings("enrolled")) != 1 {
+	if v := f.book.view("pippa"); v.state != "approval" || len(f.book.heldKeys()) != 1 || len(f.warnings("enrolled")) != 1 {
 		t.Fatalf("an attested first key was taken with no fingerprint while fold approves: %+v", v)
 	}
 	first := f.pendingEnrol(t, "pippa")
@@ -479,11 +479,11 @@ func TestAFirstKeyIsTakenOnlyOnItsAttestation(t *testing.T) {
 	}
 	// Its own key does not approve it, and neither does a signature over
 	// the same key with another attestation.
-	if problem := f.book.answer("pippa", first.ID, "approve", "", pippa.sign(first.Text)); problem == "" || len(f.book.keys()) != 1 {
+	if problem := f.book.answer("pippa", first.ID, "approve", "", pippa.sign(first.Text)); problem == "" || len(f.book.heldKeys()) != 1 {
 		t.Fatalf("a device approved its own first key: %q", problem)
 	}
 	other := strings.Replace(first.Text, ";attest="+stepUpAttestDigest(offered.Attestation), ";attest="+strings.Repeat("0", 64), 1)
-	if problem := f.book.answer("fold", first.ID, "approve", "", f.fold.sign(other)); problem == "" || len(f.book.keys()) != 1 {
+	if problem := f.book.answer("fold", first.ID, "approve", "", f.fold.sign(other)); problem == "" || len(f.book.heldKeys()) != 1 {
 		t.Fatalf("an approval of another attestation enrolled the key: %q", problem)
 	}
 	if problem := f.book.answer("fold", first.ID, "approve", "", f.fold.sign(first.Text)); problem != "" {
@@ -492,7 +492,7 @@ func TestAFirstKeyIsTakenOnlyOnItsAttestation(t *testing.T) {
 	if v := f.book.view("pippa"); v.state != "enrolled" || v.problem != "" || v.approvers != "Fold, Pippa" || len(f.warnings("enrolled")) != 2 {
 		t.Fatalf("%+v", v)
 	}
-	if keys := f.book.keys(); keys[1].Device != "pippa" || keys[1].Proof != "tee" {
+	if keys := f.book.heldKeys(); keys[1].Device != "pippa" || keys[1].Proof != "tee" {
 		t.Fatalf("%+v", keys)
 	}
 	// Presenting the enrolled key again changes nothing and warns nobody.
@@ -521,7 +521,7 @@ func TestAFirstKeyIsTakenOnlyOnItsAttestation(t *testing.T) {
 			t.Fatalf("%s is not shown: %s", want, shown)
 		}
 	}
-	if c, err := ParseStepUp(enrol.Text); err != nil || c.Detail != stepUpDetailDigest(enrol.Detail) || c.Subject != stepUpEnrolSubject("fold", replaced.public, f.book.state.Keys["fold"].OfferedAttest) || !stepUpDigest.MatchString(f.book.state.Keys["fold"].OfferedAttest) {
+	if c, err := ParseStepUp(enrol.Text); err != nil || c.Detail != stepUpDetailDigest(enrol.Detail) || c.Subject != stepUpEnrolSubject("fold", replaced.public, f.book.heldKey("fold").OfferedAttest) || !stepUpDigest.MatchString(f.book.heldKey("fold").OfferedAttest) {
 		t.Fatalf("%+v %v", c, err)
 	}
 	r := f.ask(t, "repo=app")
@@ -637,8 +637,8 @@ func TestForgettingAKeyOpensNoWayInWithoutTheHardware(t *testing.T) {
 	} {
 		f.book.offer("fold", o)
 		v := f.book.view("fold")
-		if v.state != "waiting" || v.problem == "" || len(f.book.keys()) != 0 || len(f.warnings("enrolled")) != 1 {
-			t.Fatalf("%s: %+v keys %+v", name, v, f.book.keys())
+		if v.state != "waiting" || v.problem == "" || len(f.book.heldKeys()) != 0 || len(f.warnings("enrolled")) != 1 {
+			t.Fatalf("%s: %+v keys %+v", name, v, f.book.heldKeys())
 		}
 		// And nothing it signs approves anything: there is nothing to ask.
 		if _, err := f.book.request("publish", "repo=app", "Publish app", nil, 0); err == nil {
@@ -708,7 +708,7 @@ func TestAKeyWithNoProofNeedsAnEnrolledDevicesFingerprint(t *testing.T) {
 	pippa := newStepUpFinger(t)
 	f.book.offer("pippa", pippa.bare())
 	v := f.book.view("pippa")
-	if v.state != "approval" || v.approvers != "Fold" || len(f.book.keys()) != 1 {
+	if v.state != "approval" || v.approvers != "Fold" || len(f.book.heldKeys()) != 1 {
 		t.Fatalf("%+v", v)
 	}
 	enrol := f.pendingEnrol(t, "fold")
@@ -735,7 +735,7 @@ func TestAKeyWithNoProofNeedsAnEnrolledDevicesFingerprint(t *testing.T) {
 	if v := f.book.view("pippa"); v.state != "enrolled" || v.key != stepUpKeyName(pippa.public) {
 		t.Fatalf("%+v", v)
 	}
-	if keys := f.book.keys(); keys[1].Proof != "approved" {
+	if keys := f.book.heldKeys(); keys[1].Proof != "approved" {
 		t.Fatalf("%+v", keys)
 	}
 	// A first key is a new approver: the owner is told which, and who approved it.
@@ -752,14 +752,14 @@ func TestAKeyWithNoProofNeedsAnEnrolledDevicesFingerprint(t *testing.T) {
 	f.book.offer("pippa", pippa.bare())
 	f.book.answer("fold", f.pendingEnrol(t, "fold").ID, "refuse", "", "")
 	f.book.sweep()
-	if v := f.book.view("pippa"); v.state != "waiting" || len(f.book.keys()) != 1 {
+	if v := f.book.view("pippa"); v.state != "waiting" || len(f.book.heldKeys()) != 1 {
 		t.Fatalf("%+v", v)
 	}
 	// With no enrolled device at all, a key with no proof has nobody to ask.
 	f.book.forget("fold")
 	f.now = f.now.Add(stepUpStands)
 	f.book.offer("pippa", pippa.bare())
-	if v := f.book.view("pippa"); v.state != "waiting" || !strings.Contains(v.problem, "there is none") || len(f.book.keys()) != 0 {
+	if v := f.book.view("pippa"); v.state != "waiting" || !strings.Contains(v.problem, "there is none") || len(f.book.heldKeys()) != 0 {
 		t.Fatalf("%+v", v)
 	}
 }
@@ -782,8 +782,8 @@ func TestAnAppleDeviceIsNotAnApproverYet(t *testing.T) {
 	if v.state != "waiting" || !strings.Contains(v.problem, "iPhone, iPad or Mac app cannot approve yet") {
 		t.Fatalf("%+v", v)
 	}
-	if n := len(f.book.view("fold").records); n != before || len(f.book.keys()) != 1 {
-		t.Fatalf("an iPhone's key was put up: %d challenges, %+v", n, f.book.keys())
+	if n := len(f.book.view("fold").records); n != before || len(f.book.heldKeys()) != 1 {
+		t.Fatalf("an iPhone's key was put up: %d challenges, %+v", n, f.book.heldKeys())
 	}
 }
 
@@ -801,10 +801,10 @@ func TestAnAppleKeyAlreadyInTheBookApprovesNothing(t *testing.T) {
 	f.listed["phone"] = true
 	f.book.offer("phone", newStepUpFinger(t).bare())
 	waiting := f.pendingEnrol(t, "fold")
-	f.book.mu.Lock()
-	kept, offered := f.book.state.Keys["pippa"], f.book.state.Keys["phone"]
+	kept, offered := f.book.heldKey("pippa"), f.book.heldKey("phone")
+	f.book.lock()
 	both := f.book.approversLocked("")
-	f.book.mu.Unlock()
+	f.book.unlock()
 	if kept.Platform != stepUpApple || offered.OfferedPlatform != stepUpApple || !slices.Equal(both, []string{"fold", "pippa"}) {
 		t.Fatalf("the platform is not kept with the key: %+v %+v %v", kept, offered, both)
 	}
@@ -812,9 +812,9 @@ func TestAnAppleKeyAlreadyInTheBookApprovesNothing(t *testing.T) {
 	// The book as a service that does not let the Apple host approve reads it.
 	f.open(t)
 	f.book.appleApproves = false
-	f.book.mu.Lock()
+	f.book.lock()
 	approvers := f.book.approversLocked("")
-	f.book.mu.Unlock()
+	f.book.unlock()
 	if !slices.Equal(approvers, []string{"fold"}) {
 		t.Fatalf("an iPad's stored key still approves: %v", approvers)
 	}
@@ -853,7 +853,7 @@ func TestAnAppleKeyAlreadyInTheBookApprovesNothing(t *testing.T) {
 		}
 	}
 	f.book.answer("fold", waiting.ID, "approve", "", f.fold.sign(waiting.Text))
-	if keys := f.book.keys(); len(keys) != 2 || keys[0].Device != "fold" || keys[0].Blocked || !keys[1].Blocked || keys[1].Platform != stepUpApple {
+	if keys := f.book.heldKeys(); len(keys) != 2 || keys[0].Device != "fold" || keys[0].Blocked || !keys[1].Blocked || keys[1].Platform != stepUpApple {
 		t.Fatalf("%+v", keys)
 	}
 	// Saying it is something else later does not make the key another's.
@@ -879,23 +879,22 @@ func TestAKeyKeptBeforeThePlatformWasRecorded(t *testing.T) {
 	if problem := f.book.answer("fold", c.ID, "approve", "", f.fold.sign(c.Text)); problem != "" {
 		t.Fatal(problem)
 	}
-	f.book.mu.Lock()
-	for id, k := range f.book.state.Keys {
-		k.Platform = ""
-		f.book.state.Keys[id] = k
+	f.book.lock()
+	for _, d := range f.book.facts.device.all() {
+		d.Platform = ""
 	}
 	approvers := f.book.approversLocked("")
-	f.book.mu.Unlock()
+	f.book.unlock()
 	if !slices.Equal(approvers, []string{"fold"}) {
 		t.Fatalf("a key with no proof and no platform approves: %v", approvers)
 	}
 	// Each says what it is at its next sync, and that is kept.
 	f.book.offer("pippa", said)
 	f.enrol("fold", f.fold)
-	f.book.mu.Lock()
+	f.book.lock()
 	approvers = f.book.approversLocked("")
-	fold, kept := f.book.state.Keys["fold"], f.book.state.Keys["pippa"]
-	f.book.mu.Unlock()
+	fold, kept := f.book.device("fold").stepUpKey, f.book.device("pippa").stepUpKey
+	f.book.unlock()
 	if !slices.Equal(approvers, []string{"fold", "pippa"}) || fold.Platform != "android" || kept.Platform != "android" {
 		t.Fatalf("%v %+v %+v", approvers, fold, kept)
 	}
@@ -906,11 +905,9 @@ func TestAKeyKeptBeforeThePlatformWasRecorded(t *testing.T) {
 	other.Platform = "android"
 	f.book.offer("tab", other)
 	first := f.pendingEnrol(t, "fold")
-	f.book.mu.Lock()
-	k := f.book.state.Keys["tab"]
-	k.OfferedPlatform = ""
-	f.book.state.Keys["tab"] = k
-	f.book.mu.Unlock()
+	f.book.lock()
+	f.book.device("tab").OfferedPlatform = ""
+	f.book.unlock()
 	f.book.sweep()
 	if f.status(t, first.ID) != "cancelled" {
 		t.Fatalf("a key of no known platform still waits: %s", f.status(t, first.ID))
@@ -971,24 +968,23 @@ func TestADecisionThatCannotBeKeptChangesNothing(t *testing.T) {
 	f.enrol("fold", replaced)
 	enrol := f.pendingEnrol(t, "pippa")
 	r := f.ask(t, "repo=app")
-	kept := f.book.path
-	f.book.path = filepath.Join(kept, "not-a-directory", "step-up.json")
+	f.book.store.refuse = errTestDisk
 	if problem := f.book.answer("pippa", enrol.ID, "approve", "", pippa.sign(enrol.Text)); !strings.Contains(problem, "could not record") {
 		t.Fatalf("%q", problem)
 	}
 	if v := f.book.view("fold"); v.state != "changed" || v.key != stepUpKeyName(f.fold.public) {
 		t.Fatalf("a key was enrolled by a decision that was not kept: %+v", v)
 	}
-	if got, _ := f.book.status(enrol.ID); got.Status != "pending" || got.Redeemed || got.By != "" || len(got.Detail) == 0 {
+	if got, _, _ := f.book.status(enrol.ID); got.Status != "pending" || got.Redeemed || got.By != "" || len(got.Detail) == 0 {
 		t.Fatalf("%+v", got)
 	}
 	if problem := f.book.answer("pippa", r.ID, "refuse", "", ""); !strings.Contains(problem, "could not record") {
 		t.Fatalf("%q", problem)
 	}
-	if got, _ := f.book.status(r.ID); got.Status != "pending" || len(got.Detail) == 0 {
+	if got, _, _ := f.book.status(r.ID); got.Status != "pending" || len(got.Detail) == 0 {
 		t.Fatalf("%+v", got)
 	}
-	f.book.path = kept
+	f.book.store.refuse = nil
 	// The refusal that was not kept does not stand, and the approval can be given again.
 	if again := f.ask(t, "repo=app"); again.Status != "pending" {
 		t.Fatalf("%+v", again)
@@ -1152,7 +1148,7 @@ func TestAnApprovalIsItsRequestersAlone(t *testing.T) {
 	if waits := f.book.command(StepUpCommand{Op: "status", ID: asked.ID, Secret: asked.Secret}); waits.Approvers != "Fold" || asked.Approvers != "Fold" {
 		t.Fatalf("approvers: asked %q, waiting %q", asked.Approvers, waits.Approvers)
 	}
-	r, _ := f.book.status(asked.ID)
+	r, _, _ := f.book.status(asked.ID)
 	// The card says who asked, in a line the requester does not write.
 	if len(r.Detail) != 2 || r.Detail[0] != (StepUpLine{Label: "Asked by (not checked)", Text: "Claude in jevons"}) || r.Detail[1].Text != "a fix" {
 		t.Fatalf("the card's lines: %+v", r.Detail)
@@ -1190,7 +1186,10 @@ func TestAnApprovalIsItsRequestersAlone(t *testing.T) {
 	}
 	// Neither the id nor the secret is in the log, and the secret is not on
 	// the disk.
-	kept, _ := json.Marshal(f.book.state)
+	kept, err := os.ReadFile(f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if text := logged.String(); strings.Contains(text, asked.ID) || strings.Contains(text, asked.Secret) || !strings.Contains(text, stepUpRef(asked.ID)) || strings.Contains(string(kept), asked.Secret) {
 		t.Fatalf("logged: %s", text)
 	}
@@ -1334,7 +1333,7 @@ func TestAWarningStaysUntilAFingerprintDismissesIt(t *testing.T) {
 		}
 		// Why not is said to the device that tried, and stays while the warning does.
 		f.book.sweep()
-		if got := f.book.view(try.device).results[id]; got != why {
+		if got := refusalsOf(f.book.view(try.device).refused)[id]; got != why {
 			t.Fatalf("%s: the device is told %q, not %q", name, got, why)
 		}
 	}
@@ -1345,12 +1344,11 @@ func TestAWarningStaysUntilAFingerprintDismissesIt(t *testing.T) {
 		t.Fatal("the warning was taken down by something other than the owner's Dismiss")
 	}
 	// A dismissal that cannot be kept dismisses nothing.
-	path := f.book.path
-	f.book.path = filepath.Join(t.TempDir(), "missing", "step-up.json")
+	f.book.store.refuse = errTestDisk
 	if why := f.dismiss("fold", f.fold, w); why == "" || !shown() {
 		t.Fatalf("a dismissal that was not kept stood (%q)", why)
 	}
-	f.book.path = path
+	f.book.store.refuse = nil
 	// The only enrolled device dismisses the warning about itself: nobody else can.
 	if why := f.dismiss("fold", f.fold, w); why != "" {
 		t.Fatal(why)
@@ -1359,7 +1357,7 @@ func TestAWarningStaysUntilAFingerprintDismissesIt(t *testing.T) {
 		t.Fatal("dismissed, it is still a topic")
 	}
 	v := f.book.view("fold")
-	if len(v.warnings) != 1 || v.warnings[0].Seen == 0 || v.warnings[0].SeenBy != "Fold" || len(v.dismissals) != 0 || v.results[id] != "" {
+	if len(v.warnings) != 1 || v.warnings[0].Seen == 0 || v.warnings[0].SeenBy != "Fold" || len(v.dismissals) != 0 || refusalsOf(f.book.view("fold").refused)[id] != "" {
 		t.Fatalf("%+v", v)
 	}
 	// The same signed dismissal again changes nothing.
@@ -1414,13 +1412,12 @@ func TestTheWarnedAboutDeviceDoesNotDismissItsOwnWarningWhileAnotherCan(t *testi
 // The device is told, and the next time it presents the key it is taken.
 func TestAnEnrolmentThatCannotBeKeptDoesNotStand(t *testing.T) {
 	f := newStepUpFixture(t)
-	kept := f.book.path
 	before := f.book.view("fold")
 	pippa := newStepUpFinger(t)
-	f.book.path = filepath.Join(kept, "not-a-directory", "step-up.json")
+	f.book.store.refuse = errTestDisk
 	f.enrol("pippa", pippa)
 	v := f.book.view("pippa")
-	if v.state != "waiting" || len(f.book.keys()) != 1 || !strings.Contains(v.problem, "could not record") {
+	if v.state != "waiting" || len(f.book.heldKeys()) != 1 || !strings.Contains(v.problem, "could not record") {
 		t.Fatalf("a key was enrolled that the file does not hold: %+v", v)
 	}
 	if got := f.book.view("fold"); len(got.warnings) != len(before.warnings) {
@@ -1428,12 +1425,12 @@ func TestAnEnrolmentThatCannotBeKeptDoesNotStand(t *testing.T) {
 	}
 	// The same for a changed key put up for approval.
 	replaced := newStepUpFinger(t)
-	f.book.path = kept
+	f.book.store.refuse = nil
 	f.enrolApproved(t, "pippa", pippa)
 	if v := f.book.view("pippa"); v.state != "enrolled" || v.problem != "" {
 		t.Fatalf("%+v", v)
 	}
-	f.book.path = filepath.Join(kept, "not-a-directory", "step-up.json")
+	f.book.store.refuse = errTestDisk
 	f.enrol("fold", replaced)
 	if v := f.book.view("fold"); v.state != "enrolled" || !strings.Contains(v.problem, "could not record") {
 		t.Fatalf("%+v", v)
@@ -1443,14 +1440,14 @@ func TestAnEnrolmentThatCannotBeKeptDoesNotStand(t *testing.T) {
 			t.Fatalf("an approval is asked for that the file does not hold: %+v", c)
 		}
 	}
-	f.book.path = kept
+	f.book.store.refuse = nil
 	f.enrol("fold", replaced)
 	if c := f.pendingEnrol(t, "pippa"); c.Enrols != "fold" {
 		t.Fatalf("%+v", c)
 	}
 	// What a restart finds is what stood.
 	f.open(t)
-	if v := f.book.view("fold"); v.state != "changed" || len(f.book.keys()) != 2 {
+	if v := f.book.view("fold"); v.state != "changed" || len(f.book.heldKeys()) != 2 {
 		t.Fatalf("%+v", v)
 	}
 }
@@ -1510,19 +1507,12 @@ func TestAnUnprovenKeysCardSaysWhatKindOfDeviceSentIt(t *testing.T) {
 // memory, and is saved again by the next commit or sweep.
 func TestAForgetThatCannotBeSavedIsReportedAndRetried(t *testing.T) {
 	f := newStepUpFixture(t)
-	dir := filepath.Dir(f.path)
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(dir, 0o700) })
-	if err := os.WriteFile(filepath.Join(dir, "probe"), nil, 0o600); err == nil {
-		t.Skip("the directory stays writable (root?)")
-	}
+	f.book.store.refuse = errTestDisk
 	found, err := f.book.forget("fold")
 	if !found || err == nil {
 		t.Fatalf("a drop that was not saved: found=%v err=%v", found, err)
 	}
-	if len(f.book.keys()) != 0 {
+	if len(f.book.heldKeys()) != 0 {
 		t.Fatal("the key stands in memory after a forget")
 	}
 	if !f.book.unsaved {
@@ -1530,25 +1520,24 @@ func TestAForgetThatCannotBeSavedIsReportedAndRetried(t *testing.T) {
 	}
 	// The disk still holds the key: a restart now would bring it back.
 	f.open(t)
-	if len(f.book.keys()) != 1 {
+	if len(f.book.heldKeys()) != 1 {
 		t.Fatal("the test did not leave the key on disk")
 	}
 	// Forget again on the reopened book; the save fails again, then the
-	// directory is writable and the sweep keeps the drop.
+	// disk is well and the sweep keeps the drop.
 	// The command says it in a reply with a problem and no status, which
 	// `jevons stepup forget` turns into an error and a non-zero exit.
+	f.book.store.refuse = errTestDisk
 	if reply := f.book.command(StepUpCommand{Op: "forget", Device: "fold"}); !strings.Contains(reply.Problem, "was not saved") || reply.Status != "" {
 		t.Fatalf("the reply to a forget that was not saved: %+v", reply)
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	f.book.store.refuse = nil
 	f.book.sweep()
 	if f.book.unsaved {
 		t.Fatal("the sweep did not save again")
 	}
 	f.open(t)
-	if len(f.book.keys()) != 0 {
+	if len(f.book.heldKeys()) != 0 {
 		t.Fatal("the retried save did not keep the drop")
 	}
 }

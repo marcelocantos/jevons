@@ -72,9 +72,9 @@ func TestANameIsAskedOfSignalAndMustNameWhoItAnswers(t *testing.T) {
 
 // account is the Signal account a draft is bound to.
 func (p *outboundPad) account(id string) string {
-	p.s.outbound.mu.Lock()
-	defer p.s.outbound.mu.Unlock()
-	return p.s.outbound.state.Contacts[p.s.outbound.state.Drafts[id].Contact].Address
+	p.s.outbound.lock()
+	defer p.s.outbound.unlock()
+	return p.s.outbound.contact(p.s.outbound.draft(id).Contact).Address
 }
 
 // Mythos, 2026-12-24, B1: a number a proposal gave beside an account is not

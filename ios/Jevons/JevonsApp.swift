@@ -45,6 +45,9 @@ struct JevonsApp: App {
                         #if JEVONS_MAC_LAB
                         Task { await MacLab.run(model) }
                         #endif
+                        #if targetEnvironment(simulator) && JEVONS_SIM_LAB
+                        SimLabTranscript.start()
+                        #endif
                         // Dictation audio is never kept on the device: the
                         // clips earlier builds saved go now.
                         SavedClips.purgeInBackground()
@@ -53,9 +56,8 @@ struct JevonsApp: App {
                         model.lifecycleChanged(scenePhase)
                         // A pairing code in the launch environment, as a
                         // device tool (Spyder) delivers it, pairs at once
-                        // with nothing for the owner to do. It reaches Luau
-                        // under jevons-env://, a scheme the app does not
-                        // register, so no outside link can pass for it.
+                        // with nothing for the owner to do. The module hears only
+                        // that one came (Pairing).
                         // Used once per process: a second window or appearance
                         // does not send a spent code again.
                         if !Self.launchCodeUsed,
@@ -63,23 +65,24 @@ struct JevonsApp: App {
                             .trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty {
                             Self.launchCodeUsed = true
                             unsetenv("JEVONS_PAIRING_CODE")
-                            var link = URLComponents()
-                            link.scheme = "jevons-env"
-                            link.host = "pair"
-                            link.queryItems = [URLQueryItem(name: "code", value: code)]
-                            if let url = link.url?.absoluteString { model.runtime.openURL(url) }
+                            model.offerPairing(.delivered, code)
                         }
                     }
                 }
-                // jevons://pair?code=… from a pairing QR code:
-                // the module decides what a link means.
+                // The module decides what a link means; a pairing link's code
+                // (from a QR code) is the host's.
                 .onOpenURL { url in
                     // Every hand-off, whole, for app.on_intent; a link still
                     // reaches app.on_open_url, as an older bundle expects.
                     // Only the registered jevons scheme comes from outside: on
-                    // a Mac any scheme can be sent, and jevons-env:// is the
-                    // host's own.
+                    // a Mac any scheme can be sent.
                     guard url.isFileURL || url.scheme?.lowercased() == "jevons" else { return }
+                    // A pairing link's code stays in the host: what goes on is that one was opened.
+                    if Pairing.isLink(url.absoluteString) {
+                        if let opened = URL(string: "jevons://pair") { model.runtime.surface.received(url: opened) }
+                        model.offerPairing(.link, Pairing.linkCode(url.absoluteString))
+                        return
+                    }
                     model.runtime.surface.received(url: url)
                     if !url.isFileURL { model.runtime.openURL(url.absoluteString) }
                 }

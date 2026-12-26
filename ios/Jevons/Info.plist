@@ -44,6 +44,11 @@
 		<string>shortcuts</string>
 		<string>shareddocuments</string>
 		<string>jevons</string>
+		<string>gamec</string>
+		<string>quillfernkitetrainerracing</string>
+		<string>quillferngamed</string>
+		<string>quillferngamef</string>
+		<string>quillfernmobilegameh</string>
 	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
@@ -64,6 +69,8 @@
 	<string>Jevons uses your location when you ask to share it in the chat.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Jevons uses the microphone when you talk to your agents.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Jevons saves an image to your photos when you ask it to.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Jevons offers the screenshot you just took when you attach an image to a message.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>

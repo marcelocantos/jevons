@@ -26,7 +26,7 @@ for (const name of ['topic_identity', 'topic', 'topic_source', 'topic_selected',
 }
 const conversation = conversationReplica(undefined, { db: chat })
 
-const DETAIL = 'Each step is one tap.\n\nSign in to Drive:\n\n```sh run\nrclone config\n```\n\nThen start:\n\n```sh run\nlaunchctl kickstart it\n```\n'
+const DETAIL = 'Each step is one tap.\n\nSign in to Drive:\n\n```sh run\nrclone config\n```\n\nThen start:\n\n```sh run\nlaunchctl kickstart it\n```\n\nThe first copy takes an hour.\n\n- It runs nightly.\n- The last line of a long detail.\n'
 const older = Array.from({ length: 30 }, (_, i) => ({ id: `old-${i}`, title: `An older question number ${i}`, ask: `Older ask ${i}?` }))
 const drive = { id: 'drive', title: 'Off-site backup to Google Drive', ask: 'Run the steps at the Mac?', detail: DETAIL, options: [{ label: 'Done', send: 'Drive: done' }, { label: 'Not now', send: 'Drive: not now' }] }
 let version = 0
@@ -134,7 +134,7 @@ assert.deepEqual(chips().slice(0, 2), ['old-3', 'drive'])
 const block = find('topics.reply.m2.drive') ?? nodes(view()).find((n) => String(n.id).startsWith('topics.reply.'))
 assert.ok(block, 'the card is drawn under the reply: ' + allIds().filter((i) => i.startsWith('topics.')))
 const words = nodes(block).map((n) => n.text ?? n.title ?? '').join('\n')
-for (const want of ['Off-site backup to Google Drive', 'Run the steps at the Mac?', 'rclone config', 'launchctl kickstart it', 'Sign in to Drive:', 'Open on Mac', 'Done', 'Not now', 'Open card']) {
+for (const want of ['Off-site backup to Google Drive', 'Run the steps at the Mac?', 'rclone config', 'launchctl kickstart it', 'Sign in to Drive:', 'Each step is one tap.', 'The first copy takes an hour.', 'The last line of a long detail.', 'Open on Mac', 'Done', 'Not now', 'Open card']) {
   assert.ok(words.includes(want), `the block says ${want}: ${words}`)
 }
 assert.equal(new Set(allIds()).size, allIds().length, 'no id is drawn twice: ' + allIds().filter((id, i, a) => a.indexOf(id) !== i))

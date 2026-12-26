@@ -417,7 +417,7 @@ class ReadsTheBuildsOwnDDLTest(unittest.TestCase):
             db = sqlite3.connect(":memory:")
             self.addCleanup(db.close)
             text = rollback.ddl(read, source, name)
-            if pattern in ("owner.db", "presence.db"):
+            if pattern in ("owner.db", "presence.db", "car-history.db", "trust.db"):
                 self.assertIsNone(text, "that build has no such database, so a rollback leaves it alone")
                 continue
             db.executescript(text)
@@ -426,6 +426,24 @@ class ReadsTheBuildsOwnDDLTest(unittest.TestCase):
         self.assertEqual(tables["applets.db"], {"applet"})
         self.assertEqual(tables["notices.db"], {"notice"})
         self.assertIn("learned_term", tables["recognition.db"])
+
+    def test_a_pads_own_tables_are_nothing_of_the_services_to_take_out(self):
+        # The service keeps a copy of a pad's tables in that pad's database, and drops them at every open.
+        home = Path(tempfile.mkdtemp(prefix="schema-rollback-copies."))
+        self.addCleanup(lambda: shutil.rmtree(home, ignore_errors=True))
+        db = sqlite3.connect(home / "chat-a.db")
+        db.executescript("CREATE TABLE message (pk INTEGER PRIMARY KEY); CREATE TABLE newer (pk INTEGER PRIMARY KEY);"
+                         "CREATE TABLE draft (pk INTEGER PRIMARY KEY); CREATE TABLE _device_table (name TEXT PRIMARY KEY);"
+                         "INSERT INTO _device_table VALUES ('draft');")
+        db.close()
+        message = "CREATE TABLE message (pk INTEGER PRIMARY KEY);"
+        def planned(ddl):
+            changes, warnings = rollback.plan(home, self.read(f"const chatDDL = `{ddl}`\n"))
+            self.assertEqual(warnings, [])
+            return [set(change["tables"]) for change in changes]
+        self.assertEqual(planned(message + "CREATE TABLE _device_table (name TEXT PRIMARY KEY);"), [{"newer"}])
+        # A build from before them does not drop them, and would be stopped by them.
+        self.assertEqual(planned(message), [{"newer", "draft", "_device_table"}])
 
     def test_a_database_it_does_not_list_is_said_and_not_passed_over(self):
         home = Path(tempfile.mkdtemp(prefix="schema-rollback-unlisted."))

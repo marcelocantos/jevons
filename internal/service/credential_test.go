@@ -276,33 +276,29 @@ func TestDirectVoiceCredentials(t *testing.T) {
 		{"from": "agent", "id": "m2", "text": "Still writing", "live": true},
 	}
 	l.mu.Unlock()
-	c.call("POST", "voice/credential", []byte(`{"kind":"speech","thread":"scratch","message":"m2"}`), 422)
-	c.call("POST", "voice/credential", []byte(`{"kind":"speech","thread":"other","message":"m1"}`), 422)
-	var sg voice.Grant
-	if json.Unmarshal(c.call("POST", "voice/credential", []byte(`{"kind":"speech","thread":"scratch","message":"m1","grant":"g1"}`), 200), &sg) != nil {
-		t.Fatal("unreadable speech grant")
+	// A spoken reply has no credential: the Mac asks Google (relaySpeech).
+	c.call("POST", "voice/credential", []byte(`{"kind":"speech","thread":"scratch","message":"m1"}`), 404)
+	ask := func(message string) (int, any) {
+		return speak(l, "/v1/speech", func(a *action) { a.Body.Thread, a.Body.Message = "scratch", message })
 	}
-	if sg.Provider != "google" || sg.Header["X-Goog-Api-Key"] != serviceGoogle || sg.Field != "audioContent" ||
-		!strings.HasPrefix(sg.URL, "https://texttospeech.googleapis.com/") || !strings.Contains(sg.Body, "Both routes finish by the river.") || strings.Contains(sg.Body, "ridge") {
-		t.Fatalf("wrong speech grant: %+v", sg)
+	s.speaker = speakerFunc(func() error { return nil })
+	if status, _ := ask("m2"); status != 422 {
+		t.Fatalf("a reply still being written was spoken: %d", status)
 	}
-	if sg.ID != "g1" {
-		t.Fatalf("the grant is named by the pad's id, not %q", sg.ID)
+	if status, _ := ask("m1"); status != 200 {
+		t.Fatalf("a reply was not spoken: %d", status)
 	}
 	if u, err := s.usageAt(time.Now()); err != nil || u.Characters != len("Both routes finish by the river.") {
-		t.Fatalf("speech characters not reserved: %+v", u)
-	}
-	// The relay of that grant, after the direct fetch failed, takes over the
-	// grant's charge rather than add one; a second claim of it, or of a
-	// grant no one made, finds nothing and is charged afresh
-	// (voicebudget_test.go settles each path).
-	if s.grants.claim(d.ID, "g1") == nil || s.grants.claim(d.ID, "g1") != nil || s.grants.claim(d.ID, "g2") != nil {
-		t.Fatal("a relayed fallback was charged twice, or a later one not at all")
+		t.Fatalf("speech characters not charged: %+v", u)
 	}
 	// Speech is paced by device and kind: another message is no way round it.
-	c.call("POST", "voice/credential", []byte(`{"kind":"speech","sample":true,"voice":"`+voice.Google{}.DefaultVoice()+`"}`), 429)
+	if status, _ := ask("m1"); status != 503 {
+		t.Fatalf("a second reply at once: %d", status)
+	}
 	advance(paces["speech"].every + 20*time.Millisecond)
-	c.call("POST", "voice/credential", []byte(`{"kind":"speech","sample":true,"voice":"`+voice.Google{}.DefaultVoice()+`"}`), 200)
+	if status, _ := ask("m1"); status != 200 {
+		t.Fatalf("a reply after the wait: %d", status)
+	}
 	advance(2*paces["speech"].every + 20*time.Millisecond)
 	s.grants.take("other", "speech")
 	if n := len(s.grants.buckets); n != 1 {

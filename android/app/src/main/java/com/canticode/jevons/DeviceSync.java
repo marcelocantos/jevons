@@ -36,6 +36,8 @@ final class DeviceSync implements AutoCloseable, HostLog.Sink {
   static native long openReader(String path) throws IOException;
   /** DeviceSchema's: tables[i] is what statements[i] declares. True when the database changed. */
   static native boolean declare(long db, String[] tables, String[] statements) throws IOException;
+  /** The master again, over the pad's tables as they are now. */
+  static native void remaster(long db) throws IOException;
   static native byte[] messages(long db, byte[] message) throws IOException;
   static native byte[] watchSubscribe(long db, String sql, String scope) throws IOException;
   static native void watchUnsubscribe(long db, long id) throws IOException;
@@ -53,8 +55,6 @@ final class DeviceSync implements AutoCloseable, HostLog.Sink {
   /** By the token the module holds. The writer thread's, like the database. */
   private final Map<Long, Watch> watches = new LinkedHashMap<>();
   private final java.util.concurrent.atomic.AtomicLong watchTokens = new java.util.concurrent.atomic.AtomicLong();
-  /** The database handle the watches are subscribed on: a reopened database has none of them. */
-  private long watchedDb;
 
   private volatile Thread writerThread;
   private final ScheduledExecutorService writer = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -70,6 +70,8 @@ final class DeviceSync implements AutoCloseable, HostLog.Sink {
   private final PipeClient pipe;
   private final String install;
   private long db;
+  /** The service's tables in the same database, written on the same thread. */
+  final ServiceTables service;
   /** The declared tables' names, as the SQL policy's scope takes them (PadSQL.h). */
   private volatile String tables = "";
   /** The main thread's own connection, for host.device_query; 0 until the writer has the file open. */
@@ -78,12 +80,17 @@ final class DeviceSync implements AutoCloseable, HostLog.Sink {
   /** The bundle's own tables (host.device_schema), applied after DDL on every open. */
   private final List<String> declared = new ArrayList<>();
   private boolean live, scheduled, dirty, syncing, reconnected;
+  /** Goes up when the master is made again: a round out from before then is over. */
+  private int masters;
+  /** The tables this pad writes, for the service (X-Jevons-Tables). */
+  private String own = "";
   private volatile boolean closed;
   private int delay = 1;
   private ScheduledFuture<?> retryTask;
 
   DeviceSync(PadSession session) {
-    pipe = new PipeClient(session, "/v1/pipe/device");
+    pipe = new PipeClient(session, PipeClient.SYNC);
+    service = new ServiceTables(new File(new File(session.context.getFilesDir(), "jevons-replica"), "chat.db"), this::told);
     install = session.preferences.getString("device_install", UUID.randomUUID().toString());
     session.preferences.edit().putString("device_install", install).apply();
     Map<String,Object> app = map("platform", "android", "installation", install);
@@ -95,22 +102,65 @@ final class DeviceSync implements AutoCloseable, HostLog.Sink {
   private void ensureOpen() throws IOException {
     if (db != 0)
       return;
-    String path = path();
-    db = open(path, DDL);
-    if (!declared.isEmpty() && DeviceSchema.apply(db, declared)) {
-      // sqlpipe's master tracks the tables it found when it opened, so it
-      // opens again over the new ones; the service's replica adopts them.
-      live = false; // before the open, which can fail: the next master starts with no changes to tell
-      SqlReplica.close(db);
-      db = 0;
-      watchedDb = 0; // its subscriptions went with it, whatever address the next one is given
-      db = open(path, DDL);
+    long made = open(path(), DDL);
+    try {
+      service.opened(made);
+      own = ownTables(made);
+    } catch (IOException | RuntimeException failure) {
+      service.closed();
+      SqlReplica.close(made);
+      throw failure;
     }
+    db = made;
     opened = true;
   }
 
   private String path() {
-    return new File(pipe.session.context.getNoBackupFilesDir(), "jevons-device.db").getPath();
+    return file(pipe.session.context).getPath();
+  }
+
+  /** The pad's one database (docs/sqlpipe-model.md, "Topology"). */
+  static File file(android.content.Context context) {
+    return new File(context.getNoBackupFilesDir(), "jevons-device.db");
+  }
+
+  /** The tables the master publishes: the pad's own, as PadChannels.h tells them apart. */
+  private static String ownTables(long db) throws IOException {
+    StringBuilder names = new StringBuilder();
+    for (Map<String, Object> row : SqlReplica.queryHandle(db, """
+        SELECT name FROM main.sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite~_%' ESCAPE '~'
+        AND name NOT LIKE '~_%' ESCAPE '~' AND name NOT IN (SELECT name FROM main._jevons_incoming) ORDER BY name
+        """, new Object[0]))
+      names.append(names.isEmpty() ? "" : ",").append(row.get("name"));
+    return names.toString();
+  }
+
+  /** Work on the service's tables, on the writer: done is given its answer, or why there is none,
+   * on the main thread. */
+  <T> void service(ServiceWork<T> work, java.util.function.BiConsumer<T, IOException> done) {
+    if (closed) return;
+    writer.execute(() -> {
+      T answer = null;
+      IOException problem = null;
+      try {
+        ensureOpen();
+        answer = work.on(service);
+      } catch (IOException e) {
+        problem = e;
+      } catch (RuntimeException e) {
+        problem = new IOException(e);
+      }
+      T given = answer;
+      IOException why = problem;
+      pipe.session.main.post(() -> done.accept(given, why));
+    });
+  }
+  interface ServiceWork<T> { T on(ServiceTables tables) throws IOException; }
+
+  /** host.chat_query(sql, args): rows of the service's tables, read as query reads the pad's. */
+  List<Map<String, Object>> serviceQuery(String sql, Object[] args) {
+    openForReading();
+    return query(sql, args, service.now.scope());
   }
 
   private <T> T onWriter(Callable<T> work) {
@@ -161,13 +211,14 @@ final class DeviceSync implements AutoCloseable, HostLog.Sink {
     tables = DeviceSchema.tables(declared);
     if (!changed)
       return false;
-    live = false;
-    SqlReplica.close(db);
-    db = 0;
-    watchedDb = 0; // its subscriptions went with it, whatever address the next one is given
-    ensureOpen();
+    // sqlpipe's master tracks the tables it found when it opened, so it is
+    // made again over the new ones; the service's replica adopts them. The
+    // service's tables and the watches are on the same connection and stay.
+    live = false; // first: the next master starts with no changes to tell
+    masters++;
+    own = ownTables(db);
+    remaster(db);
     schedule();
-    resubscribe();
     return true;
   }
 
@@ -204,8 +255,7 @@ final class DeviceSync implements AutoCloseable, HostLog.Sink {
       watches.put(token, w);
       try {
         ensureOpen();
-        resubscribe();
-        if (w.id < 0) subscribe(w);
+        subscribe(w);
       } catch (IOException | RuntimeException e) {
         watches.remove(token);
         watcher.rows(null, String.valueOf(e.getMessage()));
@@ -218,7 +268,7 @@ final class DeviceSync implements AutoCloseable, HostLog.Sink {
     if (closed) return;
     writer.execute(() -> {
       Watch w = watches.remove(token);
-      if (w == null || w.id < 0 || db == 0 || db != watchedDb) return;
+      if (w == null || w.id < 0 || db == 0) return;
       try { watchUnsubscribe(db, w.id); }
       catch (IOException | RuntimeException e) { fault(e); }
     });
@@ -227,33 +277,15 @@ final class DeviceSync implements AutoCloseable, HostLog.Sink {
   /** On the writer: one subscription on the open database, and its rows to its watcher. */
   private void subscribe(Watch w) throws IOException {
     WatchRows.Result first = WatchRows.result(watchSubscribe(db, w.sql, "r" + tables));
-    watchedDb = db;
     w.id = first.id();
     w.watcher.rows(first.rows(), null);
   }
 
-  /** On the writer: a database opened again (a bundle's new table) holds no subscription, so each
-   * is made again and its watcher given the rows as they stand. */
-  private void resubscribe() {
-    if (db == 0 || db == watchedDb) return;
-    watchedDb = db;
-    for (Iterator<Map.Entry<Long, Watch>> it = watches.entrySet().iterator(); it.hasNext();) {
-      Watch w = it.next().getValue();
-      w.id = -1;
-      try {
-        subscribe(w);
-      } catch (IOException | RuntimeException e) {
-        it.remove();
-        w.watcher.rows(null, String.valueOf(e.getMessage()));
-      }
-    }
-  }
-
   /** On the writer, after a write: the watchers whose rows it changed are given them. */
   private void told() {
-    if (watches.isEmpty() || db == 0) return;
+    // (With nobody watching too: sqlpipe's record of what was written is emptied here.)
+    if (db == 0) return;
     try {
-      resubscribe();
       WatchRows.Told told = WatchRows.told(watchNotify(db));
       for (WatchRows.Result r : told.results())
         for (Watch w : watches.values())
@@ -288,20 +320,27 @@ final class DeviceSync implements AutoCloseable, HostLog.Sink {
   }
 
   List<Map<String, Object>> query(String sql, Object[] args, String scope) {
-    if (closed)
-      throw new IllegalStateException("device database closed");
+    openForReading();
     try {
-      if (reader == 0) {
-        if (!opened)
-          onWriter(() -> { ensureOpen(); return true; });
-        reader = openReader(path());
-      }
       SqlReplica.scope(reader, scope);
       try {
         return SqlReplica.queryHandle(reader, sql, args);
       } finally {
         SqlReplica.scope(reader, null);
       }
+    } catch (IOException e) {
+      throw new IllegalArgumentException(e.getMessage());
+    }
+  }
+
+  private void openForReading() {
+    if (closed)
+      throw new IllegalStateException("device database closed");
+    if (reader != 0) return;
+    if (!opened)
+      onWriter(() -> { ensureOpen(); return true; });
+    try {
+      reader = openReader(path());
     } catch (IOException e) {
       throw new IllegalArgumentException(e.getMessage());
     }
@@ -339,20 +378,66 @@ final class DeviceSync implements AutoCloseable, HostLog.Sink {
     byte[] data = value == null ? null : json(value).getBytes(StandardCharsets.UTF_8);
     writer.execute(() -> {
       try {
-        ensureOpen();
-        if (data == null) {
-          SqlReplica.exec(db, "DELETE FROM pad_state WHERE pad_id = ? AND key = ?",
-              new Object[]{pipe.session.padID, key});
-        } else {
-          SqlReplica.exec(db, """
-              INSERT INTO pad_state (pad_id, key, value, at) VALUES (?, ?, CAST(? AS TEXT), ?)
-              ON CONFLICT(pad_id, key) DO UPDATE SET value = excluded.value, at = excluded.at
-              """, new Object[]{pipe.session.padID, key, data, System.currentTimeMillis()});
-        }
+        writeState(key, data);
         schedule();
         told();
       } catch (IOException e) { fault(e); }
     });
+  }
+
+  /** Enqueues a state write. Encoding and SQLite both run off the main thread. */
+  boolean stateLater(String key, Object value, java.util.function.Consumer<Boolean> done) {
+    if (closed) return false;
+    writer.execute(() -> {
+      boolean kept = false;
+      try {
+        byte[] data = value == null ? null : json(value).getBytes(StandardCharsets.UTF_8);
+        writeState(key, data);
+        kept = true;
+        schedule();
+        told();
+      } catch (IOException | RuntimeException e) {
+        fault(e);
+      } finally {
+        done.accept(kept);
+      }
+    });
+    return true;
+  }
+
+  /**
+   * The same, committed before it returns, and true only then. For a row a module goes on to act
+   * on (a request, "request/<id>": compose.luau accepts a picture only once its bytes are kept):
+   * said to be stored before it was, a failed write would leave the module waiting for an answer
+   * to a request that does not exist.
+   */
+  boolean stateKept(String key, Object value) {
+    byte[] data = value == null ? null : json(value).getBytes(StandardCharsets.UTF_8);
+    try {
+      return onWriter(() -> {
+        writeState(key, data);
+        schedule();
+        told();
+        return true;
+      });
+    } catch (RuntimeException e) {
+      fault(e);
+      return false;
+    }
+  }
+
+  /** On the writer. */
+  private void writeState(String key, byte[] data) throws IOException {
+    ensureOpen();
+    if (data == null) {
+      SqlReplica.exec(db, "DELETE FROM pad_state WHERE pad_id = ? AND key = ?",
+          new Object[]{pipe.session.padID, key});
+    } else {
+      SqlReplica.exec(db, """
+          INSERT INTO pad_state (pad_id, key, value, at) VALUES (?, ?, CAST(? AS TEXT), ?)
+          ON CONFLICT(pad_id, key) DO UPDATE SET value = excluded.value, at = excluded.at
+          """, new Object[]{pipe.session.padID, key, data, System.currentTimeMillis()});
+    }
   }
 
   /** A fact the pad reports about itself (an event): written to pad_log at the time it happened. */
@@ -499,38 +584,39 @@ final class DeviceSync implements AutoCloseable, HostLog.Sink {
       syncing = true;
       pullAfterSync |= needsChat;
       needsChat = false;
-      round(out, 0, db);
+      round(out, 0, masters);
     } catch (IOException e) {
       retry(e);
     }
   }
 
-  private void round(List<byte[]> out, int n, long handle) {
-    byte[] batch = out.isEmpty() ? null : SqlReplica.batch(out);
+  private void round(List<byte[]> out, int n, int of) {
+    byte[] batch = out.isEmpty() ? null : SqlReplica.sentAs(SqlReplica.AS_MASTER, SqlReplica.batch(out));
+    String tables = own;
     try {
       net.execute(() -> {
-        PipeClient.Reply reply = pipe.exchange(batch, install);
-        if (!closed) writer.execute(() -> answered(reply, n, handle));
+        PipeClient.Reply reply = pipe.exchange(batch, install, "", tables);
+        if (!closed) writer.execute(() -> answered(reply, n, of));
       });
     } catch (RejectedExecutionException e) {
       syncing = false;
     }
   }
 
-  private void answered(PipeClient.Reply reply, int n, long handle) {
+  private void answered(PipeClient.Reply reply, int n, int of) {
     try {
       if (closed) return;
-      // (A bundle's new table reopened the database: the round is over.)
-      if (handle != db) throw new IOException("device database reopened during a sync");
-      if (!reply.ok()) throw new IOException("master sync HTTP " + reply.status());
-      List<byte[]> in = SqlReplica.split(reply.body());
+      // (A bundle's new table made the master again: the round is over.)
+      if (of != masters) throw new IOException("the pad's tables changed during a sync");
+      if (!reply.ok()) throw new PipeClient.Refused(reply.status());
+      List<byte[]> in = SqlReplica.split(SqlReplica.sentBy(SqlReplica.AS_REPLICA, reply.body()));
       if (in.isEmpty()) throw new IOException("missing master acknowledgement");
       List<byte[]> out = new ArrayList<>();
       for (byte[] msg : in)
         out.addAll(SqlReplica.handleResult(messages(db, msg)).messages());
       if (!out.isEmpty()) {
         if (n + 1 >= MAX_ROUNDS) throw new IOException("master sync did not settle");
-        round(out, n + 1, handle);
+        round(out, n + 1, of);
         return;
       }
       syncing = false;
@@ -562,14 +648,14 @@ final class DeviceSync implements AutoCloseable, HostLog.Sink {
     }
   }
 
-  /** Publish one device-owned database and finish the acknowledgement exchange. */
+  /** Publish a listen's microphone rows and finish the acknowledgement exchange. */
   static void publish(long db, PipeClient pipe, String install, boolean live) throws IOException {
     List<byte[]> out = SqlReplica.handleResult(messages(db,null)).messages();
     if (!live) out.clear(); // an empty first post requests convergence
     else if (out.isEmpty()) return;
     for (int round=0; round<MAX_ROUNDS; round++) {
       PipeClient.Reply reply = pipe.exchange(out.isEmpty() ? null : SqlReplica.batch(out),install);
-      if (!reply.ok()) throw new IOException("master sync HTTP " + reply.status());
+      if (!reply.ok()) throw new PipeClient.Refused(reply.status());
       List<byte[]> in = SqlReplica.split(reply.body());
       if (in.isEmpty()) throw new IOException("missing master acknowledgement");
       out.clear();
@@ -591,6 +677,7 @@ final class DeviceSync implements AutoCloseable, HostLog.Sink {
     reader = 0;
     writer.execute(() -> {
       writeQueued(); // what was accepted before the close is committed before the database is
+      service.closed();
       if (db!=0) SqlReplica.close(db);
       db=0;
     });

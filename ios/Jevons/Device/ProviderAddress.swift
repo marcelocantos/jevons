@@ -3,12 +3,12 @@
 
 import Foundation
 
-/// The only addresses a voice grant may send the microphone or a reply to
+/// The only address a voice grant may send the microphone to
 /// (DirectVoice). Foundation alone, so its test builds without the app.
 enum ProviderAddress {
     /// The providers, by scheme and host: a service that is not what it
     /// should be still cannot aim the microphone anywhere else.
-    static let providers: Set<String> = ["wss://stt-rt.soniox.com", "https://texttospeech.googleapis.com"]
+    static let providers: Set<String> = ["wss://stt-rt.soniox.com"]
 
     /// Whether url may be used: one of `providers`, over TLS on its usual
     /// port, with no user in it. With lab, loopback too, where the lab's own

@@ -30,6 +30,9 @@ const (
 	// screen; the pad shows nothing for it. It lives in the header only, never
 	// on a line of its own, because the reader takes the machine line last.
 	speakerOffGlyph = "🔇"
+	// callAdviceMark follows a call card's name in the header. It holds no
+	// ": ", which is where the header ends.
+	callAdviceMark = " (advisory, not an approval)"
 )
 
 // headerMarker is the glyphs that open a pad message: 📐, with 🎙 when it was
@@ -50,6 +53,29 @@ func withSpeaker(marker string, speaker *bool) string {
 		return marker
 	}
 	return strings.TrimSuffix(marker, " ") + speakerOffGlyph + " "
+}
+
+// editedBy is who an edit note says it is from: the device, and, when the
+// message edited (of) was about a call's card, tapped or typed, that card
+// with the advice mark every message about it carries.
+func (s *Server) editedBy(deviceID, device, of string) (string, error) {
+	device = cardName(device)
+	s.words.mu.Lock()
+	defer s.words.mu.Unlock()
+	for r := range s.ownerDB.Rows(`SELECT topic_id, about, about_name FROM owner_words WHERE thread_id=? AND revises=''
+		AND (t3_message_id=? OR late_t3_message_id=? OR id=? AND device_id=?)`, s.config.Thread, of, of, of, deviceID) {
+		if err := r.Err(); err != nil {
+			return "", err
+		}
+		if strings.HasPrefix(r.Text(0), callTopicPrefix) || strings.HasPrefix(r.Text(1), callTopicPrefix) {
+			name := cardName(r.Text(2))
+			if name == "" {
+				name = "Jevons call"
+			}
+			return device + " › " + strings.TrimSuffix(name, callAdviceMark) + callAdviceMark, nil
+		}
+	}
+	return device, nil
 }
 
 // markEdit is an edit note with the speaker glyph after its pencil.
@@ -134,6 +160,11 @@ func padMessageWith(marker, device, topic, name, words, ref, drawings string) st
 		if name = cardName(name); name == "" {
 			name = topic
 		}
+		// Every message about a call's card, tapped or typed: the card says
+		// that answering there approves nothing, and so does the message.
+		if strings.HasPrefix(topic, callTopicPrefix) && !strings.HasSuffix(name, callAdviceMark) {
+			name += callAdviceMark
+		}
 		head = marker + device + " › " + name + ": "
 		tags = append(tags, machineLine("topic", topic))
 	}
@@ -189,7 +220,14 @@ func padTopic(text, body string) (topic, name, ref string, ok bool) {
 	header := lines[0]
 	_, label, found := strings.Cut(header, " › ")
 	first, _, _ := strings.Cut(escapeMachine(body), "\n")
-	if found {
+	if found && strings.HasPrefix(topic, callTopicPrefix) {
+		// The words after a call card's name are not the owner's alone
+		// (answer.line), so the name ends where the header does.
+		name, _, found = strings.Cut(label, ": ")
+		if !found {
+			name = ""
+		}
+	} else if found {
 		name = strings.TrimSuffix(label, ": "+first)
 		if name == label {
 			name = ""

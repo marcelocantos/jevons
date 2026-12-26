@@ -511,7 +511,7 @@ local function draw_legend(width: number, measure: string): any
 		table.insert(ops, text_op(words, tx, y, text_w + 4, LEGEND_ROW, 12, if e.missing then MUTED else INK, "left"))
 		x = tx + text_w + LEGEND_GAP
 	end
-	return { type = "drawing", id = "usagetrend.legend", width = width, height = math.max(LEGEND_ROW, y + LEGEND_ROW), ops = ops }
+	return { type = "drawing", id = "usagetrend.legend", role = "decor", width = width, height = math.max(LEGEND_ROW, y + LEGEND_ROW), ops = ops }
 end
 
 -- What the owner needs to know about the data itself: still counting, or a
@@ -590,6 +590,15 @@ function M.view(width: number, height: number?): any
 	return { type = "vstack", id = "usagetrend", spacing = ROW_SPACING, align = "leading", max_width = "infinity", children = children }
 end
 
+-- A picture of the trend (imagemenu.luau) holds what its lines are too.
+function M.figure(id: string): (string?, { any }?)
+	local drawn, legend = cache.chart, cache.legend
+	if id ~= "usagetrend.chart" or not drawn or not legend then
+		return nil, nil
+	end
+	return "Usage, last year: " .. MEASURE_UNIT[T.measure], { drawn.value, legend.value }
+end
+
 -- A measure was chosen; true when the id was one of this module's.
 function M.action(id: string): boolean
 	local m = string.match(id, "^usagetrend%.measure%.(%a+)$")
@@ -606,6 +615,10 @@ end
 -- A measure as its button says it.
 function M.measure_title(measure: string): string?
 	return MEASURE_TITLE[measure]
+end
+
+function M.measure(): string
+	return T.measure
 end
 
 -- For tests: a fixed wall clock, and the columns and smoothing as the

@@ -50,8 +50,13 @@ public final class UsageWidgetDeclarationsTest {
         assertFalse(file + " must not use " + forbidden, source.contains(forbidden));
       }
     }
-    assertTrue("it reads the replica read-only",
-        read("src/main/java/com/canticode/jevons/UsageReplica.java").contains("OPEN_READONLY"));
+    String source = read("src/main/java/com/canticode/jevons/UsageReplica.java");
+    assertTrue("it reads the pad's database read-only", source.contains("DeviceSync.openReader("));
+    String bridge = read("src/main/cpp/replica.cpp");
+    int reader = bridge.indexOf("DeviceSync_openReader(");
+    assertTrue(bridge.substring(reader, bridge.indexOf("\n}\n", reader)).contains("SQLITE_OPEN_READONLY"));
+    // Closing a file in one SQLite library drops the locks another in the process holds on it.
+    assertFalse("only the app's own SQLite opens it", source.contains("android.database"));
   }
 
   @Test

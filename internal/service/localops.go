@@ -17,18 +17,20 @@ import (
 // to processes of the owner's on this Mac.
 type LocalRequest struct {
 	NoticeChange
-	Location *LocationCommand `json:",omitempty"`
-	Applet   *AppletCommand   `json:",omitempty"`
-	Practice json.RawMessage  `json:",omitempty"`
-	Memory   *MemoryCommand   `json:",omitempty"`
-	StepUp   *StepUpCommand   `json:",omitempty"`
-	Open     *OpenCommand     `json:",omitempty"`
-	PadView  *PadViewCommand  `json:",omitempty"`
-	Outbound *OutboundCommand `json:",omitempty"`
-	State    *StateCommand    `json:",omitempty"`
-	Presence *PresenceCommand `json:",omitempty"`
-	Why      *WhyCommand      `json:",omitempty"`
-	Heard    *HeardCommand    `json:",omitempty"`
+	Location   *LocationCommand   `json:",omitempty"`
+	Applet     *AppletCommand     `json:",omitempty"`
+	Practice   json.RawMessage    `json:",omitempty"`
+	Memory     *MemoryCommand     `json:",omitempty"`
+	StepUp     *StepUpCommand     `json:",omitempty"`
+	OwnerCall  *OwnerCallCommand  `json:",omitempty"`
+	Open       *OpenCommand       `json:",omitempty"`
+	PadView    *PadViewCommand    `json:",omitempty"`
+	CameraLook *CameraLookCommand `json:",omitempty"`
+	Outbound   *OutboundCommand   `json:",omitempty"`
+	State      *StateCommand      `json:",omitempty"`
+	Presence   *PresenceCommand   `json:",omitempty"`
+	Why        *WhyCommand        `json:",omitempty"`
+	Heard      *HeardCommand      `json:",omitempty"`
 }
 
 // LocalOps is every operation the socket accepts: by the part of
@@ -43,8 +45,10 @@ var LocalOps = map[string][]string{
 	"Practice":     {""},
 	"Memory":       {""},
 	"StepUp":       {"request", "status", "redeem", "cancel", "keys", "forget", "pairings", "trust"},
+	"OwnerCall":    {"place", "status", "end"},
 	"Open":         {"open", "ask", "show", "status"},
 	"PadView":      {""},
+	"CameraLook":   {""},
 	"Outbound":     {"propose", "revise", "withdraw", "status", "list", "approvers", "approvers-signed", "approvers-asked", "nicknames", "nickname", "nickname-remove"},
 	"State":        {"messages", "topics", "devices", "bundles"},
 	"Presence":     {""},
@@ -91,12 +95,12 @@ var stateViews = map[string]struct {
 }{
 	"messages": {`SELECT position, sender, at, text, edited, item_id FROM message WHERE thread_id = ? ORDER BY position DESC LIMIT ?`,
 		[]string{"position", "sender", "at", "text", "edited", "item_id"}, true},
-	"topics": {`SELECT id, title, state, badge, summary, ask, detail, repo, kind, severity, snoozed_until, raised_at, specialist_problem,
+	"topics": {`SELECT id, title, state, badge, summary, ask, detail, repo, kind, severity, notice_kind, revision, snoozed_until, raised_at, specialist_problem,
 	 (SELECT coalesce(group_concat(reason, ', and '), '') FROM hold WHERE hold.topic = topic.id AND (hold.until = 0 OR hold.until > unixepoch() * 1000)) FROM topic
 	 WHERE id NOT LIKE 'context:location%' AND id NOT LIKE 'context:nearhome%' AND id NOT LIKE 'context:practice%' AND id NOT LIKE 'context:private%'
 	 AND id NOT LIKE 'context:stepup/%' AND id NOT LIKE 'context:outbound/%'
 	 ORDER BY ord LIMIT ?`,
-		[]string{"id", "title", "state", "badge", "summary", "ask", "detail", "repo", "kind", "severity", "snoozed_until", "raised_at", "specialist_problem", "held"}, false},
+		[]string{"id", "title", "state", "badge", "summary", "ask", "detail", "repo", "kind", "severity", "notice_kind", "revision", "snoozed_until", "raised_at", "specialist_problem", "held"}, false},
 	"devices": {`SELECT id, name, self FROM paired_device ORDER BY id LIMIT ?`, []string{"id", "name", "self"}, false},
 	"bundles": {`SELECT 'bundle', hash, at, NULL FROM served_bundle UNION ALL SELECT 'apk', rev, published, version FROM served_apk LIMIT ?`,
 		[]string{"kind", "revision", "at", "version"}, false},

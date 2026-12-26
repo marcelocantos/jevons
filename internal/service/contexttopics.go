@@ -5,6 +5,7 @@ package service
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -19,6 +20,17 @@ type contextTopic struct {
 	// Detail is a notice's Run on Mac blocks (noticeDetail), and only that.
 	Detail string `json:",omitempty"`
 	Raised int64
+	// Kind is event or state (NoticeChange.Kind), and Revision which one of
+	// them this is: what a dismissal is of. "" is a card kept by a build from
+	// before kinds, and only that.
+	Kind, Revision string `json:",omitempty"`
+	// Level is how bad the state is, where that is a scale: more than it has
+	// been while the card stands is a changed state, less is not.
+	Level int `json:",omitempty"`
+	// Ask and Answers are a call's question and, as a JSON list, the answers
+	// its buttons give. No other source sets them: a card asks only what the
+	// Overseer put to a call.
+	Ask, Answers string `json:",omitempty"`
 	// Anew is NoticeChange's, while it is put up. It is never kept.
 	Anew bool `json:"-"`
 }
@@ -45,6 +57,7 @@ var contextSources = map[string]string{
 	"context:location/": "a location share the owner has not answered",
 	"context:stepup/":   "an approval that waits for the owner's fingerprint",
 	"context:outbound/": "a message to a person, or a person to verify, that waits for the owner",
+	callTopicPrefix:     "a call's question the owner missed or did not answer clearly",
 }
 
 // A pad condition is one that can need the owner's attention and clears
@@ -80,9 +93,29 @@ func cloneContext(old map[string]contextTopic) map[string]contextTopic {
 	return m
 }
 
+// severityRank orders severities. A card without one is below them all.
+func severityRank(s string) int {
+	return slices.Index([]string{"", "info", "warning", "critical"}, s)
+}
+
+// eventHash is the token of an event its source names (a declared revision).
+// It is the same however often the event is raised, cleared or not, so that
+// a dismissal of it holds for good (snooze.Gone).
+func eventHash(id string, c contextTopic) string {
+	return digest(encoded([]any{noticeEvent, id, c.Revision, c.Detail}))
+}
+
 // Replace one assertion or one source's complete snapshot. An incomplete
-// read never calls this. A critical escalation ends a snooze once. Edits
-// and de-escalation keep the occurrence token, including after restart.
+// read never calls this.
+//
+// A dismissal and a snooze are of a card's token (Hash). The token changes,
+// so that a dismissed card shows again, when the card is about something
+// else: another revision, a higher level or a worse severity of a state,
+// another event, other commands to run, or the same state after it was
+// cleared. An edit of the words and a state that gets better keep the token,
+// also after a restart. A snooze by time or until a topic is resolved ends by
+// itself, so a changed state leaves it alone: only new commands, a new
+// occurrence (Anew) or an escalation to critical end it.
 func (f *topicFeed) replaceContext(scope string, group bool, items map[string]contextTopic) error {
 	for id := range items {
 		if !contextAllowed(id) {
@@ -99,21 +132,37 @@ func (f *topicFeed) replaceContext(scope string, group bool, items map[string]co
 	next := f.state
 	now := time.Now().UnixMilli()
 	changes := false
+	ended := map[string]bool{} // the cards whose snoozes end now
 	for id, c := range items {
+		if c.Kind != noticeEvent {
+			c.Kind = noticeState
+		}
+		named := c.Kind == noticeEvent && c.Revision != "" && !c.Anew
+		c.Revision = cmp.Or(c.Revision, c.Title)
 		old, have := next.Context[id]
 		// A notice whose commands changed is a new occurrence, not an edit of
 		// the old one: its age, its snooze and the owner's trust in what it
 		// asked do not carry over to different words to run.
-		same := have && old.Detail == c.Detail && !c.Anew
+		anew := !have || old.Detail != c.Detail || c.Anew
 		c.Anew = false
-		if same {
+		// A card from before kinds takes on the kind and revision it is given,
+		// unless its title says it is about something else.
+		changed := have && old.Kind == "" && old.Title != c.Title || have && old.Kind != "" && (old.Kind != c.Kind || old.Revision != c.Revision || c.Kind == noticeState && c.Level > old.Level)
+		worse := have && severityRank(c.Severity) > severityRank(old.Severity)
+		ended[id] = anew || worse && c.Severity == "critical"
+		if !anew && !changed {
 			c.Raised = old.Raised
-			c.Hash = old.Hash
+			c.Level = max(c.Level, old.Level)
 		}
-		if !same || c.Severity == "critical" && old.Severity != "critical" {
-			if c.Raised == 0 {
-				c.Raised = now
-			}
+		if c.Raised == 0 {
+			c.Raised = now
+		}
+		switch {
+		case !anew && !changed && !(worse && c.Kind == noticeState):
+			c.Hash = old.Hash
+		case named:
+			c.Hash = eventHash(id, c)
+		default:
 			c.Hash = digest(encoded([]any{id, c.Raised, now, old.Hash, next.Snoozes[id].At}))
 		}
 		items[id] = c
@@ -132,22 +181,37 @@ func (f *topicFeed) replaceContext(scope string, group bool, items map[string]co
 	}
 	next.Context = cloneContext(next.Context)
 	next.Snoozes = maps.Clone(next.Snoozes)
-	for id, old := range next.Context {
+	for id := range next.Context {
 		if id != scope && !(group && strings.HasPrefix(id, scope)) {
 			continue
 		}
-		c, ok := items[id]
+		_, ok := items[id]
 		if !ok {
 			delete(next.Context, id)
 			if next.Selection.ID == id {
 				next.Selection = pick{At: next.Selection.retired(), ClearedBy: "agent"}
 			}
 		}
-		if w := next.Snoozes[id]; (w.Until > 0 || w.Dismissed || len(w.Depends) > 0) && old.Hash != c.Hash {
+		if w := next.Snoozes[id]; !ok && (w.Until > 0 || w.Dismissed || len(w.Depends) > 0) {
 			w.Dismissed = false
 			w.Until, w.Depends = 0, nil
 			next.Snoozes[id] = w
 		}
+	}
+	for id, c := range items {
+		w, put := next.Snoozes[id]
+		if !put {
+			continue
+		}
+		gone := slices.Contains(w.Gone, c.Hash)
+		if !gone && w.Hash == c.Hash && !ended[id] {
+			continue
+		}
+		if gone || ended[id] || w.Hash != next.Context[id].Hash {
+			w.Until, w.Depends = 0, nil
+		}
+		w.Dismissed, w.Hash = gone, c.Hash
+		next.Snoozes[id] = w
 	}
 	maps.Copy(next.Context, items)
 	return f.commit(next)
@@ -174,13 +238,70 @@ func withContext(base []record, items map[string]contextTopic) []record {
 		return cmp.Or(cmp.Compare(rank(items[a]), rank(items[b])), cmp.Compare(items[a].Raised, items[b].Raised))
 	})
 	out := slices.Clone(base)
+	items = toldApart(items)
 	for _, id := range keys {
 		c := items[id]
-		t := record{"id": id, "title": c.Title, "badge": c.Badge, "summary": c.Summary, "purpose": c.Purpose, "action": c.Action, "severity": c.Severity, "raised_at": c.Raised, "state": "in_progress", "ephemeral": true, "ask_hash": c.Hash, "thread": c.Thread}
+		t := record{"id": id, "title": c.Title, "badge": c.Badge, "summary": c.Summary, "purpose": c.Purpose, "action": c.Action, "severity": c.Severity, "raised_at": c.Raised, "state": "in_progress", "ephemeral": true, "ask_hash": c.Hash, "thread": c.Thread, "notice_kind": c.Kind, "revision": c.Revision}
 		if c.Detail != "" {
 			t["detail"] = c.Detail
 		}
+		if c.Ask != "" && strings.HasPrefix(id, callTopicPrefix) {
+			var answers []string
+			if json.Unmarshal([]byte(c.Answers), &answers) == nil {
+				options := []any{}
+				for _, a := range answers {
+					options = append(options, record{"label": a, "send": a})
+				}
+				t["ask"], t["options"], t["state"] = c.Ask, options, "waiting_on_owner"
+			}
+		}
 		out = append(out, t)
+	}
+	return out
+}
+
+// toldApart gives cards that would read the same the time each was raised.
+// Under one title for several, dismissing the first shows the owner the next
+// and Dismiss looks broken (2026-12-25). A dismissed one counts, so putting
+// one away renames no other. A source that can say which is which in its own
+// title does: this is for those that cannot (an approval says nothing of what
+// it is for), and for the ones nobody thought of.
+func toldApart(items map[string]contextTopic) map[string]contextTopic {
+	alike := map[[2]string][]string{}
+	for id, c := range items {
+		k := [2]string{c.Title, c.Badge}
+		alike[k] = append(alike[k], id)
+	}
+	if len(alike) == len(items) {
+		return items
+	}
+	out := cloneContext(items)
+	for _, ids := range alike {
+		if len(ids) < 2 {
+			continue
+		}
+		slices.SortFunc(ids, func(a, b string) int {
+			return cmp.Or(cmp.Compare(items[a].Raised, items[b].Raised), cmp.Compare(a, b))
+		})
+		at := func(id string, layout string) string {
+			return time.UnixMilli(items[id].Raised).In(time.Local).Format(layout)
+		}
+		layout := "3:04 pm"
+		if at(ids[0], time.DateOnly) != at(ids[len(ids)-1], time.DateOnly) {
+			layout = "2 Jan 3:04 pm"
+		}
+		same := map[string]int{}
+		for _, id := range ids {
+			c, when := out[id], at(id, layout)
+			if same[when]++; same[when] > 1 {
+				when += fmt.Sprintf(" (%d)", same[when])
+			}
+			c.Title += " · " + when
+			if c.Badge != "" {
+				c.Badge += " · " + when
+			}
+			out[id] = c
+		}
 	}
 	return out
 }
@@ -210,7 +331,8 @@ func (l *session) takePadTopics() error {
 		if l.user != nil {
 			title = l.user.dev.Name + " · " + title
 		}
-		items[prefix+name] = contextTopic{Title: title, Badge: badge, Purpose: purpose, Summary: summary, Action: "pad:" + name}
+		items[prefix+name] = contextTopic{Title: title, Badge: badge, Purpose: purpose, Summary: summary, Action: "pad:" + name,
+			Kind: noticeState, Revision: digest(summary)}
 	}
 	return l.feed.replaceContext(prefix, true, items)
 }

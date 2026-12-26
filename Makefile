@@ -147,8 +147,21 @@ android-topic-alert-journey: build
 android-topic-alert-lab:
 	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-topic-alert-journey
 
-# A wiped device pairs when its Keystore is cold (🎯T1461): three first-time pairings, each with a
-# Keystore made 600 ms slow, then a relaunch that must still be paired. Needs an emulator in
+# A phone-size screen stays portrait and a large one follows the device, on a private folding
+# emulator. ORIENTATION_SHOTS keeps the screenshots.
+ORIENTATION_PORT ?= 17473
+ORIENTATION_SHOTS ?= build/orientation-shots
+.PHONY: android-orientation-journey android-orientation-lab
+android-orientation-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(ORIENTATION_PORT)
+	uv run --no-project scripts/android_orientation_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(ORIENTATION_PORT) --shots $(ORIENTATION_SHOTS)
+
+android-orientation-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-orientation-journey
+
+# A wiped device pairs when its Keystore is cold (🎯T1461): three first-time pairings, by a delivered
+# code, a link and a typed code, none of which is kept or logged; each with a Keystore made 600 ms slow, then a relaunch that must still be paired. Needs an emulator in
 # ANDROID_SERIAL; `make android-cold-pairing-lab` runs it on a private one.
 .PHONY: android-cold-pairing-journey android-cold-pairing-lab
 android-cold-pairing-journey: build
@@ -346,16 +359,42 @@ android-open-lab:
 # A reply's links to places in the app, and an agent's request to show one, on a Fold open and
 # folded (scripts/android_deeplink_journey.py, docs/design/deep-links.md). Private emulator only.
 # The lab reads this Mac's Loadmon and usage plugin, read only.
+# DEEPLINK_ONLY=03,05a runs only the steps whose names start so.
 DEEPLINK_PORT ?= 17513
 .PHONY: android-deeplink-journey android-deeplink-lab
 android-deeplink-journey: build
 	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(DEEPLINK_PORT)
 	uv run --no-project python -B scripts/android_deeplink_journey.py --serial "$(ANDROID_SERIAL)" \
 		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(DEEPLINK_PORT) \
+		$(if $(DEEPLINK_ONLY),--only "$(DEEPLINK_ONLY)") \
 		--out "$${DEEPLINK_EVIDENCE:-$$(scratch-root)/jevons-deeplink-$$(date +%Y%m%d%H%M%S)}"
 
 android-deeplink-lab:
 	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-deeplink-journey
+
+# The camera left watching a screen, and an agent looking at what it sees through the camera_look
+# tool (scripts/android_watch_journey.py, docs/design/camera-watch.md). Private emulator only: its
+# back camera is the emulator's virtual room, with a picture of a setup screen on the wall.
+WATCH_PORT ?= 17547
+.PHONY: android-watch-journey android-watch-lab
+android-watch-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(WATCH_PORT)
+	uv run --no-project python -B scripts/android_watch_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(WATCH_PORT) $(WATCH_JOURNEY_FLAGS) \
+		--out "$${WATCH_EVIDENCE:-$$(scratch-root)/jevons-watch-$$(date +%Y%m%d%H%M%S)}"
+
+# The emulator's back camera plays a film of two made-up PC screens, a minute each in turn, so a
+# reading has words to find and a waiting look has a change to see. The film is made here from the
+# two pictures, in a directory of its own.
+android-watch-lab:
+	films="$$(mktemp -d)" && \
+	ffmpeg -v error -y -loop 1 -t 60 -i scripts/fixtures/camera_watch_scene_1.png \
+		-loop 1 -t 60 -i scripts/fixtures/camera_watch_scene_2.png \
+		-filter_complex "[0:v]scale=1440:1080,fps=5[a];[1:v]scale=1440:1080,fps=5[b];[a][b]concat=n=2:v=1[v]" \
+		-map "[v]" -c:v libx264 -pix_fmt yuv420p -g 300 -crf 24 "$$films/pair.mp4" && \
+	ffmpeg -v error -y -stream_loop 14 -i "$$films/pair.mp4" -c copy "$$films/scenes.mp4" && \
+	uv run --no-project scripts/lab_emulator.py --no-sweep --emulator-arg=-camera-back --emulator-arg="videofile:$$films/scenes.mp4" \
+		-- $(MAKE) android-watch-journey
 
 # A held link, topic chip or card heading puts the place's link in the message box, and the sent
 # link opens it (scripts/android_insert_link_journey.py, docs/design/deep-links.md, "A link
@@ -413,6 +452,20 @@ android-scroll-end-journey: build
 
 android-scroll-end-lab:
 	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-scroll-end-journey
+
+# Opening and closing a topic's card leaves every message where it was on the screen
+# (scripts/android_card_scroll_journey.py). A lab phone held in spyder takes
+# JOURNEY_FLAGS="--spyder-owner NAME".
+CARD_SCROLL_PORT ?= 17523
+.PHONY: android-card-scroll-journey android-card-scroll-lab
+android-card-scroll-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(CARD_SCROLL_PORT)
+	uv run --no-project python -B scripts/android_card_scroll_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(CARD_SCROLL_PORT) \
+		--shots "$${CARD_SCROLL_EVIDENCE:-$$(scratch-root)/jevons-card-scroll-$$(date +%Y%m%d%H%M%S)}" $(JOURNEY_FLAGS)
+
+android-card-scroll-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-card-scroll-journey
 
 # An idle pad does nothing: a minute in front and a minute behind cost the host a handful of
 # updates, not two a second (scripts/android_idle_journey.py). IDLE_COMPARE names an older lab
@@ -585,14 +638,9 @@ android-inverter-wifi-journey: build
 android-inverter-wifi-lab:
 	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-inverter-wifi-journey
 
-# Replace the one-draft Android APK with this one, keeping its data and pairing.
-.PHONY: android-composer-upgrade-lab
-android-composer-upgrade-lab: build
-	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:17469
-	uv run --no-project scripts/lab_emulator.py -- uv run --no-project python -B scripts/android_composer_upgrade.py $(JOURNEY_FLAGS)
-
 # The app and the service upgraded in either order and rolled back, in place, against an older
-# checkout (OLD), for a change to what the two say to each other (scripts/upgrade_journey.py).
+# checkout (OLD), for a change to what the two say to each other (scripts/upgrade_journey.py). Across a
+# change that ends what the older one speaks, both go together: JOURNEY_FLAGS='--order together'.
 # A private emulator, and a simulator made for the run.
 .PHONY: android-upgrade-lab ios-upgrade-lab
 android-upgrade-lab: build
@@ -640,6 +688,13 @@ service-history-lab:
 ios-composer-lab: build
 	$(MAKE) -C ios sim-lab
 	uv run --no-project python -B scripts/ios_composer_journey.py \
+		--app build/apple/simlab/Build/Products/Debug-iphonesimulator/Jevons.app $(JOURNEY_FLAGS)
+
+# A plain send, its reply, and appearing and disappearing cards on a private iPad simulator.
+.PHONY: ios-transcript-lab
+ios-transcript-lab: build
+	$(MAKE) -C ios sim-lab
+	$(SANDBOX) uv run --no-project python -B scripts/ios_transcript_journey.py \
 		--app build/apple/simlab/Build/Products/Debug-iphonesimulator/Jevons.app $(JOURNEY_FLAGS)
 
 # An alert wake on an iPad simulator this run makes: the app is killed, the push Apple would carry is
@@ -828,6 +883,26 @@ android-crop-journey: build
 android-crop-lab:
 	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-crop-journey
 
+# A picture held on the pad offers save, copy and attach; small stuff does not
+# (docs/design/image-menu.md). Private emulator only; reads this Mac's Loadmon and usage.
+IMAGE_MENU_PORT ?= 17893
+IMAGE_MENU_OUT ?= build/image-menu-journey
+.PHONY: android-image-menu-journey android-image-menu-lab
+android-image-menu-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(IMAGE_MENU_PORT)
+	uv run --no-project --with pillow python -B scripts/android_image_menu_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(IMAGE_MENU_PORT) --out "$(IMAGE_MENU_OUT)" $(JOURNEY_FLAGS)
+
+android-image-menu-lab:
+	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-image-menu-journey
+
+# The same on an iPad simulator of its own, made and deleted by the run.
+.PHONY: ios-image-menu-lab
+ios-image-menu-lab: build
+	$(MAKE) -C ios sim-lab
+	uv run --no-project --with pillow python -B scripts/ios_image_menu_journey.py \
+		--app build/apple/simlab/Build/Products/Debug-iphonesimulator/Jevons.app --shots "$(IMAGE_MENU_OUT)"
+
 # A background pad takes a bundle published while it is away (🎯T1478).
 # Android: private emulator, no audio. iOS: a simulator this run creates and deletes.
 BUNDLE_PORT ?= 17469
@@ -899,3 +974,23 @@ android-applet-journey: build
 
 android-applet-lab:
 	uv run --no-project scripts/lab_emulator.py -- $(MAKE) android-applet-journey
+
+OWNER_CALL_PORT ?= 17565
+.PHONY: android-owner-call-journey android-owner-call-lab
+android-owner-call-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(OWNER_CALL_PORT)
+	uv run --no-project python -B scripts/android_owner_call_journey.py --serial "$(ANDROID_SERIAL)" 		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(OWNER_CALL_PORT)
+
+# One disposable muted Fold, including the 30-second timeout that produces the missed call.
+android-owner-call-lab:
+	uv run --no-project scripts/lab_emulator.py --no-sweep -- $(MAKE) android-owner-call-journey
+
+# The alert, question and talk calls, and Do Not Disturb, on a muted Fold.
+.PHONY: android-call-modes-journey android-call-modes-lab
+android-call-modes-journey: build
+	$(MAKE) -C android lab LAB_ORIGIN=http://127.0.0.1:$(OWNER_CALL_PORT)
+	uv run --no-project python -B scripts/android_call_modes_journey.py --serial "$(ANDROID_SERIAL)" \
+		--apk android/app/build-lab/outputs/apk/debug/app-debug.apk --port $(OWNER_CALL_PORT) --shots "$(SHOTS)"
+
+android-call-modes-lab:
+	uv run --no-project scripts/lab_emulator.py --no-sweep -- $(MAKE) android-call-modes-journey

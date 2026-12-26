@@ -173,4 +173,89 @@ return {
   assert.equal(h.asked(), false)
   assert.equal(h.drive(), undefined)
 }
+// A stretch the recogniser made no words of: levels and the microphone only.
+const hush = (h, match = '') => h.say('', { written: '', partials: '', match, trouble: match ? '' : 'the recogniser made out no words' })
+
+{ // 2026-12-26 10:00: 52 s in car mode, four stretches, no words. That is not the drive.
+  const h = await harness()
+  h.vm.call('car', true)
+  hush(h, 'none')
+  for (let i = 0; i < 3; i++) { h.now += 12; hush(h) }
+  h.vm.call('car', false)
+  assert.equal(h.drive().why, 'no words heard (car mode ended)')
+  h.now += 7 * 3600
+  h.vm.call('car', true)
+  assert.equal(h.asked(), true, 'a time with no words does not end the recording')
+  assert.equal(h.drive().ended_at, 0)
+  assert.equal(h.drive().began_at, h.now * 1000)
+  assert.equal(h.kept().length, 4, 'and its levels are kept beside the next')
+  h.now += 5
+  h.say('hey seven')
+  h.vm.call('car', false)
+  assert.equal(h.drive().why, 'car mode ended')
+  h.vm.call('car', true)
+  assert.equal(h.asked(), false, 'a time with words is the drive')
+  // Its words going does not make it wordless again.
+  h.now += 7 * 86400 + 1
+  h.vm.call('sync')
+  assert.equal(h.kept().length, 0)
+  h.vm.call('car', false)
+  h.vm.call('car', true)
+  assert.equal(h.asked(), false)
+}
+
+{ // Words of any sort, or a wake or near miss, make it the drive.
+  for (const [readings, more] of [['', { written: 'radio', partials: '' }], ['', { written: '', partials: '300 hey' }], ['', { written: '', partials: '', match: 'near' }], ['', { written: '', partials: '', match: 'matched' }]]) {
+    const h = await harness()
+    h.vm.call('car', true)
+    h.say(readings, more)
+    h.vm.call('car', false)
+    h.vm.call('car', true)
+    assert.equal(h.asked(), false, JSON.stringify(more))
+  }
+}
+
+{ // The record an earlier bundle ended as the drive, with no words in it: it blocks nothing.
+  const old = await harness()
+  old.vm.call('car', true)
+  hush(old, 'none')
+  old.vm.call('car', false)
+  old.db.exec("UPDATE wake_drive SET why = 'car mode ended'")
+  const h = await harness({ device: old.db, at: old.now + 3600 })
+  assert.equal(h.drive().why, 'no words heard (car mode ended)', 'said so at once, for `jevons pad heard`')
+  h.vm.call('car', true)
+  assert.equal(h.asked(), true)
+}
+
+{ // A wordless time cut off by the app stopping: the next one is recorded.
+  const h = await harness()
+  h.vm.call('car', true)
+  hush(h)
+  const next = await harness({ device: h.db, at: h.now + 86400 })
+  next.vm.call('car', true)
+  assert.equal(next.asked(), true)
+  assert.equal(next.drive().ended_at, 0)
+}
+
+{ // Wordless times never fill the record: the oldest make way. Words that fill it end it.
+  const h = await harness()
+  h.vm.call('car', true)
+  hush(h)
+  const fill = readings => h.db.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2998)
+    INSERT INTO wake_stretch (drive, at, ms, answer_ms, ended, busy, readings, written, partials, match, matched, said, trouble, near, checked, mic, level, peak, room, room_after)
+    SELECT '2026-12-25', ${h.now * 1000} + i, 1, 1, '', 0, '${readings}', '', '', '', '', '', '', '', '', '', 0, 0, 0, 0 FROM n`)
+  fill('')
+  h.now += 10
+  hush(h)
+  assert.equal(h.asked(), true, 'still recording')
+  assert.ok(h.kept().length < 3000)
+  h.db.exec('DELETE FROM wake_stretch')
+  h.say('one')
+  fill('radio')
+  h.now += 10
+  h.say('two')
+  assert.equal(h.asked(), false)
+  assert.equal(h.drive().why, 'the record is full')
+}
+
 console.log('wake drive: ok')

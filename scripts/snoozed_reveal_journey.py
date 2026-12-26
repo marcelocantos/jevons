@@ -132,11 +132,12 @@ def ios(args):
                     return False
 
             j.until("the lab app launches", launch, timeout=55)
-            j.ready()
+            if not args.topic_scroll:
+                j.ready()
 
             def find(words):
                 return j.until(words, lambda: next((e for e in j.elements()
-                    if any(words in v for v in j.words(e))), None), timeout=25)
+                    if any(words in v for v in j.words(e))), None), timeout=60 if args.topic_scroll else 25)
 
             def maybe(words):
                 return next((e for e in j.elements() if any(words in v for v in j.words(e))), None)
@@ -144,6 +145,51 @@ def ios(args):
             def box(e):
                 r = e.get("rect") or e["coordinates"]
                 return r["x"], r["y"], r["x"] + r["width"], r["y"] + r["height"]
+
+            if args.topic_scroll:
+                # Start on a live chip. Its press gesture must let the list
+                # scroll, and lifting the finger must not open a topic.
+                chip_count = 132
+                j.control("badges " + "|".join(f"Scroll topic {i:03d}" for i in range(chip_count)))
+                find("Scroll topic 000")
+                j.tap(find("More topics"))
+                arrow = box(find("Fewer topics"))
+
+                def chip_rows():
+                    rows = {}
+                    for element in j.elements():
+                        row = next((m for word in j.words(element)
+                                    if (m := re.fullmatch(r"over/topics\.row\.(\d+)", word))), None)
+                        if row is not None and any(word.startswith("Scroll topic ") for word in j.words(element)):
+                            rect = box(element)
+                            if rect[3] > rect[1]:
+                                rows.setdefault(int(row[1]), rect)
+                    return rows
+
+                before = j.until("the third topic row is drawn", lambda: rows if 3 in (rows := chip_rows()) else None)
+                left, top, right, bottom = before[3]
+                x, y = round((left + right) / 2), round((top + bottom) / 2)
+                end = round((arrow[1] + arrow[3]) / 2)
+                composer = box(j.box())
+                last_chip = maybe(f"Scroll topic {chip_count - 1:03d}")
+                assert last_chip is None or box(last_chip)[3] > composer[3] + bottom - top, "the fixture fits without scrolling"
+                assert y - end >= bottom - top, f"topic rows are too close for a swipe: {before}"
+                j.cli("io", "drag", f"{x},{y},{x},{end}")
+
+                def scrolled():
+                    after = chip_rows()
+                    return after if any(i in before and before[i][1] - rect[1] >= (bottom - top) / 2
+                                        for i, rect in after.items()) else None
+
+                after = j.until("dragging a chip scrolls the open topic list", scrolled)
+                print("PASS iOS topic list scrolls when a drag starts on a chip", flush=True)
+                assert maybe("Fewer topics") is not None, "the drag folded the topic list"
+                assert maybe("Close topic") is None, "the drag opened a topic"
+                left, top, right, bottom = next(rect for rect in after.values() if end <= rect[1] <= y)
+                j.cli("io", "tap", f"{round((left + right) / 2)},{round((top + bottom) / 2)}")
+                find("Close topic")
+                print("PASS a drag on an iOS topic chip scrolls the list and a subsequent tap opens a topic", flush=True)
+                return
 
             asleep = setup(j.control, args.snoozed, 10)
             for orientation in ("portrait", "landscape"):
@@ -177,6 +223,7 @@ if __name__ == "__main__":
     parser.add_argument("--apk")
     parser.add_argument("--app")
     parser.add_argument("--snoozed", type=int, default=5)
+    parser.add_argument("--topic-scroll", action="store_true")
     parser.add_argument("--port", type=int, default=17509)
     parser.add_argument("--device", default="iPad Pro (12.9-inch) (6th generation)")
     parser.add_argument("--mobilecli", default=os.environ.get("MOBILECLI", "npx --yes mobilecli"))

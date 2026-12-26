@@ -48,6 +48,24 @@ local owner = require("owner")
 
 local M = {}
 
+-- The answered call's hold on the microphone (owner_call.luau sets these:
+-- it requires this module, so it cannot be required from here). call_gate:
+-- whether a call holds it closed, as its row says. on_owner_hands_free: the
+-- owner switched hands-free on or off, or told it to stop listening.
+-- on_call_unmute: the owner touched the microphone while it was closed, true
+-- when that is dealt with. after_call: what is offered once a call is over.
+M.call_gate = nil :: (() -> boolean)?
+M.on_owner_hands_free = nil :: ((on: boolean) -> ())?
+M.on_call_unmute = nil :: ((held: boolean) -> boolean)?
+M.after_call = nil :: (() -> any?)?
+
+-- Whether a call holds the microphone closed. Every way it opens asks.
+local call_capture: (any) -> ()
+
+function M.call_closed(): boolean
+	return M.call_gate ~= nil and M.call_gate()
+end
+
 -- How long after the last new word the turn is taken as finished and
 -- sent, in seconds: the choices, the one a device starts with, and the
 -- preference that keeps the owner's. 0 sends only at a tap. Android's
@@ -508,12 +526,18 @@ end
 -- can, the daemon has said it is available (until it has answered, the
 -- device listens: the microphone is not streamed anywhere on a guess) and
 -- it has not just failed.
+-- A host that can retain speech while offline needs only the last known
+-- provider capability. Losing the Mac does not stop an open direct stream.
+function M.buffers_audio(): boolean
+	return S.can("speech_resume") and recognition_choice() == "hosted" and V.rec ~= nil and V.rec.available == true
+end
+
 local function hosted_chosen(): boolean
 	return S.can("speech_hosted")
 		and recognition_choice() == "hosted"
 		-- (A Mac that went a moment ago is restarting: the host mends the
 		-- relay when it is back, MendedLink. Only one away longer is not.)
-		and not S.mac_away()
+		and (M.buffers_audio() or not S.mac_away())
 		and V.rec ~= nil
 		and V.rec.available == true
 		and clock.uptime() >= (V.rec_down or 0)
@@ -603,7 +627,7 @@ function voice_off(): string?
 	end
 	-- A cached yes from the Mac is no longer evidence that a hosted
 	-- listen can start. Leave on-device recognition and fallback alone.
-	if S.mac_away() and not device_ok() then
+	if S.mac_away() and not M.buffers_audio() and not device_ok() then
 		return "Mac unreachable. Dictation is off."
 	end
 	if device_ok() or V.rec == nil then
@@ -1062,7 +1086,7 @@ end
 -- reply is said, to hear the owner over it.
 local function mic_wanted(): boolean
 	local c = S.chat
-	if not c or not duplex() or not breaks_in(c) or turn.waiting(c) ~= nil then return false end
+	if not c or not duplex() or not breaks_in(c) or turn.waiting(c) ~= nil or M.call_closed() then return false end
 	local speaking = V.phase == "speaking"
 	if speaking and not mic_through_replies() then return false end
 	-- (A tapped microphone is on only for a reply: its own listen is the
@@ -1505,6 +1529,7 @@ local function reopen(sent: boolean?, tap: any?)
 end
 
 local function hands_free_limit(): number
+	if V.owner_call then return 0 end
 	local p = tonumber(choice(HANDS_FREE_LIMIT_PREF))
 	return if p and table.find(HANDS_FREE_LIMITS, p) then p else 0
 end
@@ -1611,28 +1636,13 @@ end
 
 -- The direct voice link (owner, 2026-12-14): on a host that offers it
 -- (speech_direct), a hosted dictation streams from this device to the
--- recognition provider, and a hosted reply is fetched from the speech
--- provider, by the host itself, with a credential the Mac issues for that
--- one session. The credential is the host's alone: nothing here asks for
--- it, holds it or can see it. The relay through the Mac stands in when the
--- direct link cannot be made, and the owner is told, once for each reason
--- in a chat, that it did.
+-- recognition provider, by the host itself, with a credential the Mac issues
+-- for that one session. The credential is the host's alone: nothing here asks
+-- for it, holds it or can see it. The relay through the Mac stands in when the
+-- direct link cannot be made. A spoken reply always comes through the Mac:
+-- its provider has no short-lived credential to lend a device.
 local function direct_ok(): boolean
 	return S.can("speech_direct")
-end
-
--- The name this pad gives a direct fetch of speech, which the Mac keeps for
--- the grant: the fetch's report and its relayed retry carry it back, so the
--- Mac settles that grant and no other. Given only to a host that passes it
--- on (speech_grant_id): an older host drops it, the Mac then keeps its
--- grant with no name, and the report and the relay must name none either, or
--- they would name a grant the Mac never had and the speech would be charged
--- twice.
-local function grant_name(): string?
-	if S.can("speech_grant_id") then
-		return host.request_id()
-	end
-	return nil
 end
 
 -- Tells the host when a direct dictation is likely: the chat is showing,
@@ -1655,40 +1665,6 @@ local function direct_failed(what: string, why: string)
 	-- Logged, never shown: which route a voice took is metadata, and the
 	-- Mac standing in works (the owner, 2026-12-18).
 	log("direct " .. what .. " link not made: " .. why .. "; relayed through the Mac")
-end
-
--- Tells the Mac how this device's own fetch of a spoken reply came out
--- (ask is what it fetched: {thread, message, grant} or {sample, voice, grant},
--- grant being the name this fetch was given, if the host passes one on
--- (grant_name); played is the host's answer), so that the characters the Mac
--- charged when it gave the credential are kept or given back by what Google
--- did. Said whatever became of the utterance: one stopped or superseded while
--- the host fetched it was fetched (Google made it) or failed (it did not), and
--- the Mac cannot tell which unless told. A fetch the Mac declined was never
--- charged. The account is a speech_fetch row of this device's, keyed by its
--- own id, which the Mac settles once (the service's voicefacts.go); without
--- it the charge would be kept after 10 minutes as if the speech had been made
--- (voicebudget.go). Rows older than a day go.
-local function direct_outcome(ask: any, played: any)
-	local err = if type(played) == "table" and type(played.error) == "string" then played.error else nil
-	if err and string.sub(err, 1, 9) == "declined:" then
-		return
-	end
-	local outcome, code = "made", 0
-	if err and string.sub(err, 1, 7) == "direct:" then
-		outcome = "failed"
-		-- Google's own status, when it answered (the host's words end it).
-		code = tonumber(string.match(err, "declined the reply %\((%d+)%\)")) or 0
-	end
-	local now = clock.wall_ms()
-	facts.exec("DELETE FROM speech_fetch WHERE at < ?", { now - DAY * 1000 })
-	local id = "f" .. (string.gsub(host.request_id(), "-", ""))
-	local ok = facts.exec([[INSERT INTO speech_fetch (id, grant_id, thread_id, message, sample, voice, outcome, code, at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)]],
-		{ id, ask.grant or "", ask.thread or "", ask.message or "", if ask.sample then 1 else 0, ask.voice or "", outcome, code, now })
-	if not ok then
-		log("the account of a speech fetch could not be kept", { outcome = outcome })
-	end
 end
 
 -- A reply is being said in the device's voice though the owner did not
@@ -1792,8 +1768,9 @@ end
 
 -- Says words (already plain) in the owner's chosen voice, or in the one
 -- named. why names the occasion in the log.
-local function say(words: string, why: string, voice: string?, reply: any?)
+local function say(words: string, why: string, voice: string?, reply: any?, complete: ((said: boolean?) -> ())?)
 	if output_muted() or not turn.audio_available() then
+		if complete then complete(false) end
 		return
 	end
 	if words == "" then
@@ -1852,7 +1829,7 @@ local function say(words: string, why: string, voice: string?, reply: any?)
 			end
 			V.trying = false
 			if trying then
-				reopen()
+				if complete then complete(outcome == nil or outcome == "spoken") else reopen() end
 				return
 			end
 			local tap = V.tap_over
@@ -1875,11 +1852,11 @@ local function say(words: string, why: string, voice: string?, reply: any?)
 	-- and the microphone is the owner's again.
 	local tick = 0
 	local function watch()
-		if trying then return end
+		if trying and not complete then return end
 		tick += 1
 		local this = tick
 		host.after(SPEAK_LIMIT, function()
-			if V.said ~= mine or V.phase ~= "speaking" or tick ~= this then
+			if V.said ~= mine or (V.phase ~= "speaking" and not V.trying) or tick ~= this then
 				return
 			end
 			log("the voice did not finish in " .. tostring(SPEAK_LIMIT) .. " s: stopped")
@@ -1964,7 +1941,7 @@ local function say(words: string, why: string, voice: string?, reply: any?)
 			chars = #parts[part],
 			part = if #parts > 1 then tostring(part) .. "/" .. tostring(#parts) else nil,
 			hosted = hosted,
-			channel = if not hosted then "device" elseif direct_ok() then "hosted-direct" else "hosted-relay",
+			channel = if hosted then "hosted-relay" else "device",
 			wanted = chosen_source() or "default",
 			fell_because = refused,
 			message = reply and reply.message,
@@ -2017,81 +1994,41 @@ local function say(words: string, why: string, voice: string?, reply: any?)
 			local function elapsed(): number
 				return math.floor((clock.uptime() - asked) * 1000)
 			end
-			local function relayed()
-				request("POST", "/v1/speech", body, function(ok, res, status)
-					log("hosted voice answered " .. tostring(status), { why = why, ms = elapsed(), stopped = V.said ~= mine })
-					if V.said ~= mine then
-						return -- stopped while the service was answering
+			request("POST", "/v1/speech", body, function(ok, res, status)
+				log("hosted voice answered " .. tostring(status), { why = why, ms = elapsed(), stopped = V.said ~= mine })
+				if V.said ~= mine then
+					return -- stopped while the service was answering
+				end
+				if not (ok and type(res) == "table" and type(res.data) == "string" and res.data ~= "") then
+					-- A refusal (4xx) is
+					-- the daemon saying this reply is not to be read aloud at
+					-- all: it opens with code or a table, it is not the turn's
+					-- final answer, or it was spoken already. Then nothing is.
+					local code = tonumber(status) or 0
+					if code >= CLIENT_ERROR and code < SERVER_ERROR then
+						log("reply not spoken: the daemon declined (" .. tostring(code) .. ")", { why = why, reason = tostring(res) })
+						ended("skipped", "the daemon declined it (" .. tostring(code) .. (if type(res) == "string" and res ~= "" then ": " .. res else "") .. ")")
+					elseif type(res) == "table" and type(res.reason) == "string" and res.reason ~= "" then
+						-- A state the owner needs (Google's per-minute limit,
+						-- the month's budget): shown in the Mac's words, and
+						-- carried as the reason.
+						speech_state(res.reason)
+						clip_failed(res.reason)
+					else
+						clip_failed("service unavailable")
 					end
-					if not (ok and type(res) == "table" and type(res.data) == "string" and res.data ~= "") then
-						-- A refusal (4xx) is
-						-- the daemon saying this reply is not to be read aloud at
-						-- all: it opens with code or a table, it is not the turn's
-						-- final answer, or it was spoken already. Then nothing is.
-						local code = tonumber(status) or 0
-						if code >= CLIENT_ERROR and code < SERVER_ERROR then
-							log("reply not spoken: the daemon declined (" .. tostring(code) .. ")", { why = why, reason = tostring(res) })
-							ended("skipped", "the daemon declined it (" .. tostring(code) .. (if type(res) == "string" and res ~= "" then ": " .. res else "") .. ")")
-						elseif type(res) == "table" and type(res.reason) == "string" and res.reason ~= "" then
-							-- A state the owner needs (Google's per-minute limit,
-							-- the month's budget): shown in the Mac's words, and
-							-- carried as the reason.
-							speech_state(res.reason)
-							clip_failed(res.reason)
-						else
-							clip_failed("service unavailable")
-						end
+					return
+				end
+				host.play_audio(named({ data = res.data, mime = "audio/mpeg", filename = "reply.mp3" }), function(played: any)
+					local r = if type(played) == "table" then played else {}
+					if r.error then
+						clip_failed("the clip could not be played: " .. tostring(r.error))
 						return
 					end
-					host.play_audio(named({ data = res.data, mime = "audio/mpeg", filename = "reply.mp3" }), function(played: any)
-						local r = if type(played) == "table" then played else {}
-						if r.error then
-							clip_failed("the clip could not be played: " .. tostring(r.error))
-							return
-						end
-						hosted_back()
-						log("spoke: " .. (if r.stopped then "stopped" else "finished"), { why = why, voice = voice_name, hosted = true, ms = elapsed() })
-						if r.stopped then ended("interrupted", "interrupted by the system") else ended() end
-					end)
+					hosted_back()
+					log("spoke: " .. (if r.stopped then "stopped" else "finished"), { why = why, voice = voice_name, hosted = true, ms = elapsed() })
+					if r.stopped then ended("interrupted", "interrupted by the system") else ended() end
 				end)
-			end
-			if not direct_ok() then
-				relayed()
-				return
-			end
-			-- The host fetches the reply's first paragraph from the speech
-			-- provider itself and plays it; a failure to fetch it says why and
-			-- the relay is asked instead. A reply the Mac declines to have read
-			-- (declined:) is not read at all, as through the relay.
-			-- This fetch has a name of its own, which the Mac keeps for the
-			-- grant: the report of how the fetch came out and the relayed retry
-			-- carry it back, so the Mac settles this grant and no other (a host
-			-- that does not pass the name on is given none: grant_name).
-			body.grant = grant_name()
-			host.play_audio(named({ speech = body }), function(played: any)
-				local r = if type(played) == "table" then played else {}
-				direct_outcome(body, played)
-				if V.said ~= mine then
-					return
-				end
-				local err = if type(r.error) == "string" then r.error else nil
-				if err and string.sub(err, 1, 9) == "declined:" then
-					log("reply not spoken: the daemon declined (" .. trim(string.sub(err, 10)) .. ")", { why = why, direct = true })
-					ended("skipped", "the daemon declined it (" .. trim(string.sub(err, 10)) .. ")")
-					return
-				end
-				if err and string.sub(err, 1, 7) == "direct:" then
-					direct_failed("speech", trim(string.sub(err, 8)))
-					relayed()
-					return
-				end
-				if err then
-					clip_failed("the clip could not be played: " .. err)
-					return
-				end
-				hosted_back()
-				log("spoke: " .. (if r.stopped then "stopped" else "finished"), { why = why, voice = r.voice or voice_name, hosted = true, direct = true, ms = elapsed() })
-				if r.stopped then ended("interrupted", "interrupted by the system") else ended() end
 			end)
 		end)
 	end
@@ -2573,6 +2510,9 @@ local function tidied_hint(changes: { any }): string
 	return "Tidied " .. tostring(#changes) .. " places · tap to undo"
 end
 function M.tidied(c: any): any?
+	-- In the car there is no useful tap. The undo is still there when
+	-- looking at the draft later, as long as the edited words stand.
+	if S.in_car then return nil end
 	local changes = if c then turn.tidied(c) else nil
 	if not changes then return nil end
 	return {
@@ -2657,7 +2597,7 @@ function M.on_speech(ev: any)
 		end
 	end
 	local c = S.chat
-	if c and type(ev) == "table" and ev.error == "denied" and c.turn == nil then
+	if c and type(ev) == "table" and ev.error == "denied" and c.turn == nil and V.capture == nil then
 		-- The microphone was refused after the turn that asked had been put away
 		-- (the permission prompt takes the foreground, and a turn does not
 		-- outlive that): the refusal is still said, in words, with the way to
@@ -2694,6 +2634,10 @@ function M.on_speech(ev: any)
 	end
 	if V.others and type(ev) == "table" and type(ev.text) == "string" then
 		V.others.kept = ev.text
+	end
+	if V.capture and type(ev) == "table" then
+		call_capture(ev)
+		return
 	end
 	turn.dispatch({ type = "speech", ev = ev })
 	-- (The first words make this a dictation the other pad holds replies on.)
@@ -4079,17 +4023,28 @@ local function faulty(words: string?): boolean
 	end
 	return false
 end
+-- A short handover is silent. During a sustained outage say whether it is
+-- still safe to speak, including when the microphone has already stopped.
+local function recovering(t: any): string?
+	if not t or not S.can("speech_resume") then return nil end
+	if t.full then return "Recording stopped. Keeping the draft…" end
+	if type(t.mending) == "number" and clock.uptime() - t.mending >= STALLED then
+		return if t.phase == "stopping" then "Reconnecting. Recording saved in memory." else "Reconnecting. Still listening."
+	end
+	return nil
+end
+
 function M.glance(c: any): any
 	local st = if c then state(c) else {}
 	if V.phase == "listening" then
-		return { state = "listening", line = "Listening…" }
+		return { state = "listening", line = recovering(c and c.turn) or "Listening…" }
 	elseif V.phase == "speaking" then
 		local cur = V.current
 		return { state = "speaking", line = (cur and first_line(cur.c or c, cur.id)) or "Speaking…", queued = st.queued or 0 }
 	end
 	local off = voice_off()
 	local waiting = if c and st.sticky and not c.turn then turn.waiting(c) else nil
-	if off or (S.background_audio and S.mac_away()) or faulty(waiting) then
+	if off or (S.background_audio and S.mac_away() and not M.buffers_audio()) or faulty(waiting) then
 		local why = off or (if waiting then "Paused: " .. waiting else "Paused: the Mac is unreachable")
 		return { state = "failed", line = why }
 	end
@@ -4142,7 +4097,7 @@ end
 -- a turn listening or stopping (S.chat.turn, turn.luau), or a reply being
 -- said.
 function M.busy(): boolean
-	return (S.chat ~= nil and S.chat.turn ~= nil) or V.phase ~= "idle" or V.trying == true
+	return M.checking() or (S.chat ~= nil and S.chat.turn ~= nil) or V.phase ~= "idle" or V.trying == true
 end
 
 -- Whether the voice needs the thread read every second while nothing new
@@ -4181,6 +4136,7 @@ local show_live: (c: any) -> ()
 -- The voice's moment (chat.luau): whenever the replica changes, and on the
 -- chat's one-second beat while in_motion says the voice is at work.
 function M.after_read(c: any)
+	if M.checking() then return end
 	-- The screen hold is read from the state again on every beat (sync_awake).
 	sync_awake()
 	-- What earlier bundles saved of dictation goes, once per run.
@@ -4189,7 +4145,7 @@ function M.after_read(c: any)
 		read_capability()
 	end
 	check_wishes()
-	if S.background_audio and S.mac_away() and not S.audio_interrupted then
+	if S.background_audio and S.mac_away() and not M.buffers_audio() and not S.audio_interrupted then
 		-- (Only an outage longer than a restart: S.MAC_AWAY_AFTER.)
 		-- A broken link should not sound like a ready microphone or
 		-- generate a fresh failure on each attempt. A turn with words
@@ -4554,22 +4510,54 @@ local function pause_title(p: number): string
 	return if p == 0 then "Only when I tap" else tostring(p) .. " s"
 end
 
--- The part of the Voice page a link asked for (M.settings_show): P.now is its
--- heading's id and when. The heading is tinted for P.shown seconds and the
--- page scrolls to it. A scroll's first token is taken as shown by both
--- hosts, so a page the link opened is drawn once with the old token and
--- asked to scroll a moment later (intoview.luau, the rule for every place).
+-- The part of the Voice page a link asked for (M.settings_show): the page
+-- scrolls to its heading, and the heading and what it heads are tinted for a
+-- moment (highlight.luau). The asking is intoview.luau's, the rule for every
+-- place.
 -- (One table: this file is near the limit on locals.)
-local P: any = { shown = 4, key = "voice.settings", tint = "#2563EB26", now = nil, token = 0 }
+local P: any = { key = "voice.settings" }
 
 local function caption(rows: { any }, id: string, text: string)
 	local heading = string.sub(id, -5) == "Title"
-	local lit = P.now ~= nil and P.now.id == id and clock.uptime() - P.now.at < P.shown
-	table.insert(rows, {
+	table.insert(rows, require("highlight").node({
 		type = "text", id = id, text = text, font = if heading then "headline" else "caption",
 		color = if heading then nil else "secondary", max_width = "infinity", align = "leading",
-		background = if lit then P.tint else nil, corner = if lit then 8 else nil, padding = if lit then { 6, 8 } else nil,
-	})
+	}, P.key, { padding = { 6, 8 } }))
+end
+
+-- A private listen on the Voice page. It owns no turn, draft, command
+-- or message. Its events remain identifiable even after it is cancelled.
+function M.checking(): boolean
+	return P.check ~= nil
+end
+
+function M.cancel_check()
+	if P.check then host.stop_listening({ now = true }) end
+	P.check, P.result = nil, nil
+end
+
+function M.check_event(ev: any)
+	local check = P.check
+	if not check or check.id ~= ev.check then return end
+	if ev.started and not check.started then
+		check.started = true
+		host.after(8, function()
+			if P.check ~= check then return end
+			check.stopping = true
+			host.stop_listening()
+			host.invalidate()
+		end)
+	elseif ev.mending == true and ev.test_cut == true then
+		check.cut = true
+	elseif ev.mending == false and check.cut then
+		check.back = true
+	elseif ev.error or ev.final then
+		P.check = nil
+		P.result = if ev.error or not ev.confirmed then "The check could not finish. Try again."
+			elseif not check.back then "No interruption was tested. Try again."
+			elseif trim(tostring(ev.text or "")) == "" then "No words heard. Try again."
+			else "Reconnected. Heard “" .. ev.text .. "”"
+	end
 end
 
 local function settings(): { any }
@@ -4613,6 +4601,14 @@ local function settings(): { any }
 			caption(rows, "voiceEngineDown", rec_name() .. " is not available now (" .. tostring(V.rec.reason) .. "): this device's recogniser is used.")
 		elseif voice_off() then
 			caption(rows, "voiceEngineDown", voice_off() :: string)
+		end
+		if S.can("speech_outage_check") and M.buffers_audio() then
+			local check = P.check
+			table.insert(rows, { type = "button", id = "voice.outage",
+				title = if check then "Cancel check" else "Test reconnection", min_height = decide.MIN_HEIGHT })
+			caption(rows, "voiceOutageResult", if check then
+				(if check.stopping then "Finishing…" elseif check.started then "Speak now. Keep talking through the break." else "Starting…")
+				else P.result or "While parked, speak for eight seconds. The voice link will drop once. Nothing goes to chat.")
 		end
 		-- What happens while the hosted recogniser cannot be used.
 		caption(rows, "voiceFallbackTitle", "When " .. rec_name() .. " is unavailable")
@@ -4827,16 +4823,21 @@ function M.settings_view(picking: boolean): any
 	if picking and #rows == 1 then
 		table.insert(rows, { type = "text", text = "No other voices available." })
 	end
+	local reveal, token = nil, nil
 	if not picking then
-		require("intoview").drawn(P.key)
+		reveal, token = require("intoview").reveal(P.key)
+		-- Down to the next heading (a caption whose id says so).
+		require("highlight").section(rows, P.key, 12, function(row: any): boolean
+			return row.type == "text" and string.sub(row.id or "", -5) == "Title"
+		end)
 	end
 	return {
 		type = "scroll", id = if picking then "voiceVoices" else "voiceSettings",
 		max_width = "infinity", max_height = "infinity", padding = decide.GAP,
 		spacing = 12, children = rows,
 		-- A link to one part of the page scrolls to its heading (M.settings_show).
-		reveal = if not picking and P.now then P.now.id else nil,
-		reveal_token = if picking then nil else P.token,
+		reveal = reveal,
+		reveal_token = token,
 	}
 end
 
@@ -4862,19 +4863,7 @@ end
 function M.settings_show(key: string): boolean
 	for _, p in P.parts do
 		if p.key == key then
-			local mine = { id = p.id, at = clock.uptime() }
-			P.now = mine
-			require("intoview").change(P.key, function()
-				if P.now == mine then
-					P.token += 1
-				end
-			end)
-			host.after(P.shown + 0.1, function()
-				if P.now == mine then
-					P.now = nil
-					host.invalidate()
-				end
-			end)
+			require("intoview").ask(P.key, p.id)
 			return true
 		end
 	end
@@ -4919,15 +4908,13 @@ function M.status(c: any): any?
 		-- words what it does then: send, or only stop where the words are the
 		-- owner's to send (said into a draft, or into a message being edited).
 		local ends = if t.fresh == false or c.editing ~= nil then "Stops on pause" else "Sends on pause"
-		-- Words that come late, and a link being made again, are not said:
-		-- the audio is kept, the words come, and there is nothing for the
-		-- owner to do (2026-12-25: "why is the microphone waiting for more
-		-- words to come in").
 		local counting = mark .. ends .. " · tap to cancel"
-		text = if stopping then mark .. (if t.fresh == false then "Finishing…" else "Sending…")
+		local recovery = recovering(t)
+		text = if recovery then recovery .. " · tap to cancel"
+			elseif stopping then mark .. (if t.fresh == false then "Finishing…" else "Sending…")
 			elseif not capturing(t) then (if clock.uptime() - (t.shut_at or t.tapped or 0) >= OPENING then mark .. "Starting…" else "")
 			elseif t.left then counting
-			else st.fallback or hosted_unavailable() or ""
+			else st.fallback or (if st.lost ~= nil and st.note == st.lost then st.note else nil) or hosted_unavailable() or ""
 		-- (Said plainly where it can be seen: a microphone that is not yet
 		-- open is what the owner must not speak into.)
 		if text == mark .. "Starting…" then
@@ -4992,6 +4979,14 @@ local function voice_at(id: string, action: string): any?
 	return if i and list then list[i] else nil
 end
 
+local ASKING = "Jevons is asking a question. Answer it, or hang up."
+
+-- Whether a call's question is being put: the only listening is then its own
+-- (call_listen), never a turn of the conversation.
+function M.asking(): boolean
+	return V.owner_call ~= nil and V.owner_call.take ~= nil
+end
+
 -- The owner asked for the turn by voice (ears.luau): as a tap on the idle
 -- microphone, with whatever was said in the same breath as the turn's
 -- first words. True when a turn took it. Nothing is asked of a
@@ -5002,10 +4997,19 @@ function M.talk(said: string?, hands_free: boolean?): boolean
 	if not M.available() or voice_off() or not foreground() or S.chat == nil then
 		return false
 	end
+	if M.call_closed() then
+		S.show_toast("The call is muted. Unmute it to talk.", true)
+		return false
+	end
+	if M.asking() then
+		S.show_toast(ASKING, true)
+		return false
+	end
 	local c = S.chat
 	local function sticky_on()
 		if not hands_free or state(c).sticky then return end
 		turn.dispatch({ type = "hands_free" })
+		if not V.owner_call and M.on_owner_hands_free then M.on_owner_hands_free(true) end
 	end
 	if V.phase == "listening" then
 		sticky_on()
@@ -5018,6 +5022,189 @@ function M.talk(said: string?, hands_free: boolean?): boolean
 	sticky_on()
 	turn.dispatch({ type = "talk", said = said, voiced = true })
 	return S.chat ~= nil and S.chat.turn ~= nil
+end
+
+-- What hands-free is as a call's voice begins, for the call's row: 0 off,
+-- 1 on, 2 on with the draft held.
+function M.hands_free_before(): number
+	return turn.hands_free_chosen(S.chat)
+end
+
+local function call_quiet()
+	if V.capture == nil then return end
+	V.capture = nil
+	host.stop_listening({ now = true })
+	set_phase("idle")
+end
+
+-- The answered call uses the same output, microphone and ongoing voice
+-- turns as hands-free. The greeting finishes before the first open mic.
+-- muted and greeted are the call's row (owner_call.luau): a muted call opens
+-- no microphone, and greeted is told once the greeting is over.
+-- take, when given, is what the call does once the greeting is over, in
+-- place of an open conversation (an alert or an ask, owner_call.luau).
+-- greeted says whether the words were said through.
+function M.call_start(reason: string, muted: boolean, greeted: (boolean) -> (), take: (() -> ())?): boolean
+	-- (Closed first, whether or not the voice can take the call up.)
+	if muted then turn.dispatch({ type = "call_mute" }) end
+	if not M.available() or not foreground() or not S.chat then return false end
+	local call: any = { greeting = reason ~= "", take = take }
+	V.owner_call = call
+	-- (An ask listens for itself: no turn of the conversation opens.)
+	if not muted then turn.dispatch({ type = if take then "call_mute" else "call_start" }) end
+	local function listen(said: boolean?)
+		if V.owner_call ~= call then return end
+		if call.greeting then
+			call.greeting = false
+			greeted(said == true)
+		end
+		if take then take() return end
+		if M.call_closed() then return end
+		if not M.talk(nil, true) and not M.listening() then
+			call.failed = true
+		end
+	end
+	if reason == "" or not speaks() then
+		listen(false)
+	else
+		say(M.spoken_form(reason), "Jevons call", nil, nil, listen)
+	end
+	return true
+end
+
+-- An ask's own listen: what the owner says next goes to done and nowhere
+-- else (on_speech), never to the conversation. It ends after a pause, with ""
+-- when nothing is said, and after `limit` seconds however much is heard: a
+-- radio or passengers never pause (3 more for the recogniser's last words).
+local CALL = { pause = 1.8, wait = 9, limit = 20 }
+
+function CALL.heard(cap: any)
+	if V.capture ~= cap then return end
+	V.capture = nil
+	set_phase("idle")
+	cap.done(cap.text)
+end
+
+function CALL.stop(cap: any)
+	if V.capture ~= cap or cap.stopping then return end
+	cap.stopping = true
+	host.stop_listening()
+	-- (A final that never comes: what was heard so far stands.)
+	host.after(3, function() CALL.heard(cap) end)
+end
+
+function call_capture(ev: any)
+	local cap = V.capture
+	if ev.error ~= nil then
+		V.capture = nil
+		set_phase("idle")
+		cap.done(nil)
+		return
+	end
+	-- (The same words said again are no new speech: the pause runs on.)
+	if type(ev.text) == "string" and trim(ev.text) ~= "" and trim(ev.text) ~= cap.text then
+		cap.text = trim(ev.text)
+		cap.n += 1
+		local n = cap.n
+		host.after(CALL.pause, function()
+			if cap.n == n then CALL.stop(cap) end
+		end)
+	end
+	if ev.final == true then CALL.heard(cap) end
+end
+
+function M.call_listen(done: (string?) -> ()): boolean
+	if V.owner_call == nil or M.call_closed() or not M.available() or voice_off() or not foreground() then return false end
+	if not hosted_on() and not device_ok() then return false end
+	call_quiet()
+	local cap = { done = done, text = "", n = 0 }
+	V.capture = cap
+	set_phase("listening")
+	hear(hosted_on(), false, false)
+	host.after(CALL.wait, function()
+		if cap.n == 0 then CALL.stop(cap) end
+	end)
+	host.after(CALL.limit, function() CALL.stop(cap) end)
+	return true
+end
+
+-- An ask's words, said whole before done. done is false when they could not
+-- be said (muted, no voice, stopped).
+function M.call_say(words: string, done: (boolean) -> ())
+	local call = V.owner_call
+	-- (The voice never took the call: nothing is said, and done still hears.)
+	if call == nil then done(false) return end
+	call_quiet()
+	local function after(said: boolean?)
+		if V.owner_call == call then done(said == true) end
+	end
+	if not speaks() then after(false) return end
+	say(M.spoken_form(words), "Jevons call", nil, nil, after)
+end
+
+-- Whether the voice has taken up a call.
+function M.call_taken(): boolean
+	return V.owner_call ~= nil
+end
+
+function M.call_state(started: boolean): (string, string?, boolean)
+	local call = V.owner_call
+	local c = S.chat
+	if not started then return "Connecting voice…", nil, false end
+	if not call then return "Voice unavailable", "Could not start the call microphone.", false end
+	if V.phase == "speaking" or call.greeting then return "Speaking", nil, true end
+	if V.capture then return "Listening", nil, true end
+	if M.call_closed() then return "Microphone muted", nil, true end
+	if c and c.turn and V.phase == "listening" and capturing(c.turn) then return "Listening", nil, true end
+	if c and (c.running == true or M.sending()) then return "Thinking", nil, true end
+	local problem = voice_off() or (c and turn.waiting(c))
+	if problem or call.failed then
+		return "Voice unavailable", problem or "Could not start the call microphone.", true
+	end
+	return "Connecting voice…", nil, true
+end
+
+-- The call's row has just been written muted or not: the microphone follows.
+function M.call_mute(muted: boolean)
+	if muted then
+		call_quiet()
+		turn.dispatch({ type = "call_mute" })
+		return
+	end
+	local call = V.owner_call
+	if not call then return end
+	if call.take then
+		if not call.greeting then call.take() end
+		return
+	end
+	turn.dispatch({ type = "call_start" })
+	if not call.greeting then call.failed = not M.talk(nil, true) and not M.listening() end
+end
+
+-- A call is over. Nothing here opens the microphone, whatever the owner had
+-- before it: hands-free comes back only by their tap (resume_hands_free).
+function M.call_end()
+	call_quiet()
+	V.owner_call, V.talk_pending, V.tap_over = nil, nil, nil
+	turn.dispatch({ type = "call_end" })
+	M.stop()
+end
+
+-- Whether hands-free is on in the chat.
+function M.hands_free_on(): boolean
+	return S.chat ~= nil and state(S.chat).sticky == true
+end
+
+-- The owner's tap on "Resume hands-free" after a call: hands-free as they
+-- had it, held over their draft when it was. False when it cannot be.
+function M.resume_hands_free(held: boolean): boolean
+	if not M.available() or voice_off() or not foreground() or not S.chat or M.call_closed() then return false end
+	turn.dispatch({ type = "hands_free_restore", held = held })
+	return M.hands_free_on()
+end
+
+function M.call_recover()
+	turn.dispatch({ type = "call_recover" })
 end
 
 -- A widget fired; true when it was one of this module's.
@@ -5042,6 +5229,26 @@ function M.action(id: string): boolean
 		S.mac_override = true
 		log("the owner took the microphone back from the Mac's dictation")
 		return M.action(id)
+	elseif id == "voice.outage" then
+		if P.check then
+			M.cancel_check()
+		elseif S.can("speech_outage_check") and M.buffers_audio() and S.settings and S.settings.section == P.key and not S.settings.child then
+			if M.busy() or (c and state(c).sticky) or S.mic_held() or M.call_closed() or M.asking() then
+				P.result = "Finish the current voice session before testing."
+				return true
+			end
+			local check = { id = host.request_id() }
+			P.check, P.result = check, nil
+			host.listen({ hosted = true, direct = true, session = check.id, mend = true, check = check.id })
+			-- Include permission, connection and finalization time. A hung host
+			-- must not keep this check or its microphone alive indefinitely.
+			host.after(30, function()
+				if P.check ~= check then return end
+				M.cancel_check()
+				P.result = "The check timed out. Try again."
+				host.invalidate()
+			end)
+		end
 	elseif id == "voice.others" then
 		if c then put_back(c) end
 	elseif id == "voice.tidied" then
@@ -5062,6 +5269,15 @@ function M.action(id: string): boolean
 		-- answer to the message it took is not said.
 		turn.dispatch({ type = "hands_free" })
 		release(c, "hands-free was turned off")
+		if M.on_owner_hands_free then M.on_owner_hands_free(false) end
+	elseif (id == "voice.talk" or id == "voice.talk.long_press") and M.call_closed() then
+		-- A touch on the microphone in a muted call unmutes it, on its row,
+		-- so that the call's screen says what the microphone does.
+		if M.on_call_unmute and not M.on_call_unmute(id == "voice.talk.long_press") then
+			return M.action(id)
+		end
+	elseif (id == "voice.talk" or id == "voice.talk.long_press") and M.asking() then
+		S.show_toast(ASKING, true)
 	elseif (id == "voice.talk" or id == "voice.talk.long_press") and voice_off() then
 		-- Voice went off after the microphone was drawn: nothing listens.
 		read_capability()
@@ -5087,6 +5303,7 @@ function M.action(id: string): boolean
 		turn.dispatch({ type = "draft_tap" })
 	elseif id == "voice.talk.long_press" then
 		turn.dispatch({ type = "hands_free", idle = V.phase == "idle" })
+		if M.on_owner_hands_free and M.hands_free_on() then M.on_owner_hands_free(true) end
 	elseif id == "voice.quiet" then
 		if c and state(c).note == turn.MIC_DENIED and has_system and type(system.open_settings) == "function" and system.open_settings("app") then
 			-- The status line said the microphone is off, and was tapped: the
@@ -5422,6 +5639,9 @@ function M.session_age(): number
 end
 
 function M.on_audio_session(event: string)
+	-- End on the microphone notification (or the car's own stop) is the owner
+	-- saying stop, whether or not a chat is open to hear it.
+	if event == "end" and M.on_owner_hands_free then M.on_owner_hands_free(false) end
 	local c = S.chat
 	if not S.background_audio or not c then return end
 	if event == "end" or event == "failed" then
@@ -5442,6 +5662,7 @@ function M.on_audio_session(event: string)
 end
 
 function M.on_lifecycle(lifecycle: string)
+	if lifecycle ~= "active" then M.cancel_check() end
 	-- A hot swap behind the keyguard inherits only a grant the host still holds.
 	if S.can("background_audio") and not S.background_audio and S.chat and state(S.chat).sticky then
 		local audio = host.background_audio()
@@ -5480,6 +5701,9 @@ end
 -- What turn.luau may ask of this module.
 turn.env.pause = pause
 turn.env.quiet_limit = hands_free_limit
+turn.env.call_closed = function(): boolean
+	return M.call_closed() or M.asking()
+end
 turn.env.hosted = hosted_chosen
 turn.env.relocale = function(): boolean
 	return not V.any_locale and V.voices ~= nil and V.voices.language ~= nil
@@ -5490,8 +5714,12 @@ turn.env.confirms = function(): boolean
 end
 -- Voice is off while the owner's hosted recogniser cannot be used and they
 -- chose not to have the device's stand in: nothing opens the microphone.
+turn.env.buffers_audio = M.buffers_audio
+turn.env.speech_resume = function(): boolean
+	return S.can("speech_resume")
+end
 turn.env.can_listen = function(): boolean
-	return M.available() and voice_off() == nil
+	return not M.checking() and M.available() and voice_off() == nil
 end
 turn.env.device_ok = device_ok
 turn.env.recogniser_unknown = function(): boolean
@@ -5635,6 +5863,20 @@ turn.on("any_locale", function(_e: any)
 	V.any_locale = true
 	log("no on-device speech model for " .. tostring(V.voices and V.voices.language) .. ": using the recogniser's own language")
 end)
+-- The car's "Recording stopped" is not left standing over a microphone open again.
+turn.on("unsealed", function(_e: any)
+	local car = require("car")
+	if car.voice_notice then car.voice_notice(nil) end
+end)
+turn.on("unconfirmed", function(e: any)
+	cue_off(true)
+	local car = require("car")
+	if S.in_car and car.voice_notice then car.voice_notice(e.text) end
+end)
+turn.on("sealed", function(_e: any)
+	local car = require("car")
+	if S.in_car and car.voice_notice then car.voice_notice("Recording stopped.") end
+end)
 turn.on("hosted_down", function(e: any)
 	-- The hosted recogniser cannot be used just now (the owner turned it
 	-- off on the Mac, no key, today's allowance is used, the Mac is out of
@@ -5643,10 +5885,20 @@ turn.on("hosted_down", function(e: any)
 	-- told why. Never a second hosted attempt, and never the network
 	-- recogniser. Hands-free retries sooner than a manual turn.
 	local err = tostring(e.error)
-	local kind = failure_kind(err)
+	local kind = if e.failure == "unavailable" then "unavailable" else failure_kind(err)
+	-- A transient link fault belongs to that listen. A tap (also the
+	-- wake phrase in the car) must not disable the next one for a minute.
+	if kind == "pacing" or (M.buffers_audio() and (kind == "link" or kind == "provider" or kind == "no_words")) then
+		log("hosted recognition failed: " .. err, { kind = kind, off_s = 0 })
+		return
+	end
 	V.rec_down_retry = if S.chat and state(S.chat).sticky then FREE_RETRY else HOSTED_RETRY
 	V.rec_down = clock.uptime() + V.rec_down_retry
 	V.rec_down_words = failure_words(kind, err)
+	if kind == "unavailable" and S.in_car then
+		local car = require("car")
+		if car.voice_notice then car.voice_notice(V.rec_down_words) end
+	end
 	if S.chat then
 		state(S.chat).fallback = if string.sub(err, 1, 7) == "hosted:"
 			then rec_name() .. ": " .. trim(string.sub(err, 8)) .. ". Using this device."

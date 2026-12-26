@@ -4,6 +4,7 @@
 package service
 
 import (
+	"context"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -159,7 +160,7 @@ func TestMessageTopicFromSendToCorrection(t *testing.T) {
 	ref := strings.TrimSuffix(strings.TrimPrefix(sent[strings.LastIndex(sent, "[id "):], "[id "), "]")
 	wait := func(want string) {
 		t.Helper()
-		deadline := time.Now().Add(10 * time.Second)
+		deadline := time.Now().Add(patience)
 		for {
 			a.sync("chat", a.chat)
 			got := a.chat.scalar(t, "SELECT coalesce((SELECT sent || '|' || sent_name || '|' || coalesce(agent, '<null>') || '|' || agent_name FROM message_topic), '')")
@@ -210,7 +211,7 @@ func TestMessageAboutANoticeIsAboutThatTopic(t *testing.T) {
 	ref := strings.TrimSuffix(strings.TrimPrefix(sent[strings.LastIndex(sent, "[id "):], "[id "), "]")
 	wait := func(want string) {
 		t.Helper()
-		deadline := time.Now().Add(10 * time.Second)
+		deadline := time.Now().Add(patience)
 		for {
 			a.sync("chat", a.chat)
 			got := a.chat.scalar(t, "SELECT coalesce((SELECT sent || '|' || sent_name || '|' || coalesce(agent, '<null>') || '|' || agent_name FROM message_topic), '')")
@@ -243,6 +244,7 @@ func TestMessageAboutANoticeIsAboutThatTopic(t *testing.T) {
 // the owner made after the message.
 func TestCorrectionOfTheNewestMessageMovesTheOpenTopic(t *testing.T) {
 	f := newFakeT3(t)
+	f.server.topics.selectionPass = make(chan chan struct{})
 	a, b := twoPads(t, f)
 	cards := []record{
 		{"id": "dimmer", "badge": "Mac dimmer", "title": "Dim the Mac screen", "state": "in_progress"},
@@ -263,7 +265,7 @@ func TestCorrectionOfTheNewestMessageMovesTheOpenTopic(t *testing.T) {
 	}
 	waitSelected := func(want string) {
 		t.Helper()
-		deadline := time.Now().Add(10 * time.Second)
+		deadline := time.Now().Add(patience)
 		for {
 			projectTopics(t, f.server)
 			if got := selected(a); got == want {
@@ -278,13 +280,29 @@ func TestCorrectionOfTheNewestMessageMovesTheOpenTopic(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 		}
 	}
+	// stamp is strictly after every message and pick already stored, so a
+	// later choice cannot tie the message it follows on a fast clock.
+	stamp := func() int64 {
+		t.Helper()
+		at := time.Now().UnixMilli()
+		for _, q := range []string{
+			"SELECT coalesce(max(written_at),0) FROM owner_message",
+			"SELECT coalesce(max(at),0) FROM topic_pick",
+		} {
+			n, err := strconv.ParseInt(a.dev.scalar(t, q), 10, 64)
+			if err == nil && n >= at {
+				at = n + 1
+			}
+		}
+		return at
+	}
 	// sendAbout is the owner's message about a card, and its ref.
 	n := 0
 	sendAbout := func(card, name string) string {
 		t.Helper()
 		n++
-		a.dev.write(t, "INSERT INTO owner_message(id,thread_id,text,spoken,written_at,about,about_name) VALUES(?,'scratch',?,0,CAST(unixepoch('subsec')*1000 AS INTEGER),?,?)",
-			"w"+strconv.Itoa(n), "Words "+strconv.Itoa(n), card, name)
+		a.dev.write(t, "INSERT INTO owner_message(id,thread_id,text,spoken,written_at,about,about_name) VALUES(?,'scratch',?,0,?,?,?)",
+			"w"+strconv.Itoa(n), "Words "+strconv.Itoa(n), stamp(), card, name)
 		a.sync("device", a.dev)
 		for {
 			sent := <-f.messages
@@ -296,7 +314,7 @@ func TestCorrectionOfTheNewestMessageMovesTheOpenTopic(t *testing.T) {
 			}
 			ref := strings.TrimSuffix(strings.TrimPrefix(sent[strings.LastIndex(sent, "[id "):], "[id "), "]")
 			// The service has read the message back and noted it as the newest.
-			deadline := time.Now().Add(10 * time.Second)
+			deadline := time.Now().Add(patience)
 			for {
 				a.sync("chat", a.chat)
 				f.server.topics.mu.Lock()
@@ -314,12 +332,24 @@ func TestCorrectionOfTheNewestMessageMovesTheOpenTopic(t *testing.T) {
 	}
 	choose := func(id string) {
 		t.Helper()
-		a.dev.write(t, "INSERT OR REPLACE INTO topic_pick VALUES(1,?,?,'tap')", id, time.Now().UnixMilli())
+		a.dev.write(t, "INSERT OR REPLACE INTO topic_pick VALUES(1,?,?,'tap')", id, stamp())
 		a.sync("device", a.dev)
 	}
 	noPickNote := func() {
 		t.Helper()
-		time.Sleep(200 * time.Millisecond)
+		ctx, cancel := context.WithTimeout(t.Context(), patience)
+		defer cancel()
+		done := make(chan struct{})
+		select {
+		case f.server.topics.selectionPass <- done:
+		case <-ctx.Done():
+			t.Fatal("the selection watcher did not take the request")
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Fatal("the selection watcher did not finish its pass")
+		}
 		select {
 		case sent := <-f.messages:
 			t.Fatalf("the agent was told of a pick: %q", sent)
@@ -330,7 +360,6 @@ func TestCorrectionOfTheNewestMessageMovesTheOpenTopic(t *testing.T) {
 	choose("dimmer")
 	waitSelected("dimmer|tap")
 	<-f.messages // its pick note, which the agent was owed: the owner chose it
-	time.Sleep(10 * time.Millisecond)
 	first := sendAbout("dimmer", "Mac dimmer")
 
 	// The agent says the newest message was about lunch: the open topic follows.
@@ -339,32 +368,26 @@ func TestCorrectionOfTheNewestMessageMovesTheOpenTopic(t *testing.T) {
 	noPickNote()
 
 	// The owner chooses another later: that stands, whatever the agent says again.
-	time.Sleep(10 * time.Millisecond)
 	choose("dimmer")
 	waitSelected("dimmer|tap")
 	<-f.messages
 	writeFile(record{first: "lunch"})
-	time.Sleep(200 * time.Millisecond)
 	if got := selected(a); got != "dimmer|tap" {
 		t.Fatalf("a correction already followed moved it again: %q", got)
 	}
 
 	// A correction of an older message moves nothing.
-	time.Sleep(10 * time.Millisecond)
 	second := sendAbout("dimmer", "Mac dimmer")
 	writeFile(record{first: "walk"})
-	time.Sleep(200 * time.Millisecond)
 	if got := selected(a); got != "dimmer|tap" {
 		t.Fatalf("an older message's correction moved it: %q", got)
 	}
 
 	// The owner chose after the newest message: their choice wins.
-	time.Sleep(10 * time.Millisecond)
 	choose("lunch")
 	waitSelected("lunch|tap")
 	<-f.messages
 	writeFile(record{first: "walk", second: "walk"})
-	time.Sleep(200 * time.Millisecond)
 	if got := selected(a); got != "lunch|tap" {
 		t.Fatalf("a correction moved the topic over a later choice of the owner's: %q", got)
 	}

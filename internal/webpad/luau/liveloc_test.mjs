@@ -303,27 +303,34 @@ vm.call('fix', { error: 'x' })
 assert.equal(listed()[0].attention, true, 'an error is not a position')
 vm.call('fix', { lat: 0, lon: 0 })
 assert.equal(listed()[0].attention, false)
-// Uploads. The wall clock the module reads runs with its uptime, which this file has moved on.
-const luauNow = () => trueNow() + (up - 1) * 1000
-const ago = (seconds) => luauNow() - seconds * 1000
-const said = () => listed()[0]
-uploads = { uploaded_at: ago(6 * 60), failing: false }
-assert.equal(said().attention, false, 'a long quiet at rest, with nothing failing, is not a fault')
-uploads = { uploaded_at: ago(20), failing: true }
-assert.equal(said().attention, false, 'one failed try, with an answer 20 seconds ago, is not a fault')
-uploads = { uploaded_at: ago(61), failing: true }
-assert.equal(said().attention, true, 'a minute of failing since the last answer is')
-assert.match(said().detail, /^Your location isn't getting out: the location server is not answering\./)
-online = false
-assert.match(said().detail, /^Your location isn't getting out: the phone is offline\./)
-for (const i of listed()) assert.ok(!/coordinates|token|https?:/i.test(i.detail), 'no secret in the words')
-uploads = { uploaded_at: ago(0), failing: false }
-online = true
-assert.equal(said().attention, false, 'it clears by itself when uploads resume')
-assert.match(said().detail, /^\d+m$/)
-uploads = { uploaded_at: 0, failing: true }
-assert.equal(said().attention, false, 'a share that has not been answered yet is judged by its own start, not a missing time')
-uploads = { uploaded_at: 0, failing: false }
+// Uploads. Pin the wall clock for this block: the module reads Date.now, and a
+// stall between a row and the read must not turn "20 seconds ago" into "a minute".
+const pinned = Date.now()
+const savedNow = Date.now
+Date.now = () => pinned
+try {
+  const ago = (seconds) => pinned - seconds * 1000
+  const said = () => listed()[0]
+  uploads = { uploaded_at: ago(6 * 60), failing: false }
+  assert.equal(said().attention, false, 'a long quiet at rest, with nothing failing, is not a fault')
+  uploads = { uploaded_at: ago(20), failing: true }
+  assert.equal(said().attention, false, 'one failed try, with an answer 20 seconds ago, is not a fault')
+  uploads = { uploaded_at: ago(61), failing: true }
+  assert.equal(said().attention, true, 'a minute of failing since the last answer is')
+  assert.match(said().detail, /^Your location isn't getting out: the location server is not answering\./)
+  online = false
+  assert.match(said().detail, /^Your location isn't getting out: the phone is offline\./)
+  for (const i of listed()) assert.ok(!/coordinates|token|https?:/i.test(i.detail), 'no secret in the words')
+  uploads = { uploaded_at: ago(0), failing: false }
+  online = true
+  assert.equal(said().attention, false, 'it clears by itself when uploads resume')
+  assert.match(said().detail, /^\d+m$/)
+  uploads = { uploaded_at: 0, failing: true }
+  assert.equal(said().attention, false, 'a share that has not been answered yet is judged by its own start, not a missing time')
+  uploads = { uploaded_at: 0, failing: false }
+} finally {
+  Date.now = savedNow
+}
 // Another device's share beside it: both listed, each with its own Stop.
 chat.prepare('DELETE FROM location_sharing').run()
 chat.prepare('INSERT INTO location_sharing (share_id, device_id, recipient, started_at, until, stopped_at, stopped_by) VALUES (?, ?, ?, ?, ?, 0, ?)')

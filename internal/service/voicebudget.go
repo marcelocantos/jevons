@@ -15,6 +15,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,13 +50,8 @@ import (
 // month's counts live in the voice usage file with the day's, and are
 // mirrored in owner.db (voice_month), so a lost file does not reset them.
 //
-// The US$10 Google stop binds only speech the Mac asks for or grants: a
-// direct speech grant hands the pad the service's Google API key, which
-// does not expire (voice/grant.go, Google.Grant). A pad, or a stolen pad
-// token, that has had one grant can ask Google for speech itself, past
-// this budget and uncounted, until the owner rotates the key; only Google's
-// own quotas bound it. Short-lived credentials would need a service account
-// the owner creates (the review, 2026-12-22).
+// The US$10 Google stop binds all the speech Google is asked for: only the
+// Mac asks (the service's API key never leaves it, voice/grant.go).
 //
 // There are no daily caps (the owner, 2026-12-22): the month's budgets
 // replaced jevons.json's daily_seconds, monthly_characters and
@@ -149,6 +145,8 @@ type runawaySign struct {
 // devices and providers, never a count.
 type voiceBudgets struct {
 	mu sync.Mutex
+	// speechClock orders replies and owner turns. A test can set it before use.
+	speechClock func() time.Time
 	// projecting is held for the whole of a projection (projectVoiceBudget):
 	// one that read the book before a change must not put up its notices
 	// after one that read it since (an owner's message withdrew the
@@ -366,11 +364,18 @@ func unnoteSpoken(u *usage, at int64) {
 	}
 }
 
+func (b *voiceBudgets) speechNow() time.Time {
+	if b.speechClock != nil {
+		return b.speechClock()
+	}
+	return time.Now()
+}
+
 // ownerTurn is the owner sending a message: replies spoken after it are
 // answers again (noteSpoken). It only notes the time: a send never waits
 // on the usage book.
 func (s *Server) ownerTurn() {
-	s.voice.ownerTurn.Store(time.Now().UnixMilli())
+	s.voice.ownerTurn.Store(s.voice.speechNow().UnixMilli())
 	// The turn withdraws a standing unanswered-replies sign, which the next
 	// projection does (reconcileSigns).
 	s.budgetChanged()
@@ -838,7 +843,8 @@ func budgetNotices(u *usage, rows []budgetRow, refused *voice.DeclinedError, now
 		if r.Key == googleBudget.key {
 			cost += " (the first million characters each month are free)"
 		}
-		n := NoticeChange{Source: "voice", Key: key, Action: "voicebudget:" + r.Key}
+		n := NoticeChange{Source: "voice", Key: key, Action: "voicebudget:" + r.Key, Kind: noticeState,
+			Revision: fmt.Sprint(r.Month, " ", r.raisedAt), Level: level}
 		switch {
 		case level >= 100 && r.Raised:
 			n.Title = fmt.Sprintf("%s off: the raised limit is spent", r.Name)
@@ -861,7 +867,7 @@ func budgetNotices(u *usage, rows []budgetRow, refused *voice.DeclinedError, now
 		items["notice:voice/"+key] = toolTopic(n, at)
 	}
 	if refused != nil {
-		n := NoticeChange{Source: "voice", Key: "soniox-refused", Severity: "critical"}
+		n := NoticeChange{Source: "voice", Key: "soniox-refused", Severity: "critical", Kind: noticeState, Revision: strconv.Itoa(refused.Code)}
 		if refused.Code == 402 || refused.Code == 403 {
 			n.Title = "Soniox monthly limit reached"
 			n.Body = fmt.Sprintf("Soniox refused to start dictation (status %d), as it does once its own monthly spend limit or the prepaid balance is reached. Dictation is off until Soniox accepts again; typing still works. Check the Soniox console.", refused.Code)
@@ -871,16 +877,18 @@ func budgetNotices(u *usage, rows []budgetRow, refused *voice.DeclinedError, now
 		}
 		items["notice:voice/soniox-refused"] = toolTopic(n, at)
 	}
-	for _, kind := range []string{"audio", "unanswered"} {
+	running := func(kind, title string, sign runawaySign) {
+		items["notice:voice/runaway-"+kind] = toolTopic(NoticeChange{Source: "voice", Key: "runaway-" + kind, Severity: "warning",
+			Title: title, Body: sign.Said, Kind: noticeState, Revision: strconv.FormatInt(sign.At.UnixMilli(), 10)}, sign.At.UnixMilli())
+	}
+	for kind, title := range map[string]string{"audio": "Dictation may be running away", "unanswered": "Spoken replies may be running away"} {
 		if sign, ok := u.Signs[kind]; ok {
-			items["notice:voice/runaway-"+kind] = toolTopic(NoticeChange{Source: "voice", Key: "runaway-" + kind, Severity: "warning",
-				Title: "Voice may be running away", Body: sign.Said}, sign.At.UnixMilli())
+			running(kind, title, sign)
 		}
 	}
 	for kind, sign := range u.Signs {
 		if strings.HasPrefix(kind, "silent:") {
-			items["notice:voice/runaway-"+kind] = toolTopic(NoticeChange{Source: "voice", Key: "runaway-" + kind, Severity: "warning",
-				Title: "Voice may be running away", Body: sign.Said}, sign.At.UnixMilli())
+			running(kind, "Voice may be running away", sign)
 		}
 	}
 	return items
@@ -1143,18 +1151,7 @@ func later(a, b time.Time) time.Time {
 // the month before it is asked (chargeSpeech), so that requests made at
 // once cannot together pass the limit; and every charge ends in settle,
 // the one place a charge is kept or given back: kept when Google made the
-// speech, given back when it did not, whatever the path. A direct grant's
-// charge stays pending in the grant book (grantBook.pend) while the pad
-// asks Google itself, and ends in what the pad says of its fetch
-// (grantBook.reportSpeech: made, or failed with Google's status) whether or
-// not the utterance went on to be heard; the pad falls back to the relay
-// only when the fetch fails, so the relayed retry of that grant, if it
-// comes first, takes the pending charge over (grantBook.claim) and settles
-// it by its own outcome. A grant is named by the id the pad gave its fetch
-// and both the report and the relay name it, never the voice and words:
-// grants of the same words are separate charges, and a voice change or an
-// edited paragraph loses none. A charge nobody settles within spokenFor is
-// kept.
+// speech, given back when it did not.
 type speechCharge struct {
 	s          *Server
 	characters int
@@ -1164,9 +1161,6 @@ type speechCharge struct {
 	at      int64
 	settled atomic.Bool
 }
-
-// errDirectFailed settles a charge whose pad fetch failed with no status.
-var errDirectFailed = errors.New("speech: the pad's own fetch failed")
 
 // errNotAsked settles a charge whose speech Google was never asked for.
 var errNotAsked = errors.New("speech: Google was not asked")
@@ -1191,20 +1185,6 @@ type speechAsk struct {
 	// Reply is whether the words are a reply (not a voice's sample): what
 	// the runaway sign of unanswered replies counts.
 	Reply bool
-	// Pace has the device's speech pace asked, once the budget allows the
-	// request (a direct grant; the relay is the pad's fallback from one).
-	Pace bool
-	// Relay marks a relayed request, the pad's fallback from a direct grant,
-	// which may take over the charge a grant left pending. A grant never
-	// does.
-	Relay bool
-	// Claim is the id of the direct grant the relay retries: it takes over
-	// the charge that grant left pending, by that id and not by the voice
-	// and words, which may have changed since. Empty, the relay names no
-	// grant (a host built before the name, or no direct try at all) and may
-	// take over only the device's unnamed grant (grantBook.claimUnnamed). A
-	// relay naming a grant never takes over the unnamed one.
-	Claim string
 }
 
 // chargeSpeech charges a request for Google speech, or answers the status
@@ -1213,37 +1193,14 @@ type speechAsk struct {
 func (s *Server) chargeSpeech(a *speechAsk) (*speechCharge, int, string) {
 	// n is the characters (runes, not words) Google bills for.
 	n := utf8.RuneCountInString(a.Words)
-	var c *speechCharge
-	switch {
-	case !a.Relay:
-	case a.Claim != "":
-		c = s.grants.claim(a.Device, a.Claim)
-		if c != nil && c.characters != n {
-			// The words are not those the grant was charged for (the
-			// paragraph was edited): the grant's charge is given back, the
-			// speech charged as asked.
-			c.settle(errNotAsked)
-			c = nil
-		}
-	default:
-		c = s.grants.claimUnnamed(a.Device, n)
-	}
 	if why := s.speechCappedWords(time.Now()); why != "" {
-		c.settle(errNotAsked)
 		return nil, 503, why
-	}
-	if c != nil {
-		return c, 200, ""
 	}
 	at, why := s.reserveSpeechAt(n, a.Reply)
 	if why != "" {
 		return nil, 503, why
 	}
-	c = &speechCharge{s: s, characters: n, reply: a.Reply, at: at}
-	if a.Pace && !s.grants.take(a.Device, "speech") {
-		c.settle(errNotAsked)
-		return nil, 429, "That reply was asked for too quickly. Try again."
-	}
+	c := &speechCharge{s: s, characters: n, reply: a.Reply, at: at}
 	return c, 200, ""
 }
 
@@ -1259,7 +1216,7 @@ func (s *Server) reserveSpeech(characters int, reply bool) string {
 func (s *Server) reserveSpeechAt(characters int, reply bool) (int64, string) {
 	s.meter.Lock()
 	defer s.meter.Unlock()
-	now := time.Now()
+	now := s.voice.speechNow()
 	u, err := s.usageAt(now)
 	if err != nil {
 		log.Printf("voice usage cannot be read: %v", err)
@@ -1308,12 +1265,11 @@ func (s *Server) unreserveAt(characters int, reply bool, at int64) {
 	}
 }
 
-// relaySpeech is Google speech the Mac asks for itself (a pad's relay, or
-// the lab's): charged, asked for, and settled by what Google answered. grant
-// is the direct grant it retries, if it names one, whose pending charge it
-// takes over. A state the owner needs is answered as {reason}
+// relaySpeech is Google speech for a pad (or the lab): charged, asked for,
+// and settled by what Google answered. It takes seconds and no session lock
+// is held meanwhile (speakRequest). A state the owner needs is answered as {reason}
 // (speechReason); any other failure with one sentence, its cause logged.
-func (s *Server) relaySpeech(ctx context.Context, device, voiceID, words, grant string, reply bool) (int, any, error) {
+func (s *Server) relaySpeech(ctx context.Context, device, voiceID, words string, reply bool) (int, any) {
 	// A voice's sample is always the same words in the same voice: kept
 	// once made, it is played again without Google, so a voice the owner
 	// has heard keeps sounding while Google's quota is spent, and trying
@@ -1322,19 +1278,20 @@ func (s *Server) relaySpeech(ctx context.Context, device, voiceID, words, grant 
 	if !reply && words == voice.SampleText {
 		cache = s.sampleCache(voiceID, words)
 		if clip, err := os.ReadFile(cache); err == nil && len(clip) > 0 {
-			if grant != "" {
-				// A pad built before samples came by the relay asked for a
-				// grant first: Google is not asked after all, so what was
-				// charged for it is given back.
-				s.grants.claim(device, grant).settle(errNotAsked)
-			}
-			return 200, record{"data": base64.StdEncoding.EncodeToString(clip), "mime": voice.Google{}.Mime()}, nil
+			return 200, record{"data": base64.StdEncoding.EncodeToString(clip), "mime": voice.Google{}.Mime()}
 		}
 	}
-	charge, status, why := s.chargeSpeech(&speechAsk{Device: device, Voice: voiceID, Words: words, Reply: reply, Relay: true, Claim: grant})
+	charge, status, why := s.chargeSpeech(&speechAsk{Device: device, Voice: voiceID, Words: words, Reply: reply})
 	if charge == nil {
 		log.Printf("speech: device %s refused: %s", device, why)
-		return status, speechReason(status, why), nil
+		return status, speechReason(status, why)
+	}
+	if reply && !s.grants.take(device, "speech") {
+		// A pad that asks in a loop is a fault, and Google bills for each. A
+		// reply of several parts asks again only as each has been said.
+		charge.settle(errNotAsked)
+		log.Printf("speech: device %s asked for replies too quickly", device)
+		return 503, record{"reason": "Replies were asked for too quickly to be spoken."}
 	}
 	speaker := s.speaker
 	if speaker == nil {
@@ -1346,14 +1303,14 @@ func (s *Server) relaySpeech(ctx context.Context, device, voiceID, words, grant 
 	if err != nil {
 		log.Printf("speech: device %s relayed clip failed: %s", device, voice.ErrorKind(err))
 		if why := s.speechCappedWords(time.Now()); why != "" {
-			return 503, record{"reason": why}, nil
+			return 503, record{"reason": why}
 		}
-		return 503, "Hosted speech is unavailable.", nil
+		return 503, "Hosted speech is unavailable."
 	}
 	if cache != "" {
 		s.keepSample(cache, clip.Bytes())
 	}
-	return 200, record{"data": base64.StdEncoding.EncodeToString(clip.Bytes()), "mime": voice.Google{}.Mime()}, nil
+	return 200, record{"data": base64.StdEncoding.EncodeToString(clip.Bytes()), "mime": voice.Google{}.Mime()}
 }
 
 // sampleCache is where the sample of voiceID speaking words is kept: a file

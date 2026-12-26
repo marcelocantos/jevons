@@ -57,7 +57,13 @@ CREATE TABLE topic (
   -- Why a card that asked to wait for something is not waiting, in words
   -- for the owner: the condition it named cannot be answered (holds.go).
   -- '' for every card whose requests are answered.
-  wake_problem TEXT NOT NULL DEFAULT ''
+  wake_problem TEXT NOT NULL DEFAULT '',
+  -- What a dismissal of a service card means (notices.md, "Events and
+  -- states"): 'event' is gone for good, 'state' comes back when revision
+  -- changes. revision is which event, or which state, this is. '' for a
+  -- topic of the Overseer's list. ask_hash is the token of both together.
+  notice_kind TEXT NOT NULL DEFAULT '',
+  revision TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE topic_source (
@@ -248,8 +254,9 @@ CREATE TABLE topic_choice (
 -- owner's message and a reply under it on every device (commandnotes.go).
 -- position is where they sit among the thread's messages: the position of
 -- the newest one the pad had, and a fraction after it. Nothing here is sent
--- to T3. The service is the only writer.
-CREATE TABLE command_note (
+-- to T3. The service is the only writer. Each pad writes its own in its
+-- table command_note.
+CREATE TABLE command_note_shared (
   pk INTEGER PRIMARY KEY,
   id TEXT NOT NULL UNIQUE,
   thread_id TEXT NOT NULL,
@@ -266,8 +273,8 @@ CREATE TABLE command_note (
 -- brought back or cleared, kept for a week as the fact that it is, so that a
 -- device that has not heard of it yet does not bring it back. The latest
 -- `updated` of a row stands. Nothing here is sent to T3. The service is the
--- only writer.
-CREATE TABLE parked_draft (
+-- only writer. Each pad writes its own in its table parked_draft.
+CREATE TABLE parked_draft_shared (
   pk INTEGER PRIMARY KEY,
   id TEXT NOT NULL UNIQUE,
   thread_id TEXT NOT NULL,
@@ -818,6 +825,19 @@ CREATE TABLE terminal_block (
   detail TEXT NOT NULL DEFAULT '',
   detail_digest TEXT NOT NULL DEFAULT '',
   done INTEGER NOT NULL DEFAULT 0,
+  completion_ref TEXT NOT NULL DEFAULT '',
+  UNIQUE (topic_id, part, n)
+);
+
+-- Shell blocks of each card, including on pads that cannot open them.
+-- A successful run or the owner's Done settles one position and digest.
+CREATE TABLE terminal_command (
+  pk INTEGER PRIMARY KEY,
+  topic_id TEXT NOT NULL,
+  part TEXT NOT NULL,
+  n INTEGER NOT NULL,
+  hash TEXT NOT NULL,
+  done INTEGER NOT NULL,
   UNIQUE (topic_id, part, n)
 );
 
@@ -830,7 +850,8 @@ CREATE TABLE terminal_open (
   request TEXT NOT NULL UNIQUE,
   state TEXT NOT NULL,
   problem TEXT NOT NULL,
-  at INTEGER NOT NULL
+  at INTEGER NOT NULL,
+  block_key TEXT NOT NULL DEFAULT ''
 );
 
 -- Whether this device may open things on the Mac (terminal_devices in the
@@ -874,7 +895,8 @@ CREATE TABLE terminal_run (
   ended INTEGER NOT NULL,
   code INTEGER NOT NULL,
   took INTEGER NOT NULL,
-  mode TEXT NOT NULL DEFAULT 'type'
+  mode TEXT NOT NULL DEFAULT 'type',
+  completion_problem TEXT NOT NULL DEFAULT ''
 );
 
 -- A cmux workspace whose UUID was returned by create. Kept independently
@@ -1048,6 +1070,31 @@ CREATE TABLE car_fact (
   value TEXT NOT NULL,
   at INTEGER NOT NULL,
   UNIQUE (car, field)
+);
+
+-- Which car to plug in and when (carplan.go), one row a car, keyed by its
+-- id as car_vehicle has it. status is learning (days of needed seen; summary
+-- says "Learning: N of 14 days") or ready. level is percent. role is 'first'
+-- (put it on the charger), 'then' (swap to it after) or ''. at is when to
+-- plug the first one in (ms; 0 is now) and swap_at when to swap (ms; 0 is not
+-- known). wait is how many nights the car can go without charge, night that
+-- night's date, target the charge that makes tomorrow safe. Nothing says
+-- where a car is. The service is the only writer.
+CREATE TABLE car_plan (
+  pk INTEGER PRIMARY KEY,
+  car TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  status TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  days INTEGER NOT NULL,
+  needed INTEGER NOT NULL,
+  level REAL NOT NULL,
+  role TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  swap_at INTEGER NOT NULL,
+  wait INTEGER NOT NULL,
+  night TEXT NOT NULL,
+  target REAL NOT NULL
 );
 
 -- One row for the car feed. A failure leaves the last known facts and
@@ -1300,4 +1347,29 @@ CREATE TABLE wake_drive_read (
   pk INTEGER PRIMARY KEY,
   drive TEXT NOT NULL UNIQUE,
   forget_at INTEGER NOT NULL
+);
+
+-- A scheduled or immediate Jevons software call for this pad.
+CREATE TABLE owner_call (
+  pk INTEGER PRIMARY KEY,
+  call_id TEXT NOT NULL UNIQUE,
+  reason TEXT NOT NULL,
+  address TEXT NOT NULL,
+  scheduled_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('scheduled', 'ringing', 'answered', 'in_call', 'ended', 'declined', 'missed')),
+  missed_shown INTEGER NOT NULL DEFAULT 0,
+  -- alert speaks and hangs up, ask takes one confirmed answer, talk is an
+  -- open conversation (owner_call.go).
+  mode TEXT NOT NULL DEFAULT 'talk',
+  -- Only critical rings through Do Not Disturb.
+  urgency TEXT NOT NULL DEFAULT 'normal',
+  -- An ask's expected answers, as a JSON list. Its question is reason.
+  expected TEXT NOT NULL DEFAULT '',
+  -- How an ask ended: confirmed, unclear, dnd or ''. An answer here is
+  -- advice to the Overseer and approves nothing.
+  outcome TEXT NOT NULL DEFAULT '',
+  answer TEXT NOT NULL DEFAULT '',
+  -- 1 once a missed or unclear ask is a topic card, 2 once that card is gone.
+  carded INTEGER NOT NULL DEFAULT 0
 );

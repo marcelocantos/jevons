@@ -20,12 +20,32 @@ final class ContentReceiver {
     private var fields: [String: Field] = [:]
     private struct Field {
         var maxPixels: CGFloat
+        /// The field's `content_tag`: the module's name for what the field is for now (a conversation).
+        var tag: String?
         var report: (String, Any?) -> Void
     }
 
     /// A text field that takes images is on screen.
-    func register(_ id: String, maxPixels: CGFloat, report: @escaping (String, Any?) -> Void) {
-        fields[id] = Field(maxPixels: maxPixels, report: report)
+    func register(_ id: String, maxPixels: CGFloat, tag: String?, report: @escaping (String, Any?) -> Void) {
+        fields[id] = Field(maxPixels: maxPixels, tag: tag, report: report)
+    }
+
+    /// What a paste is reported as: the images (or why none), with the tag the field had when
+    /// the paste was made. Encoding takes time, and it is the tag from before it that says
+    /// where the images belong.
+    nonisolated static func tagged(_ result: [String: Any], _ tag: String?) -> [String: Any] {
+        guard let tag else { return result }
+        var out = result
+        out["tag"] = tag
+        return out
+    }
+
+    nonisolated static func received(_ images: [[String: Any]], selected: Int, failure: String?) -> [String: Any] {
+        let omitted = selected - images.count
+        if omitted == 0 { return ["images": images] }
+        let reason = failure ?? "the image could not be read"
+        if images.isEmpty { return ["error": reason, "omitted": omitted] }
+        return ["images": images, "failure": reason, "omitted": omitted]
     }
 
     func unregister(_ id: String) {
@@ -48,6 +68,7 @@ final class ContentReceiver {
         guard let images = board.images, !images.isEmpty else { return }
         let png = board.contains(pasteboardTypes: [UTType.png.identifier])
         let maxPixels = field.maxPixels
+        let tag = field.tag
         Task { @MainActor in
             let result: [String: Any] = await Task.detached(priority: .userInitiated) {
                 var media: [[String: Any]] = []
@@ -56,16 +77,14 @@ final class ContentReceiver {
                     do {
                         media.append(try Media.image(image, maxPixels: maxPixels, png: png, filename: png ? "pasted.png" : "pasted.jpg"))
                     } catch let e as MediaError {
-                        failure = e.code
+                        failure = failure ?? e.code
                     } catch {
-                        failure = error.localizedDescription
+                        failure = failure ?? error.localizedDescription
                     }
                 }
-                // An image that could not be encoded is said, never dropped in silence.
-                if media.isEmpty, let failure { return ["error": failure] }
-                return ["images": media]
+                return Self.received(media, selected: images.count, failure: failure)
             }.value
-            field.report(id + ".content", result)
+            field.report(id + ".content", Self.tagged(result, tag))
         }
     }
 }

@@ -52,8 +52,10 @@ const (
 	// stalls while a request is in flight through the extension; the
 	// wrapper does not. It is trusted only while root owns it and nobody
 	// else can write it (checked on each use).
-	tailscaleCLI       = "/usr/local/bin/tailscale"
-	tailnetPairTimeout = 10 * time.Second
+	tailscaleCLI = "/usr/local/bin/tailscale"
+	// (Signature checks, lsof and tailscale's own command: at load 100+
+	// ten seconds killed them and refused a genuine node.)
+	tailnetPairTimeout = 30 * time.Second
 	// Native clients send this; a browser cannot send it cross-site
 	// without a preflight the service never answers.
 	clientHeader = "X-Jevons-Client"
@@ -347,7 +349,8 @@ func (s *Server) pairTailnet(w http.ResponseWriter, r *http.Request) {
 	log.Printf("paired device %s from tailnet node %s (%s); earlier pairings of that node revoked", dev.ID, peer.Node, peer.Name)
 	// The device is told what every later request will tell it: chat only
 	// once this pairing has its approval (stepup_pairing.go).
-	sendJSON(w, record{"device": s.gateChat(dev, digest(token), false), "token": token, "bundle_hash": s.bundle.Hash})
+	dev, _ = s.gateChat(dev, digest(token), false)
+	sendJSON(w, record{"device": dev, "token": token, "bundle_hash": s.bundle.Hash})
 }
 
 // A pairing window for one node. When Device is set, the window is waiting

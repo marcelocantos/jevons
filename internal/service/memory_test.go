@@ -13,7 +13,6 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -24,10 +23,14 @@ func TestMemoryReadingCountsStartedPrograms(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("read on a Mac only")
 	}
-	// A shell and a program the shell starts, in a group of their own.
-	cmd := exec.Command("/bin/sh", "-c", "sleep 60 & echo $!; wait")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// The shell and its child stay alive until the test closes the pipe.
+	// Save stdin before starting the background job, which defaults to /dev/null.
+	cmd := exec.Command("/bin/sh", "-c", `exec 3<&0; /bin/cat <&3 & child=$!; echo "$child"; wait "$child"`)
 	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,8 +38,12 @@ func TestMemoryReadingCountsStartedPrograms(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		_ = cmd.Wait()
+		if err := in.Close(); err != nil {
+			t.Errorf("close fixture input: %v", err)
+		}
+		if err := cmd.Wait(); err != nil {
+			t.Errorf("wait for memory fixture: %v", err)
+		}
 	}()
 	var grandchild int
 	if _, err := fmt.Fscan(out, &grandchild); err != nil {
@@ -65,7 +72,7 @@ func TestMemoryWatchNotice(t *testing.T) {
 	now := time.Unix(1000, 0)
 	w := &memoryWatch{
 		read:    func() (MemoryReading, error) { return reading, nil },
-		raise:   func(title, body string) error { said = append(said, title+": "+body); return nil },
+		raise:   func(title, body string, level int) error { said = append(said, title+": "+body); return nil },
 		clear:   func() error { said = append(said, "clear"); return nil },
 		profile: func() (string, error) { profiles++; return "/heap.pprof", nil },
 		now:     func() time.Time { return now },
@@ -89,7 +96,10 @@ func TestMemoryWatchNotice(t *testing.T) {
 	step(calm, calm, "") // a moment
 	step(calm, generator, "")
 	step(calm, generator, "A program Jevons started is holding too much memory: python holds 30.0 GB")
-	step(calm, generator, "") // said once
+	step(calm, generator, "")                       // said once
+	step(calm, 2*generator, "python holds 60.0 GB") // twice as far over
+	step(calm, generator, "")
+	step(calm, 2*generator, "") // no worse than was said
 	step(calm, calm, "clear")
 	if profiles != 0 {
 		t.Fatal("a program's memory is not in the service's heap profile")
@@ -102,7 +112,7 @@ func TestMemoryWatchNotice(t *testing.T) {
 	step(calm, calm, "clear")
 
 	// A notice that could not be saved is tried again.
-	w.raise = func(string, string) error { said = append(said, "refused"); return errors.New("disk") }
+	w.raise = func(string, string, int) error { said = append(said, "refused"); return errors.New("disk") }
 	step(calm, generator, "")
 	step(calm, generator, "refused")
 	step(calm, generator, "refused")

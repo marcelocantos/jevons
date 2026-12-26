@@ -16,13 +16,10 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"maps"
-	"os"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -111,6 +108,10 @@ var stepUpLives = map[string]time.Duration{
 }
 
 const stepUpTopicPrefix = "context:stepup/"
+
+// stepUpWarningPrefix starts the card of a warning that who approves changed.
+// Only a fingerprint dismisses one (stepUpBook.dismiss).
+const stepUpWarningPrefix = stepUpTopicPrefix + "key-"
 
 var (
 	stepUpAction = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
@@ -334,12 +335,20 @@ type stepUpRecord struct {
 	// By is the device that decided, At when the status last changed.
 	By string `json:",omitempty"`
 	At int64
-	// Redeemed says the approval has been spent by the requester.
-	Redeemed bool `json:",omitempty"`
+	// Signature is the verified ECDSA signature that approved this challenge.
+	Signature string `json:",omitempty"`
+	// Redeemed says the approval has been spent by the requester, and
+	// RedeemedAt when (ms).
+	Redeemed   bool  `json:",omitempty"`
+	RedeemedAt int64 `json:",omitempty"`
 	// SecretHash is the digest of the secret given to whoever asked, which
-	// status, redeem and cancel take with the id (held). "" for a challenge
+	// status, redeem and cancel take with the id (heldClaimant). "" for a challenge
 	// the service made itself, whose approval the service carries out.
 	SecretHash string `json:",omitempty"`
+	// Claimant is the durable nonsecret identity of who requested this
+	// approval (e.g. MCP caller). Bound durably alongside the nonsecret
+	// outcome; redeeming still requires the proof matching SecretHash.
+	Claimant string `json:",omitempty"`
 	// secret is that secret, in the answer to the request alone: it is
 	// never kept.
 	secret string
@@ -421,58 +430,6 @@ type stepUpWarning struct {
 	SeenBy string `json:",omitempty"`
 }
 
-type stepUpState struct {
-	Keys       map[string]stepUpKey
-	Challenges map[string]*stepUpRecord
-	// Refused is when the owner last refused an action and subject, by the
-	// digest of the two.
-	Refused map[string]int64 `json:",omitempty"`
-	// PairAsked is when a card to give a pairing chat was last put up, by
-	// the digest of the action and the pairing's subject, as Refused is
-	// kept. The pairing itself forgets this when chat is turned off (it is
-	// dropped), so the throttle on putting a card up again is kept here,
-	// where turning chat off and on cannot reset it (stepup_pairing.go).
-	PairAsked map[string]int64 `json:",omitempty"`
-	// Asks is, by device, the challenge its next key must be made for: the
-	// service's own random words, which the key's attestation must carry. A
-	// forget makes a new one.
-	Asks map[string]string `json:",omitempty"`
-	// Forgotten is when a device's key was last forgotten, until its next
-	// enrolment.
-	Forgotten map[string]int64 `json:",omitempty"`
-	Warnings  []stepUpWarning  `json:",omitempty"`
-	// Pairings is which paired devices have chat by an approval, and
-	// PairingGate when that first came to be asked (stepup_pairing.go).
-	Pairings    map[string]stepUpPairing `json:",omitempty"`
-	PairingGate int64                    `json:",omitempty"`
-	// Approving says a device could approve when the service last looked,
-	// and NobodySince when that last went from some device to none: the
-	// Mac's word is not taken for stepUpCoolOff after (stepup_pairing.go).
-	Approving   bool  `json:",omitempty"`
-	NobodySince int64 `json:",omitempty"`
-}
-
-// clone is the state with nothing shared with the original: every plain
-// field by value, every map, slice and challenge copied. A field added to
-// the state is carried by the first line; one that is a map, a slice or a
-// pointer must be copied here too (TestASnapshotPutsBackTheWholeState holds
-// every field to that).
-func (s stepUpState) clone() stepUpState {
-	c := s
-	c.Keys, c.Refused, c.Asks, c.Forgotten = maps.Clone(s.Keys), maps.Clone(s.Refused), maps.Clone(s.Asks), maps.Clone(s.Forgotten)
-	c.PairAsked = maps.Clone(s.PairAsked)
-	c.Pairings, c.Warnings = maps.Clone(s.Pairings), slices.Clone(s.Warnings)
-	if s.Challenges != nil {
-		c.Challenges = make(map[string]*stepUpRecord, len(s.Challenges))
-		for id, r := range s.Challenges {
-			kept := *r
-			kept.Detail = slices.Clone(r.Detail)
-			c.Challenges[id] = &kept
-		}
-	}
-	return c
-}
-
 // stepUpApple is what the Apple host says its platform is: an iPhone, an iPad and
 // the Mac's Catalyst app alike.
 const stepUpApple = "ios"
@@ -515,14 +472,14 @@ func (b *stepUpBook) blockedLocked(platform, proof string) bool {
 // blocked by its platform. Everything that takes a signature, and
 // everything that says who approves, asks here. The caller holds b.mu.
 func (b *stepUpBook) signerLocked(device string) (stepUpKey, bool) {
-	k := b.state.Keys[device]
+	k := b.device(device).stepUpKey
 	return k, k.PublicKey != "" && b.listed(device) && !b.blockedLocked(k.Platform, k.Proof)
 }
 
 // withdrawLocked takes down the key a device has put up for approval, with
 // its card. The caller holds b.mu, keeps k and commits.
 func (b *stepUpBook) withdrawLocked(k *stepUpKey, now time.Time) {
-	if c := b.state.Challenges[k.Challenge]; c != nil && c.Status == "pending" {
+	if c := b.pendingLocked(k.Challenge); c != nil {
 		c.Status, c.At, c.Detail = "cancelled", now.UnixMilli(), nil
 	}
 	k.Offered, k.OfferedAt, k.OfferedProof, k.OfferedSerials, k.OfferedAttest, k.OfferedPlatform, k.Challenge = "", 0, "", "", "", "", ""
@@ -546,14 +503,13 @@ const (
 	stepUpWarnings    = 16
 )
 
-// stepUpBook is every challenge and every enrolled key. version counts its
-// changes; a session writes its rows when it holds an older one.
+// stepUpBook is every challenge and every enrolled key.
 type stepUpBook struct {
-	mu      sync.Mutex
-	path    string // "" keeps nothing on disk (the lab, tests)
-	state   stepUpState
-	version int
-	now     func() time.Time
+	factBook
+	// facts are the rows the operation under way has read (stepup_store.go):
+	// only between lock and unlock.
+	facts stepUpFacts
+	now   func() time.Time
 	// listed says a device may approve: named in step_up_devices and, for
 	// the service, still paired with chat. name is what the owner calls it.
 	listed func(device string) bool
@@ -562,6 +518,9 @@ type stepUpBook struct {
 	// step_up_devices and paired with chat on, whether or not that chat has
 	// its approval (which listed also asks, in the service). nil: as listed.
 	named func(device string) bool
+	// registered is why the registry cannot be read (nil: it can). listed is
+	// then false of every device, which is no reason to drop a key.
+	registered func() error
 	// devices is every device named to approve (step_up_devices), enrolled
 	// or not, for `jevons stepup keys` to say why one has no key. nil: none
 	// is known beyond those with a key.
@@ -578,71 +537,58 @@ type stepUpBook struct {
 	appleApproves bool
 	// made is when the last challenges were made, for the rate limit.
 	made []time.Time
-	// results are approvals not taken, by device and challenge, with why.
-	results map[string]map[string]string
-	// problems are, by device, why the key it offers was not taken.
-	problems map[string]string
-	// unsaved says the last save failed: what is in memory is not what is on
-	// disk. The next commit, or the next sweep, saves it again.
-	unsaved bool
-	// knocks is when each pairing that has no chat last asked for it
-	// (stepup_pairing.go).
-	knocks map[string]int64
+	// again is what could not be done for want of a read: the sweep does it
+	// as soon as the book reads.
+	again struct{ recheck, prune bool }
+}
+
+// stepUpUnread is said on a pad in place of an answer when the book cannot be
+// read, and stepUpUnreadError on the Mac: never that a key, a request or a
+// pairing is not there.
+const stepUpUnread = "The Mac could not read its record of who approves (trust.db), so nothing was approved. Try again."
+
+func stepUpUnreadError(err error) error {
+	return fmt.Errorf("the Mac could not read its record of approvals, so nothing was done; try again: %w", err)
 }
 
 func openStepUpBook(path string, listed func(string) bool, name func(string) string) (*stepUpBook, error) {
-	b := &stepUpBook{path: path, version: 1, now: time.Now, listed: listed, named: listed, name: name, results: map[string]map[string]string{},
-		problems: map[string]string{}, policy: stepUpAttestPolicy{roots: stepUpGoogleRoots}}
-	if path != "" {
-		if err := readPrivate(path, &b.state); err != nil && !os.IsNotExist(err) {
-			return nil, fmt.Errorf("step-up: %w", err)
+	store, err := openTrustStore(path)
+	if err != nil {
+		return nil, fmt.Errorf("step-up: %w", err)
+	}
+	b, err := openStepUpBookInStore(store, "", listed, name)
+	if err != nil {
+		_ = store.close()
+		return nil, err
+	}
+	b.ownsStore = true
+	return b, nil
+}
+
+// openStepUpBookInStore opens the book the store holds, with what a
+// step-up.json at legacyPath ("" is none) holds taken into it.
+func openStepUpBookInStore(store *trustStore, legacyPath string, listed func(string) bool, name func(string) string) (*stepUpBook, error) {
+	b := &stepUpBook{factBook: factBook{store: store, title: "step-up", version: 1}, facts: newStepUpFacts(store), now: time.Now, listed: listed, named: listed, name: name,
+		policy: stepUpAttestPolicy{roots: stepUpGoogleRoots}}
+	b.sets = b.facts.each
+	if legacyPath != "" {
+		if err := b.takeLegacyStepUp(legacyPath); err != nil {
+			return nil, fmt.Errorf("step-up.json: %w", err)
 		}
-	}
-	if b.state.Keys == nil {
-		b.state.Keys = map[string]stepUpKey{}
-	}
-	if b.state.Challenges == nil {
-		b.state.Challenges = map[string]*stepUpRecord{}
-	}
-	if b.state.Refused == nil {
-		b.state.Refused = map[string]int64{}
-	}
-	if b.state.PairAsked == nil {
-		b.state.PairAsked = map[string]int64{}
-	}
-	if b.state.Asks == nil {
-		b.state.Asks = map[string]string{}
-	}
-	if b.state.Forgotten == nil {
-		b.state.Forgotten = map[string]int64{}
-	}
-	if b.state.Pairings == nil {
-		b.state.Pairings = map[string]stepUpPairing{}
 	}
 	return b, nil
 }
 
-// commitLocked keeps the state and counts the change, kept or not. A state
-// that cannot be kept is an error to the caller, who must not act on it
-// (or, for a drop that must stand, says so). The caller holds b.mu.
+// commitLocked writes what the operation changed, in one transaction, and
+// counts the change, kept or not. A change that cannot be kept is an error to
+// the caller, who must not act on it (or, for a drop that must stand, says
+// so). The caller holds b.mu.
 func (b *stepUpBook) commitLocked() error {
-	// The version moves whether or not the book could be kept. A change the
-	// callers let stand in memory when the save fails (a key dropped because
-	// Google revoked it, one forgotten) is a change the pads must be told of
-	// all the same: a drop that is not kept must not also go unseen. A caller
-	// that puts its change back on a failure leaves pads one extra refresh.
 	b.version++
 	// Whether anyone approves now is part of what is kept, whatever the
 	// change was (stepup_pairing.go).
 	b.noteApproversLocked()
-	if b.path != "" {
-		if err := save(b.path, b.state); err != nil {
-			b.unsaved = true
-			return err
-		}
-	}
-	b.unsaved = false
-	return nil
+	return b.keep()
 }
 
 func (b *stepUpBook) notify() {
@@ -654,9 +600,9 @@ func (b *stepUpBook) notify() {
 // approversLocked is the enrolled devices that may approve now, except one.
 func (b *stepUpBook) approversLocked(except string) []string {
 	var out []string
-	for id := range b.state.Keys {
-		if _, signs := b.signerLocked(id); id != except && signs {
-			out = append(out, id)
+	for _, d := range b.facts.device.all() {
+		if _, signs := b.signerLocked(d.ID); d.ID != except && signs {
+			out = append(out, d.ID)
 		}
 	}
 	slices.Sort(out)
@@ -670,114 +616,105 @@ func stepUpPair(action, subject string) string { return digest(action + "\x00" +
 func (b *stepUpBook) sweepLocked(now time.Time) bool {
 	changed := false
 	ms := now.UnixMilli()
-	for id, c := range b.state.Challenges {
+	for _, c := range b.facts.challenge.all() {
 		switch {
 		case c.Status == "pending" && ms >= c.Expires:
 			c.Status, c.At, c.Detail = "expired", ms, nil
 			changed = true
-			log.Printf("step-up %s (%s): expired unanswered", stepUpRef(id), c.Action)
+			log.Printf("step-up %s (%s): expired unanswered", stepUpRef(c.ID), c.Action)
 		case c.Status != "pending" && ms-c.At >= stepUpKeep.Milliseconds() && (c.Status != "approved" || c.Redeemed || ms >= c.Expires):
-			delete(b.state.Challenges, id)
+			b.facts.challenge.drop(c.ID)
 			changed = true
 		}
 	}
-	for k, at := range b.state.Refused {
-		if ms-at >= stepUpStands.Milliseconds() {
-			delete(b.state.Refused, k)
+	for _, r := range b.facts.refusal.all() {
+		stands := stepUpStands
+		if r.Kind == stepUpPairAsked {
+			stands = stepUpPairAgain
+		}
+		if ms-r.At >= stands.Milliseconds() {
+			b.let(r.Kind, r.Pair)
 			changed = true
 		}
 	}
-	for k, at := range b.state.PairAsked {
-		if ms-at >= stepUpPairAgain.Milliseconds() {
-			delete(b.state.PairAsked, k)
-			changed = true
-		}
-	}
-	for device, r := range b.results {
-		for id := range r {
-			// A dismissal's result is kept while its warning is up.
-			if w, ok := strings.CutPrefix(id, "key-"); ok && slices.ContainsFunc(b.state.Warnings, func(x stepUpWarning) bool { return x.ID == w && x.Seen == 0 }) {
+	for _, r := range b.facts.result.all() {
+		// A dismissal's result is kept while its warning is up.
+		if id, ok := strings.CutPrefix(r.Item, "key-"); ok {
+			if w := b.facts.warning.get(id); w != nil && w.Seen == 0 {
 				continue
 			}
-			if b.state.Challenges[id] == nil {
-				delete(r, id)
-				changed = true
-			}
 		}
-		if len(r) == 0 {
-			delete(b.results, device)
+		if b.challenge(r.Item) == nil {
+			b.facts.result.drop(r.ID)
+			changed = true
 		}
 	}
-	for device, k := range b.state.Keys {
-		if k.Offered != "" && b.blockedLocked(k.OfferedPlatform, k.OfferedProof) {
+	for _, d := range b.facts.device.all() {
+		if d.Offered != "" && b.blockedLocked(d.OfferedPlatform, d.OfferedProof) {
 			// Put up before its platform was blocked, or before the platform
 			// was recorded: no fingerprint can make it an approver now. The
 			// device may offer again, and is then told why not (offer).
-			platform := k.OfferedPlatform
-			b.withdrawLocked(&k, now)
-			if k.PublicKey == "" {
-				delete(b.state.Keys, device)
-			} else {
-				b.state.Keys[device] = k
-			}
-			changed = true
 			why := "the Apple host is not yet made an approver"
-			if platform == "" {
+			if d.OfferedPlatform == "" {
 				why = "it says nothing of its platform and has no attestation"
 			}
-			log.Printf("step-up: device %s's offered key is withdrawn: %s", device, why)
+			b.withdrawLocked(&d.stepUpKey, now)
+			changed = true
+			log.Printf("step-up: device %s's offered key is withdrawn: %s", d.ID, why)
 			continue
 		}
-		if k.Challenge == "" {
+		if d.Challenge == "" {
 			continue
 		}
-		if c := b.state.Challenges[k.Challenge]; c == nil || (c.Status != "pending" && c.Status != "approved") {
+		if c := b.challenge(d.Challenge); c == nil || (c.Status != "pending" && c.Status != "approved") {
 			// The offer was refused or lapsed. The device may offer again.
-			k.Offered, k.OfferedAt, k.OfferedProof, k.OfferedSerials, k.OfferedAttest, k.OfferedPlatform, k.Challenge = "", 0, "", "", "", "", ""
-			if k.PublicKey == "" {
-				delete(b.state.Keys, device)
-			} else {
-				b.state.Keys[device] = k
-			}
+			b.withdrawLocked(&d.stepUpKey, now)
 			changed = true
 		}
 	}
-	kept := slices.DeleteFunc(slices.Clone(b.state.Warnings), func(w stepUpWarning) bool { return w.Seen != 0 && ms-w.Seen >= stepUpWarningKeep.Milliseconds() })
-	if len(kept) != len(b.state.Warnings) {
-		b.state.Warnings = kept
-		changed = true
+	for _, w := range b.facts.warning.all() {
+		if w.Seen != 0 && ms-w.Seen >= stepUpWarningKeep.Milliseconds() {
+			b.facts.warning.drop(w.ID)
+			changed = true
+		}
 	}
 	return changed
 }
 
 // sweep is sweepLocked from the watcher: it commits and tells the pads.
 func (b *stepUpBook) sweep() {
-	b.mu.Lock()
+	if b.begin() != nil {
+		return // said once, and tried again at the next
+	}
+	again := b.again
+	b.again.recheck, b.again.prune = false, false
 	changed := b.sweepLocked(b.now())
-	// A change that could not be saved is saved again here, so a drop does
-	// not wait on some other change to reach the disk.
+	// What could not be saved is still in hand and is saved again here, so a
+	// drop does not wait on some other change to reach the disk.
 	if changed || b.unsaved {
-		if err := b.commitLocked(); err != nil {
+		was := b.unsaved
+		if err := b.commitLocked(); err != nil && !was {
 			log.Printf("step-up: not kept: %v", err)
 		}
 	}
-	b.mu.Unlock()
+	b.unlock()
 	if changed {
 		b.notify()
+	}
+	if again.recheck {
+		b.recheck()
+	}
+	if again.prune {
+		b.prune()
 	}
 }
 
 // noteLocked records why this device's approval of a challenge was not
 // taken, for its step_up_result row. The caller holds b.mu.
 func (b *stepUpBook) noteLocked(device, id, problem string) {
-	if b.results[device][id] == problem {
-		return
+	if noteTrustRefusal(&b.facts.result, device, id, problem) {
+		b.version++
 	}
-	if b.results[device] == nil {
-		b.results[device] = map[string]string{}
-	}
-	b.results[device][id] = problem
-	b.version++
 }
 
 // errStepUpUnavailable: no enrolled device can approve. errStepUpBusy: too
@@ -788,14 +725,16 @@ var (
 )
 
 // snapshotLocked is the book as it stands, as a function that puts it
-// back: for a change that must not stand in memory when it cannot be kept
-// on disk. It is the whole of the kept state (stepUpState.clone), not a
-// list of the fields a caller is known to change, with what the book holds
-// beside it that a decision changes too. The caller holds b.mu, and puts it
-// back at most once.
+// back: for a change that must not stand when it cannot be kept. It is of
+// every kind of fact, not a list of what a caller is known to change, with
+// the rate limit a decision changes too. The caller holds b.mu, puts it back
+// at most once, and reads no fact it had in hand after that.
 func (b *stepUpBook) snapshotLocked() func() {
-	state, made, problems, knocks := b.state.clone(), slices.Clone(b.made), maps.Clone(b.problems), maps.Clone(b.knocks)
-	return func() { b.state, b.made, b.problems, b.knocks = state, made, problems, knocks }
+	facts, made := b.snapshot(), slices.Clone(b.made)
+	return func() {
+		facts()
+		b.made = made
+	}
 }
 
 // makeLocked makes a pending challenge. The caller holds b.mu and commits.
@@ -805,7 +744,7 @@ func (b *stepUpBook) makeLocked(action, subject, summary string, detail []StepUp
 		return nil, errStepUpUnavailable
 	}
 	waiting := 0
-	for _, c := range b.state.Challenges {
+	for _, c := range b.facts.challenge.all() {
 		if c.Status == "pending" {
 			waiting++
 		}
@@ -824,7 +763,7 @@ func (b *stepUpBook) makeLocked(action, subject, summary string, detail []StepUp
 	}
 	r := &stepUpRecord{ID: c.Nonce, Action: action, Subject: subject, Summary: summary, Detail: detail, DetailDigest: c.Detail, Text: c.Text(),
 		Expires: c.Expires, Status: "pending", At: now.UnixMilli(), Enrols: enrols}
-	b.state.Challenges[r.ID] = r
+	b.facts.challenge.add(r)
 	b.made = append(b.made, now)
 	return r, nil
 }
@@ -903,6 +842,10 @@ func stepUpDrawn(detail []StepUpLine) string {
 // already approved stays its own requester's. A refusal stands for
 // stepUpStands, whatever the words.
 func (b *stepUpBook) request(action, subject, summary string, detail []StepUpLine, ttl time.Duration) (stepUpRecord, error) {
+	return b.requestBy(action, subject, summary, "", detail, ttl)
+}
+
+func (b *stepUpBook) requestBy(action, subject, summary, claimant string, detail []StepUpLine, ttl time.Duration) (stepUpRecord, error) {
 	if action == stepUpRunOnMac || action == stepUpEnrolKey || action == stepUpDismiss || stepUpTrustAction(action) || action == stepUpSendMessage || action == stepUpVerifyContact || action == stepUpSignalApprovers {
 		return stepUpRecord{}, errors.New("that action is the service's own")
 	}
@@ -914,21 +857,23 @@ func (b *stepUpBook) request(action, subject, summary string, detail []StepUpLin
 	}
 	secret := rand.Text()
 	wanted := stepUpDetailDigest(detail)
-	b.mu.Lock()
+	if err := b.begin(); err != nil {
+		return stepUpRecord{}, stepUpUnreadError(err)
+	}
 	now := b.now()
 	swept := b.sweepLocked(now)
-	if at, ok := b.state.Refused[stepUpPair(action, subject)]; ok {
+	if at := b.heldAt(stepUpRefused, stepUpPair(action, subject)); at != 0 {
 		if swept {
 			_ = b.commitLocked()
 		}
-		b.mu.Unlock()
+		b.unlock()
 		if swept {
 			b.notify()
 		}
 		return stepUpRecord{Action: action, Subject: subject, Status: "refused", At: at}, nil
 	}
 	restore := b.snapshotLocked()
-	for _, c := range b.state.Challenges {
+	for _, c := range b.facts.challenge.all() {
 		if c.Status == "pending" && c.SecretHash != "" && c.Action == action && c.Subject == subject && c.Summary == summary && c.DetailDigest == wanted {
 			c.Status, c.At, c.Detail = "cancelled", now.UnixMilli(), nil
 		}
@@ -939,6 +884,7 @@ func (b *stepUpBook) request(action, subject, summary string, detail []StepUpLin
 		restore()
 	} else {
 		r.SecretHash = digest(secret)
+		r.Claimant = claimant
 		// A challenge that could not be kept is not made: the snapshot puts
 		// back the challenge, and the entry in made that counts toward the
 		// burst, which deleting the challenge by hand left behind.
@@ -955,7 +901,7 @@ func (b *stepUpBook) request(action, subject, summary string, detail []StepUpLin
 		made.secret = secret
 		log.Printf("step-up %s (%s): asked, waiting until %s", stepUpRef(r.ID), action, time.UnixMilli(r.Expires).Format(time.TimeOnly))
 	}
-	b.mu.Unlock()
+	b.unlock()
 	if err == nil || swept {
 		b.notify()
 	}
@@ -966,32 +912,38 @@ func (b *stepUpBook) request(action, subject, summary string, detail []StepUpLin
 // not its id.
 func stepUpRef(id string) string { return digest(id)[:8] }
 
-// held says a local request may act on a challenge: it gives the secret its
-// requester was given. A challenge the service made itself has none, and
-// only its status may be read (own).
-func (b *stepUpBook) held(id, secret string, own bool) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	c := b.state.Challenges[id]
+// heldClaimant says a local request may act on a challenge: it gives the
+// secret its requester was given (compared in constant time) and, for one
+// asked for under a nonsecret claimant identity, comes under the same one.
+// Without the secret the approval must be asked for again. A challenge the
+// service made itself has none, and only its status may be read (own). An
+// error is a book that cannot be read: nothing is known of the challenge.
+func (b *stepUpBook) heldClaimant(id, secret, claimant string, own bool) (bool, error) {
+	b.lock()
+	defer b.unlock()
+	c := b.challenge(id)
 	switch {
 	case c == nil:
-		return false
+		return false, b.unread()
 	case c.SecretHash == "":
-		return own && (c.Enrols != "" || c.Pairs != "" || c.Forgets != "")
+		return own && (c.Enrols != "" || c.Pairs != "" || c.Forgets != ""), nil
 	}
-	return subtle.ConstantTimeCompare([]byte(digest(secret)), []byte(c.SecretHash)) == 1
+	if subtle.ConstantTimeCompare([]byte(digest(secret)), []byte(c.SecretHash)) != 1 {
+		return false, nil
+	}
+	return c.Claimant == "" || c.Claimant == claimant, nil
 }
 
 // status is how a challenge stands now.
-func (b *stepUpBook) status(id string) (stepUpRecord, bool) {
+func (b *stepUpBook) status(id string) (stepUpRecord, bool, error) {
 	b.sweep()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	c := b.state.Challenges[id]
+	b.lock()
+	defer b.unlock()
+	c := b.challenge(id)
 	if c == nil {
-		return stepUpRecord{}, false
+		return stepUpRecord{}, false, b.unread()
 	}
-	return *c, true
+	return *c, true, nil
 }
 
 // redeem spends an approval: it answers true once, for an approved
@@ -1000,10 +952,13 @@ func (b *stepUpBook) status(id string) (stepUpRecord, bool) {
 // again.
 func (b *stepUpBook) redeem(id string) (bool, string) {
 	b.sweep()
-	b.mu.Lock()
-	c := b.state.Challenges[id]
+	if err := b.begin(); err != nil {
+		log.Printf("step-up %s: the approval could not be read, so it was not given out: %v", stepUpRef(id), err)
+		return false, "unrecorded"
+	}
+	c := b.challenge(id)
 	if c == nil {
-		b.mu.Unlock()
+		b.unlock()
 		return false, "expired"
 	}
 	if c.Status != "approved" || c.Redeemed || b.now().UnixMilli() >= c.Expires {
@@ -1011,26 +966,30 @@ func (b *stepUpBook) redeem(id string) (bool, string) {
 		if c.Status == "approved" {
 			status = "spent"
 		}
-		b.mu.Unlock()
+		b.unlock()
 		return false, status
 	}
+	restore := b.snapshotLocked()
 	c.Redeemed = true
+	c.RedeemedAt = b.now().UnixMilli()
 	if err := b.commitLocked(); err != nil {
-		c.Redeemed = false
-		b.mu.Unlock()
+		restore()
+		b.unlock()
 		log.Printf("step-up %s: the approval could not be recorded as spent, so it was not given out: %v", stepUpRef(id), err)
 		return false, "unrecorded"
 	}
 	log.Printf("step-up %s (%s): approval spent", stepUpRef(id), c.Action)
-	b.mu.Unlock()
+	b.unlock()
 	b.notify()
 	return true, "approved"
 }
 
 // cancel withdraws a waiting challenge, as its requester may.
-func (b *stepUpBook) cancel(id string) bool {
-	b.mu.Lock()
-	c := b.state.Challenges[id]
+func (b *stepUpBook) cancel(id string) (bool, error) {
+	if err := b.begin(); err != nil {
+		return false, err
+	}
+	c := b.challenge(id)
 	ok := c != nil && c.Status == "pending" && c.Enrols == "" && c.Pairs == ""
 	if ok {
 		c.Status, c.At, c.Detail = "cancelled", b.now().UnixMilli(), nil
@@ -1039,11 +998,11 @@ func (b *stepUpBook) cancel(id string) bool {
 		}
 		log.Printf("step-up %s (%s): withdrawn by its requester", stepUpRef(id), c.Action)
 	}
-	b.mu.Unlock()
+	b.unlock()
 	if ok {
 		b.notify()
 	}
-	return ok
+	return ok, nil
 }
 
 // answer is a device's decision on a challenge, as its row says. A refusal
@@ -1056,7 +1015,11 @@ func (b *stepUpBook) answer(device, id, decision, challenge, signature string) s
 	if decision == "seen" {
 		return b.dismiss(device, id, challenge, signature)
 	}
-	b.mu.Lock()
+	if b.begin() != nil {
+		// Nothing is known of what was answered. The pad's answer stays in its
+		// own rows and is read again at its next sync.
+		return stepUpUnread
+	}
 	now := b.now()
 	swept := b.sweepLocked(now)
 	if swept {
@@ -1064,7 +1027,7 @@ func (b *stepUpBook) answer(device, id, decision, challenge, signature string) s
 			log.Printf("step-up: not kept: %v", err)
 		}
 	}
-	c := b.state.Challenges[id]
+	c := b.challenge(id)
 	if c == nil || c.Status != "pending" {
 		// Settled already, by this device or another, or never known:
 		// nothing to decide. An expired one says so.
@@ -1072,8 +1035,11 @@ func (b *stepUpBook) answer(device, id, decision, challenge, signature string) s
 		if c != nil && c.Status == "expired" && decision == "approve" {
 			problem = "That request had already lapsed. Nothing was approved."
 			b.noteLocked(device, id, problem)
+			if err := b.commitLocked(); err != nil {
+				log.Printf("step-up: not kept: %v", err)
+			}
 		}
-		b.mu.Unlock()
+		b.unlock()
 		if swept || problem != "" {
 			b.notify()
 		}
@@ -1090,13 +1056,13 @@ func (b *stepUpBook) answer(device, id, decision, challenge, signature string) s
 	case "refuse":
 		c.Status, c.By, c.At, c.Detail = "refused", device, now.UnixMilli(), nil
 		b.pairingRefusedLocked(c)
-		if k := b.state.Keys[c.Enrols]; c.Enrols != "" && k.Challenge == id && k.Offered != "" {
+		if k := b.device(c.Enrols).stepUpKey; c.Enrols != "" && k.Challenge == id && k.Offered != "" {
 			// Of the key, whatever attestation it is next presented with.
-			b.state.Refused[stepUpEnrolRefusal(c.Enrols, k.Offered)] = now.UnixMilli()
+			b.hold(stepUpRefused, stepUpEnrolRefusal(c.Enrols, k.Offered), now.UnixMilli())
 		}
 		// A refusal stands, of a key as of a request: the same key from
 		// the same device is not put up again until it has (offer).
-		b.state.Refused[stepUpPair(c.Action, c.Subject)] = now.UnixMilli()
+		b.hold(stepUpRefused, stepUpPair(c.Action, c.Subject), now.UnixMilli())
 		log.Printf("step-up %s (%s): refused on device %s", stepUpRef(id), c.Action, device)
 	case "approve":
 		key, signs := b.signerLocked(device)
@@ -1119,10 +1085,9 @@ func (b *stepUpBook) answer(device, id, decision, challenge, signature string) s
 		case chainWhy != "":
 			// The key is not put up again: the offer is withdrawn, and the
 			// device's next key is checked afresh when it offers one.
-			k := b.state.Keys[c.Enrols]
-			b.withdrawLocked(&k, now)
-			b.state.Keys[c.Enrols] = k
-			b.problems[c.Enrols] = "This device's fingerprint key was not taken: " + chainWhy + "."
+			d := b.device(c.Enrols)
+			b.withdrawLocked(&d.stepUpKey, now)
+			d.Problem = "This device's fingerprint key was not taken: " + chainWhy + "."
 			problem = "That key was not enrolled: " + chainWhy + ". Nothing was approved."
 			persist = true
 		case trustWhy != "":
@@ -1130,12 +1095,13 @@ func (b *stepUpBook) answer(device, id, decision, challenge, signature string) s
 			problem = trustWhy + " Nothing was approved."
 			persist = true
 		default:
-			c.Status, c.By, c.At, c.Detail = "approved", device, now.UnixMilli(), nil
+			c.Status, c.By, c.At, c.Detail, c.Signature = "approved", device, now.UnixMilli(), nil, signature
 			log.Printf("step-up %s (%s): approved on device %s (key %.12s)", stepUpRef(id), c.Action, device, stepUpKeyName(key.PublicKey))
 			if c.Enrols != "" {
 				// The approval is of that key for that device: the subject
 				// names both, and the offer must still be that key.
-				k := b.state.Keys[c.Enrols]
+				d := b.device(c.Enrols)
+				k := d.stepUpKey
 				if k.Challenge == id && k.Offered != "" && c.Subject == stepUpEnrolSubject(c.Enrols, k.Offered, k.OfferedAttest) {
 					log.Printf("step-up: device %s's key %.12s enrolled, approved on device %s", c.Enrols, stepUpKeyName(k.Offered), device)
 					proof := k.OfferedProof
@@ -1146,12 +1112,11 @@ func (b *stepUpBook) answer(device, id, decision, challenge, signature string) s
 					// new approver: the owner is told, though a fingerprint
 					// approved it. A changed key that replaces an enrolled one
 					// is not.
-					if _, after := b.state.Forgotten[c.Enrols]; after || k.PublicKey == "" {
+					if after := d.Forgotten != 0; after || k.PublicKey == "" {
 						b.warnLocked(stepUpWarning{Device: c.Enrols, Key: stepUpKeyName(k.Offered), Kind: "enrolled", After: after, Proof: proof, By: b.name(device)})
 					}
-					b.state.Keys[c.Enrols] = stepUpKey{PublicKey: k.Offered, EnrolledAt: now.UnixMilli(), Proof: proof, Serials: k.OfferedSerials, Platform: k.OfferedPlatform}
-					delete(b.state.Forgotten, c.Enrols)
-					delete(b.problems, c.Enrols)
+					d.stepUpKey = stepUpKey{PublicKey: k.Offered, EnrolledAt: now.UnixMilli(), Proof: proof, Serials: k.OfferedSerials, Platform: k.OfferedPlatform}
+					d.Forgotten, d.Problem = 0, ""
 				}
 				c.Redeemed = true
 			}
@@ -1161,7 +1126,7 @@ func (b *stepUpBook) answer(device, id, decision, challenge, signature string) s
 			log.Printf("step-up %s (%s): an approval from device %s was not taken: %s", stepUpRef(id), c.Action, device, problem)
 		}
 	default:
-		b.mu.Unlock()
+		b.unlock()
 		if swept {
 			b.notify()
 		}
@@ -1182,8 +1147,14 @@ func (b *stepUpBook) answer(device, id, decision, challenge, signature string) s
 			problem = "The Mac could not record the decision. Try again."
 			b.noteLocked(device, id, problem)
 		}
+	} else if problem != "" {
+		// Persist the durable rejection reason so a restart never loses why
+		// this device's approval was not taken.
+		if err := b.commitLocked(); err != nil {
+			log.Printf("step-up: rejection reason not kept: %v", err)
+		}
 	}
-	b.mu.Unlock()
+	b.unlock()
 	b.notify()
 	return problem
 }
@@ -1197,7 +1168,7 @@ func (b *stepUpBook) offeredChainWhyNot(c *stepUpRecord, id string) string {
 	if c.Enrols == "" {
 		return ""
 	}
-	k := b.state.Keys[c.Enrols]
+	k := b.device(c.Enrols).stepUpKey
 	if k.Challenge != id || k.Offered == "" || k.OfferedSerials == "" {
 		return ""
 	}
@@ -1239,11 +1210,12 @@ func stepUpAttestDigest(chain []string) string {
 // first need. The caller holds b.mu; it reports whether it made one (the
 // caller commits).
 func (b *stepUpBook) askLocked(device string) (string, bool) {
-	if ask := b.state.Asks[device]; ask != "" {
-		return ask, false
+	d := b.device(device)
+	if d.Ask != "" {
+		return d.Ask, false
 	}
-	b.state.Asks[device] = rand.Text()
-	return b.state.Asks[device], true
+	d.Ask = rand.Text()
+	return d.Ask, true
 }
 
 // subject is what a dismissal of this warning signs for: this warning, of
@@ -1359,13 +1331,15 @@ func (b *stepUpBook) dismiss(device, id, text, signature string) string {
 	if !ok {
 		return ""
 	}
-	b.mu.Lock()
-	i := slices.IndexFunc(b.state.Warnings, func(w stepUpWarning) bool { return w.ID == warning && w.Seen == 0 })
-	if i < 0 {
-		b.mu.Unlock()
+	if b.begin() != nil {
+		return stepUpUnread
+	}
+	up := b.facts.warning.get(warning)
+	if up == nil || up.Seen != 0 {
+		b.unlock()
 		return ""
 	}
-	w, now := b.state.Warnings[i], b.now()
+	w, now := *up, b.now()
 	problem := b.cannotDismissLocked(device, w)
 	if problem == "" {
 		c, err := ParseStepUp(text)
@@ -1377,29 +1351,35 @@ func (b *stepUpBook) dismiss(device, id, text, signature string) string {
 			problem = "The fingerprint approval was not for this warning, so it was not dismissed. Tap Dismiss again."
 		case !now.Before(expires) || expires.Sub(now) > stepUpRunLife:
 			problem = "The fingerprint approval had lapsed, so the warning was not dismissed. Tap Dismiss again."
-		case !stepUpVerify(b.state.Keys[device].PublicKey, text, signature):
+		case !stepUpVerify(b.device(device).stepUpKey.PublicKey, text, signature):
 			problem = "The fingerprint approval did not verify with this device's enrolled key, so the warning was not dismissed."
 		}
 	}
 	if problem == "" {
-		b.state.Warnings[i].Seen, b.state.Warnings[i].SeenBy = now.UnixMilli(), b.name(device)
+		restore := b.snapshotLocked()
+		up.Seen, up.SeenBy = now.UnixMilli(), b.name(device)
 		if err := b.commitLocked(); err != nil {
 			log.Printf("step-up: not kept: %v", err)
-			b.state.Warnings[i].Seen, b.state.Warnings[i].SeenBy = 0, ""
+			restore()
 			problem = "The Mac could not record the dismissal. Try again."
 		} else {
 			log.Printf("step-up: the warning about %s (%s) was dismissed with a fingerprint on device %s (key %.12s)",
-				w.about(), w.Kind, device, stepUpKeyName(b.state.Keys[device].PublicKey))
-			delete(b.results[device], id)
+				w.about(), w.Kind, device, stepUpKeyName(b.device(device).stepUpKey.PublicKey))
+			b.noteLocked(device, id, "")
 		}
 	}
 	if problem != "" {
-		if b.results[device][id] != problem {
+		if trustRefusalOf(&b.facts.result, device, id) != problem {
 			log.Printf("step-up: a dismissal of the warning about %s from device %s was not taken: %s", w.about(), device, problem)
 		}
 		b.noteLocked(device, id, problem)
+		if problem != "The Mac could not record the dismissal. Try again." {
+			if err := b.commitLocked(); err != nil {
+				log.Printf("step-up: dismissal rejection reason not kept: %v", err)
+			}
+		}
 	}
-	b.mu.Unlock()
+	b.unlock()
 	b.notify()
 	return problem
 }
@@ -1408,9 +1388,11 @@ func (b *stepUpBook) dismiss(device, id, text, signature string) string {
 // fingerprint approved. The caller holds b.mu and commits.
 func (b *stepUpBook) warnLocked(w stepUpWarning) {
 	w.ID, w.Name, w.At = rand.Text(), b.name(w.Device), b.now().UnixMilli()
-	b.state.Warnings = append(b.state.Warnings, w)
-	if n := len(b.state.Warnings) - stepUpWarnings; n > 0 {
-		b.state.Warnings = slices.Clone(b.state.Warnings[n:])
+	b.facts.warning.add(&w)
+	if all := b.facts.warning.all(); len(all) > stepUpWarnings {
+		for _, old := range all[:len(all)-stepUpWarnings] {
+			b.facts.warning.drop(old.ID)
+		}
 	}
 }
 
@@ -1426,17 +1408,19 @@ func (b *stepUpBook) offer(device string, o stepUpOffer) {
 	if _, err := stepUpPublicKey(o.PublicKey); err != nil {
 		return
 	}
-	b.mu.Lock()
+	if b.begin() != nil {
+		return // the device presents it at every sync
+	}
 	if !b.listed(device) {
-		b.mu.Unlock()
+		b.unlock()
 		return
 	}
 	now := b.now()
 	// As it stood, to put back if what is decided here cannot be kept.
 	restore := b.snapshotLocked()
-	old, have := b.state.Keys[device]
-	k := old
-	wasProblem := b.problems[device]
+	d := b.device(device)
+	old := d.stepUpKey
+	k, have, wasProblem := old, old != stepUpKey{}, d.Problem
 	problem := ""
 	ask, asked := b.askLocked(device)
 	switch {
@@ -1467,7 +1451,7 @@ func (b *stepUpBook) offer(device string, o stepUpOffer) {
 			// another's by what its device says later.
 			k.Platform = stepUpPlatform(o.Platform)
 		}
-	case k.Offered == o.PublicKey && b.state.Challenges[k.Challenge] != nil && b.state.Challenges[k.Challenge].Status == "pending":
+	case k.Offered == o.PublicKey && b.pendingLocked(k.Challenge) != nil:
 		// Already waiting for another device's approval.
 	default:
 		proof, serials := "", ""
@@ -1493,12 +1477,12 @@ func (b *stepUpBook) offer(device string, o stepUpOffer) {
 				// The device's first key, on its hardware's word: taken so
 				// only while no other device approves. Once one does, a new
 				// approver is that device's to approve, attested or not.
-				_, after := b.state.Forgotten[device]
-				if c := b.state.Challenges[k.Challenge]; c != nil && c.Status == "pending" {
+				after := d.Forgotten != 0
+				if c := b.pendingLocked(k.Challenge); c != nil {
 					c.Status, c.At, c.Detail = "cancelled", now.UnixMilli(), nil
 				}
 				k = stepUpKey{PublicKey: o.PublicKey, EnrolledAt: now.UnixMilli(), Proof: proof, Serials: serials, Platform: stepUpPlatform(o.Platform)}
-				delete(b.state.Forgotten, device)
+				d.Forgotten = 0
 				b.warnLocked(stepUpWarning{Device: device, Key: stepUpKeyName(o.PublicKey), Kind: "enrolled", After: after, Proof: proof, StaleList: stale})
 				log.Printf("step-up: device %s enrolled its key %.12s on its attestation (%s, app %s signed by %.12s; after a forget: %v)",
 					device, stepUpKeyName(o.PublicKey), proof, attested.Package, attested.Signer, after)
@@ -1508,7 +1492,7 @@ func (b *stepUpBook) offer(device string, o stepUpOffer) {
 		// It waits for another enrolled device's fingerprint.
 		attest := stepUpAttestDigest(o.Attestation)
 		subject := stepUpEnrolSubject(device, o.PublicKey, attest)
-		if at, refused := b.state.Refused[stepUpEnrolRefusal(device, o.PublicKey)]; refused && now.UnixMilli()-at < stepUpStands.Milliseconds() {
+		if at := b.heldAt(stepUpRefused, stepUpEnrolRefusal(device, o.PublicKey)); at != 0 && now.UnixMilli()-at < stepUpStands.Milliseconds() {
 			// The owner refused this key on another device. It is not put
 			// up again at every sync: the refusal stands, as a request's does.
 			problem = "This device's fingerprint key was refused on another device. It can be offered again half an hour after that."
@@ -1567,29 +1551,29 @@ func (b *stepUpBook) offer(device string, o stepUpOffer) {
 		log.Printf("step-up: device %s offers key %.12s (proof: %q); waiting for another device's approval (step-up %s)", device, key, proof, stepUpRef(c.ID))
 	}
 	changed := asked || k != old
-	if k != (stepUpKey{}) {
-		b.state.Keys[device] = k
-	} else if have {
-		delete(b.state.Keys, device)
-	}
+	d.stepUpKey = k
+	saveFailed := false
 	if changed {
 		if err := b.commitLocked(); err != nil {
 			// Not kept is not taken: an enrolment, a warning or an offer that
-			// the file does not hold must not stand until the next restart.
+			// the store does not hold must not stand until the next restart.
 			log.Printf("step-up: device %s's key %.12s could not be recorded, so nothing of it stands: %v", device, stepUpKeyName(o.PublicKey), err)
 			restore()
 			problem = "The Mac could not record this device's fingerprint key, so it was not taken. It is tried again."
+			saveFailed = true
 		}
 	}
 	if problem != wasProblem {
-		if problem == "" {
-			delete(b.problems, device)
-		} else {
-			b.problems[device] = problem
-		}
+		// Of the book as it now stands, which is not d's if it was put back.
+		b.device(device).Problem = problem
 		b.version++
+		if !saveFailed {
+			if err := b.commitLocked(); err != nil {
+				log.Printf("step-up: device %s problem not kept: %v", device, err)
+			}
+		}
 	}
-	b.mu.Unlock()
+	b.unlock()
 	if changed || problem != wasProblem {
 		b.notify()
 	}
@@ -1603,40 +1587,48 @@ func (b *stepUpBook) offer(device string, o stepUpOffer) {
 // key stays dropped in memory (it fails closed) and the save is tried again
 // with the next commit, but a restart before then would bring the key back.
 func (b *stepUpBook) forget(device string) (bool, error) {
-	var err error
-	b.mu.Lock()
-	ok := b.forgetLocked(device, "")
-	if ok {
-		if err = b.commitLocked(); err != nil {
-			log.Printf("step-up: not kept: %v", err)
-		}
+	if err := b.begin(); err != nil {
+		return false, err
 	}
-	b.mu.Unlock()
+	ok, err := b.dropLocked(device)
+	b.unlock()
 	if ok {
 		b.notify()
 	}
 	return ok, err
 }
 
+// dropLocked is forget within an operation that has read the book.
+func (b *stepUpBook) dropLocked(device string) (bool, error) {
+	if !b.forgetLocked(device, "") {
+		return false, nil
+	}
+	err := b.commitLocked()
+	if err != nil {
+		log.Printf("step-up: not kept: %v", err)
+	}
+	return true, err
+}
+
 // forgetLocked is forget's change to the book: by is the device whose
 // fingerprint approved it, by name ("" when none did). The caller holds
 // b.mu, commits and tells the pads.
 func (b *stepUpBook) forgetLocked(device, by string) bool {
-	k, ok := b.state.Keys[device]
-	if ok {
-		if c := b.state.Challenges[k.Challenge]; c != nil && c.Status == "pending" {
-			c.Status, c.At, c.Detail = "cancelled", b.now().UnixMilli(), nil
-		}
-		delete(b.state.Keys, device)
-		delete(b.state.Asks, device)
-		delete(b.problems, device)
-		if k.PublicKey != "" {
-			b.state.Forgotten[device] = b.now().UnixMilli()
-			b.warnLocked(stepUpWarning{Device: device, Key: stepUpKeyName(k.PublicKey), Kind: "forgotten", Proof: k.Proof, By: by})
-		}
-		log.Printf("step-up: device %s's key forgotten", device)
+	d := b.device(device)
+	k := d.stepUpKey
+	if k == (stepUpKey{}) {
+		return false
 	}
-	return ok
+	if c := b.pendingLocked(k.Challenge); c != nil {
+		c.Status, c.At, c.Detail = "cancelled", b.now().UnixMilli(), nil
+	}
+	d.stepUpKey, d.Ask, d.Problem = stepUpKey{}, "", ""
+	if k.PublicKey != "" {
+		d.Forgotten = b.now().UnixMilli()
+		b.warnLocked(stepUpWarning{Device: device, Key: stepUpKeyName(k.PublicKey), Kind: "forgotten", Proof: k.Proof, By: by})
+	}
+	log.Printf("step-up: device %s's key forgotten", device)
+	return true
 }
 
 // recheck drops every enrolled key whose attestation chain Google's list
@@ -1645,9 +1637,16 @@ func (b *stepUpBook) forgetLocked(device, by string) bool {
 // device's next key is refused the same way while its chain stays revoked,
 // and says so.
 func (b *stepUpBook) recheck() {
-	b.mu.Lock()
+	if b.begin() != nil {
+		// A key that may be revoked goes on approving until this is done.
+		b.mu.Lock()
+		b.again.recheck = true
+		b.mu.Unlock()
+		return
+	}
 	changed := false
-	for device, k := range b.state.Keys {
+	for _, d := range b.facts.device.all() {
+		device, k := d.ID, d.stepUpKey
 		if k.PublicKey == "" || k.Serials == "" {
 			continue
 		}
@@ -1655,12 +1654,11 @@ func (b *stepUpBook) recheck() {
 		if err != nil || why == "" {
 			continue
 		}
-		if c := b.state.Challenges[k.Challenge]; c != nil && c.Status == "pending" {
+		if c := b.pendingLocked(k.Challenge); c != nil {
 			c.Status, c.At, c.Detail = "cancelled", b.now().UnixMilli(), nil
 		}
-		delete(b.state.Keys, device)
-		delete(b.state.Asks, device)
-		b.problems[device] = "This device's fingerprint key was dropped: " + why + "."
+		d.stepUpKey, d.Ask = stepUpKey{}, ""
+		d.Problem = "This device's fingerprint key was dropped: " + why + "."
 		b.warnLocked(stepUpWarning{Device: device, Key: stepUpKeyName(k.PublicKey), Kind: "revoked", Why: why, Proof: k.Proof})
 		log.Printf("step-up: device %s's key %.12s is dropped: %s", device, stepUpKeyName(k.PublicKey), why)
 		changed = true
@@ -1670,7 +1668,7 @@ func (b *stepUpBook) recheck() {
 			log.Printf("step-up: not kept: %v", err)
 		}
 	}
-	b.mu.Unlock()
+	b.unlock()
 	if changed {
 		b.notify()
 	}
@@ -1678,15 +1676,18 @@ func (b *stepUpBook) recheck() {
 
 // prune drops the keys of devices that may no longer approve.
 func (b *stepUpBook) prune() {
-	b.mu.Lock()
+	if b.registered != nil && b.registered() != nil || b.begin() != nil {
+		b.mu.Lock()
+		b.again.prune = true
+		b.mu.Unlock()
+		return
+	}
 	changed := false
-	for device := range b.state.Keys {
-		if !b.listed(device) {
-			delete(b.state.Keys, device)
-			delete(b.state.Asks, device)
-			delete(b.problems, device)
+	for _, d := range b.facts.device.all() {
+		if d.stepUpKey != (stepUpKey{}) && !b.listed(d.ID) {
+			d.stepUpKey, d.Ask, d.Problem = stepUpKey{}, "", ""
 			changed = true
-			log.Printf("step-up: device %s is no longer listed and paired; its key is dropped", device)
+			log.Printf("step-up: device %s is no longer listed and paired; its key is dropped", d.ID)
 		}
 	}
 	if changed {
@@ -1694,7 +1695,7 @@ func (b *stepUpBook) prune() {
 			log.Printf("step-up: not kept: %v", err)
 		}
 	}
-	b.mu.Unlock()
+	b.unlock()
 }
 
 // verifyRun says why a pad's own challenge for a tap on Run on Mac does
@@ -1704,9 +1705,13 @@ func (b *stepUpBook) prune() {
 // lapsed nor outlives the tap, and carries the enrolled key's signature.
 // The request id's single use is the terminal ledger's.
 func (b *stepUpBook) verifyRun(device, text, signature, subject, summary string, detail []StepUpLine, nonce string, at, now time.Time) string {
-	b.mu.Lock()
+	b.lock()
 	key, signs := b.signerLocked(device)
-	b.mu.Unlock()
+	unread := b.unread()
+	b.unlock()
+	if unread != nil {
+		return "The Mac could not read its record of who approves (trust.db), so the command was not run. Try again."
+	}
 	if !signs {
 		return "This device is not enrolled to approve with a fingerprint, so the command was not run."
 	}
@@ -1738,9 +1743,13 @@ func (b *stepUpBook) verifyRun(device, text, signature, subject, summary string,
 // tap, and carries the enrolled key's signature. Single use is the
 // caller's.
 func (b *stepUpBook) verifyPad(device, text, signature, action, subject, summary string, detail []StepUpLine, now time.Time) string {
-	b.mu.Lock()
+	b.lock()
 	key, signs := b.signerLocked(device)
-	b.mu.Unlock()
+	unread := b.unread()
+	b.unlock()
+	if unread != nil {
+		return "The Mac could not read its record of who approves (trust.db), so nothing was done. Try again."
+	}
 	if !signs {
 		return "This device is not enrolled to approve with a fingerprint, so nothing was done."
 	}
@@ -1763,6 +1772,9 @@ func (b *stepUpBook) verifyPad(device, text, signature, action, subject, summary
 
 // stepUpView is what one device's rows are written from.
 type stepUpView struct {
+	// err is a book that could not be read: the rest is then empty, and says
+	// nothing of what is there.
+	err     error
 	version int
 	records []stepUpRecord
 	// state is enrolled; waiting (listed, and no key of its has been taken);
@@ -1774,11 +1786,12 @@ type stepUpView struct {
 	// ask is the challenge this device's next key must be made for, and
 	// problem why the key it offers was not taken.
 	ask, problem string
-	results      map[string]string
 	warnings     []stepUpWarning
 	// dismissals is, for each warning still up, what this device signs to
 	// dismiss it, or why it cannot.
 	dismissals []stepUpDismissal
+	// refused is why this device's last approvals were not taken.
+	refused []trustRefusal
 }
 
 // stepUpDismissal is one warning as a device may dismiss it: the subject
@@ -1789,15 +1802,20 @@ type stepUpDismissal struct {
 }
 
 func (b *stepUpBook) view(device string) stepUpView {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	v := stepUpView{results: maps.Clone(b.results[device]), state: "off", warnings: slices.Clone(b.state.Warnings)}
-	for _, c := range b.state.Challenges {
+	if err := b.begin(); err != nil {
+		return stepUpView{err: err}
+	}
+	defer b.unlock()
+	v := stepUpView{state: "off", refused: refusalsFor(&b.facts.result, device)}
+	for _, w := range b.facts.warning.all() {
+		v.warnings = append(v.warnings, *w)
+	}
+	for _, c := range b.facts.challenge.all() {
 		v.records = append(v.records, *c)
 	}
 	slices.SortFunc(v.records, func(a, c stepUpRecord) int { return strings.Compare(a.ID, c.ID) })
 	if device != "" && b.listed(device) {
-		k := b.state.Keys[device]
+		k := b.device(device).stepUpKey
 		blocked := k.PublicKey != "" && b.blockedLocked(k.Platform, k.Proof)
 		switch {
 		case blocked:
@@ -1819,7 +1837,7 @@ func (b *stepUpBook) view(device string) stepUpView {
 				log.Printf("step-up: not kept: %v", err)
 			}
 		}
-		v.problem = b.problems[device]
+		v.problem = b.device(device).Problem
 		if blocked && v.problem == "" {
 			v.problem = stepUpAppleNotYet
 			if k.Platform == "" {
@@ -1851,7 +1869,7 @@ func stepUpTopics(records []stepUpRecord, warnings []stepUpWarning) map[string]c
 	for _, c := range records {
 		if c.Status == "pending" {
 			items[stepUpTopicPrefix+c.ID] = contextTopic{Title: "Approval needed", Badge: "Approve?", Summary: "Your fingerprint is asked for.",
-				Purpose: "answer", Severity: "warning", Action: "stepup", Raised: c.At}
+				Purpose: "answer", Severity: "warning", Action: "stepup", Raised: c.At, Kind: noticeState, Revision: "pending"}
 		}
 	}
 	for _, w := range warnings {
@@ -1859,7 +1877,7 @@ func stepUpTopics(records []stepUpRecord, warnings []stepUpWarning) map[string]c
 			continue
 		}
 		items[stepUpTopicPrefix+"key-"+w.ID] = contextTopic{Title: "Fingerprint approval", Badge: "Check this", Summary: w.words(),
-			Purpose: "warning", Severity: "warning", Action: "stepup", Raised: w.At}
+			Purpose: "warning", Severity: "warning", Action: "stepup", Raised: w.At, Kind: noticeEvent, Revision: w.ID}
 	}
 	return items
 }

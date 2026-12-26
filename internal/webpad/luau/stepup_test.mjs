@@ -391,7 +391,9 @@ await check('a warning stays until Dismiss, which takes the fingerprint on a cha
   card = h.vm.call('card', topic)
   assert.deepEqual(buttons(card).map((b) => b.title), ['Dismiss with fingerprint'])
   assert.equal(buttons(card)[0].fingerprint, true, 'marked: it asks for the fingerprint')
+  const beforeTap = Date.now()
   h.vm.call('tap', 'stepup.seen.W1abc')
+  const afterTap = Date.now()
   // Nothing is written before the fingerprint.
   assert.deepEqual(h.dismissals(), [])
   assert.ok(progress(h.vm.call('card', topic)).includes('Waiting for your fingerprint…'))
@@ -407,7 +409,8 @@ await check('a warning stays until Dismiss, which takes the fingerprint on a cha
   assert.equal(signed.summary, 'Dismiss the warning that Fold can now approve with key 00ff00ff00ff00ff')
   assert.equal(signed.detail, sha('[]'))
   assert.match(signed.nonce, /^w[0-9]+$/)
-  assert.ok(Math.abs(signed.expires - (Date.now() + 90_000)) < 5_000, `it lives ${signed.expires - Date.now()} ms`)
+  assert.ok(signed.expires >= beforeTap + 89_000 && signed.expires <= afterTap + 91_000,
+    `expires at ${signed.expires}, tap was between ${beforeTap} and ${afterTap}`)
   const after = h.vm.call('card', topic)
   assert.deepEqual(buttons(after), [])
   assert.ok(progress(after).includes('Dismissed here. Telling the Mac…'))

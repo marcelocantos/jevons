@@ -30,6 +30,8 @@ const modules = {
   transcript: read('transcript'),
   compose: read('compose'),
   facts: read('facts'),
+  viewstate: read('viewstate'),
+  onscreen: read('onscreen'),
   park: read('park'),
   markdown: read('markdown'),
   replyimages: read('replyimages'), topicart: read('topicart'),

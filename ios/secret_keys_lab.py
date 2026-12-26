@@ -13,6 +13,7 @@ on the card's other field. Prints the fixture's lines; fails unless it ends "pas
 """
 
 import os
+import secrets
 import signal
 import subprocess
 import sys
@@ -26,7 +27,8 @@ def main(app):
         stdin.write_text("")
         try:
             subprocess.run(
-                ["/usr/bin/open", "-n", "-W", "-g", "--env", "LAB_PORT=49152", "--stdin", stdin,
+                ["/usr/bin/open", "-n", "-W", "-g", "--env", "LAB_PORT=49152",
+                 "--env", "LAB_RUN=" + secrets.token_hex(8), "--stdin", stdin,
                  "--stdout", stdout, "--stderr", stderr, app, "--args", "--secret-keys-fixture"],
                 timeout=90, check=True)
         except subprocess.TimeoutExpired:

@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -418,7 +419,7 @@ func (l *session) aimedAt(device string) bool {
 // copyApplets writes the library's rows into this pad's chat master. With
 // all, a row the library no longer has goes too.
 func (l *session) copyApplets(rows []appletRow, removed []string, all bool) error {
-	err := l.chat.db.Tx(func(tx *sqlpipe.Tx) error {
+	err := inTx(l.chat.db, func(tx *sqlpipe.Tx) error {
 		if all {
 			keep := make([]any, 0, len(rows))
 			marks := make([]string, 0, len(rows))
@@ -477,7 +478,8 @@ func (f *topicFeed) appletTopics(rows []appletRow) error {
 	for _, r := range rows {
 		var state struct{ Topic bool }
 		if r.Running && json.Unmarshal([]byte(r.State), &state) == nil && state.Topic {
-			items["context:applet/"+r.Name] = contextTopic{Title: r.title(), Purpose: "work", Action: "applet:" + r.Name, Raised: r.StartedAt}
+			items["context:applet/"+r.Name] = contextTopic{Title: r.title(), Purpose: "work", Action: "applet:" + r.Name, Raised: r.StartedAt,
+				Kind: noticeState, Revision: strconv.FormatInt(r.StartedAt, 10)}
 		}
 	}
 	return f.replaceContext("context:applet/", true, items)

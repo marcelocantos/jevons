@@ -12,6 +12,7 @@ import android.database.Cursor;
 import android.graphics.*;
 import android.media.ExifInterface;
 import android.net.Uri;
+import android.os.Environment;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import java.io.*;
@@ -89,6 +90,8 @@ final class MediaRequests {
   static Map<String, Object> image(
       byte[] bytes, double maxPixels, String mime, String filename, boolean clean)
       throws IOException {
+    // The bytes as they are when nothing has to change; else at most Media.MAX_DECODED_PIXELS
+    // are ever decoded (Media.decode).
     BitmapFactory.Options bounds = new BitmapFactory.Options();
     bounds.inJustDecodeBounds = true;
     BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
@@ -109,8 +112,10 @@ final class MediaRequests {
     if (!clean && upright && size[0] == width && size[1] == height && target.equals(source)
         && bytes.length <= Media.SEND_IMAGE_BYTES)
       return Media.media(bytes, target, Media.renamed(filename, target), width, height, null);
+    Media.Decode plan = Media.decode(width, height, maxPixels);
+    size = new int[] {plan.width(), plan.height()};
     BitmapFactory.Options decode = new BitmapFactory.Options();
-    decode.inSampleSize = Media.sampleSize(Math.max(width, height), Math.max(size[0], size[1]));
+    decode.inSampleSize = plan.sample();
     Bitmap raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, decode);
     if (raw == null)
       throw new IOException("not an image this device can read");
@@ -261,6 +266,18 @@ final class MediaRequests {
       answer.error(PadSession.UNAVAILABLE);
       return;
     }
+    // The manifest declares CAMERA (CameraNode), so the system's camera app is only started for
+    // an app that holds it: ask first, and say so if the owner declines.
+    String camera = android.Manifest.permission.CAMERA;
+    if (context.checkSelfPermission(camera) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+      session.requests.permissions(new String[] {camera}, granted -> {
+        if (granted.contains(camera))
+          takePhoto(options, answer);
+        else
+          answer.error("Allow the camera for Jevons in Settings to take a photo.");
+      });
+      return;
+    }
     File file;
     try {
       file = SharedFiles.create(context, "photo.jpg");
@@ -314,17 +331,19 @@ final class MediaRequests {
         return;
       }
       session.media.execute(() -> {
-        try {
-          List<Object> images = new ArrayList<>();
-          for (Uri uri : picked.subList(0, Math.min(limit, picked.size()))) {
+        List<Uri> selection = picked.subList(0, Math.min(limit, picked.size()));
+        List<Object> images = new ArrayList<>();
+        Exception failed = null;
+        for (Uri uri : selection) {
+          try {
             Content c = content(context, uri);
             images.add(image(c.bytes(), options, null,
                 c.filename() == null ? "photo" : c.filename()));
+          } catch (Exception problem) {
+            if (failed == null) failed = problem;
           }
-          answer.send(map("images", images));
-        } catch (Exception problem) {
-          answer.failure(problem);
         }
+        answer.send(receivedImages(selection.size(), images, failed));
       });
     });
     if (refused != null)
@@ -401,6 +420,152 @@ final class MediaRequests {
     });
     if (refused != null)
       answer.error(refused);
+  }
+
+  // MARK: A picture saved, fetched or drawn
+
+  /** The most pixels a drawn picture may have. */
+  static final double MAX_DRAWN = 24e6;
+  /** How long a drawing waits for the pictures in it, and between looks. */
+  static final long DRAW_WAIT_MILLIS = 15_000, DRAW_LOOK_MILLIS = 60;
+
+  /**
+   * host.save_image(media, cb): into the device's own photos, as a new picture of this app's (no
+   * permission is needed for that). cb({saved = true}) or {error}. A picture half written is
+   * never listed: it stays pending until all of it is there, and goes if it cannot be.
+   */
+  void saveImage(Map<String, Object> image, PadSession.Answer answer) {
+    session.media.execute(() -> {
+      ContentResolver resolver = context.getContentResolver();
+      Uri row = null;
+      try {
+        byte[] bytes = Media.bytes(image);
+        String mime = s(image, "mime").isEmpty() ? Media.PNG : s(image, "mime");
+        if (!mime.startsWith("image/"))
+          throw new IOException("not an image");
+        ContentValues values = new ContentValues();
+        values.put(MediaStore.Images.Media.DISPLAY_NAME,
+            Media.filename(s(image, "filename"), "jevons", mime));
+        values.put(MediaStore.Images.Media.MIME_TYPE, mime);
+        values.put(MediaStore.Images.Media.RELATIVE_PATH,
+            Environment.DIRECTORY_PICTURES + "/" + CLIP_LABEL);
+        values.put(MediaStore.Images.Media.IS_PENDING, 1);
+        row = resolver.insert(
+            MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values);
+        if (row == null)
+          throw new IOException("the photos could not be written to");
+        try (OutputStream out = resolver.openOutputStream(row)) {
+          if (out == null)
+            throw new IOException("the photos could not be written to");
+          out.write(bytes);
+        }
+        ContentValues whole = new ContentValues();
+        whole.put(MediaStore.Images.Media.IS_PENDING, 0);
+        if (resolver.update(row, whole, null, null) != 1)
+          throw new IOException("the photos could not be written to");
+        answer.send(map("saved", true));
+      } catch (Exception problem) {
+        if (row != null)
+          try {
+            resolver.delete(row, null, null);
+          } catch (RuntimeException alreadyGone) {
+            HostLog.w("MediaRequests", "a picture not saved could not be removed");
+          }
+        answer.failure(problem);
+      }
+    });
+  }
+
+  /**
+   * A picture to save or copy, as the bytes it came in when they are a kind the gallery and
+   * the clipboard take (no pixel is decoded, whatever its size); anything else through image.
+   */
+  static Map<String, Object> original(byte[] bytes, String filename) throws IOException {
+    BitmapFactory.Options bounds = new BitmapFactory.Options();
+    bounds.inJustDecodeBounds = true;
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+    String type = bounds.outMimeType;
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0 || bytes.length > Media.SEND_IMAGE_BYTES
+        || !(Media.JPEG.equals(type) || Media.PNG.equals(type) || "image/gif".equals(type)
+            || "image/webp".equals(type)))
+      return image(bytes, 0, null, filename);
+    boolean turned = orientation(bytes) >= ExifInterface.ORIENTATION_TRANSPOSE;
+    return Media.media(bytes, type, Media.renamed(filename, type),
+        turned ? bounds.outHeight : bounds.outWidth, turned ? bounds.outWidth : bounds.outHeight,
+        null);
+  }
+
+  /** host.fetch_image(path, cb): a picture the service keeps, cb({image = media}) or {error}. */
+  void fetchImage(String path, PadSession.Answer answer) {
+    if (!path.startsWith("/v1/thread/attachment?")) {
+      answer.error("not a picture of the service's");
+      return;
+    }
+    session.media.execute(() -> {
+      try {
+        byte[] bytes = session.fetchBytes(path);
+        if (bytes == null)
+          throw new IOException("the image could not be fetched");
+        answer.send(map("image", original(bytes, "jevons-image")));
+      } catch (Exception problem) {
+        answer.failure(problem);
+      }
+    });
+  }
+
+  /**
+   * host.draw_image({width, height, ops, scale?, background?, filename?}, cb): a display list as a
+   * PNG, scale pixels to a point (2), drawn by the same code as a `drawing` node. It waits for the
+   * pictures in it. cb({image = media}) or {error}.
+   */
+  void drawImage(Map<String, Object> spec, PadSession.Answer answer) {
+    drawImage(spec, answer, android.os.SystemClock.uptimeMillis() + DRAW_WAIT_MILLIS);
+  }
+  private void drawImage(Map<String, Object> spec, PadSession.Answer answer, long until) {
+    double w = n(spec, "width", 0), h = n(spec, "height", 0);
+    double scale = n(spec, "scale", 2);
+    if (!(w > 0 && h > 0 && scale > 0)) {
+      answer.error("nothing to draw");
+      return;
+    }
+    float k = (float) Math.min(scale, Math.sqrt(MAX_DRAWN / (w * h)));
+    List<Object> ops = list(spec.get("ops"));
+    DisplayList painter = new DisplayList(session, k);
+    if (!painter.ready(ops, 0)) {
+      if (android.os.SystemClock.uptimeMillis() > until)
+        answer.error("a picture in it did not load");
+      else
+        session.main.postDelayed(() -> drawImage(spec, answer, until), DRAW_LOOK_MILLIS);
+      return;
+    }
+    Bitmap bitmap;
+    try {
+      bitmap = Bitmap.createBitmap(Math.max(1, (int) Math.round(w * k)),
+          Math.max(1, (int) Math.round(h * k)), Bitmap.Config.ARGB_8888);
+      Canvas canvas = new Canvas(bitmap);
+      if (spec.get("background") != null)
+        canvas.drawColor(DisplayList.color(spec.get("background"), Color.WHITE));
+      canvas.scale(k, k);
+      painter.draw(canvas, ops, 0);
+    } catch (RuntimeException | OutOfMemoryError problem) {
+      HostLog.w("MediaRequests", "draw_image " + problem.getClass().getSimpleName());
+      answer.error("it could not be drawn");
+      return;
+    }
+    session.media.execute(() -> {
+      try {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        bitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
+        answer.send(map("image",
+            Media.media(out.toByteArray(), Media.PNG,
+                Media.filename(s(spec, "filename"), "jevons", Media.PNG), bitmap.getWidth(),
+                bitmap.getHeight(), null)));
+      } catch (Exception problem) {
+        answer.failure(problem);
+      } finally {
+        bitmap.recycle();
+      }
+    });
   }
 
   // MARK: Share
@@ -540,17 +705,21 @@ final class MediaRequests {
           images.add(image(c.bytes(), limits, null,
               c.filename() == null ? "image" : c.filename()));
         } catch (Exception problem) {
-          failed = problem;
+          if (failed == null) failed = problem;
         }
       }
-      Map<String, Object> result = map("images", images);
-      // An image that could not be read is said, never dropped in silence.
-      if (images.isEmpty() && failed != null)
-        result = map("error", failed instanceof Media.TooLarge ? PadSession.TOO_LARGE
-                : failed.getMessage() == null ? "the image could not be read" : failed.getMessage());
-      Map<String, Object> answer = result;
+      Map<String, Object> answer = receivedImages(uris.size(), images, failed);
       session.main.post(() -> deliver.accept(answer));
     });
+  }
+
+  static Map<String, Object> receivedImages(int selected, List<Object> images, Exception failure) {
+    int omitted = selected - images.size();
+    if (omitted == 0) return map("images", images);
+    String reason = failure instanceof Media.TooLarge ? PadSession.TOO_LARGE
+        : failure == null || failure.getMessage() == null ? "the image could not be read" : failure.getMessage();
+    return images.isEmpty() ? map("error", reason, "omitted", omitted)
+        : map("images", images, "failure", reason, "omitted", omitted);
   }
 
   /**

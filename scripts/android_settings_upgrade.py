@@ -35,8 +35,6 @@ def named(found, wanted):
 
 
 class Settings(up.Android):
-    gone = "/v1/pipe/"
-
     def left_handed(self, want):
         """The owner's own way: Settings, Layout, the switch, Done."""
         self.tap(base.wait_for("the Settings button", lambda f: named(f, "Settings")))

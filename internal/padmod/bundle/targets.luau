@@ -12,6 +12,9 @@
 --   settings[/<page>[/<part>]]    Settings, a page of it, a part of the page
 --   devices                       the paired devices
 --   car[/on|/off]                 car mode
+--   car/low                       a sample of the low-charge card
+--   car/plan                      what the charge planner says now, as a card
+--   dictation-test[/on|/off]      the next dictation gives up, to see what is shown
 --   speaker[/on|/off]             the speaker (whether replies are spoken)
 --
 -- A new place is a new deeplink.kind here, and a line in the design note.
@@ -32,6 +35,11 @@ local voice = require("voice")
 local usage = require("usage")
 local machine = require("machine")
 local devices = require("devices")
+local clock = require("clock")
+local facts = require("facts")
+local turn = require("turn")
+local play = require("play")
+local watch = require("watch")
 
 local M = {}
 
@@ -43,6 +51,8 @@ local GLYPH = {
 	settings = "⚙️",
 	car = "🚗",
 	speaker = "🔊",
+	test = "🧪",
+	camera = "📷",
 }
 M.GLYPH = GLYPH
 
@@ -293,6 +303,36 @@ end)
 -- `car/here`: the car screen as in the car, with "things to check here"
 -- and the cards that are for the car now (car.luau, M.preview_here).
 deeplink.kind("car", function(rest: string, by: string): any?
+	-- `car/low`: a sample of the low-charge card, to try without waiting for
+	-- a car to run down. The service raises it from this row (carlow.go).
+	if rest == "low" then
+		return {
+			glyph = GLYPH.car,
+			label = "Try the low-charge card",
+			address = "car/low",
+			act = function(): (boolean, string?)
+				if not facts.exec("INSERT INTO car_sample (pk, at) VALUES (1, ?) ON CONFLICT(pk) DO UPDATE SET at = excluded.at", { clock.choice_ms() }) then
+					return false, "Couldn’t ask for the sample card. Try again."
+				end
+				return true, "A sample card is on its way to the topic bar."
+			end,
+		}
+	end
+	-- `car/plan`: what the charge planner says about the cars as they are, as
+	-- a preview card, or how far it has got learning them (carplan.go).
+	if rest == "plan" then
+		return {
+			glyph = GLYPH.car,
+			label = "Try the charge plan",
+			address = "car/plan",
+			act = function(): (boolean, string?)
+				if not facts.exec("INSERT INTO car_plan_try (pk, at) VALUES (1, ?) ON CONFLICT(pk) DO UPDATE SET at = excluded.at", { clock.choice_ms() }) then
+					return false, "Couldn’t ask for the plan. Try again."
+				end
+				return true, "The charge plan is on its way to the topic bar."
+			end,
+		}
+	end
 	if rest == "here" then
 		if car.on() then
 			return { glyph = GLYPH.car, label = "Car mode is on", address = "car/here", settled = true }
@@ -329,6 +369,24 @@ deeplink.kind("car", function(rest: string, by: string): any?
 		end,
 	}
 end)
+-- `dictation-test`: the next dictation ends as one does whose transcription
+-- never finishes (turn.luau, M.rehearse), to see that without losing the
+-- network. The owner's own tap only: an agent could otherwise have a real
+-- message held back.
+local dictation_test = switch("dictation-test", "Dictation test", GLYPH.test, function(): string?
+	return if turn.rehearsing() then "on" else "off"
+end, function(on: boolean): (boolean, string?)
+	turn.rehearse(on)
+	return turn.rehearsing() == on, if on
+		then "Test on: your next dictation will not be sent. It ends as if transcription never finished."
+		else "Test off: dictation works as usual."
+end)
+deeplink.kind("dictation-test", function(rest: string, by: string): any?
+	if by ~= "link" then
+		return { glyph = GLYPH.test, label = "Dictation test", address = "dictation-test", refuse = "Only the owner’s tap turns this on. Write the link." }
+	end
+	return dictation_test(rest, by)
+end)
 deeplink.kind("speaker", switch("speaker", "Speaker", GLYPH.speaker, function(): string?
 	local standing = voice.speaker_now()
 	return if standing == "muted" then "off" else standing
@@ -338,5 +396,17 @@ end, function(on: boolean): (boolean, string?)
 	end
 	return false, "Couldn’t change the speaker."
 end))
+
+-- `watch`: the camera watch's sheet. `watch/on` is the owner's own tap only
+-- (a camera is not an agent's to start); `watch/off` is anyone's.
+deeplink.kind("watch", function(rest: string, by: string): any?
+	local e = env
+	return if e then watch.link(rest, by, GLYPH.camera, e.press) else nil
+end)
+deeplink.kind("play", function(rest: string, _by: string): any?
+	local e = env
+	return if e then play.place_link(rest, e.uncover) else nil
+end)
+deeplink.kind("game", play.link)
 
 return M

@@ -5,6 +5,7 @@ package voice
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -54,18 +55,60 @@ func TestSonioxGrantAsksForTheNarrowestKey(t *testing.T) {
 	}
 }
 
-// A speech grant carries the service's Google key only when it could ride
-// in a header: nothing a stray newline or space could split.
-func TestGoogleGrantChecksItsKey(t *testing.T) {
-	req := &Request{Voice: Google{}.DefaultVoice(), Text: "Both routes finish by the river."}
-	for _, bad := range []string{"", "key with space", "key\r\nX-Injected: 1"} {
-		req.Key = bad
-		if _, err := (Google{}).Grant(req); err == nil {
-			t.Fatalf("a key %q was granted", bad)
+// A key Soniox gives no end for is refused: the Mac does not make one up.
+func TestSonioxKeyWithNoEndIsRefused(t *testing.T) {
+	for name, answer := range map[string]string{
+		"none": `{"api_key":"snx_temp_abc"}`,
+		"null": `{"api_key":"snx_temp_abc","expires_at":null}`,
+		"zero": `{"api_key":"snx_temp_abc","expires_at":"0001-01-01T00:00:00Z"}`,
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(201)
+			_, _ = w.Write([]byte(answer))
+		}))
+		g, err := (Soniox{api: srv.URL}).Grant(t.Context(), "primary", &GrantArgs{MaxSeconds: 120})
+		srv.Close()
+		if err == nil || len(g.Header) != 0 {
+			t.Errorf("%s: a key with no end was granted", name)
+			continue
+		}
+		if !strings.Contains(err.Error(), "without saying when it ends") || strings.Contains(err.Error(), "snx_temp_abc") {
+			t.Errorf("%s: said %q", name, err)
 		}
 	}
-	req.Key = "AIzaSyntheticKey"
-	if g, err := (Google{}).Grant(req); err != nil || g.Header["X-Goog-Api-Key"] != req.Key {
-		t.Fatalf("a good key was refused: %v", err)
+}
+
+// However a grant is printed, its credential is not.
+func TestAPrintedGrantShowsNoCredential(t *testing.T) {
+	g := Grant{ID: "g1", Provider: "soniox", Header: map[string]string{"Authorization": "Bearer snx_temp_abc"}}
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
+		if one, held := fmt.Sprintf(verb, g), fmt.Sprintf(verb, &g); strings.Contains(one+held, "snx_temp_abc") {
+			t.Errorf("%s shows it", verb)
+		}
+	}
+}
+
+// What may leave the Mac expires, soon, and has no key of the service's own
+// anywhere in it.
+func TestAGrantLendsOnlyWhatExpires(t *testing.T) {
+	now := time.Now()
+	good := func() Grant {
+		return Grant{Provider: "soniox", URL: "wss://x", Header: map[string]string{"Authorization": "Bearer temporary"}, Body: "{}", Expires: now.Add(GrantOpenWindow)}
+	}
+	if g := good(); !g.Lends(now, "own", "") {
+		t.Fatal("a temporary key was kept back")
+	}
+	for name, spoil := range map[string]func(*Grant){
+		"no end":          func(g *Grant) { g.Expires = time.Time{} },
+		"a distant end":   func(g *Grant) { g.Expires = now.Add(MaxGrantLife + time.Second) },
+		"own in a value":  func(g *Grant) { g.Header["Authorization"] = "Bearer own" },
+		"own in a name":   func(g *Grant) { g.Header["own"] = "x" },
+		"own in the URL":  func(g *Grant) { g.URL += "?key=own" },
+		"own in the body": func(g *Grant) { g.Body = `{"key":"own"}` },
+	} {
+		g := good()
+		if spoil(&g); g.Lends(now, "", "own") {
+			t.Errorf("%s: lent", name)
+		}
 	}
 }

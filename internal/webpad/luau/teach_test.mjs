@@ -137,6 +137,7 @@ local S = require("state")
 S.capabilities = ${luaTable(caps)}
 local t = require("teach")
 return { action = function(id, value) return t.action(id, value) end, sheet = t.sheet, row = t.row, summary = t.summary, state = t.state,
+  view_fact = t.view_fact, restore_view = t.restore_view,
   sync = t.sync, on_takes = t.on_takes, on_lifecycle = t.on_lifecycle,
   fits = function(key, i) return t.fits({ key = key }, i) end }` }, 'probe')
   w.settle()
@@ -381,6 +382,29 @@ await check('recordings not yet checked are said to be waiting, and are gone if 
   b.act('teach.open')
   assert.equal(find(b.sheet(), 'teach.record.nm-devon').title, '“Hey Devon”: 0 of 5')
   assert.equal(b.kept().length, 0)
+})
+
+await check('the reopened teaching sheet never repeats a recording, a check or a forget action', async () => {
+  const first = await world()
+  first.act('teach.open')
+  first.act('teach.record.hj-desk-near')
+  assert.equal(first.vm.call('view_fact'), 'teach:recording')
+
+  const reopened = await world({ facts: first.facts })
+  assert.equal(reopened.vm.call('restore_view', first.vm.call('view_fact')), true)
+  reopened.settle()
+  assert.match(text(reopened, 'teach.note'), /Recording was interrupted/)
+  assert.equal(reopened.calls.includes('record'), false)
+  reopened.vm.call('restore_view', 'teach:checking')
+  reopened.settle()
+  assert.match(text(reopened, 'teach.note'), /The check was interrupted/)
+  assert.equal(reopened.calls.includes('fit'), false)
+  reopened.vm.call('restore_view', 'teach:forget')
+  reopened.settle()
+  assert.ok(find(reopened.sheet(), 'teach.delete.sure'))
+  assert.equal(reopened.calls.includes('delete'), false)
+  first.vm.close()
+  reopened.vm.close()
 })
 
 await check('counts that pass let the person switch the check on, and off; every wake turned away is counted', async () => {

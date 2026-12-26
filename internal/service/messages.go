@@ -202,7 +202,7 @@ func (l *session) writeThreadFacts(cache *threadWrite, t threadFacts, records []
 	if len(changes) > 0 || len(gone) > 0 || cache.wroteFacts == "" {
 		rev = max(rev+1, time.Now().UnixMilli())
 	}
-	err := l.chat.db.Tx(func(tx *sqlpipe.Tx) error {
+	err := inTx(l.chat.db, func(tx *sqlpipe.Tx) error {
 		// (A row for another thread says nothing of this one's messages:
 		// the number moves with the thread too.)
 		if t.Specialist {

@@ -100,5 +100,6 @@ public final class JevonsApp extends Application {
     // First, so everything after it is on the record, a crash at launch included.
     HostLog.start(this);
     ExitReporter.start(this);
+    PadCallService.clearStale(this);
   }
 }

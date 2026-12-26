@@ -21,6 +21,7 @@ local theme = require("theme")
 local overlay = require("overlay")
 local decide = require("decide")
 local intoview = require("intoview")
+local highlight = require("highlight")
 -- The month's voice spend is a line on the Limits tab, on demand only.
 local has_budget, voicebudget = pcall(require, "voicebudget")
 if not has_budget then
@@ -137,7 +138,7 @@ local BAND_WORDS: { [string]: string } = {
 
 local U: any = {
 	open = false,
-	-- Like the open flag, the selected tab lives only in memory.
+	-- The view keeps the chosen tab and the trend measure across restarts.
 	tab = nil,
 	rev = 0,
 }
@@ -415,7 +416,8 @@ local function cached(slot: string, key: string, build: () -> any): any
 end
 
 local function meter_node(width: number, ops: { any }, label: string): any
-	return { type = "drawing", id = "usage.open", on_tap = true, label = label, width = width, height = METER_HEIGHT, ops = ops }
+	-- (role: it is the way into the charts, which are the ones to keep.)
+	return { type = "drawing", id = "usage.open", role = "decor", on_tap = true, label = label, width = width, height = METER_HEIGHT, ops = ops }
 end
 
 -- A few words where there are no bars to draw.
@@ -575,11 +577,9 @@ local function chart_ops(ops: { any }, w: any, p: any, old: boolean, x: number, 
 	end
 end
 
--- The pop-up's scroll, to intoview.luau; its top; the tint of a provider a
--- link named.
+-- The pop-up's scroll, to intoview.luau; its top.
 local SCROLL = "usage"
 local TOP = "usage.top"
-local MARK = "#2563EB26"
 local CHARTS = "usage.charts."
 
 -- A provider as a link names it (`usage/limits/claude`): its name on the
@@ -590,7 +590,7 @@ local function provider_key(b: any): string
 end
 
 -- The limits' charts: a drawing for each provider, so that one a link named
--- can be scrolled to (and its name tinted for a moment).
+-- can be scrolled to (and tinted for a moment: highlight.luau).
 local function draw_charts(width: number): { any }
 	local drawings: { any } = {}
 	local list = backends()
@@ -603,9 +603,6 @@ local function draw_charts(width: number): { any }
 		local ops: { any } = {}
 		local y = 0
 		local id = CHARTS .. provider_key(b)
-		if intoview.lit(SCROLL, id) then
-			table.insert(ops, { op = "rect", x = 0, y = 0, w = width, h = PROVIDER_ROW, r = 6, fill = MARK })
-		end
 		local old = stale(b, now)
 		local seen = timestamp(b.as_of)
 		local label = provider_label(b)
@@ -684,6 +681,9 @@ local function draw_charts(width: number): { any }
 		if #b.windows == 0 then
 			y += CELL_GAP
 		end
+		-- A provider a link named: its name's row, and the rest down to the
+		-- gap before the next.
+		highlight.drawing(ops, SCROLL, id, width, PROVIDER_ROW, y - CELL_GAP)
 		table.insert(drawings, { type = "drawing", id = id,
 			label = "Usage limits: " .. (if #summary > 0 then table.concat(summary, "; ") else label),
 			width = width, height = math.max(1, y), ops = ops })
@@ -781,11 +781,7 @@ function M.overlay(sheet_width: number): any?
 		end
 	elseif U.snap ~= nil and #backends() > 0 then
 		-- (The tint of a provider a link named is drawn in: it is part of the key.)
-		local lit = ""
-		for _, b in backends() do
-			if intoview.lit(SCROLL, CHARTS .. provider_key(b)) then lit = provider_key(b) end
-		end
-		for _, drawing in cached("charts", tostring(inner) .. "|" .. lit, function(): any
+		for _, drawing in cached("charts", tostring(inner) .. "|" .. (highlight.current(SCROLL) or ""), function(): any
 			return draw_charts(inner)
 		end) do
 			table.insert(rows, drawing)
@@ -801,62 +797,55 @@ function M.overlay(sheet_width: number): any?
 	if reveal == TOP then
 		reveal = if rows[1] then rows[1].id else nil
 	end
-	return {
-		type = "zstack",
-		id = "usage.dismiss",
-		on_tap = true,
-		label = "Close usage",
-		background = SCRIM,
-		padding = SCRIM_MARGIN,
+	return overlay.scrimmed("usage.dismiss", "Close usage", SCRIM, SCRIM_MARGIN, {
+		type = "vstack",
+		id = "usagePanel",
+		spacing = PANEL_SPACING,
+		align = "leading",
+		background = theme.chrome.surface,
+		border = theme.panel_edge(S.appearance),
+		corner = 16,
+		shadow = 14,
+		padding = { CARD_TOP_PADDING, CARD_PADDING, 0, CARD_PADDING },
 		max_width = "infinity",
 		max_height = "infinity",
 		children = {
 			{
-				type = "vstack",
-				id = "usagePanel",
-				spacing = PANEL_SPACING,
-				align = "leading",
-				background = theme.chrome.surface,
-				border = theme.panel_edge(S.appearance),
-				corner = 16,
-				shadow = 14,
-				padding = { CARD_TOP_PADDING, CARD_PADDING, 0, CARD_PADDING },
+				type = "hstack",
+				spacing = 10,
 				max_width = "infinity",
-				max_height = "infinity",
 				children = {
-					{
-						type = "hstack",
-						spacing = 10,
-						max_width = "infinity",
-						children = {
-							{ type = "text", text = "Usage", font = "headline", color = INK },
-							{ type = "text", id = "usageStanding", text = words, font = "caption", color = colour, lines = 2, max_width = "infinity", align = "leading" },
-							{ type = "button", id = "usage.close", icon = "close", label = "Close usage", min_width = METER_HEIGHT, min_height = METER_HEIGHT },
-						},
-					},
-					tab_row(tab),
-					{
-						type = "scroll",
-						id = "usageCharts",
-						max_width = "infinity",
-						max_height = "infinity",
-						spacing = 0,
-						padding = { 0, 0, CARD_PADDING, 0 },
-						reveal = reveal,
-						reveal_token = token,
-						children = rows,
-					},
+					{ type = "text", text = "Usage", font = "headline", color = INK },
+					{ type = "text", id = "usageStanding", text = words, font = "caption", color = colour, lines = 2, max_width = "infinity", align = "leading" },
+					{ type = "button", id = "usage.close", icon = "close", label = "Close usage", min_width = METER_HEIGHT, min_height = METER_HEIGHT },
 				},
 			},
+			tab_row(tab),
+			{
+				type = "scroll",
+				id = "usageCharts",
+				max_width = "infinity",
+				max_height = "infinity",
+				spacing = 0,
+				padding = { 0, 0, CARD_PADDING, 0 },
+				reveal = reveal,
+				reveal_token = token,
+				children = rows,
+			},
 		},
-	}
+	})
 end
 
 -- A widget fired; true when it was one of this module's.
 function M.action(id: string): boolean
+	if id == "usagePanel" then -- a tap on the card itself
+		return true
+	end
 	if id == "usage.open" then
+		overlay.chose("usage.charts")
 		U.open = not U.open
 	elseif id == "usage.close" or id == "usage.dismiss" then
+		overlay.chose("usage.charts")
 		U.open = false
 	elseif id == "usage.tab." .. TAB_LIMITS or id == "usage.tab." .. TAB_TREND then
 		U.tab = string.sub(id, #"usage.tab." + 1)
@@ -911,6 +900,7 @@ function M.show(tab: string?, measure: string?, provider: string?): boolean
 		U.tab = tab
 	end
 	U.open = true
+	overlay.chose("usage.charts")
 	intoview.ask(SCROLL, row, provider == nil)
 	redraw()
 	return true
@@ -920,6 +910,14 @@ end
 function M.measure_title(measure: string): string
 	local ok, title = pcall(function(): any return trend.measure_title(measure) end)
 	return if ok and type(title) == "string" then title else measure
+end
+
+-- What a picture of one of the pop-up's charts holds besides it (imagemenu.luau).
+function M.figure(id: string): (string?, { any }?)
+	if trend then
+		return trend.figure(id)
+	end
+	return nil, nil
 end
 
 -- Whether the trend can be shown (for a link's words).
@@ -939,6 +937,22 @@ overlay.layer({
 	close = function()
 		M.action("usage.close")
 	end,
+	view = {
+		read = function(): string
+			if not U.open then return "" end
+			local tab = U.tab or selected_tab()
+			return if tab == TAB_TREND and trend then tab .. ":" .. trend.measure() else tab
+		end,
+		restore = function(state: string): boolean
+			if not S.chat then return false end
+			local tab, measure = string.match(state, "^([^:]+):(%a+)$")
+			tab = tab or state
+			if tab ~= TAB_LIMITS and tab ~= TAB_TREND then return true end
+			U.chat, U.open, U.tab = S.chat, true, tab
+			if measure and trend then trend.action("usagetrend.measure." .. measure) end
+			return true
+		end,
+	},
 })
 
 return M

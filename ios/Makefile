@@ -56,6 +56,8 @@ UNITS := provider-address:Device/ProviderAddress.swift:ProviderAddress \
 	host-log:Device/HostLog.swift:HostLog:q \
 	state-holds:Pad/StateHolds.swift:StateHolds \
 	secret-answer:Pad/SecretAnswer.swift:SecretAnswer \
+	pairing:Pad/Pairing.swift:Pairing \
+	module-leftovers:Device/ModuleLeftovers.swift:ModuleLeftovers \
 	step-up:Pad/StepUpChallenge.swift:StepUp \
 	field-commands:Pad/FieldCommands.swift:FieldCommands \
 	secret-shots:Pad/SecretShots.swift:SecretShots \
@@ -65,6 +67,7 @@ UNITS := provider-address:Device/ProviderAddress.swift:ProviderAddress \
 
 test:
 	@mkdir -p '$(BUILD)'; failed=; \
+	$(MAKE) voice-recovery-test || failed="$$failed voice-recovery-test"; \
 	$(MAKE) simlab-symbols || failed="$$failed simlab-symbols"; \
 	$(MAKE) vm-test || failed="$$failed vm-test"; \
 	$(MAKE) location-reader-test || failed="$$failed location-reader-test"; \
@@ -77,6 +80,12 @@ test:
 		if [ -n "$$quiet" ]; then $(SANDBOX) "$(BUILD)/$$name-test" 2>/dev/null; else $(SANDBOX) "$(BUILD)/$$name-test"; fi || failed="$$failed $$name"; \
 	done; \
 	if [ -n "$$failed" ]; then echo "ios test FAILED:$$failed" >&2; exit 1; fi
+
+.PHONY: voice-recovery-test
+voice-recovery-test:
+	mkdir -p '$(BUILD)'
+	xcrun swiftc -parse-as-library Jevons/Device/FirstSpeech.swift Jevons/Device/WaitingStream.swift tests/RecoveringStream.swift -o '$(BUILD)/voice-recovery-test'
+	$(SANDBOX) '$(BUILD)/voice-recovery-test'
 
 .PHONY: location-reader-test
 location-reader-test:

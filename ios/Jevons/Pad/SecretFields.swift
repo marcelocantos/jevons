@@ -52,6 +52,17 @@ final class SecretFields {
         }
     }
 
+    /// The typed pairing code, while its field is on screen (Pairing). For the host alone.
+    var pairingCode: String? { present.contains(Pairing.field) ? text[Pairing.field] : nil }
+
+    /// The code is spent.
+    func clearPairing() { clear([Pairing.field]) }
+
+    #if JEVONS_MAC_LAB
+    /// The lab's owner types the code: into the field, as a person does, never through the module.
+    func labType(_ code: String) { text[Pairing.field] = code }
+    #endif
+
     /// host.secret_answer: reads the card's fields, posts them, clears them once the service
     /// took them, and answers {status} or {problem}.
     func answer(_ raw: [String: Any]) async -> [String: Any] {

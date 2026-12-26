@@ -172,9 +172,9 @@ class Journey:
 
     def selection(self):
         home = Path(self.simctl("get_app_container", self.udid, APP, "data").stdout.strip())
-        into = self.folder / "jevons-chat.db"
+        into = self.folder / "jevons-device.db"
         for suffix in ("", "-wal"):
-            source = home / "Library/Application Support" / ("jevons-chat.db" + suffix)
+            source = home / "Library/Application Support" / ("jevons-device.db" + suffix)
             copy = Path(str(into) + suffix)
             copy.unlink(missing_ok=True)
             if source.exists():

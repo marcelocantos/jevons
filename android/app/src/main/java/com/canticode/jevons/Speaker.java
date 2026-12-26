@@ -162,7 +162,7 @@ final class Speaker extends UtteranceProgressListener implements TextToSpeech.On
     // The engine can outlive the hands-free session in either direction.
     // Like AudioHost, let navigation prompts lower ordinary media.
     AudioAttributes attributes = new AudioAttributes.Builder()
-        .setUsage(session.backgroundAudio() ? AudioAttributes.USAGE_VOICE_COMMUNICATION : AudioAttributes.USAGE_MEDIA)
+        .setUsage((session.backgroundAudio() || PadCallService.onCall()) ? AudioAttributes.USAGE_VOICE_COMMUNICATION : AudioAttributes.USAGE_MEDIA)
         .setContentType(AudioAttributes.CONTENT_TYPE_UNKNOWN).build();
     engine.setAudioAttributes(attributes);
     engine.setSpeechRate(rate(n(options, "rate", NORMAL_RATE)));

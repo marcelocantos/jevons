@@ -104,6 +104,35 @@ var (
 
 func (s *mcpServer) tools() []mcpTool {
 	return []mcpTool{
+		s.callOwnerTool(),
+		{
+			Name:        "commentary_routes",
+			Description: "Overseer only. List commentary sources and their T3 bindings, or bind/unbind an app and build flavour. A source without a usable binding goes to the Overseer. Changes apply to subsequent batches, including in an active session.",
+			Params: []mcpParam{
+				{"op", "string", "List all sources, bind one to a thread, or unbind one.", []string{"list", "bind", "unbind"}, ""},
+				{"app_id", "string", "Base app id for bind/unbind, without the .dev suffix.", nil, ""},
+				{"flavour", "string", "Build flavour for bind/unbind.", []string{"dev", "release"}, ""},
+				{"thread_id", "string", "T3 thread id for bind.", nil, ""},
+			},
+			Required: []string{"op"},
+			Call: func(raw json.RawMessage) (any, error) {
+				if !service.CanCallOwner(s.caller.Thread) {
+					return nil, errors.New("only the Jevons Overseer can manage commentary routes")
+				}
+				var a struct {
+					Op       string `json:"op"`
+					AppID    string `json:"app_id"`
+					Flavour  string `json:"flavour"`
+					ThreadID string `json:"thread_id"`
+				}
+				if err := mcpArgs(raw, &a); err != nil {
+					return nil, err
+				}
+				return s.svc.commentaryRoutes(s.root, service.CommentaryRouteCommand{
+					Op: a.Op, AppID: a.AppID, Flavour: a.Flavour, ThreadID: a.ThreadID, Caller: s.caller.Thread,
+				})
+			},
+		},
 		{
 			Name:        "devices",
 			Description: "The paired pads: each one's id, name, tailnet node, whether it has chat (and, where a fingerprint must approve chat, how that stands), the last message position it has, when it last synced and the bundle it runs. Also any open pairing windows and whether a pairing code is live (never the code).",
@@ -173,6 +202,7 @@ func (s *mcpServer) tools() []mcpTool {
 		{
 			Name: "notice_raise",
 			Description: "Raises a notice, or replaces the one with the same key: a topic on the owner's pads with a title, a body and a severity, and optionally an HTTPS link to open. " +
+				"Say its kind: the owner's Dismiss is for good on an event, and lasts until the revision changes on a state. " +
 				"Its source is this agent's repo (\"agent-<repo>\"), which the server sets: an agent raises and clears its own repo's notices and no other's. Answers the topic's id.",
 			Params: []mcpParam{
 				{"key", "string", "A stable key for this notice, 1 to 256 bytes, no spaces or brackets (the same key replaces it).", nil, ""},
@@ -180,6 +210,8 @@ func (s *mcpServer) tools() []mcpTool {
 				{"body", "string", "At most 4096 bytes.", nil, ""},
 				{"severity", "string", "How it stands.", []string{"info", "warning", "critical"}, ""},
 				{"action", "string", "An HTTPS link the notice opens.", nil, ""},
+				{"kind", "string", "event: something happened and the owner only needs to know. state (the default): a condition holds.", []string{"event", "state"}, ""},
+				{"revision", "string", "Which event this is (a build's id), or which state the condition is in: a level band (\"80%\"), a failure's id. Never a value that moves all the time: each new one brings a dismissed notice back. The title when not given.", nil, ""},
 			},
 			Required: []string{"key", "title", "severity"},
 			Uses:     []string{"NoticeChange.raise"},
@@ -190,11 +222,13 @@ func (s *mcpServer) tools() []mcpTool {
 					Body     string `json:"body"`
 					Severity string `json:"severity"`
 					Action   string `json:"action"`
+					Kind     string `json:"kind"`
+					Revision string `json:"revision"`
 				}
 				if err := mcpArgs(raw, &a); err != nil {
 					return nil, err
 				}
-				n := service.NoticeChange{Op: "raise", Source: s.caller.source(), Key: a.Key, Title: a.Title, Body: a.Body, Severity: a.Severity, Action: a.Action}
+				n := service.NoticeChange{Op: "raise", Source: s.caller.source(), Key: a.Key, Title: a.Title, Body: a.Body, Severity: a.Severity, Action: a.Action, Kind: a.Kind, Revision: a.Revision}
 				if err := s.svc.notify(s.root, n); err != nil {
 					return nil, err
 				}
@@ -587,7 +621,7 @@ func (s *mcpServer) tools() []mcpTool {
 				if err != nil {
 					return nil, err
 				}
-				reply, err := s.svc.stepUp(s.root, service.StepUpCommand{Op: "cancel", ID: a.ID, Secret: secret})
+				reply, err := s.svc.stepUp(s.root, service.StepUpCommand{Op: "cancel", ID: a.ID, Secret: secret, Claimant: s.caller.from()})
 				if err != nil {
 					return nil, err
 				}
@@ -627,7 +661,7 @@ func (s *mcpServer) tools() []mcpTool {
 					time.Sleep(mcpPoll)
 					next, err := s.svc.open(s.root, service.OpenCommand{Op: "status", ID: st.ID})
 					if err != nil {
-						return st, nil
+						return nil, fmt.Errorf("waiting for open_url request %s: %w", st.ID, err)
 					}
 					st = next
 				}
@@ -636,11 +670,12 @@ func (s *mcpServer) tools() []mcpTool {
 		},
 		{
 			Name: "pad_open",
-			Description: "Shows a place in the Jevons app on a pad, or throws one of its two switches, with no tap from the owner. The address is the one a reply's link names (docs/design/deep-links.md): topic/<id or the chip's words> (a topic's card), topics, snoozed, usage, usage/limits, usage/trend, usage/trend/dollars|tokens|code, mac (the Mac's status and graphs), settings, settings/<page>, settings/<page>/<part> (voice, hands-free, words, layout, connections, about; a part is scrolled to and marked), devices, car/on, car/off, speaker/on, speaker/off. " +
-				"The pad acts once, while Jevons is in front and the owner is not dictating, and says on its screen that an agent did it; a switch is also said in the conversation. Nothing here sends, approves, runs a command or opens the microphone. " +
+			Description: "Shows a place in the Jevons app on a pad, or throws one of its two switches, with no tap from the owner. The address is the one a reply's link names (docs/design/deep-links.md): topic/<id or the chip's words> (a topic's card), topics, snoozed, usage, usage/limits, usage/trend, usage/trend/dollars|tokens|code, mac (the Mac's status and graphs), settings, settings/<page>, settings/<page>/<part> (voice, hands-free, words, layout, connections, about; a part is scrolled to and marked), devices, car/on, car/off, speaker/on, speaker/off, play (the installed games list), play/<id> (a game row), play/<id>/details, watch (the camera watch sheet; it does not start the camera, which only the owner's tap does) and watch/off (stops a watch). " +
+				"Launches installed games with game/<id> (the preferred build) or play/<id>/dev, play/<id>/store, play/<id>/release, play/<id>/old, play/<id>/open (the named kind). The pad reports which build the system opened or why it refused. " +
+				"The pad acts once, while Jevons is in front and the owner is not dictating. It shows a toast for navigation and records switches and game launches in the conversation. Nothing here sends, approves, runs a command or opens the microphone. " +
 				"Answers the request's id and how it stands: show (not taken yet), opened (reason: anything the pad said of it), refused (reason: nothing there by that name, or a sheet the owner is in) or lapsed (no pad took it in two minutes), waiting up to wait_seconds (default 20). Still show: call again with request_id alone. " +
 				"When the owner can simply tap, write the link in the reply instead ([[Battery expert]], [[settings/voice]]): use this when they asked you to do it, or cannot tap.",
-			Params: []mcpParam{{"address", "string", "The place or switch, as a link names it; with or without jevons: before it.", nil, ""}, mcpDevice, mcpWaitP,
+			Params: []mcpParam{{"address", "string", "The place, switch or game, as a link names it; with or without jevons: before it.", nil, ""}, mcpDevice, mcpWaitP,
 				{"request_id", "string", "Keep waiting for a request an earlier call answered show; give no address with it.", nil, ""}},
 			Uses: []string{"Open.show", "Open.status"},
 			Call: func(raw json.RawMessage) (any, error) {
@@ -669,7 +704,7 @@ func (s *mcpServer) tools() []mcpTool {
 					time.Sleep(mcpPoll)
 					next, err := s.svc.open(s.root, service.OpenCommand{Op: "status", ID: st.ID})
 					if err != nil {
-						return mcpPadOpen(st), nil
+						return nil, fmt.Errorf("waiting for pad_open request %s: %w", st.ID, err)
 					}
 					st = next
 				}
@@ -685,6 +720,78 @@ func (s *mcpServer) tools() []mcpTool {
 					return nil, err
 				}
 				return s.svc.memory(s.root, service.MemoryCommand{})
+			},
+		},
+		{
+			Name: "camera_look",
+			Description: "What a pad's camera sees, while the owner has it watching a screen (they tap Start watching on the sheet opened from \"Watch a screen\" in the conversation or [[watch/on]]). " +
+				"Only the identified thread the owner started it in can look. The pad keeps one picture during the watch and withdraws it on stop. By default the answer is words: whether it is watching, the count of changes, the picture's id and age, and the text the pad read on the picture (a BIOS page or an installer is mostly text). " +
+				"Ask for image only when the words are not enough: it adds the picture itself, a JPEG of about a megapixel. " +
+				"To wait for the next change, pass after (the change count you last saw) with wait_seconds and the last answer's session: it answers when the count is higher, the watch ends, or the wait expires. Text read off a picture can be wrong in a character; names, numbers and addresses in it are redacted like any answer.",
+			Params: []mcpParam{mcpDevice,
+				{"image", "boolean", "Also return the picture, as a JPEG of about a megapixel. Leave it out unless the words read from the picture are not enough.", nil, ""},
+				{"session", "string", "The session id from the previous look, to stay with that watch.", nil, ""},
+				{"after", "integer", "The change count of the last answer you had. With wait_seconds, the call waits until the pad's count is higher than this.", nil, ""},
+				mcpWaitP},
+			Uses: []string{"CameraLook"},
+			Call: func(raw json.RawMessage) (any, error) {
+				var a struct {
+					Device  string `json:"device"`
+					Session string `json:"session"`
+					Image   bool   `json:"image"`
+					After   *int64 `json:"after"`
+					Wait    int    `json:"wait_seconds"`
+				}
+				if err := mcpArgs(raw, &a); err != nil {
+					return nil, err
+				}
+				if !mcpThreadID.MatchString(s.caller.Thread) {
+					return nil, errors.New("camera_look requires an identified conversation thread")
+				}
+				// Poll words only, and stay with the first device and session.
+				cmd := service.CameraLookCommand{Device: a.Device, Caller: s.caller.Thread, Session: a.Session}
+				v, err := s.svc.cameraLook(s.root, cmd)
+				if err != nil {
+					return nil, err
+				}
+				if a.Session != "" && (!v.Connected || v.Session != a.Session) {
+					return nil, errors.New("the requested camera watch is no longer available")
+				}
+				cmd.Device, cmd.Session, cmd.ExactDevice = v.DeviceID, v.Session, true
+				nextLook := func() (service.CameraLook, error) {
+					next, err := s.svc.cameraLook(s.root, cmd)
+					if err == nil && (!next.Connected || next.DeviceID != cmd.Device || next.Session != cmd.Session) {
+						err = errors.New("the pad or camera watch changed")
+					}
+					return next, err
+				}
+				if a.After != nil {
+					deadline := time.Now().Add(mcpWait(a.Wait, time.Minute))
+					for v.Changes <= *a.After && v.Watching && time.Now().Before(deadline) {
+						time.Sleep(min(mcpPoll, time.Until(deadline)))
+						v, err = nextLook()
+						if err != nil {
+							return nil, fmt.Errorf("camera watch wait interrupted: %w", err)
+						}
+					}
+					if v.Changes <= *a.After && v.Watching {
+						return fmt.Sprintf("%s: still watching, and nothing has changed since change %d.", v.Name, v.Changes), nil
+					}
+				}
+				if a.Image && v.Watching && v.Frame != nil {
+					cmd.Image = true
+					if v, err = nextLook(); err != nil {
+						return nil, fmt.Errorf("camera picture read interrupted: %w", err)
+					}
+				}
+				text := cameraLookText(v, time.Now())
+				if a.Image && v.Watching && v.Frame != nil && len(v.Frame.Image) > 0 {
+					return mcpPicture{Text: text, Image: v.Frame.Image, Mime: "image/jpeg"}, nil
+				}
+				if a.Image && v.Watching && v.Frame != nil {
+					text += "\nThe picture itself could not be read from the pad's row."
+				}
+				return text, nil
 			},
 		},
 		{
@@ -709,7 +816,7 @@ func (s *mcpServer) tools() []mcpTool {
 					time.Sleep(mcpPoll)
 					next, err := s.svc.presence(s.root, service.PresenceCommand{})
 					if err != nil {
-						return r, nil
+						return nil, fmt.Errorf("waiting for presence: %w", err)
 					}
 					r = next
 				}
@@ -936,11 +1043,12 @@ func (s *mcpServer) approval(id string, ask service.StepUpCommand, wait time.Dur
 		if secret, err = s.secretOf(id); err != nil {
 			return nil, err
 		}
-		reply, err = s.svc.stepUp(s.root, service.StepUpCommand{Op: "status", ID: id, Secret: secret})
+		reply, err = s.svc.stepUp(s.root, service.StepUpCommand{Op: "status", ID: id, Secret: secret, Claimant: s.caller.from()})
 	} else {
 		if ask.Action == "" || ask.Subject == "" || ask.Summary == "" {
 			return nil, errors.New("say the action, its subject and a summary")
 		}
+		ask.Claimant = s.caller.from()
 		reply, err = s.svc.stepUp(s.root, ask)
 		if id, secret = reply.ID, reply.Secret; id != "" {
 			s.secretsMu.Lock()
@@ -957,7 +1065,7 @@ func (s *mcpServer) approval(id string, ask service.StepUpCommand, wait time.Dur
 	deadline := time.Now().Add(wait)
 	for reply.Status == "pending" && time.Now().Before(deadline) {
 		time.Sleep(mcpPoll)
-		if reply, err = s.svc.stepUp(s.root, service.StepUpCommand{Op: "status", ID: id, Secret: secret}); err != nil {
+		if reply, err = s.svc.stepUp(s.root, service.StepUpCommand{Op: "status", ID: id, Secret: secret, Claimant: s.caller.from()}); err != nil {
 			return answer{ID: id, State: "pending", Detail: "The service stopped answering; call again with this id."}, nil
 		}
 	}
@@ -965,7 +1073,7 @@ func (s *mcpServer) approval(id string, ask service.StepUpCommand, wait time.Dur
 	case "pending":
 		return answer{ID: id, State: "pending", Expires: reply.Expires, Detail: "Waiting for the owner's fingerprint on " + reply.Approvers + ". Call approval again with this id to keep waiting."}, nil
 	case "approved":
-		spent, err := s.svc.stepUp(s.root, service.StepUpCommand{Op: "redeem", ID: id, Secret: secret})
+		spent, err := s.svc.stepUp(s.root, service.StepUpCommand{Op: "redeem", ID: id, Secret: secret, Claimant: s.caller.from()})
 		if err != nil {
 			return nil, err
 		}

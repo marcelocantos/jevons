@@ -380,7 +380,7 @@ func TestAReplyImageThatIsANamedPipeIsRefusedWithoutWaiting(t *testing.T) {
 		if r.Problem == "" || r.Data != "" {
 			t.Errorf("a named pipe was read as a picture: %+v", r)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(patience):
 		// Let the stuck open go, so the goroutine does not outlive the test.
 		if w, err := os.OpenFile(pipe, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
 			w.Close()

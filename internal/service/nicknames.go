@@ -79,8 +79,6 @@ func (n *nickname) propose(i int) {
 type nicknames struct {
 	facts *rememberedFacts
 	now   func() time.Time
-	// changed is told, off the lock, when a name was.
-	changed func()
 }
 
 // nicknameKey is a name as it is known by: case and spacing aside.
@@ -321,8 +319,8 @@ func (k *nicknames) change(alias string, edit func(*nickname)) error {
 		return k.facts.db.Exec(`INSERT INTO remembered (device, source, key, value, at) VALUES ('', ?, ?, ?, ?)
 			ON CONFLICT(device, source, key) DO UPDATE SET value = excluded.value, at = excluded.at`, nicknameSource, key, encoded(n), n.At)
 	}()
-	if err == nil && k.changed != nil {
-		k.changed()
+	if err == nil {
+		k.facts.refresh()
 	}
 	return err
 }
@@ -507,6 +505,23 @@ func (k *nicknames) terms() []string {
 	if err != nil {
 		return nil
 	}
+	return nicknameTermsOf(all)
+}
+
+// nicknameTermsFromRows derives recogniser terms directly from subscribed
+// remembered rows (source = 'nickname').
+func nicknameTermsFromRows(rows []record) []string {
+	var all []nickname
+	for _, r := range rows {
+		var n nickname
+		if json.Unmarshal([]byte(rowText(r, "value")), &n) == nil && n.Alias != "" {
+			all = append(all, n)
+		}
+	}
+	return nicknameTermsOf(all)
+}
+
+func nicknameTermsOf(all []nickname) []string {
 	weight := func(n nickname) int {
 		uses := 0
 		for _, p := range n.People {

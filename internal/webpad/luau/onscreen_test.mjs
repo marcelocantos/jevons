@@ -9,6 +9,7 @@
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
+import { pathToFileURL } from 'node:url'
 import { createVM } from '../app/vm.js'
 import { conversationReplica, deviceFacts } from './replica.mjs'
 
@@ -20,7 +21,8 @@ const STEP_MARGIN = 64
 const BYTE_MARGIN = 4096
 const MESSAGES = 400
 
-const dir = new URL('../../padmod/bundle/', import.meta.url)
+const dir = process.env.JEVONS_BUNDLE_DIR ? pathToFileURL(process.env.JEVONS_BUNDLE_DIR + '/') : new URL('../../padmod/bundle/', import.meta.url)
+const serviceSchema = readFileSync(new URL('../../service/chat.sql', import.meta.url), 'utf8')
 const modules = {}
 for (const f of readdirSync(dir)) if (f.endsWith('.luau')) modules[f.slice(0, -5)] = readFileSync(new URL(f, dir), 'utf8')
 modules.bundle_hash = "return 'abc123'"
@@ -35,6 +37,8 @@ local screen = onscreen.screen
 function app.bare(on) onscreen.screen = if on then function() return {} end else screen end
 function app.sync() viewstate.sync() end
 function app.kept_writes() return viewstate.writes() end
+function app.fact_names() return viewstate.names() end
+function app.view_waiting() return viewstate.waiting() end
 -- A meter in the screen: numbers only, or words.
 local where = onscreen.where
 local meter = nil
@@ -52,18 +56,29 @@ const page = (extra) => ({ configured: true, edits: true, thread_id: 'onscreen',
 
 let failed = 0
 async function check(name, fn) {
+  if (process.argv[2] && !name.includes(process.argv[2])) return
   try { await fn(); console.log('ok    ' + name) } catch (e) { failed += 1; console.log('FAIL  ' + name); console.log(e.stack ?? String(e)) }
 }
 
-async function boot({ db = new DatabaseSync(':memory:'), caps = {}, saved } = {}) {
-  const replica = conversationReplica(page())
+// schema: how the device's database opens. Left out, it is open at once (iOS). 'late' is Android's
+// way: the declaration is answered later, by a callback that is no event, 'before' the replica is
+// told to the app or 'after' it.
+async function boot({ db = new DatabaseSync(':memory:'), caps = {}, saved, deviceListReady = true, faults = {}, panels = false, topics = false, extraReply, schema } = {}) {
+  const replica = conversationReplica(page(extraReply))
   const device = deviceFacts(null, db)
   const service = new DatabaseSync(':memory:')
-  service.exec(`CREATE TABLE paired_device (pk INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, name TEXT NOT NULL, self INTEGER NOT NULL DEFAULT 0);
-    CREATE TABLE revoke_answer (pk INTEGER PRIMARY KEY, request TEXT NOT NULL UNIQUE, device TEXT NOT NULL, state TEXT NOT NULL, problem TEXT NOT NULL, at INTEGER NOT NULL);
-    CREATE TABLE pad_device (pk INTEGER PRIMARY KEY, id TEXT NOT NULL, name TEXT NOT NULL);
-    INSERT INTO paired_device (id, name, self) VALUES ('fold1', 'Fold', 1), ('pad1', 'iPad', 0);
+  service.exec(serviceSchema)
+  if (topics) service.exec(`INSERT INTO topic_source VALUES (1, 1, 'one', '', '[]', '', '{}', '{}');
+    INSERT INTO topic_selected VALUES (1, 'lunch', 100, 'other', '', 'tap');
+    INSERT INTO topic (id, ord, badge, title, state, summary, ask, ask_hash, options, detail, answered_hash,
+      snoozed_until, icon, links, asks, thread, repo, push_key, needs, fallback, secret) VALUES
+      ('lunch', 1, '', 'Lunch', 'in_progress', '', '', 'l1', '[]', '', '', 0, '', '{}', '[]', '', '', '', '', 'null', 'null'),
+      ('walk', 2, '', 'Walk', 'waiting_on_owner', '', 'Where?', 'w1',
+       '[{"label":"Park","send":"At the park.","confirm":true}]', '', '', 0, '', '{}', '[]', '', '', '', '', 'null', 'null');`)
+  service.exec(`INSERT INTO paired_device (id, name, self) VALUES ('fold1', 'Fold', 1), ('pad1', 'iPad', 0);
     INSERT INTO pad_device (pk, id, name) VALUES (1, 'fold1', 'Fold');`)
+  if (panels) service.exec(`INSERT INTO machine_status (machine, revision, level) VALUES ('mac', 1, 'ok');
+    INSERT INTO usage_trend_source (pk, ready, version) VALUES (1, 1, 1);`)
   let clock = 1_000
   let timer = 0
   const timers = []
@@ -80,7 +95,11 @@ async function boot({ db = new DatabaseSync(':memory:'), caps = {}, saved } = {}
       case 'chat_info': return { state: 'live' }
       case 'chat_query': {
         const sql = String(args[0])
-        if (/paired_device|revoke_answer|pad_device/.test(sql)) return service.prepare(sql).all(...(Array.isArray(args[1]) ? args[1] : [])).map((r) => ({ ...r }))
+        if (/paired_device|revoke_answer|pad_device/.test(sql)) {
+          return deviceListReady ? service.prepare(sql).all(...(Array.isArray(args[1]) ? args[1] : [])).map((r) => ({ ...r })) : null
+        }
+        if (/FROM (machine_|usage_trend)/.test(sql)) return service.prepare(sql).all(...(Array.isArray(args[1]) ? args[1] : [])).map((r) => ({ ...r }))
+        if (topics && /FROM topic(?:_|\b)/.test(sql)) return service.prepare(sql).all(...(Array.isArray(args[1]) ? args[1] : [])).map((r) => ({ ...r }))
         return replica.owns(sql) ? replica.query(sql, args[1]) : []
       }
       case 'after': timers.push({ id: ++timer, at: clock + Number(args[0] || 0), fn: args[1] }); return timer
@@ -88,11 +107,19 @@ async function boot({ db = new DatabaseSync(':memory:'), caps = {}, saved } = {}
       case 'invalidate': views.n += 1; return null
       case 'field': fields.push(args); return null
     }
+    if (name === 'device_exec' && faults.viewWrite && args[0].startsWith('INSERT INTO view_state')) {
+      throw new Error('view state write refused')
+    }
+    if (name === 'device_schema' && schema && args[1]) {
+      declare = () => { declare = null; device.host.device_schema(args[0]); vm.invoke(args[1], true, null); vm.call('view') }
+      return true
+    }
     if (device.host[name]) return device.host[name](...args)
     return null
   }
+  let declare = null
   const vm = await createVM({ hostNames: ['request', 'after', 'cancel', 'invalidate', 'event', 'pref', 'set_pref', 'now', 'log', 'connection',
-    'retry', 'screen', 'measure_text', 'set_pad_token', 'open', 'can_open', 'journal', 'set_journal', 'permission',
+    'retry', 'screen', 'measure_text', 'pair', 'unpair', 'open', 'can_open', 'journal', 'set_journal', 'permission',
     'capture_keys', 'field', 'watch', 'chat_info', 'request_id', 'chat_query', 'pad_state', ...device.names.filter((n) => n !== 'chat_query')], host })
   const took = []
   // Runs what is due by the clock: each timer, then the view, as a host does.
@@ -113,16 +140,21 @@ async function boot({ db = new DatabaseSync(':memory:'), caps = {}, saved } = {}
   }
   vm.measure(true)
   vm.load(modules, 'probe')
-  vm.call('init', { pad_id: 'fold1', platform: 'android', capabilities: { chat_replica: true, end_row: true, ...caps } })
+  vm.call('init', { pad_id: 'fold1', platform: 'android', capabilities: { chat_replica: true, end_row: true, ...(schema ? { device_schema_async: true } : {}), ...caps } })
   // A bundle taking over from another, as the hosts do it: init, restore, then the first view.
   if (saved !== undefined) { vm.call('restore', saved); vm.call('view') }
   vm.call('on_status', { state: 'connected' })
+  // (The declaration is asked for by a timer of the bundle's own, at load.)
+  if (schema) { run(); assert.ok(declare, 'the bundle asked for its tables without waiting') }
+  if (schema === 'before') declare()
   vm.call('on_chat', { state: 'live' })
   vm.call('view')
+  if (schema === 'after') declare()
   run()
   const rows = () => Object.fromEntries(device.query('SELECT name, body, bundle FROM screen_shown').map((r) => [r.name, { ...JSON.parse(r.body), bundle: r.bundle }]))
   const state = () => Object.fromEntries(device.query('SELECT name, value FROM view_state').map((r) => [r.name, r.value]))
-  return { vm, run, rows, took, replica, timers, views, db, state, fields }
+  const connectDeviceList = () => { deviceListReady = true; vm.call('on_chat', { state: 'live' }) }
+  return { vm, run, rows, took, replica, timers, views, db, state, fields, connectDeviceList }
 }
 
 // Every entry of a row, flattened, for searching.
@@ -297,26 +329,104 @@ await check('where the owner is comes back after a restart: Settings on its page
   third.vm.close()
 })
 
-await check('a fact that cannot be put back is dropped, and the owner is not held to it', async () => {
+// Every fact of the view (viewstate.luau), put back by a new app and by a new bundle, on a host whose
+// database opens late, with the replica told before it opens and after: what was kept is what the
+// view says again once twelve quiet seconds have passed, and nothing is left waiting. A fact joins
+// a scenario here when it is registered, or says below why this file cannot hold it.
+const SCENARIOS = [
+  { name: 'Settings on a page under the devices sheet', facts: ['settings', 'sheet'],
+    arrange: (h) => { h.vm.call('on_action', 'jevons.settings', null); h.vm.call('on_action', 'settings.section.connections', null); h.vm.call('on_action', 'devices.open', null) } },
+  { name: 'the cursor in the composer, with a selection', facts: ['focus', 'composer_range'],
+    arrange: (h) => { h.vm.call('on_action', 'chat.draft', 'a café nearby'); h.vm.call('on_action', 'chat.draft.focus', null); h.vm.call('on_action', 'chat.draft.selection', { start: 2, end: 7, unit: 'utf8' }) } },
+  { name: 'the attachment tray and the question about clearing', opts: { caps: { photo_library: true } }, facts: ['composer_tray', 'composer_clear_question'],
+    arrange: (h) => { h.vm.call('on_action', 'chat.draft', 'Keep these words'); h.vm.call('on_action', 'chat.attach', null); h.vm.call('on_action', 'chat.clear', null) } },
+  { name: 'Usage on its measure above the Mac panel', opts: { panels: true }, facts: ['layer.machine.panel', 'layer.usage.charts'],
+    arrange: (h) => { h.vm.call('on_action', 'machine.open', null); h.vm.call('on_action', 'usage.open', null); h.vm.call('on_action', 'usage.tab.trend', null); h.vm.call('on_action', 'usagetrend.measure.tokens', null) } },
+  { name: 'an open reply diff', opts: { extraReply: { id: 'edited', message_id: 'agent-edit', position: MESSAGES, from: 'agent', text: 'The door is green.', edited: true, original: 'The door is blue.' } }, facts: ['reply_diffs'],
+    arrange: (h) => { h.vm.call('on_action', JSON.stringify(h.vm.call('view').root).match(/"id":"(chat\.edited\.\d+)"/)[1], null) } },
+  { name: 'a topic confirmation', opts: { topics: true }, facts: ['topic_question'],
+    arrange: ({ vm }) => {
+      vm.call('on_action', 'topics.pick.walk', null)
+      vm.call('view')
+      vm.call('on_action', 'topics.option.walk#1', null)
+      assert.ok(find(vm.call('view').root, 'topics.confirm.yes'))
+    },
+    verify: ({ vm }) => {
+      assert.ok(find(vm.call('view').root, 'topics.confirm.yes'))
+    } },
+  { name: 'the hidden topic card and expanded strip', opts: { topics: true }, facts: ['topic_card', 'topic_strip'],
+    arrange: ({ vm }) => {
+      vm.call('on_action', 'topics.pick.walk', null)
+      vm.call('on_action', 'topics.card.dismiss', null)
+      vm.call('on_action', 'topics.chevron', null)
+    } },
+]
+// Facts this file's pad cannot bring about, and where the same late opening is held for them.
+const ELSEWHERE = {
+  settings_child: 'needs a host that speaks (the voices list)',
+  crop_edit: 'needs a picture on the message: composer_rules_test.mjs',
+  scroll: 'its own checks below: the host places the row',
+}
+await check('every fact of the view comes back when the database opens late, before the replica and after it, in a new app and a new bundle', async () => {
+  const names = (await boot()).vm.call('fact_names')
+  const held = new Set([...SCENARIOS.flatMap((s) => s.facts), ...Object.keys(ELSEWHERE)])
+  assert.deepEqual(names.filter((n) => !held.has(n)), [], 'a fact of the view that no scenario brings back')
+  for (const s of SCENARIOS) {
+    for (const how of ['restart', 'bundle']) {
+      for (const schema of ['before', 'after']) {
+        const first = await boot(s.opts)
+        s.arrange(first)
+        first.vm.call('view')
+        const kept = first.state()
+        for (const f of s.facts) assert.ok(kept[f], `${s.name}: ${f} was kept (${JSON.stringify(kept)})`)
+        const saved = how === 'bundle' ? first.vm.call('save') : undefined
+        first.vm.close()
+        const next = await boot({ ...s.opts, db: first.db, saved, schema })
+        next.run(12)
+        next.vm.call('view')
+        const where = `${s.name}, ${how}, database open ${schema} the replica`
+        assert.equal(next.vm.call('view_waiting'), false, `${where}: something still waits to be put back`)
+        for (const f of s.facts) assert.equal(next.state()[f], kept[f], `${where}: ${f}`)
+        s.verify?.(next)
+        next.vm.close()
+      }
+    }
+  }
+})
+
+await check('focus waits for the composer to return even after Settings covered it for more than ten seconds', async () => {
   const db = new DatabaseSync(':memory:')
   const h = await boot({ db })
   h.vm.call('on_action', 'chat.draft.focus', null)
   h.vm.call('on_action', 'jevons.settings', null)
   h.vm.close()
-  // Settings comes back, so the cursor waits for the conversation, and then gives up.
   const again = await boot({ db })
   again.run(11)
+  assert.ok(!again.fields.some(([id]) => id === 'chat.draft'), 'Settings still covers the composer')
+  assert.equal(again.state().focus, 'chat.draft', 'the durable choice is still there')
   again.vm.call('on_action', 'jevons.settings.done', null)
-  again.run(6)
-  assert.ok(!again.fields.some(([id]) => id === 'chat.draft'), 'focus was not forced after it was given up')
-  assert.equal(again.state().focus, '', 'and what is true now is written')
+  assert.ok(again.fields.some(([id, o]) => id === 'chat.draft' && o?.command === 'focus'), 'focus is restored when the composer returns')
   again.vm.close()
+})
+
+await check('bundle replacement waits for an unwritten view change', async () => {
+  const faults = { viewWrite: false }
+  const first = await boot({ faults })
+  faults.viewWrite = true
+  first.vm.call('on_action', 'jevons.settings', null)
+  first.vm.call('on_action', 'settings.section.connections', null)
+  assert.equal(first.state().settings, '')
+  assert.throws(() => first.vm.call('save'), /The open view could not be saved yet/)
+  faults.viewWrite = false
+  assert.ok(first.vm.call('save'))
+  assert.equal(first.state().settings, 'settings.section.connections')
+  first.vm.close()
 })
 
 // The transcript's place (the "scroll" fact, chat.luau's TRANSCRIPT_PLACE):
 // the host says where the reader stands once their scrolling settles, and is
 // asked to put a row back at an offset after a restart.
-const find = (node, id) => {
+function find(node, id) {
   if (!node || typeof node !== 'object') return null
   if (node.id === id) return node
   for (const v of Object.values(node)) {
@@ -325,6 +435,23 @@ const find = (node, id) => {
   }
   return null
 }
+
+await check('a held-link menu still offers the same choice after a long shutdown', async () => {
+  const first = await boot()
+  const url = 'https://docs.example.com/plan'
+  first.vm.call('on_link', { url, hold: true })
+  assert.equal(find(first.vm.call('view'), 'linkMenu.host.1')?.text, 'docs.example.com')
+  const { db } = first
+  first.vm.close()
+  db.exec('UPDATE link_menu SET at = at - 3600000')
+  const again = await boot({ db })
+  assert.equal(find(again.vm.call('view'), 'linkMenu.host.1')?.text, 'docs.example.com')
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM browse_request').get().count, 0)
+  again.vm.call('on_action', 'linkmenu.close', null)
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM link_menu').get().count, 0)
+  again.vm.close()
+})
+
 const transcript = (vm) => find(vm.call('view').root, 'chatTranscript')
 // The row of the message the thread knows by id, as the transcript names it.
 const rowOf = (vm, id) => {
@@ -334,6 +461,132 @@ const rowOf = (vm, id) => {
   return hit?.id
 }
 const PLACE = { scroll_place: true }
+
+await check('the divider slot keeps the newest message in its own conversation', async () => {
+  const h = await boot({ caps: PLACE })
+  h.run(3)
+  const conversation = transcript(h.vm).scroll_context
+  h.vm.call('on_action', 'chatTranscript.place', { row: 'chat.topicline.slot', offset: 12, conversation })
+  const before = h.state().scroll
+  assert.equal(JSON.parse(before).message, 'i399')
+  assert.equal(JSON.parse(before).offset, 0)
+
+  h.replica.set({ ...page(), thread_id: 'another-conversation' })
+  h.vm.call('on_chat', { state: 'live' })
+  h.run(3)
+  const next = transcript(h.vm).scroll_context
+  assert.notEqual(next, conversation)
+  h.vm.call('on_action', 'chatTranscript.place', { at_end: true, conversation })
+  assert.equal(h.state().scroll, before, 'a delayed report from the old scroll has no effect')
+  h.vm.call('on_action', 'chatTranscript.place', { row: 'chat.topicline.slot', offset: 12, conversation: next })
+  assert.equal(JSON.parse(h.state().scroll).thread, 'another-conversation')
+  h.vm.close()
+})
+
+await check('a reply diff reopens on the same message after restart', async () => {
+  const extraReply = { id: 'edited', message_id: 'agent-edit', position: MESSAGES, from: 'agent',
+    text: 'The door is green.', edited: true, original: 'The door is blue.' }
+  const root = h => JSON.stringify(h.vm.call('view').root)
+  const marker = h => root(h).match(/"id":"(chat\.edited\.\d+)"/)[1]
+  const first = await boot({ extraReply })
+  first.vm.call('on_action', marker(first), null)
+  assert.match(root(first), /"text":"blue\."[^}]*"strike":true|"strike":true[^}]*"text":"blue\."/)
+  assert.equal(JSON.parse(first.state().reply_diffs).open.edited, true)
+  first.vm.close()
+
+  const reopened = await boot({ db: first.db, extraReply })
+  assert.match(root(reopened), /"text":"blue\."[^}]*"strike":true|"strike":true[^}]*"text":"blue\."/)
+  reopened.vm.call('on_action', marker(reopened), null)
+  assert.equal(reopened.state().reply_diffs, '')
+  reopened.vm.close()
+})
+
+await check('the Usage tab and measure return above the Mac panel, and Back reveals the panel', async () => {
+  const first = await boot({ panels: true })
+  first.vm.call('on_action', 'machine.open', null)
+  first.vm.call('on_action', 'usage.open', null)
+  first.vm.call('on_action', 'usage.tab.trend', null)
+  first.vm.call('on_action', 'usagetrend.measure.tokens', null)
+  assert.equal(find(first.vm.call('view').root, 'usagetrend.measure.tokens').style, 'prominent')
+  first.vm.close()
+
+  const again = await boot({ db: first.db, panels: true })
+  let root = again.vm.call('view').root
+  assert.equal(find(root, 'usagetrend.measure.tokens').style, 'prominent')
+  assert.equal(find(root, 'machine.dismiss'), null)
+  again.vm.call('on_key', { kind: 'escape' })
+  root = again.vm.call('view').root
+  assert.ok(find(root, 'machine.dismiss'))
+  assert.equal(find(root, 'usage.dismiss'), null)
+  again.vm.close()
+})
+
+await check('a composer selection returns with its draft and never applies to another revision', async () => {
+  const first = await boot()
+  first.vm.call('on_action', 'chat.draft', 'a café nearby')
+  first.vm.call('on_action', 'chat.draft.selection', { start: 2, end: 7, unit: 'utf8' })
+  assert.match(first.state().composer_range, /^\d+:2:7:onscreen$/)
+  first.vm.close()
+
+  const restarted = await boot({ db: first.db })
+  const box = find(restarted.vm.call('view').root, 'chat.draft')
+  assert.equal(box.value, 'a café nearby')
+  assert.deepEqual(box.selection, { start: 2, end: 7, unit: 'utf8' })
+  restarted.vm.close()
+
+  first.db.prepare("UPDATE thread_draft SET rev = rev + 1, text = ? WHERE thread_id = ?").run('other words here', 'onscreen')
+  const changed = await boot({ db: first.db })
+  const next = find(changed.vm.call('view').root, 'chat.draft')
+  assert.equal(next.value, 'other words here')
+  assert.equal(next.selection, undefined)
+  changed.vm.close()
+})
+
+await check('restart restores the attachment tray and asks again before clearing the draft', async () => {
+  const caps = { photo_library: true }
+  const first = await boot({ caps })
+  first.vm.call('on_action', 'chat.draft', 'Keep these words')
+  first.vm.call('on_action', 'chat.attach', null)
+  first.vm.call('on_action', 'chat.clear', null)
+  assert.ok(find(first.vm.call('view').root, 'chat.attach.photos'))
+  assert.ok(find(first.vm.call('view').root, 'chat.clear.yes'))
+  first.vm.close()
+
+  const restarted = await boot({ caps, db: first.db })
+  const root = restarted.vm.call('view').root
+  assert.ok(find(root, 'chat.attach.photos'))
+  assert.ok(find(root, 'chat.clear.yes'))
+  assert.equal(find(root, 'chat.draft').value, 'Keep these words')
+  restarted.vm.call('on_action', 'chat.clear.no', null)
+  restarted.vm.call('on_key', { kind: 'escape' })
+  assert.equal(restarted.state().composer_clear_question, '')
+  assert.equal(restarted.state().composer_tray, '')
+  restarted.vm.close()
+})
+
+await check('an interrupted revoke question waits for its device and requires a fresh decision', async () => {
+  const first = await boot()
+  first.vm.call('on_action', 'devices.open', null)
+  first.vm.call('on_action', 'devices.revoke.pad1', null)
+  assert.equal(first.state().sheet, 'devices:pad1')
+  first.vm.close()
+
+  const restarted = await boot({ db: first.db, deviceListReady: false })
+  restarted.run(11)
+  assert.equal(restarted.vm.call('view').root.sheet?.id, 'devices')
+  assert.equal(restarted.state().sheet, 'devices:pad1')
+  restarted.connectDeviceList()
+  assert.ok(find(restarted.vm.call('view').root, 'devices.sure.pad1'))
+  assert.equal(first.db.prepare('SELECT COUNT(*) AS n FROM revoke_request').get().n, 0)
+  restarted.vm.close()
+
+  const dismissed = await boot({ db: first.db, deviceListReady: false })
+  dismissed.vm.call('on_action', 'devices.done', null)
+  dismissed.connectDeviceList()
+  assert.equal(dismissed.vm.call('view').root.sheet?.id, 'chat')
+  assert.equal(dismissed.state().sheet, '')
+  dismissed.vm.close()
+})
 
 await check('where the owner was reading in the transcript is kept, and comes back after a restart', async () => {
   const db = new DatabaseSync(':memory:')

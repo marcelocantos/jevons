@@ -229,7 +229,7 @@ final class ApkUpdate {
       note("running");
       reported = true;
     }
-    if (!pad.chatReplica.replica.live())
+    if (!pad.chatReplica.live())
       return;
     try {
       var rows =

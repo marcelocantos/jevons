@@ -24,7 +24,7 @@
 local M = {}
 
 export type Rect = { x: number, y: number, w: number, h: number }
-export type Ref = { hash: string, crop: Rect?, open: Rect? }
+export type Ref = { hash: string, crop: Rect?, open: Rect?, borrowed: boolean?, place: string? }
 
 M.SHEET = "crop"
 local PATH = "/v1/thread/attachment"
@@ -52,11 +52,15 @@ end
 
 function M.parse(ref: any): Ref
 	local s = tostring(ref)
-	return { hash = M.hash(s), crop = rect_of(string.match(s, "#([%d,]+)")), open = rect_of(string.match(s, "~([%d,]+)$")) }
+	local rect, borrowed, place = string.match(s, "~([%d,]+)(!?)(.*)$")
+	return { hash = M.hash(s), crop = rect_of(string.match(s, "#([%d,]+)")), open = rect_of(rect),
+		borrowed = borrowed == "!", place = if place and string.sub(place, 1, 1) == "@" then string.sub(place, 2) else nil }
 end
 
 function M.format(ref: Ref): string
-	return ref.hash .. (if ref.crop then "#" .. text_of(ref.crop) else "") .. (if ref.open then "~" .. text_of(ref.open) else "")
+	return ref.hash .. (if ref.crop then "#" .. text_of(ref.crop) else "")
+		.. (if ref.open then "~" .. text_of(ref.open) .. (if ref.borrowed then "!" else "")
+			.. (if ref.place and ref.place ~= "" then "@" .. ref.place else "") else "")
 end
 
 -- Where in a list the same picture is, whatever it is cropped to.
@@ -126,6 +130,11 @@ local BAR = 72
 -- asked for by itself.
 local BASE_AREA, NEAR_AREA = 3000000, 2000000
 local CHECK = 24
+-- A finger that stays this long (seconds), and within this many points, on a
+-- picture being looked at is a hold.
+local HOLD_SECONDS, HOLD_STILL = 0.5, 10
+-- Told of a hold on the picture looked at (chat.luau: the image menu).
+M.held = nil :: (() -> ())?
 
 -- What is being looked at: {hash, width, height, rect, saved (the crop it
 -- opened with), look (only to be seen), see_through}.
@@ -176,13 +185,23 @@ local function zoomed(): boolean
 	return view.s > fitted() * 1.01
 end
 
+-- The picture pixel at the middle of the canvas and the scale relative to
+-- fitting the picture. This also makes sense if the app opens at a new size.
+function M.place(): string
+	if not view then return at.place or "" end
+	if not zoomed() then return "" end
+	return string.format("%.4f:%.2f:%.2f", view.s / fitted(),
+		(view.w / 2 - view.x) / view.s, (view.h / 2 - view.y) / view.s)
+end
+
 -- Opens a picture. look: only to be seen, with its crop marked.
-function M.open(ref: any, width: number, height: number, look: boolean?, see_through: boolean?): boolean
+function M.open(ref: any, width: number, height: number, look: boolean?, see_through: boolean?, owner: any?): boolean
 	if width < 1 or height < 1 then
 		return false
 	end
 	local r = M.parse(ref)
-	at = { hash = r.hash, width = width, height = height, look = look == true, see_through = see_through == true }
+	at = { hash = r.hash, width = width, height = height, look = look == true, see_through = see_through == true,
+		owner = owner, control_id = if owner then host.request_id() else nil, place = r.place }
 	at.rect = rounded(r.open or r.crop or whole())
 	view, hold, near = nil, nil, nil
 	return true
@@ -208,6 +227,10 @@ end
 
 function M.showing(): any
 	return at
+end
+
+function M.control(id: string): string
+	return if at and at.control_id then id .. "." .. at.control_id else id
 end
 
 -- The crop as it stands: nil for all of the picture.
@@ -371,6 +394,17 @@ function M.pointer(value: any): boolean
 	local p = points[1]
 	if not hold then
 		hold = { x = p.x, y = p.y, vx = view.x, vy = view.y, rect = table.clone(at.rect), what = held(p.x, p.y), far = 0 }
+		-- (The picture as drawn: the dark round it is not a picture to hold.)
+		local on = p.x >= view.x and p.x <= view.x + at.width * view.s and p.y >= view.y and p.y <= view.y + at.height * view.s
+		if at.look and M.held and on then
+			local mine, seen = hold, at
+			host.after(HOLD_SECONDS, function()
+				if hold == mine and at == seen and mine.far < HOLD_STILL and M.held then
+					mine.what = { pan = false } -- the rest of this touch moves nothing
+					M.held()
+				end
+			end)
+		end
 	elseif not hold.pinch then
 		-- (After a pinch the finger left behind does nothing until it lifts.)
 		hold.far = math.max(hold.far, math.abs(p.x - hold.x) + math.abs(p.y - hold.y))
@@ -500,7 +534,7 @@ local function canvas(): any
 	end
 	table.insert(ops, { op = "text", x = 0, y = view.h - 27, w = view.w, h = 22, text = words, color = "#E5E5EA", size = 14, align = "center", valign = "center" })
 	return {
-		type = "drawing", id = CANVAS, width = view.w, height = view.h, on_pointer = true, multi_touch = true, back_guard = guard,
+		type = "drawing", id = M.control(CANVAS), width = view.w, height = view.h, on_pointer = true, multi_touch = true, back_guard = guard,
 		label = if at.data then (if at.caption ~= "" then at.caption .. ". " else "") .. "Pinch to come closer"
 			elseif at.look then "The whole picture, with what was sent marked" else "Crop: drag the corners, the edges or the box; pinch to come closer",
 		ops = ops,
@@ -519,9 +553,21 @@ function M.sheet(w: number, h: number, left_handed: boolean?): any?
 		-- (Folded, opened or turned: the crop stands, laid out anew.)
 		hold = nil
 		fit(w, ch)
+		if at.place then
+			local scale, x, y = string.match(at.place, "^([%d.]+):([%d.%-]+):([%d.%-]+)$")
+			local zoom, px, py = tonumber(scale), tonumber(x), tonumber(y)
+			if zoom and px and py then
+				local s0 = fitted()
+				view.s = math.clamp(s0 * zoom, s0, math.max(s0, CLOSEST))
+				view.x, view.y = w / 2 - px * view.s, ch / 2 - py * view.s
+				settle()
+				look_near()
+			end
+			at.place = nil
+		end
 	end
 	local function button(id: string, title: string, main: boolean?): any
-		return { type = "button", id = id, label = title, style = "plain", min_width = 88, min_height = 48, corner = 12,
+		return { type = "button", id = M.control(id), label = title, style = "plain", min_width = 88, min_height = 48, corner = 12,
 			background = if main then "#0A84FF" else "#2C2C2E",
 			content = { type = "text", text = title, color = "#FFFFFF", font = { size = 17, weight = if main then "bold" else "regular" }, align = "center", padding = { 12, 14 } } }
 	end

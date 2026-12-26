@@ -278,9 +278,11 @@ func TestAFutureDeviceClockIsStoredAsNow(t *testing.T) {
 		device.write(t, `INSERT INTO dictation_correction(id, heard, written, corrected_at, said) VALUES (?, ?, ?, ?, ?)`,
 			id, "Please open Ancientlo tomorrow.", "Please open Ancientla tomorrow.", past, "Please open Ancientlo tomorrow.")
 	}
+	before := time.Now().UnixMilli()
 	if _, err := l.takeCorrections(); err != nil {
 		t.Fatal(err)
 	}
+	after := time.Now().UnixMilli()
 	var stored int64
 	var rows int
 	for row := range r.db.Rows(`SELECT corrected_at FROM learned_evidence WHERE message_id = ?`, "future") {
@@ -293,9 +295,8 @@ func TestAFutureDeviceClockIsStoredAsNow(t *testing.T) {
 	if rows != 1 {
 		t.Fatalf("future row stored %d times", rows)
 	}
-	now := time.Now().UnixMilli()
-	if stored > now+2000 || stored < now-time.Minute.Milliseconds() {
-		t.Fatalf("future stamp stored as %d, now %d", stored, now)
+	if stored < before || stored > after {
+		t.Fatalf("future stamp stored as %d, outside [%d, %d]", stored, before, after)
 	}
 	if slices.Contains(*r.terms.Load(), "Ancientla") {
 		t.Fatal("a past correction was kept by storing it as now")

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"time"
 )
 
@@ -58,6 +59,15 @@ type HeardRoute struct {
 	At     int64  `json:"at"`
 	What   string `json:"what"`
 	Detail string `json:"detail"`
+}
+
+// HeardNoWords is how Why begins for a time in car mode that is not the
+// drive, so the pad records the next one too (wakedrive.luau, NO_WORDS).
+const HeardNoWords = "no words heard"
+
+// hasWords: the recogniser made something of this stretch.
+func (s HeardStretch) hasWords() bool {
+	return s.Readings != "" || s.Written != "" || s.Partials != "" || s.Match == "matched" || s.Match == "near"
 }
 
 // HeardStretch is one stretch of speech, as facts.luau (wake_stretch) says.
@@ -166,8 +176,10 @@ func (l *session) readHeard(d *HeardDrive, keep bool, now time.Time) error {
 			d.Routes = append(d.Routes, HeardRoute{At: r.Int64(0), What: r.Text(1), Detail: r.Text(2)})
 		}
 	}
-	// A drive under way is not over with: only the reading of a whole one ends it.
-	if keep || d.Ended == 0 || len(d.Stretches)+len(d.Routes) == 0 {
+	// A drive under way is not over with: only the reading of a whole one ends
+	// it. One with no words has nothing to delete, and the clock, which is by
+	// the drive's name, would take the words recorded under it later.
+	if keep || d.Ended == 0 || !slices.ContainsFunc(d.Stretches, HeardStretch.hasWords) {
 		return nil
 	}
 	if err := l.chat.db.Exec("INSERT INTO wake_drive_read (drive, forget_at) VALUES (?, ?) ON CONFLICT(drive) DO NOTHING",

@@ -43,6 +43,7 @@ final class HostedSpeech {
   private VoiceLink pipes;
   private Capture capture;
   boolean live, stopping;
+  private boolean recoverable;
   /** Start field: this listen takes up where the turn's last one stopped. */
   static final String CARRIED = "carried";
   /** How long the microphone is kept for the listen that takes up a stopped one, after its end. */
@@ -111,6 +112,8 @@ final class HostedSpeech {
             String why = s(message, "message");
             Map<String, Object> failed =
                 map("error", "hosted: " + (why.isEmpty() ? "hosted recognition stopped" : why));
+            if (!s(message, "failure").isEmpty())
+              failed.put("failure", s(message, "failure"));
             // A relayed failure says nothing more, as before; a direct one names its link and
             // the seconds already sent.
             return new Outcome(s(message, "engine").isEmpty() ? failed : withLink(failed, message), true);
@@ -163,6 +166,14 @@ final class HostedSpeech {
     return Math.min(1, Math.sqrt(Math.sqrt(sum / n)));
   }
 
+  // A check can outlive the settings screen and even the next listen. Its events must
+  // never be interpreted as conversation, even a permission refusal or a late final.
+  private String check = "";
+  static Map<String, Object> tagged(String id, Map<String, Object> event) {
+    if (!id.isEmpty()) event.put("check", id);
+    return event;
+  }
+
   void listen(Map<String, Object> options) {
     // carry: the owner was speaking as the last listen's pause ran out. What the microphone has
     // heard since is this listen's beginning.
@@ -173,6 +184,8 @@ final class HostedSpeech {
       spare = null;
     }
     close();
+    String checkId = s(options, "check");
+    check = checkId;
     Mic.Tap from = carried;
     int mine = generation;
     String topic = s(options, "topic");
@@ -197,7 +210,7 @@ final class HostedSpeech {
       // A refusal is a fact whatever has happened to this listen meanwhile: it is always reported.
       if (!granted.contains(Manifest.permission.RECORD_AUDIO)) {
         letGo(from);
-        session.emit("on_speech", map("error", PadSession.DENIED));
+        session.emit("on_speech", tagged(checkId, map("error", PadSession.DENIED)));
         return;
       }
       if (mine != generation || !session.active || !session.audioAllowed()) {
@@ -212,6 +225,7 @@ final class HostedSpeech {
       int preroll, boolean mend, boolean carry, Mic.Tap carried) {
     int mine = ++generation;
     live = true;
+    recoverable = mend;
     hold = false;
     stopping = false;
     linkStopped = false;
@@ -226,6 +240,7 @@ final class HostedSpeech {
     String id = dictation.isEmpty() ? UUID.randomUUID().toString() : dictation;
     // A link to the provider, or through the Mac. Either is made again when it goes, with the audio
     // kept, when the module asked (mend).
+    var cut = new java.util.concurrent.atomic.AtomicBoolean(!check.isEmpty());
     MendedLink.Maker plain = (r, f) -> {
       if (!direct)
         return new VoicePipes(session, r, f);
@@ -234,6 +249,15 @@ final class HostedSpeech {
         f.run();
       }, () -> new VoicePipes(session, r, f));
       d.kept = mend;
+      d.checkDrop = cut.getAndSet(false);
+      current = d;
+      // A resumed stream retains its time base, unlike a replacement stream.
+      d.resuming = on -> step(mine, () -> {
+        if (mine == generation && live && current == d && (on || !pipes.mending())) {
+          if (on) stopHoldingMic();
+          session.emit("on_speech", tagged(check, map("mending", on, "test_cut", d.cut)));
+        }
+      });
       return d;
     };
     java.util.function.Function<java.util.function.Consumer<String>, VoiceLink> make = got -> timeline.measured(mend
@@ -245,8 +269,10 @@ final class HostedSpeech {
     if (wait)
       HostLog.i("Jevons", "voice: hands-free waits for a voice; nothing is sent");
     Map<String, Object> fields = startFields(topic, thread);
-    if (carried != null && carried.ended())
-      carried = null; // its microphone closed meanwhile: a new one opens
+    if (carried != null && carried.drained()) {
+      letGo(carried);
+      carried = null;
+    } // An ended tap with queued audio drains before readFailed opens the new input.
     if (carry)
       fields.put(CARRIED, true);
     if (carried != null) {
@@ -277,10 +303,7 @@ final class HostedSpeech {
   }
 
   /** The direct link in use, or null: relayed, or nobody has spoken yet. */
-  private DirectRecognition direct() {
-    VoiceLink link = pipes instanceof WaitingLink w ? w.link() : pipes;
-    return link instanceof DirectRecognition d ? d : null;
-  }
+  private volatile DirectRecognition current;
 
   /** Still waiting for a voice: an end now has no words to time. */
   private boolean unspoken() {
@@ -360,7 +383,7 @@ final class HostedSpeech {
     int before = tap == null ? 0 : tap.prerollMs;
     if (before > 0)
       HostLog.i("Jevons", "voice: the listen begins with ms=" + before + " of what the microphone had heard");
-    session.emit("on_speech", before > 0 ? map("started", true, "preroll_ms", before) : map("started", true));
+    session.emit("on_speech", tagged(check, before > 0 ? map("started", true, "preroll_ms", before) : map("started", true)));
     Source source = injected != null ? new Replay(injected, () -> mineCapture.on) : tap;
     if (BuildConfig.LAB && injected != null) {
       // A long locked listen takes new fixture sound without reopening the mic.
@@ -377,9 +400,18 @@ final class HostedSpeech {
         try {
           out.audio(frame);
         } catch (IllegalStateException behind) {
-          // The link's queue is full: the listen ends saying so, not as a microphone fault.
+          // A capacity event can still be queued behind a blocked UI. The
+          // recording is intact. Never close a full keeper as a failed link.
           mineCapture.on = false;
-          step(mine, () -> finish(mine, map("error", FELL_BEHIND)));
+          step(mine, () -> {
+            if (mine != generation || !live) return;
+            if (!recoverable) finish(mine, map("error", FELL_BEHIND));
+            else if (stopping) stopLink(mine);
+            else {
+              stop();
+              session.emit("on_speech", tagged(check, map("capacity", true)));
+            }
+          });
           return;
         }
         double level = level(frame, frame.length);
@@ -486,13 +518,11 @@ final class HostedSpeech {
         int want = tail > 0 ? Math.min(FRAME_BYTES - filled, tail) : FRAME_BYTES - filled;
         int got = source.read(frame, filled, want);
         if (got <= 0) {
-          if (tail >= 0 && capturing.getAsBoolean()) {
-            // The microphone ended during the stop's tail: what it gave is still sent.
-            if (filled > 1)
-              frames.accept(Arrays.copyOf(frame, filled & ~1));
-            return false;
-          }
-          return capturing.getAsBoolean();
+          if (!capturing.getAsBoolean()) return false;
+          // A Bluetooth route change can end the old input mid-frame. Keep every
+          // complete sample it already gave us before the replacement opens.
+          if (filled > 1) frames.accept(Arrays.copyOf(frame, filled & ~1));
+          return tail < 0;
         }
         // A read that was already under way when capture was switched off (close, another
         // listen) returns audio nobody may send any more: it is dropped.
@@ -566,7 +596,12 @@ final class HostedSpeech {
       startCapture(mine, pipes, 0, tap);
     else if (tries > 0)
       session.main.postDelayed(guarded(() -> reopen(mine, tries - 1), problem -> failed(mine, problem)), REOPEN_MILLIS);
-    else
+    else if (recoverable) {
+      // A sustained route loss must not throw away the recording. Seal it
+      // before hands-free asks for the next microphone.
+      stop();
+      session.emit("on_speech", tagged(check, map("input_ended", true)));
+    } else
       finish(mine, map("error", READ_FAILED));
   }
 
@@ -593,6 +628,15 @@ final class HostedSpeech {
     VoicePitch.Timeline timeline = times;
     try {
       Map<String, Object> m = obj(decode(text));
+      if ("local_quiet".equals(s(m, "type"))) {
+        session.emit("on_speech", tagged(check, map("local_quiet", m.get("seconds"))));
+        return;
+      }
+      if ("capacity".equals(s(m, "type"))) {
+        stop();
+        session.emit("on_speech", tagged(check, map("capacity", true)));
+        return;
+      }
       if (timeline != null && "text".equals(s(m, "type")))
         timeline.take(m);
       outcome = handle(m, heard);
@@ -607,7 +651,7 @@ final class HostedSpeech {
       event.put("spans", timeline.spans());
     if (event != null) {
       // The direct link was not made and the relay stood in: the module shows why.
-      DirectRecognition direct = direct();
+      DirectRecognition direct = unspoken() ? null : current;
       String relayed = direct != null ? direct.problem() : null;
       if (relayed != null)
         event.put("relayed", relayed);
@@ -630,19 +674,22 @@ final class HostedSpeech {
       return;
     }
     if (event != null)
-      session.emit("on_speech", event);
+      session.emit("on_speech", tagged(check, event));
   }
 
   /** The relay went and is being dialled again (on), or is back (off): the module holds its pause meanwhile. */
   private void mending(int mine, boolean on) {
     if (mine != generation || !live)
       return;
+    if (on) stopHoldingMic();
     HostLog.i("Jevons", on ? "voice: link lost mid-dictation, mending" : "voice: link mended");
-    // The mended relay times its words from where it took up: they no longer line up with the
-    // pitch measured here, so no span from now on has one (and the module keeps it).
-    if (on && times != null)
-      times.untimed();
-    session.emit("on_speech", map("mending", on));
+    session.emit("on_speech", tagged(check, map("mending", on)));
+  }
+
+  /** A paused turn can still drain its held samples after releasing the recorder. */
+  private void stopHoldingMic() {
+    hold = false;
+    if (spare != null) spare.close();
   }
 
   private void lost(int mine) {
@@ -668,7 +715,7 @@ final class HostedSpeech {
    * the next listen takes it or the turn is over.
    */
   void stop(boolean keep) {
-    hold = keep && live && !stopping;
+    hold = keep && live && !stopping && !pipes.mending();
     if (!live) {
       generation++; // a listen still asking for the microphone does not start
       return;
@@ -699,12 +746,15 @@ final class HostedSpeech {
     Capture c = capture;
     if (hold && c != null && c.tap != null && c.drained) {
       dropSpare();
+      c.tap.holdForContinuation();
       spare = c.tap;
       c.tap = null;
     }
     stopCapture();
     pipes.stop();
-    awaitEnd(mine, STOP_GRACE_MILLIS
+    // A recovering link already monitors its own stop, including time to play
+    // the outstanding audio. A second deadline could destroy a healthy replay.
+    if (!recoverable) awaitEnd(mine, STOP_GRACE_MILLIS
         + DirectRecognition.MAX_REPLAY * 2 * DirectRecognition.FRAME_DELAY_MS);
   }
 
@@ -733,7 +783,7 @@ final class HostedSpeech {
     close();
     spare = kept;
     if (wasLive && event != null) {
-      session.emit("on_speech", event);
+      session.emit("on_speech", tagged(check, event));
     }
     if (kept != null)
       // The module says at once whether it listens on; the listen itself comes in a later step.
@@ -773,5 +823,6 @@ final class HostedSpeech {
     if (pipes != null)
       pipes.close();
     pipes = null;
+    current = null;
   }
 }

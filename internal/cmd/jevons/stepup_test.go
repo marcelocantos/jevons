@@ -27,12 +27,15 @@ type scriptedStepUp struct {
 
 func (s *scriptedStepUp) ask(_ string, c service.StepUpCommand) (service.StepUpReply, error) {
 	s.ops = append(s.ops, c.Op)
-	reply := service.StepUpReply{ID: "c1", StepUp: true, Approvers: "Fold", Expires: 1_800_000_600_000}
+	reply := service.StepUpReply{ID: "c1", StepUp: true, Approvers: "Fold", Expires: time.Now().Add(10 * time.Minute).UnixMilli()}
 	switch c.Op {
 	case "request", "status":
 		reply.Status = s.statuses[0]
 		if len(s.statuses) > 1 {
 			s.statuses = s.statuses[1:]
+		}
+		if reply.Status == "unread" {
+			return service.StepUpReply{StepUp: true, Problem: "could not read"}, errors.New("could not read")
 		}
 	case "redeem":
 		s.redeemed++
@@ -54,6 +57,11 @@ func TestAWaitingStepUpPassesOnlyOnASpentApproval(t *testing.T) {
 	s := &scriptedStepUp{statuses: []string{"pending", "pending", "approved"}}
 	out, err := runStepUp(t, s, "--wait")
 	if err != nil || out != "approved\n" || strings.Join(s.ops, ",") != "request,status,status,redeem" {
+		t.Fatalf("%q %v %v", out, err, s.ops)
+	}
+	// A service that could not read its record for a moment has not answered.
+	s = &scriptedStepUp{statuses: []string{"pending", "unread", "approved"}}
+	if out, err := runStepUp(t, s, "--wait"); err != nil || out != "approved\n" {
 		t.Fatalf("%q %v %v", out, err, s.ops)
 	}
 	for status, code := range map[string]int{"refused": exitRefused, "expired": exitLapsed, "cancelled": exitLapsed, "unavailable": exitUnavailable} {
@@ -82,6 +90,22 @@ func TestAWaitingStepUpPassesOnlyOnASpentApproval(t *testing.T) {
 	s = &scriptedStepUp{statuses: []string{"pending"}}
 	if out, err := runStepUp(t, s); err != nil || !strings.Contains(out, `"status":"pending"`) || len(s.ops) != 1 {
 		t.Fatalf("%q %v", out, err)
+	}
+}
+
+// The Mac's list of pairings says when it is not known which are approved,
+// and the list of keys is then an error, not a Mac with none.
+func TestApprovalsThatCannotBeReadAreNotSaidToBeNone(t *testing.T) {
+	unread := func(string, service.StepUpCommand) (service.StepUpReply, error) {
+		return service.StepUpReply{StepUp: true, Problem: "could not read"}, errors.New("could not read")
+	}
+	got := chatApprovals("", []service.Device{{ID: "d", Name: "Fold", Chat: true}}, unread)
+	if p := got["d"]; p.Chat || !strings.Contains(p.Words, "not known whether it is approved") {
+		t.Fatalf("%+v", got)
+	}
+	var out bytes.Buffer
+	if err := stepUp("", []string{"keys"}, strings.NewReader(""), &out, &bytes.Buffer{}, unread, func(time.Duration) {}); err == nil || out.Len() != 0 {
+		t.Fatalf("%q %v", out.String(), err)
 	}
 }
 

@@ -6,6 +6,7 @@
 -- neither chooses a platform symbol or substitutes different button content.
 local theme = require("theme")
 local buttons = require("buttons")
+local imagerole = require("imagerole")
 local M = {}
 local function path(d: { any }): any
 	return { op = "path", d = d }
@@ -52,6 +53,7 @@ local artwork: { [string]: { any } } = {
 	undo = { path({"M",8,5,"L",3,10,"L",8,15,"M",3,10,"L",14,10,"Q",21,10,21,17,"L",21,19}) },
 	redo = { path({"M",16,5,"L",21,10,"L",16,15,"M",21,10,"L",10,10,"Q",3,10,3,17,"L",3,19}) },
 	connection = { circle(12,12,2), circle(12,12,6), circle(12,12,10) },
+	phone = { path({"M",5,3,"L",9,3,"L",10,8,"L",8,10,"Q",10,15,15,17,"L",17,15,"L",21,16,"L",21,20,"Q",21,22,18,22,"Q",4,20,2,6,"Q",2,3,5,3,"Z"}) },
 	chat = { path({"M",5,4,"L",19,4,"Q",21,4,21,6,"L",21,16,"Q",21,18,19,18,"L",9,18,"L",3,22,"L",3,6,"Q",3,4,5,4,"Z"}) },
 	paper = { rect(3,3,18,18,1), line(9,3,9,21), line(15,3,15,21), line(3,9,21,9), line(3,15,21,15) },
 	snap = { path({"M",8,3,"L",3,3,"L",3,8,"M",16,3,"L",21,3,"L",21,8,"M",3,16,"L",3,21,"L",8,21,"M",16,21,"L",21,21,"L",21,16}), circle(12,12,4) },
@@ -99,6 +101,7 @@ local artwork: { [string]: { any } } = {
 	stylus = { path({"M",3,17,"L",4,13,"L",13,4,"Q",15,2,17,4,"Q",19,6,17,8,"L",8,17,"Z"}), path({"M",3,21,"Q",7,18,11,21,"Q",15,24,21,20}) },
 	pencil = { path({"M",4,20,"L",5,15,"L",16,4,"Q",18,2,20,4,"Q",22,6,20,8,"L",9,19,"Z"}) },
 	chevron = { path({"M",6,9,"L",12,15,"L",18,9}) },
+	chevron_right = { path({"M",9,6,"L",15,12,"L",9,18}) },
 	maximize = { path({"M",14,4,"L",20,4,"L",20,10,"M",20,4,"L",13,11,"M",10,20,"L",4,20,"L",4,14,"M",4,20,"L",11,13}) },
 	restore = { path({"M",20,4,"L",14,10,"M",14,5,"L",14,10,"L",19,10,"M",4,20,"L",10,14,"M",5,14,"L",10,14,"L",10,19}) },
 	-- A magnifier with plus or minus, and four corners round a dot: frame the model.
@@ -260,6 +263,12 @@ function M.resolve(node: any): any
 		end
 	end
 	if node.type == "picker" then node.accessory = M.drawing("chevron", 24, theme.chrome.muted) end
+	-- Every drawing too, so which of them are content is said once.
+	if node.type == "drawing" then
+		if node.id then imagerole.settle(node) end
+	elseif node.type == "button" and node.content then
+		imagerole.in_button(node.content)
+	end
 	-- Every button and every row of buttons in every view passes here, so the
 	-- rules for them (buttons.luau) have no way round.
 	buttons.settle(node)

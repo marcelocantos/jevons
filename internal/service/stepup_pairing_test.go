@@ -172,7 +172,7 @@ func TestAPairingHasChatOnlyOnAnEnrolledDevicesFingerprint(t *testing.T) {
 			t.Fatalf("jevons pad trust (confirm %t) answered %+v", confirm, reply)
 		}
 	}
-	if f.s.stepup.cancel(c.ID) || f.chat(t, phone.ID) {
+	if done, _ := f.s.stepup.cancel(c.ID); done || f.chat(t, phone.ID) {
 		t.Fatal("the Mac withdrew a pairing's card, or it has chat")
 	}
 	// Nor a signature that is not the fold's over exactly this text.
@@ -194,7 +194,7 @@ func TestAPairingHasChatOnlyOnAnEnrolledDevicesFingerprint(t *testing.T) {
 	if !f.chat(t, phone.ID) {
 		t.Fatal("approved with the fold's fingerprint, and it has no chat")
 	}
-	p := f.s.stepup.state.Pairings[phone.ID]
+	p, _ := f.s.stepup.heldPairing(phone.ID)
 	if p.How != "fingerprint" || p.By != "Fold" || p.Text != c.Text || !stepUpVerify(f.hand.public, p.Text, p.Signature) {
 		t.Fatalf("what was signed is not kept: %+v", p)
 	}
@@ -203,7 +203,7 @@ func TestAPairingHasChatOnlyOnAnEnrolledDevicesFingerprint(t *testing.T) {
 	if err := again.openStepUp(f.s.registry.Root); err != nil {
 		t.Fatal(err)
 	}
-	if !again.stepup.chatTrusted(phone.ID, cred, false) || again.stepup.chatTrusted(phone.ID, strings.Repeat("0", 64), false) || again.stepup.chatTrusted("nobody", cred, false) {
+	if !again.stepup.hasChat(phone.ID, cred, false) || again.stepup.hasChat(phone.ID, strings.Repeat("0", 64), false) || again.stepup.hasChat("nobody", cred, false) {
 		t.Fatal("the approval was not kept as of this pairing alone")
 	}
 	// Having chat does not make it an approver.
@@ -237,7 +237,8 @@ func TestChatTurnedOnAgainOrAPairingPutBackIsAskedAfresh(t *testing.T) {
 		t.Fatalf("chat turned on again was not asked afresh: %+v", second)
 	}
 	// The first approval's signature is not one of the second card.
-	if problem := f.s.stepup.answer(f.fold.ID, second.ID, "approve", "", f.s.stepup.state.Pairings[phone.ID].Signature); problem == "" || f.chat(t, phone.ID) {
+	was, _ := f.s.stepup.heldPairing(phone.ID)
+	if problem := f.s.stepup.answer(f.fold.ID, second.ID, "approve", "", was.Signature); problem == "" || f.chat(t, phone.ID) {
 		t.Fatal("an old signature approved a new card")
 	}
 	if problem := f.approve(second); problem != "" || !f.chat(t, phone.ID) {
@@ -276,7 +277,7 @@ func TestChatTurnedOnAgainOrAPairingPutBackIsAskedAfresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.s.reviewPairings()
-	if _, held := f.s.stepup.state.Pairings[phone.ID]; held || f.card(phone.ID) != nil {
+	if _, held := f.s.stepup.heldPairing(phone.ID); held || f.card(phone.ID) != nil {
 		t.Fatal("a revoked pairing is still held, or its card still waits")
 	}
 }
@@ -298,7 +299,7 @@ func TestARefusedOrLapsedPairingDoesNotNag(t *testing.T) {
 	if f.card(phone.ID) != nil || f.chat(t, phone.ID) {
 		t.Fatal("a refused pairing was put up again, or has chat")
 	}
-	if list, gated := f.s.stepup.pairings(); !gated || len(list) != 2 || list[0].Device > list[1].Device {
+	if list, gated, _ := f.s.stepup.pairings(); !gated || len(list) != 2 || list[0].Device > list[1].Device {
 		t.Fatalf("%+v", list)
 	} else {
 		for _, p := range list {
@@ -382,7 +383,8 @@ func TestTheMacsWordIsTakenOnlyWhenNobodyCanApprove(t *testing.T) {
 		t.Fatalf("no warning of chat given on the Mac's word: %+v", v.warnings)
 	}
 	w := v.warnings[len(v.warnings)-1]
-	if w.Kind != stepUpWarnPaired || w.Device != phone.ID || w.Key != "" || w.Pairing != f.s.stepup.state.Pairings[phone.ID].Cred ||
+	p, _ := f.s.stepup.heldPairing(phone.ID)
+	if w.Kind != stepUpWarnPaired || w.Device != phone.ID || w.Key != "" || w.Pairing != p.Cred ||
 		!strings.Contains(w.subject(), ";pairing="+w.Pairing+";kind=paired") || !strings.Contains(w.prompt(), "(pairing "+phone.ID+")") ||
 		!strings.Contains(w.words(), "Phone was given chat on the Mac's word alone") ||
 		!strings.Contains(w.words(), "jevons revoke "+phone.ID) || !stepUpValue(w.prompt(), 200) {
@@ -395,7 +397,7 @@ func TestTheMacsWordIsTakenOnlyWhenNobodyCanApprove(t *testing.T) {
 	if why := f.s.stepup.answer(phone.ID, "key-"+w.ID, "seen", "", ""); why == "" {
 		t.Fatal("the warning was dismissed with no fingerprint")
 	}
-	if p := f.s.stepup.state.Pairings[phone.ID]; p.How != "mac" || !strings.Contains(p.words(nil, ""), "Mac's word") {
+	if p, _ := f.s.stepup.heldPairing(phone.ID); p.How != "mac" || !strings.Contains(p.words(nil, ""), "Mac's word") {
 		t.Fatalf("%+v", p)
 	}
 }
@@ -413,7 +415,7 @@ func TestWithFingerprintApprovalNotSetUpPairingIsAsItWas(t *testing.T) {
 	if reply := f.s.stepup.trust(phone.ID, false); reply.Status != "open" {
 		t.Fatalf("%+v", reply)
 	}
-	if _, gated := f.s.stepup.pairings(); gated {
+	if _, gated, _ := f.s.stepup.pairings(); gated {
 		t.Fatal("pairings are said to need an approval")
 	}
 	// A service that never had it set up takes stock when it is.
@@ -424,14 +426,15 @@ func TestWithFingerprintApprovalNotSetUpPairingIsAsItWas(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.reviewPairings()
-	if s.stepup.state.PairingGate != 0 {
+	if s.stepup.heldGate() != 0 {
 		t.Fatal("stock was taken with nobody named to approve")
 	}
 	s.setStepUpDevices([]string{old.ID})
 	s.reviewPairings()
 	late, _ := pairForRevoke(t, s.registry, "Late")
 	s.reviewPairings()
-	if p := s.stepup.state.Pairings; p[old.ID].How != "existing" || p[old.ID].State != "trusted" || p[late.ID].State != "asked" {
+	p, _ := s.stepup.heldPairing(old.ID)
+	if q, _ := s.stepup.heldPairing(late.ID); p.How != "existing" || p.State != "trusted" || q.State != "asked" {
 		t.Fatalf("%+v", p)
 	}
 }
@@ -442,17 +445,16 @@ func TestAPairingApprovalThatCannotBeKeptDoesNotStand(t *testing.T) {
 	phone := f.pair(t, "Phone")
 	f.s.reviewPairings()
 	c := f.card(phone.ID)
-	kept := f.s.stepup.path
-	f.s.stepup.path = filepath.Join(kept, "not-a-directory", "step-up.json")
+	f.s.stepup.store.refuse = errTestDisk
 	if problem := f.approve(c); !strings.Contains(problem, "could not record") || f.chat(t, phone.ID) {
 		t.Fatalf("an approval the file does not hold gave chat: %q", problem)
 	}
 	tablet := f.pair(t, "Tablet")
 	f.s.reviewPairings()
-	if _, held := f.s.stepup.state.Pairings[tablet.ID]; held || f.card(tablet.ID) != nil {
+	if _, held := f.s.stepup.heldPairing(tablet.ID); held || f.card(tablet.ID) != nil {
 		t.Fatal("a pairing is held, or asked for, that the file does not hold")
 	}
-	f.s.stepup.path = kept
+	f.s.stepup.store.refuse = nil
 	f.s.reviewPairings()
 	if f.card(tablet.ID) == nil {
 		t.Fatal("it was not asked once the file could be written")
@@ -469,10 +471,10 @@ func TestForgettingAKeyTakesAFingerprintWhileAnotherDeviceApproves(t *testing.T)
 	pippa := newStepUpFinger(t)
 	f.enrolApproved(t, "pippa", pippa)
 	reply := f.book.command(StepUpCommand{Op: "forget", Device: "pippa"})
-	if reply.Status != "pending" || reply.ID == "" || reply.Approvers != "Fold, Pippa" || len(f.book.keys()) != 2 || len(f.warnings("forgotten")) != 0 {
+	if reply.Status != "pending" || reply.ID == "" || reply.Approvers != "Fold, Pippa" || len(f.book.heldKeys()) != 2 || len(f.warnings("forgotten")) != 0 {
 		t.Fatalf("%+v", reply)
 	}
-	c, _ := f.book.status(reply.ID)
+	c, _, _ := f.book.status(reply.ID)
 	if c.Action != stepUpForgetKey || c.Forgets != "pippa" || c.Subject != "device=pippa;key="+stepUpKeyName(pippa.public) || !strings.Contains(c.Summary, "Forget Pippa's fingerprint key") {
 		t.Fatalf("%+v", c)
 	}
@@ -482,24 +484,24 @@ func TestForgettingAKeyTakesAFingerprintWhileAnotherDeviceApproves(t *testing.T)
 		t.Fatalf("%+v", again)
 	}
 	// A signature that is not an enrolled key's over this text forgets nothing.
-	if problem := f.book.answer("fold", c.ID, "approve", "", newStepUpFinger(t).sign(c.Text)); problem == "" || len(f.book.keys()) != 2 {
+	if problem := f.book.answer("fold", c.ID, "approve", "", newStepUpFinger(t).sign(c.Text)); problem == "" || len(f.book.heldKeys()) != 2 {
 		t.Fatal("a stranger's signature forgot a key")
 	}
 	// Refused, it stands, and is not asked again at once.
 	f.book.answer("fold", c.ID, "refuse", "", "")
-	if again := f.book.command(StepUpCommand{Op: "forget", Device: "pippa"}); again.Status != "refused" || len(f.book.keys()) != 2 {
+	if again := f.book.command(StepUpCommand{Op: "forget", Device: "pippa"}); again.Status != "refused" || len(f.book.heldKeys()) != 2 {
 		t.Fatalf("%+v", again)
 	}
 	f.now = f.now.Add(stepUpStands + time.Second)
 	reply = f.book.command(StepUpCommand{Op: "forget", Device: "pippa"})
-	c, _ = f.book.status(reply.ID)
+	c, _, _ = f.book.status(reply.ID)
 	if reply.Status != "pending" {
 		t.Fatalf("%+v", reply)
 	}
 	if problem := f.book.answer("fold", c.ID, "approve", "", f.fold.sign(c.Text)); problem != "" {
 		t.Fatal(problem)
 	}
-	if keys := f.book.keys(); len(keys) != 1 || keys[0].Device != "fold" {
+	if keys := f.book.heldKeys(); len(keys) != 1 || keys[0].Device != "fold" {
 		t.Fatalf("%+v", keys)
 	}
 	if st := f.book.command(StepUpCommand{Op: "status", ID: reply.ID}); st.Status != "spent" {
@@ -512,7 +514,7 @@ func TestForgettingAKeyTakesAFingerprintWhileAnotherDeviceApproves(t *testing.T)
 	// Pippa's next key is its first, and fold's to approve: forgetting
 	// opened no way in.
 	f.enrol("pippa", newStepUpFinger(t))
-	if v := f.book.view("pippa"); v.state != "approval" || len(f.book.keys()) != 1 {
+	if v := f.book.view("pippa"); v.state != "approval" || len(f.book.heldKeys()) != 1 {
 		t.Fatalf("%+v", v)
 	}
 	// The key the card named is replaced before the approval: nothing is forgotten.
@@ -520,19 +522,19 @@ func TestForgettingAKeyTakesAFingerprintWhileAnotherDeviceApproves(t *testing.T)
 	other := newStepUpFinger(t)
 	g.enrolApproved(t, "pippa", other)
 	asked := g.book.command(StepUpCommand{Op: "forget", Device: "fold"})
-	card, _ := g.book.status(asked.ID)
+	card, _, _ := g.book.status(asked.ID)
 	next := newStepUpFinger(t)
 	g.enrol("fold", next)
 	offer := g.pendingEnrol(t, "fold")
 	if problem := g.book.answer("pippa", offer.ID, "approve", "", other.sign(offer.Text)); problem != "" {
 		t.Fatal(problem)
 	}
-	if problem := g.book.answer("pippa", card.ID, "approve", "", other.sign(card.Text)); !strings.Contains(problem, "no longer the one") || len(g.book.keys()) != 2 {
+	if problem := g.book.answer("pippa", card.ID, "approve", "", other.sign(card.Text)); !strings.Contains(problem, "no longer the one") || len(g.book.heldKeys()) != 2 {
 		t.Fatalf("a forget of a key that had been replaced was carried out: %q", problem)
 	}
 	// The only approver: at once, as before, and warned of.
 	h := newStepUpFixture(t)
-	if reply := h.book.command(StepUpCommand{Op: "forget", Device: "fold"}); reply.Status != "forgotten" || len(h.book.keys()) != 0 || len(h.warnings("forgotten")) != 1 {
+	if reply := h.book.command(StepUpCommand{Op: "forget", Device: "fold"}); reply.Status != "forgotten" || len(h.book.heldKeys()) != 0 || len(h.warnings("forgotten")) != 1 {
 		t.Fatalf("%+v", reply)
 	}
 	if reply := h.book.command(StepUpCommand{Op: "forget", Device: "fold"}); reply.Problem == "" {
@@ -552,10 +554,10 @@ func TestTheSocketAnswersTrustFromTheRegistryAsItIs(t *testing.T) {
 	f.s.reviewPairings()
 	// The fold as enrolled (how a key comes to be is the other tests'; this
 	// service checks attestations against Google's roots, which no test has).
-	f.s.stepup.mu.Lock()
-	f.s.stepup.state.Keys[f.fold.ID] = stepUpKey{PublicKey: f.hand.public, EnrolledAt: time.Now().UnixMilli(), Proof: "tee"}
+	f.s.stepup.putKey(f.fold.ID, stepUpKey{PublicKey: f.hand.public, EnrolledAt: time.Now().UnixMilli(), Proof: "tee"})
+	f.s.stepup.lock()
 	f.s.stepup.version++
-	f.s.stepup.mu.Unlock()
+	f.s.stepup.unlock()
 	stop, err := f.s.StartNotices()
 	if err != nil {
 		t.Fatal(err)
@@ -657,7 +659,7 @@ func TestChatTurnedOffAndOnDoesNotRaiseACardSoonerThanTheThrottle(t *testing.T) 
 	if reply.Status != "blocked" || !strings.Contains(reply.Note, "withdrawn") || !strings.Contains(reply.Note, "again from "+again) || f.card(phone.ID) != nil {
 		t.Fatalf("the Mac asked: %+v", reply)
 	}
-	list, _ := f.s.stepup.pairings()
+	list, _, _ := f.s.stepup.pairings()
 	for _, p := range list {
 		if p.Device == phone.ID && !strings.Contains(p.Words, "from "+again) {
 			t.Fatalf("the Mac's list says %q", p.Words)
@@ -676,8 +678,8 @@ func TestChatTurnedOffAndOnDoesNotRaiseACardSoonerThanTheThrottle(t *testing.T) 
 	// The record of the time kept goes with time.
 	f.now = f.now.Add(stepUpPairAgain)
 	f.s.stepup.sweep()
-	if len(f.s.stepup.state.PairAsked) != 0 {
-		t.Fatalf("a record of a card put up long ago is kept: %v", f.s.stepup.state.PairAsked)
+	if n := f.s.trust.count(t, "SELECT count(*) FROM step_up_refusal WHERE kind = 'pair_asked'"); n != 0 {
+		t.Fatalf("%d records of a card put up long ago are kept", n)
 	}
 }
 
@@ -687,9 +689,8 @@ func TestACardThatCannotBeKeptIsNeitherMadeNorCounted(t *testing.T) {
 	f := newStepUpFixture(t)
 	pippa := newStepUpFinger(t)
 	f.enrolApproved(t, "pippa", pippa)
-	before, challenges := len(f.book.made), len(f.book.state.Challenges)
-	kept := f.book.path
-	f.book.path = filepath.Join(kept, "not-a-directory", "step-up.json")
+	before, challenges := len(f.book.made), f.book.store.count(t, "SELECT count(*) FROM step_up_challenge")
+	f.book.store.refuse = errTestDisk
 	for range 2 * stepUpBurst {
 		if _, err := f.book.request("publish", "repo=app", "Publish app", nil, 0); err == nil {
 			t.Fatal("a request the file does not hold was answered")
@@ -698,10 +699,10 @@ func TestACardThatCannotBeKeptIsNeitherMadeNorCounted(t *testing.T) {
 			t.Fatalf("a forget the file does not hold was put up: %+v", reply)
 		}
 	}
-	if len(f.book.made) != before || len(f.book.state.Challenges) != challenges {
-		t.Fatalf("made %d (was %d), challenges %d (was %d)", len(f.book.made), before, len(f.book.state.Challenges), challenges)
+	if len(f.book.made) != before || f.book.store.count(t, "SELECT count(*) FROM step_up_challenge") != challenges {
+		t.Fatalf("made %d (was %d), challenges %d (was %d)", len(f.book.made), before, f.book.store.count(t, "SELECT count(*) FROM step_up_challenge"), challenges)
 	}
-	f.book.path = kept
+	f.book.store.refuse = nil
 	if r := f.ask(t, "repo=app"); r.Status != "pending" {
 		t.Fatalf("the burst was used up by cards that were never made: %+v", r)
 	}

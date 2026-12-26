@@ -27,8 +27,8 @@ for (const f of readdirSync(dir)) {
 const WATCHDOG = 'module exceeded its execution time limit'
 const NAMES = ['read_image', 'file_release', 'request', 'refresh', 'after', 'cancel', 'invalidate', 'event', 'keyboard',
   'viewport', 'pan', 'pref', 'set_pref', 'open_connection', 'now', 'log', 'pencil', 'connection',
-  'retry', 'screen', 'set_daemon_token', 'clipboard', 'measure_text', 'set_pad_token',
-  'keychain_get', 'keychain_set', 'keychain_delete', 'watch', 'open', 'can_open', 'journal',
+  'retry', 'screen', 'set_daemon_token', 'clipboard', 'measure_text', 'pair', 'unpair',
+  'watch', 'open', 'can_open', 'journal',
   'set_journal', 'facts', 'permission', 'capture_keys', 'haptic', 'measure', 'field', 'audio',
   'stop_listening', 'stop_audio', 'stop_speaking', 'chat_info', 'request_id', 'chat_query',
   'pad_state', 'device_schema', 'device_exec', 'device_query', 'legacy_composer']
@@ -77,7 +77,8 @@ function device({ page, paired = true, chatQuery, info = { state: 'live' }, capa
 // One run of the app, or of one bundle in it.
 async function start(d, saved, entry) {
   const timers = []
-  const app = { d, timers, fields: [], logs: [], calls: [], trap: null, wall: d.clock, tables: [] }
+  // (d.trap: a fault that is there from this run's first host call.)
+  const app = { d, timers, fields: [], logs: [], calls: [], trap: d.trap ?? null, wall: d.clock, tables: [] }
   const host = (name, args) => {
     app.calls.push([name, args])
     const act = () => {
@@ -91,6 +92,14 @@ async function start(d, saved, entry) {
         case 'cancel': if (timers[args[0] - 1]) timers[args[0] - 1].done = true; return null
         case 'request_id': d.ids = (d.ids ?? 0) + 1; return 'id-' + d.ids
         case 'pad_state':
+          if (args[2]) {
+            (app.stateWrites ??= []).push((kept) => {
+              if (kept) d.pending.set(args[0], args[1])
+              app.vm.invoke(args[2], kept)
+              app.view()
+            })
+            return true
+          }
           if (args[1] == null) d.pending.delete(args[0])
           else d.pending.set(args[0], args[1])
           return true
@@ -127,7 +136,7 @@ async function start(d, saved, entry) {
           if (args[0] === 'retire') delete d.legacy
           return d.legacy ?? null
         case 'set_pref': d.prefs[args[0]] = args[1] == null ? undefined : structuredClone(args[1]); return null
-        case 'set_pad_token': d.paired = args[0] != null; return true
+        case 'unpair': d.paired = false; return true
         case 'field': app.fields.push(args); return null
         case 'log': app.logs.push(String(args[0])); return null
         default: return null
@@ -144,7 +153,13 @@ async function start(d, saved, entry) {
   vm.call('on_status', { state: d.paired ? 'connected' : 'pairing_required' })
 
   app.view = () => vm.call('view')
-  app.act = (id, value = null) => { vm.call('on_action', id, value); app.view() }
+  app.act = (id, value = null) => {
+    if (/^crop\.(canvas|cancel|reset|done|dismiss)$/.test(id)) {
+      id = cropControl(app, id)?.id ?? id
+    }
+    vm.call('on_action', id, value)
+    app.view()
+  }
   // Time passes: every timer due in it fires, in order.
   app.wait = (seconds) => {
     const until = d.clock + seconds
@@ -437,11 +452,21 @@ function pictured(rows, page = thread('a')) {
   d.asked = () => [...d.pending.values()].map((r) => [r.path, r.body])
   return d
 }
-const kept = (d) => d.rows("SELECT attachments FROM thread_draft WHERE thread_id = 'a'")[0]?.attachments ?? ''
+const kept = (d) => (d.rows("SELECT attachments FROM thread_draft WHERE thread_id = 'a'")[0]?.attachments ?? '')
+  .replace(/(~[\d,]+)!?(?:@[\d.:-]+)?/g, '$1')
 const sheetOf = (app) => app.view().root.sheet
+function cropControl(app, id) {
+  const sheet = sheetOf(app)
+  const findControl = (node) => {
+    if (!node) return null
+    if (node.id === id || node.id?.startsWith(id + '.')) return node
+    return node.children?.map(findControl).find(Boolean)
+  }
+  return findControl(sheet?.node)
+}
 // The canvas and where the crop lies on it, in points: read off what is drawn.
 function canvas(app) {
-  const n = find(app.view(), 'crop.canvas')
+  const n = cropControl(app, 'crop.canvas')
   const size = n.ops.filter((o) => o.op === 'text').at(-1).text
   return { n, w: n.width, h: n.height, size, box: n.ops.filter((o) => o.op === 'rect' && o.stroke === '#FFFFFF').at(-1) }
 }
@@ -520,7 +545,7 @@ await check('a crop being made is there after a reload and a restart; Cancel lea
   c = canvas(app)
   slide(app, [c.box.x + c.box.w, c.box.y + c.box.h], [c.box.x + c.box.w - 900 * k, c.box.y + c.box.h - 900 * k])
   assert.equal(kept(d), `${PIC}#1000,600,3000,2400~1000,600,2100,1500`)
-  app.act('crop.dismiss')
+  app.vm.call('on_key', { kind: 'escape' })
   assert.equal(kept(d), `${PIC}#1000,600,3000,2400`)
   // Reset and Done give the whole picture back.
   app.act('chat.staged.1')
@@ -532,11 +557,22 @@ await check('a crop being made is there after a reload and a restart; Cancel lea
 
 await check('looking at the other pad\'s picture does not take it into this draft', async () => {
   const d = pictured([{ ...WIDE, crop: '10,20,300,400' }])
-  const app = await start(d)
+  let app = await start(d)
   app.wait(0)
   assert.match(JSON.stringify(find(app.view(), 'chat.staged.1').ops), /crop=10,20,300,400/, 'its crop shows here')
   app.act('chat.staged.1')
   assert.equal(canvas(app).size, '300 × 400 of 4000 × 3000')
+  app.kill()
+  const pictures = d.pictures
+  d.pictures = []
+  app = await start(d)
+  app.wait(12)
+  assert.ok(!find(app.view(), 'crop.canvas'), 'the picture has yet to arrive')
+  d.pictures = pictures
+  app.vm.call('on_chat', {})
+  app.wait(0)
+  assert.equal(canvas(app).size, '300 × 400 of 4000 × 3000')
+  assert.ok(!d.asked().some(([path]) => path === '/v1/thread/attachment/crop'))
   app.act('crop.cancel')
   assert.equal(kept(d), '')
   // Sent from here it goes as the other pad cropped it.
@@ -559,7 +595,7 @@ await check('two pictures are cropped each for itself, and one removed goes with
   assert.equal(kept(d), `${other}#0,0,1080,4500`)
   app.act('chat.staged.1')
   assert.equal(canvas(app).size, '4000 × 3000')
-  app.act('crop.dismiss')
+  app.vm.call('on_key', { kind: 'escape' })
   app.act('chat.unstage.2')
   assert.equal(kept(d), '')
   assert.ok(!find(app.view(), 'chat.staged.2') && find(app.view(), 'chat.staged.1'))
@@ -568,7 +604,7 @@ await check('two pictures are cropped each for itself, and one removed goes with
 
 await check('a pinch comes closer, moves nothing, and lets a crop be set to the pixel', async () => {
   const d = pictured([WIDE])
-  const app = await start(d)
+  let app = await start(d)
   app.wait(0)
   app.act('chat.staged.1')
   const c = canvas(app)
@@ -587,7 +623,18 @@ await check('a pinch comes closer, moves nothing, and lets a crop be set to the 
   const k = now.box.w / 4000
   assert.ok(k > 5 * (c.box.w / 4000), 'closer')
   assert.match(JSON.stringify(now.n.ops), /area=2000000&crop=/, 'what is in view is asked for sharp')
-  slide(app, [now.box.x, now.box.y], [now.box.x + 7 * k, now.box.y + 3 * k])
+  const sameViewport = () => {
+    const { box } = canvas(app)
+    for (const key of ['x', 'y', 'w', 'h']) assert.ok(Math.abs(box[key] - now.box[key]) < 0.25, key)
+    return box
+  }
+  app = await app.reload()
+  sameViewport()
+  app.kill()
+  app = await start(d)
+  app.wait(0)
+  const box = sameViewport()
+  slide(app, [box.x, box.y], [box.x + 7 * k, box.y + 3 * k])
   assert.equal(kept(d), `${PIC}~7,3,3993,2997`)
   app.kill()
 })
@@ -628,34 +675,161 @@ await check('a crop has a least size, and folding the pad mid-crop keeps it', as
   app.kill()
 })
 
-await check('pictures shared from another app join the message, one upload at a time', async () => {
+await check('a picture is accepted only once it is kept: one more than a sync carries is refused and said, and a new bundle loses none', async () => {
+  const BIG = 'A'.repeat(8 << 20)
   const d = pictured([])
   d.capabilities = { drawing_images: true, image_area: true }
-  const app = await start(d)
+  let app = await start(d)
   app.wait(0)
-  app.trap = (name, args, act) => {
-    if (name === 'read_image') { app.wants = args[1]; app.vm.invoke(args[2], { image: { data: 'data-' + args[0], mime: 'image/png' } }); return null }
+  const reading = (name, args, act) => {
+    if (name === 'read_image') { app.wants = args[1]; app.vm.invoke(args[2], { image: { data: BIG + args[0], mime: 'image/png' } }); return null }
     if (name === 'file_release') { (app.released ??= []).push(args[0]); return null }
     return act()
   }
+  app.trap = reading
   app.vm.call('on_intent', { kind: 'share', items: [{ file: 'file:1', mime: 'image/png' }, { file: 'file:2', mime: 'image/jpeg' }] })
   app.wait(0)
   assert.deepEqual(app.released, ['file:1', 'file:2'])
   assert.deepEqual([app.wants.clean, app.wants.max_area], [true, 12600000])
-  const uploads = () => d.asked().filter(([path]) => path === '/v1/thread/attachment').map(([, body]) => body.data)
-  assert.deepEqual(uploads(), ['data-file:1'])
+  const uploads = () => d.asked().filter(([path]) => path === '/v1/thread/attachment').map(([, body]) => body.data.slice(8 << 20))
+  assert.deepEqual(uploads(), ['file:1'], 'two together are more than one sync may carry')
+  // The second was never accepted: no row, no tile, and the owner is told before anything shows it.
+  assert.deepEqual(d.rows('SELECT size FROM attaching'), [{ size: BIG.length + 6 }])
+  assert.ok(app.says('other images are still on their way'), 'refused in words')
+  assert.ok(find(app.view(), 'chat.staging.1') && !find(app.view(), 'chat.staging.2'))
+  // A new bundle, with the first still on its way: nothing that was accepted is lost, and nothing is said to be.
+  app.trap = null
+  app = await app.reload()
+  app.wait(0)
+  assert.deepEqual(d.rows('SELECT size FROM attaching'), [{ size: BIG.length + 6 }])
+  assert.ok(find(app.view(), 'chat.staging.1'))
+  assert.ok(!app.says('was dropped'))
   const [id] = [...d.pending].find(([, r]) => r.path === '/v1/thread/attachment')
   d.acks.prepare('INSERT INTO ack (id, status, result) VALUES (?, 200, ?)').run(id.replace('request/', ''), JSON.stringify({ handle: PIC }))
   d.pictures = [WIDE]
   app.vm.call('on_chat', d.info)
   app.wait(0)
   assert.equal(kept(d), PIC)
-  assert.deepEqual(uploads(), ['data-file:2'], 'the next goes when the first is in')
+  // With the first in, there is room: the second is attached again, and goes.
+  app.trap = reading
+  app.vm.call('on_intent', { kind: 'share', items: [{ file: 'file:2', mime: 'image/jpeg' }] })
+  app.wait(0)
+  assert.deepEqual(uploads(), ['file:2'])
   app.vm.call('on_intent', { kind: 'share', items: [{ error: 'no access', uri: 'content://x' }] })
   assert.ok(app.says('could not be read'))
   app.vm.call('on_intent', { kind: 'share', items: [{ text: 'words' }] })
   assert.ok(app.says('Only images can be attached'))
   app.trap = null
+  app.kill()
+})
+
+// A picture on its way is a row (attaching) from the moment it is picked: what ends the app, the
+// link or the look at the conversation does not end it.
+const UPLOAD = '/v1/thread/attachment'
+const uploading = (d) => [...d.pending].filter(([, r]) => r.path === UPLOAD).map(([key, r]) => ({ id: key.replace('request/', ''), data: r.body.data, thread: r.body.thread }))
+const taken = (d, id, handle = PIC) => d.acks.prepare('INSERT INTO ack (id, status, result) VALUES (?, 200, ?)').run(id, JSON.stringify({ handle }))
+const pasted = (app, data) => app.act('chat.draft.content', { tag: find(app.view(), 'chat.draft').content_tag, image: { data, mime: 'image/png' } })
+
+await check('a picture still on its way is on the message after a restart, whether the Mac had it by then or not', async () => {
+  for (const early of [false, true]) {
+    const d = pictured([])
+    let app = await start(d)
+    app.wait(0)
+    app.type('look at this')
+    pasted(app, 'one')
+    pasted(app, 'two')
+    assert.deepEqual(uploading(d).map((u) => [u.data, u.thread]), [['one', 'a'], ['two', 'a']])
+    const [one, two] = uploading(d)
+    app.kill()
+    if (early) taken(d, one.id)
+    app = await start(d)
+    app.wait(0)
+    assert.equal(app.box().value, 'look at this')
+    assert.ok(!app.says('was dropped'))
+    assert.ok(find(app.view(), early ? 'chat.staged.1' : 'chat.staging.1') && find(app.view(), 'chat.staging.2'), 'both are shown')
+    if (!early) {
+      // A long time with no link: it goes on waiting, and nothing withdraws it.
+      app.wait(600)
+      assert.deepEqual(uploading(d).map((u) => u.data), ['one', 'two'])
+      taken(d, one.id)
+      app.vm.call('on_chat', d.info)
+      app.wait(1)
+    }
+    assert.equal(kept(d), PIC, 'the first is part of the message')
+    app.act('chat.send')
+    assert.equal(d.messages().length, 0, 'the message waits for the second')
+    taken(d, two.id, 'cd'.repeat(32))
+    app.vm.call('on_chat', d.info)
+    app.wait(1)
+    assert.equal(kept(d), `${PIC}\n${'cd'.repeat(32)}`)
+    assert.deepEqual(d.rows('SELECT * FROM attaching'), [], 'nothing is left of the way there')
+    app.vm.call('on_chat', d.info)
+    assert.deepEqual(uploading(d), [])
+    app.act('chat.send')
+    assert.deepEqual(d.rows('SELECT text, pictures FROM owner_message'), [{ text: 'look at this', pictures: `${PIC}\n${'cd'.repeat(32)}` }])
+    app.kill()
+  }
+})
+
+await check('a picture on its way stays with its conversation, and joins that message when it is back', async () => {
+  const d = pictured([])
+  const app = await start(d)
+  app.wait(0)
+  pasted(app, 'one')
+  const [one] = uploading(d)
+  d.replica.set(thread('b'))
+  app.wait(1)
+  assert.ok(!find(app.view(), 'chat.staging.1'), 'not on the other message')
+  assert.ok(app.says('still being attached is kept with the other conversation'))
+  taken(d, one.id)
+  app.vm.call('on_chat', d.info)
+  app.wait(1)
+  assert.deepEqual(d.rows("SELECT attachments FROM thread_draft WHERE thread_id = 'b' AND attachments <> ''"), [])
+  d.replica.set(thread('a'))
+  app.wait(1)
+  assert.equal(kept(d), PIC)
+  app.kill()
+})
+
+await check('a picture removed on its way does not come back, after a restart either', async () => {
+  const d = pictured([])
+  let app = await start(d)
+  app.wait(0)
+  pasted(app, 'one')
+  app.act('chat.unstage.1')
+  assert.ok(!find(app.view(), 'chat.staging.1'))
+  const [one] = uploading(d)
+  app.kill()
+  taken(d, one.id)
+  app = await start(d)
+  app.wait(1)
+  assert.equal(kept(d), '')
+  assert.ok(!find(app.view(), 'chat.staged.1') && !find(app.view(), 'chat.staging.1'))
+  assert.deepEqual(d.asked().filter(([path]) => path === UPLOAD + '/discard').map(([, body]) => body), [{ handle: PIC }], 'the Mac lets go of it')
+  assert.deepEqual(d.rows('SELECT * FROM attaching'), [])
+  app.kill()
+})
+
+await check('a picture the Mac refused says why until it is removed or tried again', async () => {
+  const d = pictured([])
+  let app = await start(d)
+  app.wait(0)
+  pasted(app, 'one')
+  const refuse = (id) => { d.acks.prepare('INSERT INTO ack (id, status, result) VALUES (?, 413, ?)').run(id, '"The image is too large."'); app.vm.call('on_chat', d.info); app.wait(1) }
+  refuse(uploading(d)[0].id)
+  assert.ok(app.says('The image is too large.'))
+  app.act('chat.restage.1')
+  const again = uploading(d)
+  assert.deepEqual(again.map((u) => u.data), ['one'], 'asked again, once')
+  refuse(again[0].id)
+  app.kill()
+  app = await start(d)
+  app.wait(0)
+  assert.ok(find(app.view(), 'chat.restage.1'), 'still there, still refused')
+  app.act('chat.restage.1')
+  assert.ok(app.says('Remove it and attach it again'))
+  app.act('chat.unstage.1')
+  assert.deepEqual(d.rows('SELECT * FROM attaching'), [])
   app.kill()
 })
 
@@ -673,9 +847,18 @@ await check('a sent picture shows its crop, opens whole, and can go again croppe
   const c = canvas(app)
   slide(app, [c.box.x, c.box.y], [c.box.x + 50, c.box.y + 50])
   assert.equal(canvas(app).size, '800 × 600 of 4000 × 3000', 'only looked at')
-  assert.ok(!find(app.view(), 'crop.done'))
+  assert.ok(!cropControl(app, 'crop.done'))
+  const written = []
+  app.trap = (name, args, act) => {
+    const r = act()
+    if (name === 'device_exec' && String(args[0]).includes('INTO thread_draft')) written.push(kept(d))
+    return r
+  }
   app.act('crop.again')
-  assert.ok(find(app.view(), 'crop.done'), 'open to be cropped')
+  app.trap = null
+  assert.equal(written.length, 1, 'one revision holds the picture with its crop')
+  assert.match(written[0], /#100,200,800,600~/, 'an app killed right after it never has the whole picture instead')
+  assert.ok(cropControl(app, 'crop.done'), 'open to be cropped')
   app.act('crop.reset')
   app.act('crop.done')
   assert.equal(kept(d), PIC)
@@ -1157,7 +1340,7 @@ await check('an interruption is said on whichever sheet is in front, in every mo
     'the usage charts': [thread('a'), (a) => { a.wait(0); a.act('usage.open'); assert.equal(find(a.view(), 'chatTranscript') !== null, true) }],
     'the voice settings': [thread('a'), (a) => { a.wait(0); a.act('voice.settings') }, { speech: true, speech_on_device: true, speak: true }],
     'settings': [thread('a'), (a) => a.act('jevons.settings')],
-    'pairing': [thread('a'), (a) => { a.vm.call('on_open_url', 'jevons://pair?code=ABCD-EFGH'); assert.ok(find(a.view(), 'pairing.code')) }],
+    'pairing': [thread('a'), (a) => { a.vm.call('on_pairing', { via: 'link', filled: true }); assert.ok(find(a.view(), 'pairingLink')) }],
   }
   for (const [name, [page, show, capabilities]] of Object.entries(cases)) {
     const app = await start(device({ page, capabilities }))
@@ -1686,7 +1869,7 @@ await check('a draft parked on the other device is on this one, and a restore th
   const app = await start(d)
   app.wait(0)
   // The service's copy of what the other pad parked, as the replica holds it.
-  const put = (gone, updated) => d.replica.db.prepare(`INSERT INTO parked_draft (id, thread_id, text, about, about_name, parked_at, gone, updated, device_id)
+  const put = (gone, updated) => d.replica.db.prepare(`INSERT INTO parked_draft_shared (id, thread_id, text, about, about_name, parked_at, gone, updated, device_id)
     VALUES ('other-1', 'a', 'from the other pad', 'lunch', 'Lunch', 1000, ?, ?, 'pippa')
     ON CONFLICT(id) DO UPDATE SET gone = excluded.gone, updated = excluded.updated`).run(gone, updated)
   put(0, 1000)
@@ -1694,7 +1877,7 @@ await check('a draft parked on the other device is on this one, and a restore th
   const [chip] = restoreButtons(app)
   assert.ok(chip && chip.label.includes('from the other pad'))
   // A draft of another conversation is not shown in this one.
-  d.replica.db.prepare("INSERT INTO parked_draft (id, thread_id, text, parked_at, updated) VALUES ('else', 'b', 'elsewhere', 1, 1)").run()
+  d.replica.db.prepare("INSERT INTO parked_draft_shared (id, thread_id, text, parked_at, updated) VALUES ('else', 'b', 'elsewhere', 1, 1)").run()
   app.wait(1)
   assert.equal(restoreButtons(app).length, 1)
   app.act(chip.id)
@@ -1704,10 +1887,10 @@ await check('a draft parked on the other device is on this one, and a restore th
   app.wait(1)
   assert.equal(restoreButtons(app).length, 0)
   // And the other pad bringing one back is a later row from the service.
-  d.replica.db.prepare("INSERT INTO parked_draft (id, thread_id, text, parked_at, updated) VALUES ('then', 'a', 'to go', 5, 5)").run()
+  d.replica.db.prepare("INSERT INTO parked_draft_shared (id, thread_id, text, parked_at, updated) VALUES ('then', 'a', 'to go', 5, 5)").run()
   app.wait(1)
   assert.equal(restoreButtons(app).length, 1)
-  d.replica.db.prepare("UPDATE parked_draft SET gone = 1, updated = 9 WHERE id = 'then'").run()
+  d.replica.db.prepare("UPDATE parked_draft_shared SET gone = 1, updated = 9 WHERE id = 'then'").run()
   app.wait(1)
   assert.equal(restoreButtons(app).length, 0)
   app.kill()
@@ -1775,15 +1958,18 @@ await check('a parked draft can be thrown away from the list, after a question w
   app.act(ask.id)
   assert.deepEqual(parkedRows(d).map((r) => r.gone), [0], 'asking throws nothing away')
   const asked = find(app.view(), 'park.list').children[0]
-  assert.equal(find(asked, 'park.drop.no').title, 'Keep it')
   const pair = asked.children.find((n) => n.type === 'hstack')
+  assert.equal(pair.children[0].title, 'Keep it')
   assert.equal(pair.children.length, 2, 'side by side')
   assert.ok(pair.spacing >= 16, 'a clear gap between the two')
   assert.ok(!('lines' in pair.children[0]) && !('lines' in pair.children[1]), 'neither label is cut short')
-  app.act('park.drop.no')
+  app.act(pair.children[0].id)
+  app.act(pair.children[1].id)
   assert.equal(restoreButtons(app).length, 1, 'kept')
   app.act(find(app.view(), 'park.list').children[0].children[1].id)
   const yes = find(app.view(), 'park.list').children[0].children.find((n) => n.type === 'hstack').children[1]
+  app.act(pair.children[1].id)
+  assert.deepEqual(parkedRows(d).map((r) => r.gone), [0], 'an earlier Yes does not answer a reopened question')
   assert.equal(yes.role, 'destructive')
   assert.equal(yes.title, 'Throw away')
   app.act(yes.id)
@@ -1805,6 +1991,686 @@ await check('a dictation under way ends when the draft is parked, and its words 
   app.wait(1)
   assert.equal(app.box().value, '')
   assert.deepEqual(parkedRows(d).map((r) => r.text), ['some typed words'])
+  app.kill()
+})
+
+// --- Begun in one conversation, landed in another -------------------------
+// What takes time keeps the conversation (and, for a question, the draft) it began in, and does
+// nothing to another (chat.luau, origin and still).
+
+const draftOf = (d, t) => d.rows('SELECT text, attachments FROM thread_draft WHERE thread_id = ?', [t])[0] ?? { text: '', attachments: '' }
+
+await check('an image that lands after the conversation changed is not attached to the one that came', async () => {
+  // Into the editor (the keyboard's image, a paste, a drop): the host says which conversation the field was for.
+  for (const [what, caps, tag, lands] of [
+    ['put in A, here in B', { content_tag: true }, 'a', false],
+    ['a host with the tag that sends none', { content_tag: true }, undefined, false],
+    ['put in B', { content_tag: true }, 'b', true],
+    ['a host from before the tag', {}, undefined, false],
+  ]) {
+    const d = pictured([])
+    d.capabilities = { drawing_images: true, ...caps }
+    const app = await start(d)
+    app.wait(0)
+    assert.equal(find(app.view(), 'chat.draft').content_tag, 'a', 'the field says whose it is')
+    d.replica.set(thread('b'))
+    app.wait(1)
+    assert.equal(find(app.view(), 'chat.draft').content_tag, 'b')
+    app.act('chat.draft.content', { image: { data: 'late', mime: 'image/png' }, tag })
+    assert.deepEqual(uploading(d).map((u) => u.thread), lands ? ['b'] : [], what)
+    assert.equal(d.rows('SELECT thread_id FROM attaching').length, lands ? 1 : 0, what)
+    const refusal = tag === undefined ? 'could not identify the conversation' : 'the conversation changed before the image was here'
+    assert.equal(app.says(refusal), !lands, what)
+    app.kill()
+  }
+  // Shared from another app, and pasted with the button: asked for in A, answered in B.
+  for (const [what, host, begin] of [
+    ['shared', 'read_image', (app) => app.vm.call('on_intent', { kind: 'share', items: [{ file: 'file:1', mime: 'image/png' }] })],
+    ['the paste button', 'clipboard', (app) => { app.act('chat.attach'); app.act('chat.attach.paste') }],
+  ]) {
+    const d = pictured([])
+    d.capabilities = { drawing_images: true, image_area: true, clipboard_image: true, photo_library: true }
+    const app = await start(d)
+    app.wait(0)
+    let answer = null
+    app.trap = (name, args, act) => { if (name === host) { answer = args.at(-1); return null } return act() }
+    begin(app)
+    app.wait(0)
+    assert.ok(answer, what + ': the host was asked')
+    d.replica.set(thread('b'))
+    app.wait(1)
+    app.vm.invoke(answer, { image: { data: 'late', mime: 'image/png' } })
+    app.view()
+    assert.deepEqual(uploading(d), [], what)
+    assert.deepEqual(d.rows('SELECT * FROM attaching'), [], what)
+    assert.ok(app.says('the conversation changed before the image was here'), what)
+    app.trap = null
+    app.kill()
+  }
+  // Every way in gives where it began: the rule is the function's, not each caller's memory.
+  const calls = [...shipped.chat.matchAll(/[^\w]take_images\(([^\n]*)\)\n/g)].map((m) => m[1]).filter((a) => !a.startsWith('c: any'))
+  assert.ok(calls.length >= 8, 'the callers were found')
+  for (const args of calls) assert.equal(args.split(',').length >= 4, true, 'take_images(' + args + ') names no origin')
+})
+
+await check('Attach again, and a hold, on a picture being looked at stay with the conversation it was opened in', async () => {
+  const ref = `${PIC}#100,200,800,600`
+  const sent = () => pictured([{ ...WIDE, sent: true }], thread('a', [message(1, 'here', START, { from: 'owner', message_id: 'm-img', pictures: [ref] })]))
+  const open = async (d) => {
+    const app = await start(d)
+    app.wait(0)
+    const id = JSON.stringify(app.view()).match(/chat\.picture\.\d+\.1/g)[0]
+    return { app, id }
+  }
+  // The viewer, left open across the change.
+  let d = sent()
+  let { app, id } = await open(d)
+  app.act(id)
+  assert.equal(sheetOf(app).id, 'crop')
+  d.replica.set(thread('b'))
+  app.wait(1)
+  app.act('crop.again')
+  assert.equal(draftOf(d, 'b').attachments, '', 'B did not acquire A\'s picture')
+  assert.equal(draftOf(d, 'a').attachments, '')
+  assert.ok(app.says('the conversation changed'))
+  app.kill()
+  // The same, with no change: it attaches.
+  d = sent()
+  ;({ app, id } = await open(d))
+  app.act(id)
+  app.act('crop.again')
+  assert.match(draftOf(d, 'a').attachments, new RegExp('^' + PIC))
+  app.kill()
+  // The menu held open on the tile, then the change.
+  d = sent()
+  ;({ app, id } = await open(d))
+  app.act(id + '.long_press')
+  assert.ok(find(app.view(), 'imagemenu.item.attach'), 'the menu offers Attach')
+  d.replica.set(thread('b'))
+  app.wait(1)
+  app.act('imagemenu.item.attach')
+  assert.equal(draftOf(d, 'b').attachments, '')
+  assert.equal(draftOf(d, 'a').attachments, '')
+  app.kill()
+  // A hold on the picture in the viewer, after the change: the menu it opens is still A's.
+  d = sent()
+  ;({ app, id } = await open(d))
+  app.act(id)
+  d.replica.set(thread('b'))
+  app.wait(1)
+  const c = canvas(app)
+  app.act('crop.canvas', { ...at(c, c.box.x + c.box.w / 2, c.box.y + c.box.h / 2), phase: 'began' })
+  app.wait(1)
+  assert.ok(find(app.view(), 'imagemenu.item.attach'), 'the hold opened the menu')
+  app.act('imagemenu.item.attach')
+  assert.equal(draftOf(d, 'b').attachments, '', 'B did not acquire A\'s picture by the menu')
+  assert.ok(app.says('the conversation changed'))
+  app.kill()
+})
+
+// --- A picture's rows, with a write or a read that fails ------------------
+// Each step on a picture's way is one write. Whichever fails, the message that goes is the one the
+// owner saw: the picture is on it once, or visibly not on it; never silently dropped, never twice,
+// and never back on the next message.
+
+const failing = (app, match, rest) => {
+  app.broken = 0
+  app.trap = (name, args, act) => {
+    if (match(name, args)) { app.broken++; throw new Error('disk I/O error') }
+    return rest ? rest(name, args, act) : act()
+  }
+}
+const sql = (verb, table) => (name, args) => (name === 'device_exec' || name === 'device_query') && new RegExp(`^\\s*${verb}\\b[\\s\\S]*\\b${table}\\b`).test(String(args[0]))
+const answer = (app, d) => { app.vm.call('on_chat', d.info); app.wait(1) }
+const tiles = (app) => (JSON.stringify(app.view()).match(/chat\.(staged|staging|restage)\.\d+/g) ?? []).filter((v, i, all) => all.indexOf(v) === i)
+
+for (const route of ['upload', 'viewer', 'kept draft', 'cancelled edit']) {
+  await check('restaging a removed picture by ' + route + ' survives sync and restart', async () => {
+    const photo = message(1, 'earlier picture', START - 1, { from: 'owner', pictures: [PIC] })
+    const d = pictured([WIDE], { ...thread('a', [photo]), edits: true })
+    let app = await start(d)
+    app.wait(0)
+    app.type('send the picture')
+    app.act('chat.unstage.1')
+    assert.deepEqual(tiles(app), [])
+    assert.equal(d.rows('SELECT id FROM attaching WHERE size = 0 AND gone = 1').length, 1)
+
+    if (route === 'upload') {
+      pasted(app, 'the original bytes')
+      taken(d, uploading(d)[0].id)
+      answer(app, d)
+    } else if (route === 'viewer') {
+      app.act(JSON.stringify(app.view()).match(/chat\.picture\.\d+\.1/)[0])
+      app.act('crop.again')
+      app.act('crop.done')
+    } else if (route === 'kept draft') {
+      // A previous bundle kept a later revision with the returned picture.
+      d.db.prepare('UPDATE thread_draft SET rev = rev + 1, attachments = ?, updated_at = (SELECT MAX(at) + 1 FROM attaching)').run(PIC)
+      app.kill()
+      app = await start(d)
+    } else {
+      app.act(JSON.stringify(app.view()).match(/chat\.bubble\.\d+/)[0] + '.long_press')
+      app.type('edit in progress')
+      // The reloaded edit has a picture in the draft it put aside.
+      d.db.prepare('UPDATE thread_draft SET rev = rev + 1, edit_attachments = ?').run(PIC)
+      app.kill()
+      app = await start(d)
+      app.act('chat.edit.cancel')
+    }
+    answer(app, d)
+    app.kill()
+    app = await start(d)
+    answer(app, d)
+    app.act('chat.send')
+    assert.deepEqual(d.rows('SELECT text, pictures FROM owner_message'), [{ text: 'send the picture', pictures: PIC }])
+    assert.deepEqual(d.rows('SELECT id FROM attaching WHERE size = 0 AND gone = 1'), [])
+    app.kill()
+  })
+}
+
+for (const route of ['shared', 'joined upload', 'cancelled edit']) {
+  await check('overflow from ' + route + ' stays removable and blocks send', async () => {
+    const pictures = Array.from({ length: 9 }, (_, i) => ({ ...WIDE, hash: String(i).repeat(64) }))
+    const photo = message(1, 'earlier message', START - 1, { from: 'owner' })
+    const d = pictured(pictures.slice(0, route === 'shared' ? 9 : 7), { ...thread('a', [photo]), edits: true })
+    let app = await start(d)
+    app.wait(0)
+    app.type('with pictures')
+    if (route === 'joined upload') {
+      pasted(app, 'joins after another pad attaches')
+      d.pictures.push(pictures[7])
+      taken(d, uploading(d)[0].id, pictures[8].hash)
+      answer(app, d)
+    } else if (route === 'cancelled edit') {
+      app.act(JSON.stringify(app.view()).match(/chat\.bubble\.\d+/)[0] + '.long_press')
+      app.type('editing')
+      d.db.prepare('UPDATE thread_draft SET rev = rev + 1, attachments = ?, edit_attachments = ?').run(pictures[7].hash, pictures[8].hash)
+      app.kill()
+      app = await start(d)
+      app.act('chat.edit.cancel')
+    }
+    const all = tiles(app)
+    assert.equal(all.length, 9)
+    app.act('chat.send')
+    assert.deepEqual(d.messages(), [])
+    assert.ok(app.says('at most 8 images'))
+    app.act(all.at(-1).replace('staged', 'unstage'))
+    app.act('chat.send')
+    assert.equal(d.rows('SELECT pictures FROM owner_message')[0].pictures.split('\n').length, 8)
+    app.kill()
+  })
+}
+
+await check('a bundle save during an Android image write is recoverable', async () => {
+  const d = pictured([])
+  d.capabilities.pad_state_commit_async = true
+  const app = await start(d)
+  app.wait(0)
+  pasted(app, 'still writing')
+  assert.doesNotThrow(() => app.vm.call('save'))
+  assert.equal(app.vm.call('picture_write_pending'), true)
+  app.stateWrites.shift()(true)
+  assert.equal(app.vm.call('picture_write_pending'), false)
+  assert.equal(d.rows('SELECT id FROM attaching').length, 1)
+  app.kill()
+})
+
+await check('a written topic choice unblocks view state after a failed local choice read', async () => {
+  const d = pictured([])
+  const read = d.chatQuery
+  d.chatQuery = (args) => {
+    if (args[0].includes('FROM topic_source')) return [{ configured: 1, version: '1', error: '', links: '{}', icons: '{}', snooze_options: '[]' }]
+    if (args[0].includes('FROM topic_selected')) return [{ topic_id: '', at: 0 }]
+    if (args[0].includes('FROM topic ORDER BY')) return [{ id: 'walk', title: 'Walk', state: 'in_progress', ephemeral: 0, options: '[]', links: '{}', asks: '[]', fallback: 'null', secret: 'null' }]
+    return read(args)
+  }
+  d.trap = (name, args, act) => {
+    if (name === 'device_query' && args[0].includes('FROM topic_pick WHERE pk')) throw new Error('disk I/O error')
+    return act()
+  }
+  const app = await start(d)
+  app.wait(0)
+  assert.ok(find(app.view(), 'topics.pick.walk'))
+  app.act('topics.pick.walk')
+  assert.deepEqual(d.rows('SELECT topic_id FROM topic_pick'), [{ topic_id: 'walk' }])
+  app.act('topics.card.dismiss')
+  assert.deepEqual(d.rows("SELECT value FROM view_state WHERE name = 'topic_card'"), [{ value: 'hidden:walk' }])
+  app.kill()
+})
+
+await check('Camera Watch restores its sheet without opening the camera', async () => {
+  const d = pictured([])
+  let app = await start(d)
+  app.wait(0)
+  app.act('watch.open')
+  const sheet = sheetOf(app).id
+  assert.ok(sheet.startsWith('watch'))
+  app.kill()
+  app = await start(d)
+  app.wait(0)
+  assert.equal(sheetOf(app)?.id, sheet)
+  assert.equal(find(app.view(), 'watch.camera'), null)
+  app.kill()
+})
+
+await check('a mixed image selection reports native and storage refusals together', async () => {
+  const d = pictured([])
+  d.capabilities.content_tag = true
+  const app = await start(d)
+  app.wait(0)
+  const image = (size) => ({ data: 'A'.repeat(size << 20), mime: 'image/png' })
+  app.act('chat.draft.content', { tag: 'a', images: [image(8), image(8), image(1)], omitted: 1, failure: 'too_large' })
+  assert.deepEqual(d.rows('SELECT size FROM attaching ORDER BY pk'), [{ size: 8 << 20 }, { size: 1 << 20 }])
+  assert.ok(app.says('2 images were left out'))
+  assert.ok(app.says('the image is too large') && app.says('other images are still on their way'))
+  app.kill()
+})
+
+await check('the Android commit callback gates picture acceptance without blocking the editor', async () => {
+  const d = pictured([])
+  d.capabilities.pad_state_commit_async = true
+  const app = await start(d)
+  app.wait(0)
+  pasted(app, 'one')
+  assert.equal(app.stateWrites.length, 1)
+  assert.deepEqual(tiles(app), [], 'no tile before commit')
+  app.type('still typing')
+  app.act('chat.send')
+  assert.deepEqual(d.messages(), [])
+  assert.ok(app.says('still being attached'))
+  app.stateWrites.shift()(false)
+  assert.ok(app.says('could not keep the image'))
+  assert.deepEqual(d.rows('SELECT id FROM attaching'), [])
+  pasted(app, 'two')
+  d.replica.set(thread('b'))
+  app.wait(1)
+  app.stateWrites.shift()(true)
+  assert.deepEqual(d.rows('SELECT thread_id FROM attaching'), [{ thread_id: 'a' }])
+  assert.deepEqual(tiles(app), [], 'the commit did not attach anything to B')
+  d.replica.set(thread('a'))
+  app.wait(1)
+  assert.ok(find(app.view(), 'chat.staging.1'))
+  app.kill()
+})
+
+await check('a failed shared-picture read cannot send the words alone', async () => {
+  const d = pictured([WIDE])
+  const app = await start(d)
+  app.wait(0)
+  app.type('words')
+  assert.deepEqual(tiles(app), ['chat.staged.1'])
+  const read = d.chatQuery
+  d.chatQuery = (call) => {
+    if (call[0].includes('FROM picture') && call[0].includes('message_id')) throw new Error('replica I/O error')
+    return read(call)
+  }
+  app.act('chat.send')
+  assert.deepEqual(d.messages(), [])
+  assert.ok(app.says('could not read the images'))
+  assert.deepEqual(tiles(app), ['chat.staged.1'])
+  d.chatQuery = read
+  app.act('chat.send')
+  assert.deepEqual(d.rows('SELECT pictures FROM owner_message'), [{ pictures: PIC }])
+  app.kill()
+})
+
+await check('a failed shared-picture discard leaves the tile in place and says why', async () => {
+  const d = pictured([WIDE])
+  let app = await start(d)
+  app.wait(0)
+  failing(app, (name, args) => name === 'pad_state' && args[1]?.path === UPLOAD + '/discard')
+  app.act('chat.unstage.1')
+  assert.ok(app.says('Not removed'))
+  assert.deepEqual(tiles(app), ['chat.staged.1'])
+  app.kill()
+  app = await start(d)
+  app.wait(0)
+  assert.deepEqual(tiles(app), ['chat.staged.1'], 'the failed removal did no work')
+  app.act('chat.unstage.1')
+  assert.deepEqual(tiles(app), [], 'a successful retry removes the tile')
+  app.kill()
+  app = await start(d)
+  app.wait(0)
+  assert.deepEqual(tiles(app), [], 'the stale shared row stays suppressed after restart')
+  app.type('only words')
+  app.act('chat.send')
+  assert.deepEqual(d.rows('SELECT pictures FROM owner_message'), [{ pictures: '' }])
+  app.kill()
+})
+
+await check('an ambiguous attachment insert or retry keeps the request named by the committed row', async () => {
+  const d = pictured([])
+  const app = await start(d)
+  app.wait(0)
+  const afterCommit = (verb) => (name, args, act) => {
+    const result = act()
+    if (sql(verb, 'attaching')(name, args)) throw new Error('after commit')
+    return result
+  }
+  app.trap = afterCommit('INSERT')
+  pasted(app, 'one')
+  const [initial] = uploading(d)
+  assert.ok(initial)
+  assert.deepEqual(d.rows('SELECT request FROM attaching'), [{ request: initial.id }])
+  app.trap = null
+  d.acks.prepare('INSERT INTO ack (id, status, result) VALUES (?, 413, ?)').run(initial.id, '"The image is too large."')
+  answer(app, d)
+  app.trap = afterCommit('UPDATE')
+  app.act('chat.restage.1')
+  const [retry] = uploading(d)
+  assert.ok(retry && retry.id !== initial.id)
+  assert.deepEqual(d.rows('SELECT request FROM attaching'), [{ request: retry.id }])
+  app.kill()
+})
+
+await check('rows that cannot be read are not "no pictures": the tile stays and nothing is sent without it', async () => {
+  const d = pictured([])
+  let app = await start(d)
+  app.wait(0)
+  app.type('with a picture')
+  pasted(app, 'one')
+  assert.deepEqual(tiles(app), ['chat.staging.1'])
+  failing(app, sql('SELECT', 'attaching'))
+  answer(app, d)
+  assert.ok(app.broken > 0, 'the read was asked and failed')
+  assert.deepEqual(tiles(app), ['chat.staging.1'], 'what was shown stands')
+  app.act('chat.send')
+  assert.equal(d.messages().length, 0, 'no message of the words alone')
+  // A new bundle that has never read them shows no tile, and still sends nothing: it says why.
+  const state = app.vm.call('save')
+  app.kill()
+  d.trap = app.trap
+  app = await start(d, state)
+  app.wait(1)
+  assert.deepEqual(tiles(app), [])
+  app.act('chat.send')
+  assert.equal(d.messages().length, 0, 'no message of the words alone, from a view that could not read its pictures')
+  assert.ok(app.says('could not read the images'))
+  d.trap = null
+  app.trap = null
+  // Readable again, and the service has it: it goes with its picture.
+  taken(d, uploading(d)[0].id)
+  answer(app, d)
+  app.act('chat.send')
+  assert.deepEqual(d.rows('SELECT text, pictures FROM owner_message'), [{ text: 'with a picture', pictures: PIC }])
+  app.kill()
+})
+
+await check('a picture whose rows this view never read holds the send: a new bundle on a database that opens late', async () => {
+  const d = pictured([])
+  d.capabilities = { drawing_images: true, device_schema_async: true }
+  let app = await start(d)
+  app.wait(0)
+  app.declare()
+  app.wait(0)
+  app.type('with a picture')
+  pasted(app, 'one')
+  assert.equal(d.rows('SELECT * FROM attaching').length, 1)
+  // The bundle is replaced; the replica is told before the database has opened; twelve quiet seconds.
+  const state = app.vm.call('save')
+  app.kill()
+  app = await start(d, state)
+  app.vm.call('on_chat', d.info)
+  app.wait(0)
+  app.declare()
+  app.wait(12)
+  assert.deepEqual(tiles(app), ['chat.staging.1'], 'the picture on its way is shown again')
+  app.act('chat.send')
+  assert.equal(d.messages().length, 0, 'never the words without the picture')
+  taken(d, uploading(d)[0].id)
+  answer(app, d)
+  app.act('chat.send')
+  assert.deepEqual(d.rows('SELECT text, pictures FROM owner_message'), [{ text: 'with a picture', pictures: PIC }])
+  assert.deepEqual(d.rows('SELECT * FROM attaching'), [])
+  app.kill()
+})
+
+await check('every write on a picture\'s way can fail, and none changes what is sent', async () => {
+  const begin = async () => { const d = pictured([]); const app = await start(d); app.wait(0); app.type('words'); return { d, app } }
+  const requests = (d) => [...d.pending.values()].filter((r) => r.path === UPLOAD).length
+  // Accepting it: the request that holds its bytes, then its row. Either failing refuses it, in words, with nothing left.
+  for (const [what, match] of [['the request', (name, args) => name === 'pad_state' && args[1] != null], ['the row', sql('INSERT', 'attaching')]]) {
+    const { d, app } = await begin()
+    failing(app, match)
+    pasted(app, 'one')
+    assert.ok(app.broken > 0, what)
+    assert.ok(app.says('this device could not keep the image'), what)
+    assert.deepEqual([d.rows('SELECT * FROM attaching').length, requests(d), tiles(app).length], [0, 0, 0], what)
+    app.trap = null
+    app.act('chat.send')
+    assert.deepEqual(d.rows('SELECT text, pictures FROM owner_message'), [{ text: 'words', pictures: '' }], what + ': the words go alone, as shown')
+    app.kill()
+  }
+  // The service's answer: not written, it stays where it is and is read again. One upload, ever.
+  {
+    const { d, app } = await begin()
+    pasted(app, 'one')
+    taken(d, uploading(d)[0].id)
+    failing(app, sql('UPDATE', 'attaching'))
+    answer(app, d)
+    assert.ok(app.broken > 0)
+    assert.deepEqual(tiles(app), ['chat.staging.1'], 'still on its way')
+    assert.equal(requests(d), 1, 'its request is not let go before its answer is the row\'s')
+    app.act('chat.send')
+    assert.equal(d.messages().length, 0)
+    app.trap = null
+    answer(app, d)
+    assert.equal(kept(d), PIC)
+    assert.equal(requests(d), 0)
+    app.kill()
+  }
+  // Joining the draft: the one statement that puts it there says its row is spent.
+  {
+    const { d, app } = await begin()
+    pasted(app, 'one')
+    taken(d, uploading(d)[0].id)
+    failing(app, sql('INSERT', 'thread_draft'))
+    answer(app, d)
+    assert.ok(app.broken > 0)
+    assert.equal(kept(d), '', 'the draft was not written')
+    app.act('chat.send')
+    assert.equal(d.messages().length, 0, 'not sent while the picture is in neither place for certain')
+    app.trap = null
+    answer(app, d)
+    assert.equal(kept(d), PIC)
+    assert.deepEqual(d.rows('SELECT * FROM attaching'), [])
+    app.kill()
+  }
+  // Its row not removed once the draft has it: it is not on the message twice, and not on the next one.
+  {
+    const { d, app } = await begin()
+    pasted(app, 'one')
+    taken(d, uploading(d)[0].id)
+    failing(app, sql('DELETE', 'attaching'))
+    d.pictures = [WIDE]
+    answer(app, d)
+    assert.ok(app.broken > 0)
+    assert.equal(kept(d), PIC)
+    assert.equal(d.rows('SELECT * FROM attaching').length, 1, 'the row is still there')
+    assert.deepEqual(tiles(app), ['chat.staged.1'], 'once')
+    app.act('chat.send')
+    assert.deepEqual(d.rows('SELECT text, pictures FROM owner_message'), [{ text: 'words', pictures: PIC }])
+    d.pictures = [{ ...WIDE, sent: true }]
+    answer(app, d)
+    app.type('the next message')
+    answer(app, d)
+    assert.deepEqual(tiles(app), [], 'it does not come back on the next message')
+    assert.equal(draftOf(d, 'a').attachments, '')
+    app.trap = null
+    answer(app, d)
+    assert.deepEqual(d.rows('SELECT * FROM attaching'), [], 'and its row goes when it can')
+    assert.deepEqual(d.rows("SELECT joined FROM thread_draft WHERE joined <> ''"), [])
+    app.kill()
+  }
+  // Taking it off while it is on its way: not written, it is still on the message, and said.
+  {
+    const { d, app } = await begin()
+    pasted(app, 'one')
+    failing(app, sql('UPDATE', 'attaching'))
+    app.act('chat.unstage.1')
+    assert.ok(app.says('Not removed'))
+    assert.deepEqual(tiles(app), ['chat.staging.1'])
+    app.trap = null
+    app.act('chat.unstage.1')
+    assert.deepEqual(tiles(app), [])
+    // Its answer comes: the service is told to let go before the row goes, and asked again if that could not be written.
+    taken(d, uploading(d)[0].id)
+    failing(app, (name, args) => name === 'pad_state' && args[1] != null && args[1].path === UPLOAD + '/discard')
+    answer(app, d)
+    assert.equal(d.rows('SELECT * FROM attaching').length, 1, 'kept until the service is told')
+    app.trap = null
+    answer(app, d)
+    assert.deepEqual(d.rows('SELECT * FROM attaching'), [])
+    assert.deepEqual(d.asked().filter(([path]) => path === UPLOAD + '/discard').map(([, body]) => body), [{ handle: PIC }])
+    assert.equal(kept(d), '')
+    app.kill()
+  }
+  // A refused picture: removing it, and asking again.
+  {
+    const { d, app } = await begin()
+    pasted(app, 'one')
+    const refuse = () => { d.acks.prepare('INSERT INTO ack (id, status, result) VALUES (?, 413, ?)').run(uploading(d)[0].id, '"The image is too large."'); answer(app, d) }
+    refuse()
+    assert.deepEqual(tiles(app), ['chat.restage.1'])
+    // Asking again: the new request not written, then its row not written. Never two requests for the one picture.
+    failing(app, (name, args) => name === 'pad_state' && args[1] != null)
+    app.act('chat.restage.1')
+    assert.ok(app.says('this device could not keep the image'))
+    assert.equal(requests(d), 0)
+    failing(app, sql('UPDATE', 'attaching'))
+    app.act('chat.restage.1')
+    assert.ok(app.says('this device could not keep the image'))
+    assert.equal(requests(d), 0, 'the request written for it is taken back')
+    assert.deepEqual(tiles(app), ['chat.restage.1'], 'still refused, still said')
+    app.trap = null
+    app.act('chat.restage.1')
+    assert.equal(requests(d), 1)
+    refuse()
+    // Removing it: the mark is written or it stays; a row that could not be deleted is not shown and goes later.
+    failing(app, sql('DELETE', 'attaching'))
+    app.act('chat.unstage.1')
+    assert.deepEqual(tiles(app), [], 'gone from the message')
+    app.act('chat.send')
+    assert.deepEqual(d.rows('SELECT text, pictures FROM owner_message'), [{ text: 'words', pictures: '' }])
+    app.trap = null
+    answer(app, d)
+    assert.deepEqual(d.rows('SELECT * FROM attaching'), [])
+    app.kill()
+  }
+})
+
+// --- A question is about the draft it was asked of -------------------------
+
+await check('Yes to clearing a draft never clears another conversation\'s, or a later revision', async () => {
+  const both = async () => {
+    const d = device({ page: thread('a') })
+    let app = await start(d)
+    app.wait(0)
+    app.type('the words of A')
+    d.replica.set(thread('b'))
+    app.wait(1)
+    app.type('the words of B')
+    d.replica.set(thread('a'))
+    app.wait(1)
+    assert.equal(app.box().value, 'the words of A')
+    return { d, app }
+  }
+  // The conversation changes with the question up.
+  {
+    const { d, app } = await both()
+    app.act('chat.clear')
+    assert.ok(find(app.view(), 'chat.clear.yes'))
+    d.replica.set(thread('b'))
+    app.wait(1)
+    assert.equal(find(app.view(), 'chat.clear.yes'), null, 'the question went with its conversation')
+    app.act('chat.clear.yes')
+    assert.equal(app.box().value, 'the words of B')
+    assert.equal(draftOf(d, 'b').text, 'the words of B')
+    assert.equal(draftOf(d, 'a').text, 'the words of A')
+    app.kill()
+  }
+  // A new bundle takes over, and the conversation is another by then; and one whose bundle before only said "asked".
+  for (const legacy of [false, true]) {
+    const { d, app } = await both()
+    app.act('chat.clear')
+    const state = app.vm.call('save')
+    app.kill()
+    if (legacy) state.chat.clear_asked = true
+    d.replica.set(thread('b'))
+    const next = await start(d, state)
+    next.wait(1)
+    assert.equal(find(next.view(), 'chat.clear.yes'), null)
+    next.act('chat.clear.yes')
+    assert.equal(draftOf(d, 'b').text, 'the words of B')
+    assert.equal(draftOf(d, 'a').text, 'the words of A')
+    next.kill()
+  }
+  // The same conversation, but its draft has moved on since the question.
+  {
+    const { d, app } = await both()
+    app.act('chat.clear')
+    const state = app.vm.call('save')
+    app.kill()
+    d.db.prepare("UPDATE thread_draft SET rev = rev + 1, text = 'later words' WHERE thread_id = 'a'").run()
+    const next = await start(d, state)
+    next.wait(1)
+    assert.equal(next.box().value, 'later words')
+    assert.equal(find(next.view(), 'chat.clear.yes'), null)
+    next.act('chat.clear.yes')
+    assert.equal(draftOf(d, 'a').text, 'later words')
+    next.kill()
+  }
+  // Unchanged, the question is still there after a new bundle, and Yes clears that draft only.
+  {
+    const { d, app } = await both()
+    app.act('chat.clear')
+    const next = await app.reload()
+    next.wait(1)
+    assert.ok(find(next.view(), 'chat.clear.yes'))
+    next.act('chat.clear.yes')
+    assert.equal(next.box().value, '')
+    assert.equal(draftOf(d, 'b').text, 'the words of B')
+    next.kill()
+  }
+})
+
+await check('a crop\'s Cancel removes a picture only where it was borrowed for that crop', async () => {
+  // The other pad's picture is on both conversations. In B it is made this draft's own, and its crop
+  // opened again. In A it is only borrowed to be cropped. Back in B, Cancel leaves B's picture: the
+  // mark that it was borrowed is A's.
+  const d = pictured([WIDE], thread('b'))
+  const app = await start(d)
+  app.wait(0)
+  const own = () => draftOf(d, 'b').attachments
+  app.act('chat.staged.1')
+  app.act('crop.done')
+  assert.equal(own(), PIC, 'B\'s own now')
+  app.act('chat.staged.1')
+  assert.match(own(), new RegExp('^' + PIC + '~'), 'its crop is open')
+  const c = canvas(app)
+  slide(app, [c.box.x, c.box.y], [c.box.x + c.box.w / 2, c.box.y + c.box.h / 2])
+  const size = canvas(app).size
+  const staleDone = cropControl(app, 'crop.done').id
+  const staleCanvas = cropControl(app, 'crop.canvas').id
+  d.replica.set(thread('a'))
+  app.wait(1)
+  app.act(tiles(app).find((t) => t.startsWith('chat.staged.')))
+  assert.match(draftOf(d, 'a').attachments, new RegExp('^' + PIC + '~'), 'borrowed in A to be cropped')
+  const savedInA = draftOf(d, 'a').attachments
+  app.vm.call('on_action', staleCanvas, { x: .1, y: .1, phase: 'began' })
+  app.vm.call('on_action', staleCanvas, { x: .7, y: .7, phase: 'ended' })
+  app.vm.call('on_action', staleDone, null)
+  assert.equal(draftOf(d, 'a').attachments, savedInA, 'B’s old controls did not act in A')
+  d.replica.set(thread('b'))
+  app.wait(1)
+  assert.equal(sheetOf(app).id, 'crop', 'B\'s crop is open again')
+  assert.equal(canvas(app).size, size, 'B has its own rectangle')
+  app.act('crop.cancel')
+  assert.equal(own(), PIC, 'still on B\'s message')
+  d.replica.set(thread('a'))
+  app.wait(1)
+  app.act('crop.cancel')
+  assert.equal(draftOf(d, 'a').attachments, '', 'A lets go of the borrowed picture')
   app.kill()
 })
 

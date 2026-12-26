@@ -21,6 +21,19 @@ import (
 	"github.com/marcelocantos/jevons/internal/voice"
 )
 
+// stepVoiceClock makes each reply and owner turn a millisecond of its own,
+// so a refund cannot match two of them by a shared clock reading.
+func stepVoiceClock(s *Server) {
+	var mu sync.Mutex
+	now := time.Now()
+	s.voice.speechClock = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		now = now.Add(time.Millisecond)
+		return now
+	}
+}
+
 // The prices are the providers' published ones (voicebudget.go): an hour of
 // Soniox real-time audio about US$0.12, its start message US$4 per million
 // tokens at 0.3 tokens a character, and Google's Chirp 3 HD free for the
@@ -397,128 +410,43 @@ func (f speakerFunc) Synthesize(ctx context.Context, req *voice.Request, w io.Wr
 	return err
 }
 
-// Every speech charge is settled by what Google answered, on every path: a
-// direct grant's charge is given back when the pad's fetch failed and the
-// relayed retry fails too, or is turned away at Google's per-minute limit;
-// it is kept once when either was answered; relayed speech that fails is
-// not charged; and a refusal for the pace takes nothing.
-func TestSpeechChargesAreSettledOnEveryPath(t *testing.T) {
-	s := recognitionServer(t)
-	setSpeechKey(s, serviceGoogle)
-	c, l, _ := pairedClient(t, s)
+// Every speech charge is settled by what Google answered: kept once when it
+// made the clip, given back when it did not, with the owner's sentence when
+// the reason is one for them, and nothing is charged for a clip Google is not
+// asked for while its limit lasts.
+func TestSpeechChargesAreSettledByWhatGoogleAnswered(t *testing.T) {
+	r := newGrantRig(t)
+	s := r.s
 	var fail error
-	var mu sync.Mutex
-	s.speaker = speakerFunc(func() error { mu.Lock(); defer mu.Unlock(); return fail })
-	failWith := func(err error) { mu.Lock(); fail = err; mu.Unlock() }
-	chosen := voice.Google{}.DefaultVoice()
-	// Each grant is named by the pad's own id, which its relayed retry names.
-	grants := 0
-	var id string
-	grant := func(status int) {
-		t.Helper()
-		s.forgetSamples()
-		grants++
-		id = fmt.Sprint("grant-", grants)
-		c.call("POST", "voice/credential", []byte(`{"kind":"speech","sample":true,"voice":"`+chosen+`","grant":"`+id+`"}`), status)
-	}
+	s.speaker = speakerFunc(func() error { return fail })
 	n := utf8.RuneCountInString(voice.SampleText)
-	charged := func() int {
-		t.Helper()
-		u, err := s.usageAt(time.Now())
-		if err != nil {
-			t.Fatal(err)
-		}
-		return u.Characters
-	}
 	relay := func() (int, any) {
 		t.Helper()
-		var a action
-		a.Method, a.Path, a.Body.Voice, a.Body.Grant = "POST", "/v1/speech/sample", chosen, id
-		l.mu.Lock()
-		status, result, err := l.perform(a)
-		l.mu.Unlock()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return status, result
+		s.forgetSamples()
+		return r.speak("/v1/speech/sample", func(a *action) { a.Body.Voice = r.chosen })
 	}
-	unpaced := func() {
-		s.grants.mu.Lock()
-		s.grants.buckets = nil
-		s.grants.mu.Unlock()
+	paused := func(status int, result any) bool {
+		m, _ := result.(record)
+		why, _ := m["reason"].(string)
+		return status == 503 && strings.Contains(why, "Google speech is paused") && strings.Contains(why, "Typing still works")
 	}
-	uncapped := func() {
-		s.voice.mu.Lock()
-		s.voice.cappedUntil = time.Time{}
-		s.voice.mu.Unlock()
+	fail = &voice.DeclinedError{Provider: "Google", Code: 429}
+	if status, result := relay(); !paused(status, result) || r.charged() != 0 {
+		t.Fatalf("at Google's limit: %d %v, %d charged", status, result, r.charged())
 	}
-
-	// The pad's own fetch hit Google's per-minute limit and so does the
-	// relayed retry: nothing is charged, and the owner's sentence comes back.
-	grant(200)
-	if got := charged(); got != n {
-		t.Fatalf("a direct grant charged %d, want %d", got, n)
+	// While the limit lasts Google is not asked, and the same is said.
+	fail = nil
+	if status, result := relay(); !paused(status, result) || r.charged() != 0 {
+		t.Fatalf("while the limit lasts: %d %v, %d charged", status, result, r.charged())
 	}
-	failWith(&voice.DeclinedError{Provider: "Google", Code: 429})
-	status, result := relay()
-	if got := charged(); got != 0 {
-		t.Fatalf("speech Google refused kept %d characters charged", got)
+	r.uncap()
+	if status, _ := relay(); status != 200 || r.charged() != n {
+		t.Fatalf("a clip made: %d, %d charged, want %d", status, r.charged(), n)
 	}
-	if r, ok := result.(record); status != 503 || !ok || !strings.Contains(r["reason"].(string), "Google speech is paused") || !strings.Contains(r["reason"].(string), "Typing still works") {
-		t.Fatalf("the relay at Google's limit answered %d %v", status, result)
-	}
-	// While the minute lasts, a direct grant is turned away with the same
-	// sentence and charges nothing.
-	unpaced()
-	grants++
-	if got := string(c.call("POST", "voice/credential", []byte(`{"kind":"speech","sample":true,"voice":"`+chosen+`"}`), 503)); !strings.Contains(got, "Google speech is paused") {
-		t.Fatalf("a grant while capped: %s", got)
-	}
-	if got := charged(); got != 0 {
-		t.Fatalf("a refused grant charged %d", got)
-	}
-
-	// A direct grant whose retry arrives while capped is given back.
-	uncapped()
-	unpaced()
-	grant(200)
-	s.noteSpeechFailure(&voice.DeclinedError{Provider: "Google", Code: 429}, time.Now())
-	if status, _ := relay(); status != 503 || charged() != 0 {
-		t.Fatalf("a pending charge turned away at the limit: %d, %d charged", status, charged())
-	}
-
-	// The relayed retry answered: charged once.
-	uncapped()
-	unpaced()
-	failWith(nil)
-	grant(200)
-	if status, _ := relay(); status != 200 || charged() != n {
-		t.Fatalf("a retry answered: %d, %d charged, want %d", status, charged(), n)
-	}
-	// Relayed speech with no grant before it that Google fails is not charged,
-	// and a failure with nothing for the owner to know is one plain answer.
-	failWith(&voice.DeclinedError{Provider: "Google", Code: 500})
-	id = ""
-	s.forgetSamples()
-	if status, result := relay(); status != 503 || result != "Hosted speech is unavailable." || charged() != n {
-		t.Fatalf("a failed relay: %d %v, %d charged", status, result, charged())
-	}
-	// A direct grant whose fetch the pad never retried is kept.
-	failWith(nil)
-	unpaced()
-	grant(200)
-	if charged() != 2*n {
-		t.Fatalf("a direct grant: %d charged, want %d", charged(), 2*n)
-	}
-	// Past the pace: refused, charging nothing.
-	s.grants.mu.Lock()
-	for _, b := range s.grants.buckets {
-		b.tokens = 0
-	}
-	s.grants.mu.Unlock()
-	grant(429)
-	if charged() != 2*n {
-		t.Fatalf("a paced refusal charged: %d, want %d", charged(), 2*n)
+	// A failure with nothing for the owner to know is one plain answer.
+	fail = &voice.DeclinedError{Provider: "Google", Code: 500}
+	if status, result := relay(); status != 503 || result != "Hosted speech is unavailable." || r.charged() != n {
+		t.Fatalf("a clip not made: %d %v, %d charged", status, result, r.charged())
 	}
 }
 
@@ -586,15 +514,23 @@ func TestSonioxRefusalIsSaid(t *testing.T) {
 func TestGoogleRateCapsAreHeldToTheMinute(t *testing.T) {
 	s := recognitionServer(t)
 	setSpeechKey(s, "speech-key")
-	c, _, _ := pairedClient(t, s)
-	sample := []byte(`{"kind":"speech","sample":true,"voice":"` + voice.Google{}.DefaultVoice() + `"}`)
-	c.call("POST", "voice/credential", sample, 200)
+	asked := 0
+	s.speaker = speakerFunc(func() error { asked++; return nil })
+	_, l, _ := pairedClient(t, s)
+	sample := func() (int, any) {
+		s.forgetSamples()
+		return speak(l, "/v1/speech/sample", func(a *action) { a.Body.Voice = voice.Google{}.DefaultVoice() })
+	}
+	if status, _ := sample(); status != 200 {
+		t.Fatalf("the first clip: %d", status)
+	}
 
 	capped := &voice.DeclinedError{Provider: "Google", Code: 429}
 	now := time.Now()
 	s.noteSpeechFailure(capped, now)
-	got := string(c.call("POST", "voice/credential", sample, 503))
-	if !strings.Contains(got, "Google speech is paused: Google is limiting how often it is asked. It tries again by itself at ") || !strings.Contains(got, "Typing still works.") {
+	status, result := sample()
+	got := fmt.Sprint(result)
+	if status != 503 || asked != 1 || !strings.Contains(got, "Google speech is paused: Google is limiting how often it is asked. It tries again by itself at ") || !strings.Contains(got, "Typing still works.") {
 		t.Fatalf("speech while capped: %s", got)
 	}
 	if s.speechCappedWords(now.Truncate(time.Minute).Add(time.Minute+2*time.Second)) != "" {
@@ -691,10 +627,7 @@ func TestSamplesAreKeptOnceMade(t *testing.T) {
 	voiceA, voiceB := voice.Google{}.DefaultVoice(), voice.Google{}.Voices()[1]
 	ask := func(v string) (int, any) {
 		t.Helper()
-		status, result, err := s.relaySpeech(ctx, "dev", v, words, "", false)
-		if err != nil {
-			t.Fatal(err)
-		}
+		status, result := s.relaySpeech(ctx, "dev", v, words, false)
 		return status, result
 	}
 	for range 3 {
@@ -850,15 +783,14 @@ func TestASilentSignOfAPadNotConnectedExpires(t *testing.T) {
 func TestAnOwnerMessageWithdrawsTheUnansweredSign(t *testing.T) {
 	s := recognitionServer(t)
 	setSpeechKey(s, "speech-key")
+	stepVoiceClock(s)
 	for range runawayUnanswered + 1 {
 		s.reserveSpeech(10, true)
 	}
 	if _, ok := notice(t, s, "runaway-unanswered"); !ok {
 		t.Fatal("no sign after six unanswered replies")
 	}
-	time.Sleep(2 * time.Millisecond)
 	s.ownerTurn()
-	time.Sleep(2 * time.Millisecond)
 	if n, ok := notice(t, s, "runaway-unanswered"); ok {
 		t.Fatalf("the sign stays after the owner's message: %+v", n)
 	}

@@ -823,7 +823,7 @@ func (l *session) writeReplyImages() error {
 		return nil
 	}
 	now := time.Now().UnixMilli()
-	err := l.chat.db.Tx(func(tx *sqlpipe.Tx) error {
+	err := inTx(l.chat.db, func(tx *sqlpipe.Tx) error {
 		for _, src := range gone {
 			if err := tx.Exec("DELETE FROM reply_image WHERE src = ?", src); err != nil {
 				return err

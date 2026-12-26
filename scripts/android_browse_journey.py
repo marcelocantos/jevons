@@ -105,7 +105,7 @@ def main():
         sending.shot("1-menu-own-message")
         # Back puts the menu away, and the chat stays.
         base.shell("input", "keyevent", "KEYCODE_BACK")
-        base.wait_for("the menu gone", lambda f: None if node_with(f, "Open on Mac") or not f else True)
+        base.wait_for("the menu gone", lambda f: True if node_with(f, "Open on Mac") is None else None)
         assert opening.focused_package() == base.PACKAGE, "back closed the menu, not the app"
         print("PASS holding my own message offered Open on Mac, and back put it away", flush=True)
 
@@ -130,7 +130,7 @@ def main():
         base.wait_for("the whole host", lambda f: any((n.get("text") or "") == host for n in f) or None)
         sending.shot("4-menu-long-host")
         base.shell("input", "keyevent", "KEYCODE_BACK")
-        base.wait_for("the menu gone", lambda f: None if node_with(f, "Open on Mac") or not f else True)
+        base.wait_for("the menu gone", lambda f: True if node_with(f, "Open on Mac") is None else None)
 
         lab.stdin.write("mac-off\n")
         lab.stdin.flush()

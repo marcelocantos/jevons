@@ -9,7 +9,7 @@ import java.util.*;
 import okhttp3.*;
 
 /**
- * The direct voice link (owner, 2026-12-14): this device reaches the voice providers itself
+ * The direct voice link (owner, 2026-12-14): this device reaches the recognition provider itself
  * with a credential the service issues for one session.
  *
  * <p>The credential is this class's alone. It is fetched over the authenticated HTTPS channel
@@ -25,16 +25,15 @@ final class DirectVoice {
   static final String CREDENTIAL_PATH = "/v1/voice/credential";
   /** The service's endpoint for this host's account of a recognition grant it used. */
   static final String DICTATION_PATH = "/v1/voice/dictation";
-  /** The service's endpoint for a dictation's start message as of now (credential.go). */
   /**
    * The only provider addresses a grant may name, by scheme and host: a service that is not
-   * what it should be still cannot send the microphone or a reply anywhere else.
+   * what it should be still cannot send the microphone anywhere else.
    */
-  static final Set<String> PROVIDERS = Set.of("wss://stt-rt.soniox.com", "https://texttospeech.googleapis.com");
-  /** Each voice call's limit: a report, a credential, the start message as of now, a spoken reply. */
-  static final long REPORT_CALL_MS = 2_500, GRANT_CALL_MS = 5_000, SPEECH_CALL_MS = 20_000;
-  /** The most a credential answer or a provider's spoken reply may be. */
-  static final long MAX_GRANT_BYTES = 64 << 10, MAX_SPEECH_BYTES = 4L << 20;
+  static final Set<String> PROVIDERS = Set.of("wss://stt-rt.soniox.com");
+  /** Each voice call's limit: a report, a credential. */
+  static final long REPORT_CALL_MS = 2_500, GRANT_CALL_MS = 5_000;
+  /** The most a credential answer may be. */
+  static final long MAX_GRANT_BYTES = 64 << 10;
 
   /** What went wrong, in words the owner can act on. Never a credential or a provider body. */
   static final class Problem extends Exception {
@@ -45,6 +44,7 @@ final class DirectVoice {
      * keys): nothing went wrong, so the owner is told nothing. The words are for the log.
      */
     final boolean quiet;
+    final boolean unavailable;
     Problem(String words) {
       this(words, false, false);
     }
@@ -52,9 +52,13 @@ final class DirectVoice {
       this(words, declined, false);
     }
     Problem(String words, boolean declined, boolean quiet) {
+      this(words, declined, quiet, false);
+    }
+    Problem(String words, boolean declined, boolean quiet, boolean unavailable) {
       super(words);
       this.declined = declined;
       this.quiet = quiet;
+      this.unavailable = unavailable;
     }
   }
 
@@ -62,7 +66,7 @@ final class DirectVoice {
   static final class Grant {
     /** The service's name for a recognition grant, for this host's reports on it. Not secret. */
     final String id;
-    final String provider, url, body, mime, field;
+    final String provider, url, body;
     final Map<String, String> header;
     final int maxSeconds, relayForSeconds;
     /** The key was kept warm on the Mac ahead of the tap: for the timing log. */
@@ -74,13 +78,14 @@ final class DirectVoice {
       provider = s(m, "provider");
       url = s(m, "url");
       body = s(m, "body");
-      mime = s(m, "mime");
-      field = s(m, "field");
       maxSeconds = (int) num(m.get("max_seconds"), 0);
       header = new LinkedHashMap<>();
       for (Map.Entry<String, Object> e : obj(m.get("header")).entrySet())
         header.put(e.getKey(), String.valueOf(e.getValue()));
-      if (provider.isEmpty() || !secure(url))
+      // A credential with no end is a key that was not made for this session: it is not used,
+      // and the relay carries the dictation. When it ends is the provider's to enforce, never
+      // judged here by this device's clock.
+      if (provider.isEmpty() || !secure(url) || s(m, "expires").isEmpty())
         throw new Problem("the Mac gave an unusable voice link");
     }
     /** The request to the provider; a Problem if OkHttp will not take the address or a header. */
@@ -212,7 +217,15 @@ final class DirectVoice {
     return call.execute();
   }
 
-  /** The service's client, which never follows a redirect (the pad token rides on it). */
+  static String accessRefusal(int status) {
+    return switch (status) {
+      case 401 -> "this device is no longer paired";
+      case 403 -> "chat is off for this device";
+      default -> null;
+    };
+  }
+
+  /** Asks the Mac for a grant, with the pad token, on a client that never follows a redirect. */
   static Grant grant(PadSession session, Map<String, Object> ask) throws Problem {
     Request request;
     try {
@@ -220,7 +233,7 @@ final class DirectVoice {
                     .post(RequestBody.create(json(ask), MediaType.get("application/json")))
                     .build();
     } catch (RuntimeException problem) {
-      throw new Problem("this device is not paired");
+      throw new Problem("this device is not paired", false, false, true);
     }
     try (Response response = call(session, request, GRANT_CALL_MS)) {
       byte[] raw = PadSession.readCapped(response.body(), MAX_GRANT_BYTES);
@@ -232,11 +245,9 @@ final class DirectVoice {
       }
       if (!response.isSuccessful()) {
         String why = s(answer, "problem");
+        String access = accessRefusal(response.code());
+        if (access != null) throw new Problem(access, false, false, true);
         switch (response.code()) {
-          case 401:
-            throw new Problem("this device is no longer paired");
-          case 403:
-            throw new Problem("chat is off for this device");
           case 404:
             throw new Problem("the Mac does not offer a direct voice link yet");
           case 400:
@@ -244,6 +255,8 @@ final class DirectVoice {
           case 422:
             throw new Problem(why.isEmpty() ? "declined (" + response.code() + ")" : why, true);
           default:
+            if ("unavailable".equals(s(answer, "failure")))
+              throw new Problem(why, false, false, true);
             if (yes(answer.get("quiet")))
               throw new Problem(why, false, true);
             throw new Problem(why.isEmpty() ? "the Mac refused the voice link (" + response.code() + ")" : why);
@@ -252,46 +265,6 @@ final class DirectVoice {
       return new Grant(answer);
     } catch (IOException problem) {
       throw new Problem("the Mac could not be reached for the voice link");
-    }
-  }
-
-  /**
-   * A spoken reply fetched from the speech provider: {data (base64), mime}, ready for
-   * {@link AudioHost#play}. what is the request Luau made: {thread, message, grant} or {sample, voice, grant}; grant is
-   * Luau's name for this fetch, by which the Mac settles the grant's charge (the pad reports on it,
-   * and a relayed retry names it).
-   */
-  static Map<String, Object> speech(PadSession session, Map<String, Object> what) throws Problem {
-    long asked = System.nanoTime();
-    Map<String, Object> ask = map("kind", "speech");
-    for (String key : new String[] {"thread", "message", "voice", "grant"})
-      if (!s(what, key).isEmpty())
-        ask.put(key, s(what, key));
-    if (yes(what.get("sample")))
-      ask.put("sample", true);
-    Grant grant = grant(session, ask);
-    long granted = System.nanoTime();
-    String name = grant.provider.isEmpty() ? "the speech service" : grant.provider;
-    Request request = grant.request()
-                          .post(RequestBody.create(grant.body, MediaType.get("application/json")))
-                          .build();
-    try (Response response = call(session, request, SPEECH_CALL_MS)) {
-      if (!response.isSuccessful())
-        throw new Problem(name + " declined the reply (" + response.code() + ")");
-      byte[] raw = PadSession.readCapped(response.body(), MAX_SPEECH_BYTES);
-      String data;
-      try {
-        data = s(obj(decode(new String(raw, java.nio.charset.StandardCharsets.UTF_8))), grant.field);
-      } catch (Exception unreadable) {
-        data = "";
-      }
-      if (data.isEmpty())
-        throw new Problem(name + " returned no audio");
-      HostLog.i("Jevons", "voice timing: speech direct credential_ms=" + ms(asked, granted)
-          + " provider_ms=" + ms(granted, System.nanoTime()));
-      return map("data", data, "mime", grant.mime.isEmpty() ? "audio/mpeg" : grant.mime);
-    } catch (IOException problem) {
-      throw new Problem(name + " could not be reached");
     }
   }
 

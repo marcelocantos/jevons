@@ -138,6 +138,8 @@ local check_note = false
 -- The check under way: {token, step}.
 local run: any = nil
 local asking_delete = false
+local RECORD_INTERRUPTED = "Recording was interrupted. Tap a recording to begin again."
+local CHECK_INTERRUPTED = "The check was interrupted. Tap Check again when your recordings are ready."
 
 -- The person's row (voice_check): the fitted check, whether it is used, and
 -- the last counts.
@@ -886,6 +888,25 @@ end
 
 function M.is_open(): boolean
 	return open
+end
+
+function M.view_fact(): string
+	if asking_delete then return "teach:forget" end
+	if rec or note == RECORD_INTERRUPTED then return "teach:recording" end
+	if run or note == CHECK_INTERRUPTED then return "teach:checking" end
+	return "teach"
+end
+
+-- A new process can show the step it interrupted. Reading the recordings
+-- that still exist is safe. Recording, testing and forgetting need a tap.
+function M.restore_view(value: string): boolean
+	if not can() then return true end
+	open = true
+	asking_delete = value == "teach:forget"
+	check_note = value == "teach:checking"
+	note = if check_note then CHECK_INTERRUPTED elseif value == "teach:recording" then RECORD_INTERRUPTED else nil
+	refresh(nil)
+	return true
 end
 
 function M.close()

@@ -7,26 +7,34 @@
 -- (a message, an answer, an edit) is not a request: it is rows (compose.luau,
 -- M.edit below). Neither is the conversation: the chat asks the replica's
 -- rows itself (transcript.luau). Nor is what voice needs from the Mac: what
--- it can do, the shared settings, a reply's spoken form and the account of a
--- speech fetch are rows too (voice.luau). What still goes as a request is a
+-- it can do, the shared settings and a reply's spoken form are rows too
+-- (voice.luau). What still goes as a request is a
 -- spoken reply relayed through the Mac as a clip (too large for a row until
--- sqlpipe carries large values), the picture upload and the notification
--- permission. The service answers nothing else.
+-- sqlpipe carries large values), the picture upload (which a row of its own
+-- stands for, M.keep) and the notification permission. The service answers
+-- nothing else.
 -- Only pairing, before a device has a replica, uses the bootstrap client.
 local json = require("json")
+local S = require("state")
 local M = {}
 local edits: { [string]: any } = {}
 local pending: { [string]: any } = {}
 local TIMEOUT = 45
--- A picture is megabytes, on whatever link the device has.
-local PICTURE_PATH, PICTURE_TIMEOUT = "/v1/thread/attachment", 180
+
+-- Whether a row of the device's own still waits for a request's answer
+-- (compose.luau sets it).
+M.awaits = nil :: ((id: string) -> boolean)?
+
+function M.drop(id: string)
+	pcall(host.pad_state, "request/" .. id, nil)
+end
 
 local function complete(id: string, status: number, result: any)
 	local p = pending[id]
 	if not p then return end
 	pending[id] = nil
 	host.cancel(p.timer)
-	pcall(host.pad_state, "request/" .. id, nil)
+	M.drop(id)
 	if p.reply then p.reply(status >= 200 and status < 300, result, status) end
 end
 
@@ -61,10 +69,10 @@ function M.flush()
 			else
 				complete(row.id, tonumber(row.status) or 500, result)
 			end
-		else
+		elseif not (M.awaits and M.awaits(row.id)) then
 			-- A completed action may outlive its VM. The chat journal
 			-- reconciles its stable message name with the conversation.
-			host.pad_state("request/" .. row.id, nil)
+			M.drop(row.id)
 		end
 	end
 end
@@ -87,6 +95,21 @@ function M.edit(body: any, reply: any)
 	end
 end
 
+-- A request that a row of the device's own stands for (compose.luau,
+-- attaching): nothing here waits for it or gives it up. It is there until
+-- that row has its answer from the ack table, and then dropped. False when
+-- it could not be written.
+function M.keep(id: string, method: string, path: string, body: any, done: (boolean) -> ())
+	local key, value = "request/" .. id, { method = method, path = path, body = body }
+	if S.can and S.can("pad_state_commit_async") then
+		local ok, queued = pcall(host.pad_state, key, value, done)
+		if not ok or queued == false then done(false) end
+	else
+		local ok, stored = pcall(host.pad_state, key, value)
+		done(ok and stored ~= false)
+	end
+end
+
 function M.request(method: string, path: string, body: any, reply: any)
 	-- A synced outbox persists until it is acknowledged. A private
 	-- response must never be staged in that database.
@@ -97,16 +120,17 @@ function M.request(method: string, path: string, body: any, reply: any)
 	local id = host.request_id()
 	pending[id] = {
 		reply = reply,
-		timer = host.after(if path == PICTURE_PATH then PICTURE_TIMEOUT else TIMEOUT, function()
+		timer = host.after(TIMEOUT, function()
 			complete(id, 0, "No reply. Check your connection.")
 		end),
 	}
-	local ok, stored = pcall(host.pad_state, "request/" .. id, { method = method, path = path, body = body })
-	if not ok or stored == false then
-		host.after(0, function()
-			complete(id, 503, "Couldn't save the request. Check this device’s storage and retry.")
-		end)
-	end
+	M.keep(id, method, path, body, function(kept)
+		if not kept then
+			host.after(0, function()
+				complete(id, 503, "Couldn't save the request. Check this device’s storage and retry.")
+			end)
+		end
+	end)
 end
 
 return M
