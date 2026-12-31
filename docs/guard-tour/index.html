@@ -1,0 +1,90 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Inside the guard · Jevons</title><link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#10191e;color:#f3f2e9;font:17px/1.48 system-ui,sans-serif;--mint:#7ce6c3;--line:#36454a;--dim:#b7c8ca}main{max-width:1160px;margin:auto;padding:3vh 4vw}header,footer,.bar,.tools{display:flex;align-items:center;justify-content:space-between;gap:10px}header b{font-size:19px;letter-spacing:-.6px}header b:before{content:'◈';color:var(--mint);margin-right:9px}small,.tag,summary,.count{font:600 12px/1.45 ui-monospace,monospace;letter-spacing:.05em;color:var(--dim)}.tag{color:var(--mint);text-transform:uppercase}.bar{gap:5px;margin:18px 0} .bar span{height:4px;background:var(--line);flex:1;border-radius:3px}.bar .lit{background:var(--mint)}button,select{font:inherit;font-weight:600;font-size:15px;border-radius:10px;background:#1b292f;color:inherit;border:1px solid #46565c;min-height:44px;padding:8px 15px;cursor:pointer}button:disabled{opacity:.4}button:hover:enabled,select:hover{border-color:var(--mint)}select{max-width:48%;text-overflow:ellipsis}.grid{display:grid;grid-template-columns:1fr 1fr;gap:5%;align-items:center;min-height:62vh;padding:2vh 0}h1{font-size:clamp(34px,4.1vw,55px);letter-spacing:-.047em;line-height:1.05;margin:15px 0 20px;text-wrap:balance}p{color:#d0ddde;margin:12px 0}.case{display:flex;gap:6px;flex-wrap:wrap;margin:20px 0 14px}.case [aria-pressed=true],#next{color:#0b2420;background:var(--mint);border-color:transparent}#answer{font-weight:600;color:var(--tone);border-left:3px solid;padding-left:13px}aside{background:radial-gradient(#34474d 1px,transparent 1px) 0 0/17px 17px,#142127;border:1px solid var(--line);border-radius:20px;padding:16px}.tools{padding:0 3px}.tools button{font-size:14px;background:#142127}svg{display:block;width:100%;max-height:54vh;min-height:250px}svg text{font:600 16px system-ui;fill:#eef5f1}svg .sub{font:13px ui-monospace,monospace;fill:#bdd0d2}svg .final{fill:var(--tone)}.node{animation:light 500ms ease both;animation-delay:var(--delay)}@keyframes light{from{opacity:.55}to{opacity:1}}footer{border-top:1px solid var(--line);padding-top:16px;margin-top:16px}#next{min-width:115px}details{font-size:14px;color:var(--dim);margin-top:18px;overflow-wrap:anywhere}summary{cursor:pointer;padding:8px 0}#note{font-size:15px;color:#edce98}.count{text-align:center}#edition{display:block;margin-top:4px;font-size:11px} @media(max-width:950px){main{padding:16px 3vw}.grid{gap:3%;min-height:0}aside{padding:9px}body{font-size:16px}.case button{padding:7px 11px}h1{font-size:33px}svg{max-height:420px}}@media(max-width:710px){main{padding:12px 16px 0}.grid{display:flex;flex-direction:column;align-items:stretch;padding:0;gap:12px}h1{font-size:31px;margin:8px 0 11px}header b{font-size:16px}select{padding:5px;font-size:14px}.bar{margin:12px 0 16px;gap:3px}.case{margin:14px 0 10px}p{margin:9px 0}svg{height:clamp(255px,72vw,340px)}aside{padding:7px}.tools button{min-height:40px;padding:4px 10px}footer{position:sticky;bottom:0;background:#10191ef7;padding:10px 0 calc(10px + env(safe-area-inset-bottom));margin-top:10px}.count{font-size:11px}#next{min-width:96px}details{margin-top:8px}}@media(prefers-reduced-motion:reduce){.node{animation:none}}
+@media(max-width:710px){section{display:contents}.grid{gap:0}aside{margin-top:10px;order:2}#note{order:3;margin-bottom:0}footer{position:static}#intro{margin:0}.case{margin:10px 0}body{font-size:15px}svg{height:clamp(270px,78vw,350px)}.case button{font-size:14px}h1{font-size:29px}}
+</style>
+<main><header><div><b>Inside the guard</b><small id="edition"></small></div><select id="jump" aria-label="Choose a scene"></select></header><div class="bar"></div>
+<div class="grid"><section><div class="tag"></div><h1></h1><p id="intro"></p><div class="case"></div><div id="answer" aria-live="polite"></div><p id="note"></p></section><aside><div class="tools"><small id="trace"></small><button id="again">↻ Replay</button></div><svg viewBox="0 0 360 334" role="img" aria-label="Request path"></svg></aside></div>
+<details><summary>Sources &amp; evidence</summary><div id="refs"></div></details><footer><button id="back">← Back</button><span class="count"></span><button id="next">Next →</button></footer></main>
+<script>
+const extra={};
+// Each route lists the active stations in order. The last station carries the verdict.
+const scenes=[
+['Overview','Architecture','Who can change what?', 'Follow the moving dot. The shell limits everyday work. The broker handles exceptions. You decide when the rules change.', 'doit · docs/safesh.md · Jevons · StepUp.swift',
+['Shell','ok','Agent|Provider launcher|safesh|macOS Seatbelt|Filesystem','The launcher routes commands to safesh. macOS enforces the profile on file access.'],['Exception','ask','Agent|safesh|Broker|Approved operation','The broker checks a named operation outside the ordinary shell sandbox.'],['Rule change','ask','Proposal|Jevons pad|Owner decision|Separate install','A pad card asks for your decision. The proposed updater handles maintenance only.'] ],
+['Three tools','Architecture','Where does writ fit?', 'doit judges a proposed command. safesh interprets the shell line and builds a sandbox profile. writ can compile a declared intent into a profile too. They share ideas, but a command needn’t visit all three.', 'doit · README.md and docs/safesh.md · writ · README.md',
+['safesh','ok','Folder list|safesh policy|Seatbelt profile|Child processes','safesh reads folders.yaml directly. The kernel applies its rules to descendants too.'],['writ','ok','Intent manifest|writ compiler|Seatbelt profile|Program','The caller decides whether to accept the manifest. writ enforces directory boundaries.'],['doit','ask','Command text|doit rules|Run, ask or deny','A decision about a command alone cannot constrain every later file operation.']],
+['Deletion','Guarded shell','A cleanup goes too far','A test starts a child process that runs rm -rf against a personal folder. The shell saw a test command. The kernel sees each file removal.', 'doit · docs/safesh.md · internal/safesh/default_folders.yaml',
+['Personal files','stop','Test runner|Child process|macOS Seatbelt|Removal denied','Outside the allowed folders, the child cannot remove those files. A mixed cleanup can still remove files in scope.'],['Disposable files','ok','Test runner|Child process|macOS Seatbelt|Removal allowed','Inside an ordinary temporary folder, the same operation can succeed. The guard cannot tell which files you meant to keep.']],
+['Settings','Live rule','Can a worker edit the rules?', 'The folder list must sit outside the writable areas it describes.', 'doit · docs/safesh.md · internal/safesh/default_folders.yaml',
+['Guard policy','stop','Guarded edit|Write check|Protected config|Write denied','The live folder policy keeps the guard configuration out of reach. safesh refuses an unsafe folder list.']],
+['Git receipts','Review branch','Why does Git need a receipt?', 'A linked worktree has its own files, but Git also updates records in the main repository. The proposed guard receipt names the tree and the session that created it.', '',
+['Temp tree','ok','Git commit|Session + tree|Selected Git locks|Commit can proceed','In a temporary tree, a matching receipt opens specific Git bookkeeping operations. It grants no cleanup or publishing rights.'],['No receipt','stop','Temp tree|Git commit|Shared lock|Access denied','Without a receipt, the temporary tree cannot update the main repository’s locks.']],
+['Reclamation','Separate service','Who cleans up after Git?', 'The scratch allocator records ownership for collection. Its receipt cannot authorise a Git write. The collector checks whether the work still matters.', '',
+['Unique work','stop','Collector|Activity check|Uncovered commit|Keep worktree','An unprotected commit or an edited tracked file keeps the worktree. The collector preserves branches.'],['Finished','ok','Settled owner|Matching receipt|Clean + covered|Eligible for removal','A matching receipt can release the allocator’s lock once activity, contents and history checks pass. Eligibility does not mean a sweep ran.']],
+['Broker','Installed route','An upgrade needs more room','A routine product upgrade may need its own sandbox or a service restart. safesh has an explicit exception for safesh-broker. The broker runs once per request.', '',
+['Listed product','ok','Upgrade request|safesh-broker|Allowlist match|Run upgrade','The broker can start the configured upgrade. The product’s own checks still have to pass.'],['Unknown product','stop','Upgrade request|safesh-broker|No matching entry|Request refused','The broker exposes specific operations. Adding a new product requires a policy decision.']],
+['Updater','Review branch','What did the reviewers sign?', 'An administrator enrolls the updater and three public keys. The root-owned updater runs as the user. Release, security review and tests each sign the exact replacement and its conditions.', '',
+['Signed','ok','Candidate|Three signatures|Stage + probe|Accept update','The updater checks the current version, digest, scope, sequence and expiry. It keeps a rollback copy until the new guard proves it works.'],['Changed bytes','stop','Candidate|Digest mismatch|Reject update','Changed bytes invalidate the signed claim. The installed copy stays in place.'],['Failed probe','ask','Signed candidate|Replace + probe|Probe fails|Restore old copy','If a live check fails, the updater attempts to restore the verified backup. Recovery stops if the recorded identities disagree.']],
+['Owner decisions','Standing decisions','When does the pad ask?', 'A Jevons card shows the action you are authorising. Confirm with a fingerprint or Touch ID. A standing decision covers only its stated conditions, once the required tooling exists.', 'Jevons · StepUpConfirm.java and StepUp.swift',
+['New privileges','ask','Install request|Outside prior scope|Pad card|Owner decides','Changes to privileges, trust roots or the updater itself still need your decision. A biometric confirmation does not install software.'],['Maintenance','ok','Same guard scope|Tests + review|Signed updater|Eligible','Only maintenance with independent signatures, security review, tests and working rollback qualifies.']],
+['Evidence','Delivery process','Did we test these exact files?', 'cv runs the verification job. On gated repositories a passing check records the clean Git tree. The push hook compares that record with the outgoing tree. Independent review asks a different question about the design.', 'cv · README.md',
+['Same tree','ok','cv gate passes|Clean tree record|Push hook matches|Gate satisfied','The evidence still applies after a message-only amend. Guard maintenance also requires security review.'],['Changed tree','stop','cv gate passes|Contents change|Push hook differs|Fresh gate needed','A green result on earlier files cannot attest the changed tree. The hook checks evidence without rerunning the full job.']],
+['Recovery','Last resort','What if a write was allowed?', 'A valid edit can still destroy useful content. Time Machine local snapshots give you earlier versions to inspect when prevention fails.', '',
+['Snapshot exists','ok','Accidental edit|Earlier snapshot|Compare contents|Recover file','Check the actual recovery point before relying on it.'],['Space pressure','ask','Disk fills|macOS thins copies|Check backups','Local snapshots can disappear. Backups on a separate disk have their own protection. Recovery cannot undo an external action.']],
+['State of play','31 December 2026','What protects you today?', 'The installed guard limits filesystem operations on guarded routes. The broker handles selected exceptions. Separate work is underway to make guard upgrades safer.', 'doit · docs/safesh.md',
+['Installed','ok','Agent|Guarded launcher|safesh|Kernel limits','This describes configured routes, not every process on the Mac.'],['In review','ask','Git receipts|Signed updater|Pending installation','These are separate changes. Passing a branch test does not install a new shell or enroll an updater.']]
+];
+const $=q=>document.querySelector(q),jump=$('#jump'),svg=$('svg'),motion=matchMedia('(prefers-reduced-motion: reduce)');
+let index=0,option=0,start;
+$('#edition').textContent=extra.edition||'Jevons · Field guide';
+scenes.forEach(([title],i)=>jump.add(new Option(`${i+1}. ${title}`,i)));
+function draw(){
+ const [name,type,route,answer]=scenes[index][5+option],labels=route.split('|');
+ const color={ok:'#7ce6c3',stop:'#ff998d',ask:'#f2c879'}[type];
+ document.body.style.setProperty('--tone',color);
+ $('#answer').textContent=answer;
+ $('#trace').textContent=(index===11?'STATUS':'TRACE')+' / '+name.toUpperCase();
+ document.querySelectorAll('.case button').forEach((b,j)=>b.setAttribute('aria-pressed',j===option));
+ if(index===0){
+ const boxes=[['Agent',7,8],['Launcher',7,76],['safesh',7,144],['Seatbelt',7,212],['Files',7,280],['Broker',193,144],['Named task',193,212],['Pad card',193,8],['Owner',193,76],['Updater (plan)',193,280]];
+ const paths=['M24 31V303','M24 31V167H210V235','M210 31V99'];
+ const active=[[0,1,2,3,4],[0,1,2,5,6],[7,8]][option];
+ wireMap(boxes,paths,active,color);return;
+ }
+ const points=labels.map((_,i)=>[i%2?86:36,32+270*i/(labels.length-1)]);
+ let wire='',nodes='';
+ points.forEach(([x,y],i)=>{
+ const last=i===labels.length-1;
+ if(i){const [a,b]=points[i-1],mid=(y+b)/2;wire+=` C${a} ${mid+10} ${x} ${mid-10} ${x} ${y}`}else wire=`M${x} ${y}`;
+ const ink=last?color:'#6b8c96';
+ nodes+=`<g transform="translate(${x} ${y})" class="node" style="--delay:${motion.matches?0:i*480}ms"><rect x="-22" y="-23" width="282" height="46" rx="12" fill="${last?'#172c30':'#1c3039'}" stroke="${ink}"/><circle r="13" fill="#10191e" stroke="${ink}"/><text class="${last?'final':'sub'}" text-anchor="middle" y="5">${last?{ok:'✓',stop:'×',ask:'◇'}[type]:i+1}</text><text x="26" y="5" class="${last?'final':''}">${labels[i]}</text></g>`;
+ });
+ svg.setAttribute('aria-label',labels.join(', '));
+ svg.innerHTML=`<path d="${wire}" stroke="#77949d" stroke-width="2" fill="none"/>${nodes}`;
+ animateDot(wire,color,480*(labels.length-1));
+}
+function animateDot(wire,color,duration){
+ if(!motion.matches){const dot=document.createElementNS(svg.namespaceURI,'circle');dot.setAttribute('r',6);dot.setAttribute('fill',color);dot.style.offsetPath=`path('${wire}')`;svg.append(dot);dot.animate([{offsetDistance:'0%',opacity:0},{offset:.05,opacity:1},{offset:.94,opacity:1},{offsetDistance:'100%',opacity:0}],{duration,fill:'both'})}
+}
+function wireMap(boxes,paths,active,color){
+ svg.setAttribute('aria-label','Shell to files, broker to named task, pad to owner. The proposed updater maintains the guard.');
+ svg.innerHTML=paths.map(d=>`<path d="${d}" fill="none" stroke="#56747f" stroke-width="2"/>`).join('')+`<path d="M193 303H180V167H167" fill="none" stroke="#f2c879" stroke-dasharray="3 4"/><path d="${paths[option]}" fill="none" stroke="${color}" stroke-width="2"/>`+boxes.map(([name,x,y],i)=>`<g transform="translate(${x} ${y})" opacity="${active.includes(i)?1:.60}"><rect width="160" height="46" rx="11" fill="#172a32" stroke="${active.includes(i)?color:'#68828a'}"/><text x="80" y="29" text-anchor="middle">${name}</text></g>`).join('');
+ animateDot(paths[option],color,active.length*480);
+}
+function show(){
+ const [n,o]=location.hash.slice(1).split('-').map(Number);
+ index=Number.isInteger(n)&&scenes[n-1]?n-1:0;
+ const [title,tag,heading,body,refs,...cases]=scenes[index];option=Number.isInteger(o)&&cases[o-1]?o-1:0;
+ jump.value=index;$('.tag').textContent=tag;$('h1').textContent=heading;$('#intro').textContent=body;
+ $('.bar').innerHTML=scenes.map((_,i)=>`<span class="${i<=index?'lit':''}"></span>`).join('');
+ $('.case').replaceChildren(...cases.map(([label],i)=>{const b=document.createElement('button');b.textContent=label;b.onclick=()=>{option=i;history.replaceState(null,'',`#${index+1}-${i+1}`);draw()};return b}));
+ $('#note').textContent=extra[index]||'';$('#refs').textContent=refs+(extra[index]?' · '+extra.sources:'');$('details').open=false;$('details').hidden=!refs;
+ $('.count').textContent=`${index+1} / ${scenes.length} · Swipe`;
+ $('#back').disabled=!index;$('#next').textContent=index===scenes.length-1?'Restart ↻':'Next →';draw();window.scrollTo(0,0);
+}
+function go(i){if(i>=0&&i<scenes.length)location.hash=String(i+1)}
+jump.onchange=()=>go(+jump.value);$('#back').onclick=()=>go(index-1);$('#next').onclick=()=>go((index+1)%scenes.length);$('#again').onclick=draw;
+addEventListener('hashchange',show);addEventListener('keydown',e=>{if(e.target===jump||e.altKey||e.ctrlKey||e.metaKey)return;if(e.key==='ArrowRight')go(index+1);if(e.key==='ArrowLeft')go(index-1)});
+addEventListener('touchstart',e=>{start=e.touches.length===1?e.touches[0]:null},{passive:true});addEventListener('touchend',e=>{if(!start)return;const t=e.changedTouches[0],dx=t.clientX-start.clientX;if(Math.abs(dx)>55&&Math.abs(dx)>1.6*Math.abs(t.clientY-start.clientY))go(index-Math.sign(dx));start=null},{passive:true});show();
+</script></html>
