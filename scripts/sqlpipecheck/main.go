@@ -6,6 +6,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -205,9 +206,30 @@ func baseline(data []byte) (map[string]int, error) {
 // censusBlob is the baseline as first published, where the replay starts.
 const censusBlob = "e1448598c78b0ba3d056f3cd587138898ba58522"
 
+// historyBase is the commit whose first-parent baseline history this checkout
+// is judged against. A merge base with ref keeps that ratchet, on jevons/live
+// and on every branch forked from it. No common ancestor means the checkout
+// is a published import: replay its own first-parent history. Any other git
+// failure still fails the check.
+func historyBase(ref string) ([]byte, error) {
+	base, err := git("merge-base", "HEAD", ref)
+	if err == nil || ref == "HEAD" || !noCommonAncestor(err) {
+		return base, err
+	}
+	return git("rev-parse", "HEAD")
+}
+
+func noCommonAncestor(err error) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() == 1
+}
+
 // revisions reads the baseline from each commit that changed it on jevons/live
 // since the census, then the one given. A side branch is one step from its
 // fork: what it does on the way is its own business until it lands.
+// A published import shares no ancestor with jevons/live. Its ratchet is its
+// own first-parent history. Anything that does have a merge base, including
+// jevons/live, still starts at that base.
 func revisions(census string, current []byte) ([]revision, error) {
 	ref := "refs/heads/jevons/live"
 	if _, err := git("rev-parse", "--verify", ref); err != nil {
@@ -218,7 +240,7 @@ func revisions(census string, current []byte) ([]revision, error) {
 			ref = "HEAD"
 		}
 	}
-	base, err := git("merge-base", "HEAD", ref)
+	base, err := historyBase(ref)
 	if err != nil {
 		return nil, err
 	}

@@ -581,6 +581,65 @@ func TestHistoryOnLive(t *testing.T) {
 	}
 }
 
+// A published import has no merge base with jevons/live. Its own growth is
+// still caught, and growth on jevons/live is still caught from there.
+func TestUnrelatedHistoryReplaysItself(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	run := func(args ...string) string {
+		t.Helper()
+		out, err := git(append([]string{"-c", "user.name=Test", "-c", "user.email=test@example.invalid"}, args...)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if err := os.Mkdir("scripts", 0700); err != nil {
+		t.Fatal(err)
+	}
+	commit := func(message string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(baselinePath, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		run("add", baselinePath)
+		run("commit", "-qm", message)
+	}
+	a, d := baselineSite("one", "os.Open(p)"), baselineSite("four", "os.Remove(q)")
+	run("init", "-q", "-b", "jevons/live")
+	commit("live census", tsv(a))
+	liveCensus := run("rev-parse", "HEAD:"+baselinePath)
+
+	run("checkout", "--orphan", "public")
+	if err := os.MkdirAll("scripts", 0700); err != nil {
+		t.Fatal(err)
+	}
+	commit("public census", tsv(a))
+	publicCensus := run("rev-parse", "HEAD:"+baselinePath)
+	commit("public grows", tsv(a, d))
+	history, err := revisions(publicCensus, tsv(a, d))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checkGrowth(history, nil) == nil {
+		t.Error("published history hid its own growth")
+	}
+	if err := checkGrowth(history, []change{{"", d, "why"}}); err != nil {
+		t.Error(err)
+	}
+
+	run("switch", "-q", "jevons/live")
+	commit("live grows", tsv(a, d))
+	history, err = revisions(liveCensus, tsv(a, d))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checkGrowth(history, nil) == nil {
+		t.Error("live stopped catching growth once an unrelated branch existed")
+	}
+}
+
 func TestUntrackedSourceDiscovery(t *testing.T) {
 	t.Chdir(t.TempDir())
 	if _, err := git("init", "-q"); err != nil {
